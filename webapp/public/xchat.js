@@ -3239,10 +3239,18 @@ window.connectWallet = async function() {
 
 console.log('[Lattice] ML-KEM-768 post-quantum layer loaded');
 
-// Wire all button handlers here — after the module is fully loaded.
-// Never use inline onclick with type="module" scripts; they're deferred and
-// inline handlers fire before the module executes, causing "not defined" errors.
-document.getElementById('connectBtn')?.addEventListener('click', () => window.connectWallet());
+// Wire button handlers after module loads.
+// connectBtn uses onclick (set dynamically by updateConnectOverlay) so we only need
+// the initial "Connect Wallet" listener here — updateConnectOverlay overwrites onclick
+// for the 'confirm' (Sign & Connect) and 'waiting' states.
+const _connectBtn = document.getElementById('connectBtn');
+if (_connectBtn) {
+    _connectBtn.addEventListener('click', () => {
+        // Only fire connectWallet if no specific onclick handler has been set
+        // (i.e. we're in the initial state, not the confirm/waiting state)
+        if (!_connectBtn.onclick) window.connectWallet();
+    });
+}
 document.getElementById('connectRetryLink')?.addEventListener('click', (e) => { e.preventDefault(); window.connectWallet(); });
 document.getElementById('disconnectBtn')?.addEventListener('click', () => window.disconnectWallet());
 
