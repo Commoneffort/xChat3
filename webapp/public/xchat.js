@@ -2532,7 +2532,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // WALLET CONNECTION
 // ============================================================================
 
-function updateConnectOverlay(state, walletAddress = null) {
+function updateConnectOverlay(overlayState, walletAddress = null) {
     const messageEl = document.getElementById('connectMessage');
     const walletInfoEl = document.getElementById('connectedWalletInfo');
     const walletAddrEl = document.getElementById('connectedWalletAddr');
@@ -2540,30 +2540,37 @@ function updateConnectOverlay(state, walletAddress = null) {
 
     if (!messageEl || !connectBtn) return;
 
-    if (state === 'sign' && walletAddress) {
-        // Show the detected wallet address in full so user can verify it's the right account.
-        // Keep the button enabled so they can click "try again" after switching in their extension.
-        messageEl.textContent = 'Wallet detected — is this the right account?';
+    if (overlayState === 'waiting') {
+        // Waiting for wallet popup / signature
+        messageEl.textContent = 'Check your wallet extension...';
+        connectBtn.textContent = 'Waiting...';
+        connectBtn.disabled = true;
+        connectBtn.style.opacity = '0.7';
+        connectBtn.onclick = null;
+    } else if (overlayState === 'confirm' && walletAddress) {
+        // Show detected address — user must confirm it's the right wallet
+        messageEl.textContent = 'Confirm this is the right account:';
         if (walletInfoEl) walletInfoEl.style.display = 'block';
-        if (walletAddrEl) walletAddrEl.textContent = walletAddress; // full address, no truncation
+        if (walletAddrEl) walletAddrEl.textContent = walletAddress;
         connectBtn.textContent = 'Sign & Connect';
         connectBtn.disabled = false;
         connectBtn.style.opacity = '1';
-        // Wire the button to proceed with signing for this wallet
-        connectBtn.onclick = () => window._proceedWithSign && window._proceedWithSign();
+        connectBtn.onclick = () => window._doSign && window._doSign();
     } else {
         // Reset to initial state
         messageEl.textContent = 'Connect your wallet to start secure, end-to-end encrypted messaging';
         if (walletInfoEl) walletInfoEl.style.display = 'none';
+        if (walletAddrEl) walletAddrEl.textContent = '';
         connectBtn.textContent = 'Connect Wallet';
         connectBtn.disabled = false;
         connectBtn.style.opacity = '1';
+        connectBtn.onclick = () => window.connectWallet();
     }
 }
 
 window.connectWallet = async function() {
     try {
-        // Step 1: Find wallet provider
+        // Find wallet provider
         let provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                        window.phantom?.solana || window.solana;
 
@@ -2590,25 +2597,21 @@ window.connectWallet = async function() {
             return;
         }
 
-        // Step 2: Get the currently active wallet account.
-        // We try connect() — but many wallets silently return whatever was last used.
-        // So we show the address to the user BEFORE signing and let them retry if wrong.
-        console.log('[Connect] Requesting wallet connection...');
+        // Show "waiting" state while we call connect()
+        updateConnectOverlay('waiting');
+
         const resp = await provider.connect();
         const walletAddress = resp.publicKey.toString();
 
-        // Step 3: Show the detected wallet address and wait for user to confirm by clicking "Sign & Connect".
-        // This is the only reliable way to handle wallets that don't show an account picker.
-        updateConnectOverlay('sign', walletAddress);
+        // Show the detected address and wait for the user to explicitly click "Sign & Connect".
+        // This gives them a chance to see which account was picked and retry if wrong.
+        updateConnectOverlay('confirm', walletAddress);
 
-        // Wrap the sign step in a promise that resolves when the user clicks "Sign & Connect"
-        await new Promise((resolve, reject) => {
-            window._proceedWithSign = resolve;
-            // Also allow rejecting if they want to cancel (future: add cancel button)
-        });
-        window._proceedWithSign = null;
+        await new Promise(resolve => { window._doSign = resolve; });
+        window._doSign = null;
 
-        // Step 4: Request signature for this wallet
+        // User confirmed — request signature
+        updateConnectOverlay('waiting');
         const message = new TextEncoder().encode(SIGN_MESSAGE);
         const { signature } = await provider.signMessage(message, 'utf8');
         let signatureBytes;
@@ -2617,14 +2620,13 @@ window.connectWallet = async function() {
         } else {
             signatureBytes = signature;
         }
-        await new Promise(r => setTimeout(r, 500));
+        await new Promise(r => setTimeout(r, 300));
 
-        // Step 5: Finalize state
+        // Finalize session state
         if (state.wallet && state.wallet !== walletAddress) {
             saveWalletState(state.wallet);
             disconnectSSE();
         }
-
         state.wallet = walletAddress;
         state.walletProvider = provider;
         localStorage.setItem('x1msg-wallet', walletAddress);
@@ -2645,6 +2647,7 @@ window.connectWallet = async function() {
             state.publicKey = null;
             state.sigB58 = null;
             localStorage.removeItem('x1msg-wallet');
+            updateConnectOverlay('reset');
             return;
         }
 
@@ -2658,7 +2661,8 @@ window.connectWallet = async function() {
         checkPendingHandshakes().catch(()=>{});
 
     } catch (e) {
-        // Reset overlay to initial state
+        // Reset overlay and clear any pending confirm promise
+        window._doSign = null;
         updateConnectOverlay('reset');
 
         // Check if user rejected/cancelled the request
