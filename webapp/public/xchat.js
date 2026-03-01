@@ -3239,6 +3239,11 @@ window.connectWallet = async function() {
 
 console.log('[Lattice] ML-KEM-768 post-quantum layer loaded');
 
+// If the user clicked Connect Wallet before the module finished loading, fire it now
+if (window._earlyConnect) {
+    window._earlyConnect = false;
+    window.connectWallet();
+}
 
 // Debug
 window.chatState = state;

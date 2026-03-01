@@ -1388,7 +1388,7 @@
                     <a href="#" onclick="window.connectWallet(); return false;" style="color:#7ef7c8;">try again</a>.
                 </p>
             </div>
-            <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
+            <button class="connect-btn" id="connectBtn" onclick="(window.connectWallet||function(){window._earlyConnect=true})()">Connect Wallet</button>
         </div>
     </div>
 
