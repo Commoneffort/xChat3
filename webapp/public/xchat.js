@@ -2763,44 +2763,46 @@ async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
 
-    // Issue 1: Check current wallet extension state before restoring session
-    // CRITICAL: if we cannot positively confirm the active wallet matches the cache, clear and force re-auth.
-    // A null response from connect() means we can't verify — treat it as a mismatch, not a pass.
-    try {
+    // Issue 1: Verify current wallet extension account matches cached wallet.
+    // Use provider.publicKey (sync property) — works across all SVM wallets without triggering popups.
+    // provider.connect({ onlyIfTrusted }) is Phantom-specific and unreliable on X1 Wallet / Backpack.
+    // RULE: if we cannot POSITIVELY confirm a match, clear cache and force re-auth. No assumptions.
+    {
         const provider = window.phantom?.solana || window.xfi?.solana || window.backpack?.solana ||
                          window.x1Wallet || window.x1 || window.x1_wallet || window.solana;
-        if (provider) {
-            const currentAccounts = await provider.connect({ onlyIfTrusted: true }).catch(() => null);
-            if (!currentAccounts || !currentAccounts.publicKey) {
-                // Cannot confirm wallet state — could be wallet locked, switched, or extension not ready.
-                // Be conservative: clear stale cache and force fresh auth.
-                console.log('[Auto] Cannot confirm wallet extension state, clearing stale session');
-                localStorage.removeItem('x1msg-wallet');
-                localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-                return;
-            }
-            const currentWallet = currentAccounts.publicKey.toString();
-            if (currentWallet !== cachedWallet) {
-                // Wallet switched — clear stale session
-                console.log('[Auto] Wallet extension account changed, clearing stale session');
-                localStorage.removeItem('x1msg-wallet');
-                localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-                return; // Force fresh auth
-            }
-            // currentWallet === cachedWallet — confirmed match, safe to proceed
-        } else {
-            // No wallet extension detected at all — clear cache, force re-auth
+
+        if (!provider) {
+            // No wallet extension present — clear and force fresh auth
             console.log('[Auto] No wallet extension detected, clearing stale session');
             localStorage.removeItem('x1msg-wallet');
             localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
             return;
         }
-    } catch (e) {
-        // If we can't verify, be conservative — clear cache and force re-auth
-        console.log('[Auto] Could not verify wallet extension state, clearing cache');
-        localStorage.removeItem('x1msg-wallet');
-        localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-        return;
+
+        // Try sync publicKey property first (supported by all major SVM wallets when unlocked/connected)
+        let currentWallet = null;
+        if (provider.publicKey) {
+            currentWallet = provider.publicKey.toString();
+        }
+
+        if (!currentWallet) {
+            // Wallet is locked or not yet connected — cannot verify, force re-auth
+            console.log('[Auto] Wallet extension locked or no active account, clearing stale session');
+            localStorage.removeItem('x1msg-wallet');
+            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+            return;
+        }
+
+        if (currentWallet !== cachedWallet) {
+            // Active wallet differs from cached wallet — clear stale session
+            console.log('[Auto] Wallet account mismatch (active:', currentWallet, 'cached:', cachedWallet, '), clearing session');
+            localStorage.removeItem('x1msg-wallet');
+            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+            return;
+        }
+
+        // Positive match confirmed — safe to proceed with session restore
+        console.log('[Auto] Wallet confirmed:', currentWallet);
     }
 
     // Issue 2: Parse cached signature with TTL support
