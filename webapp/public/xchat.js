@@ -2756,115 +2756,28 @@ window.disconnectWallet = function() {
 };
 
 // ============================================================================
-// AUTO-RECONNECT
+// AUTO-RECONNECT — DISABLED FOR SECURITY
+// ============================================================================
+// Auto-reconnect from localStorage is fundamentally unsafe: there is no reliable
+// cross-wallet way to verify which account is currently active in the extension
+// without triggering a popup or racing against extension injection timing.
+//
+// The connect flow already caches the signature with a 24h TTL, so clicking
+// "Connect Wallet" on a fresh page load will NOT prompt a wallet popup if the
+// same wallet signed recently — it just re-derives the keys instantly.
+//
+// Always require an explicit connect action on page load. Never auto-restore.
+//
+// Any cached x1msg-wallet entries from previous sessions are cleared on load.
 // ============================================================================
 
-async function tryAutoReconnect() {
+function clearStaleSessions() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
-    if (!cachedWallet) return;
-
-    // Issue 1: Verify current wallet extension account matches cached wallet.
-    // Use provider.publicKey (sync property) — works across all SVM wallets without triggering popups.
-    // provider.connect({ onlyIfTrusted }) is Phantom-specific and unreliable on X1 Wallet / Backpack.
-    // RULE: if we cannot POSITIVELY confirm a match, clear cache and force re-auth. No assumptions.
-    {
-        const provider = window.phantom?.solana || window.xfi?.solana || window.backpack?.solana ||
-                         window.x1Wallet || window.x1 || window.x1_wallet || window.solana;
-
-        if (!provider) {
-            // No wallet extension present — clear and force fresh auth
-            console.log('[Auto] No wallet extension detected, clearing stale session');
-            localStorage.removeItem('x1msg-wallet');
-            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-            return;
-        }
-
-        // Try sync publicKey property first (supported by all major SVM wallets when unlocked/connected)
-        let currentWallet = null;
-        if (provider.publicKey) {
-            currentWallet = provider.publicKey.toString();
-        }
-
-        if (!currentWallet) {
-            // Wallet is locked or not yet connected — cannot verify, force re-auth
-            console.log('[Auto] Wallet extension locked or no active account, clearing stale session');
-            localStorage.removeItem('x1msg-wallet');
-            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-            return;
-        }
-
-        if (currentWallet !== cachedWallet) {
-            // Active wallet differs from cached wallet — clear stale session
-            console.log('[Auto] Wallet account mismatch (active:', currentWallet, 'cached:', cachedWallet, '), clearing session');
-            localStorage.removeItem('x1msg-wallet');
-            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-            return;
-        }
-
-        // Positive match confirmed — safe to proceed with session restore
-        console.log('[Auto] Wallet confirmed:', currentWallet);
-    }
-
-    // Issue 2: Parse cached signature with TTL support
-    const SIG_TTL_MS = 86400000; // 24 hours
-    const cacheKey = `x1msg-sig-${cachedWallet}`;
-    const cachedSigRaw = localStorage.getItem(cacheKey);
-    if (!cachedSigRaw) return;
-
-    let signatureBytes;
-    try {
-        const parsed = JSON.parse(cachedSigRaw);
-        if (parsed.sig && parsed.ts && (Date.now() - parsed.ts < SIG_TTL_MS)) {
-            signatureBytes = base58Decode(parsed.sig);
-        } else {
-            // Expired
-            localStorage.removeItem(cacheKey);
-            localStorage.removeItem('x1msg-wallet');
-            return;
-        }
-    } catch (e) {
-        // Legacy plain base58 format — treat as expired
-        localStorage.removeItem(cacheKey);
+    if (cachedWallet) {
+        console.log('[Auth] Clearing stale auto-session for', cachedWallet);
         localStorage.removeItem('x1msg-wallet');
-        return;
-    }
-
-    try {
-        const keyPair = deriveX25519KeyPair(signatureBytes);
-
-        const serverKey = await lookupPublicKey(cachedWallet);
-        if (!serverKey) {
-            localStorage.removeItem('x1msg-wallet');
-            return;
-        }
-
-        const ourKeyB58 = base58Encode(keyPair.publicKey);
-        const serverKeyB58 = base58Encode(serverKey);
-        if (ourKeyB58 !== serverKeyB58) {
-            localStorage.removeItem('x1msg-wallet');
-            return;
-        }
-
-        state.wallet = cachedWallet;
-        state.privateKey = keyPair.privateKey;
-        state.publicKey = keyPair.publicKey;
-        state.walletProvider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
-                               window.phantom?.solana || window.solana;
-
-        // Restore any previously saved context for this wallet
-        loadWalletState(cachedWallet);
-        restoreReactions(cachedWallet);
-        loadReadMessages();
-
-        document.getElementById('connectOverlay').classList.add('hidden');
-        document.getElementById('disconnectBtn')?.classList.remove('hidden');
-        updateWalletDisplay();
-        connectSSE();
-        console.log('[Auto] Restored session:', cachedWallet);
-
-    } catch (e) {
-        console.log('[Auto] Restore failed:', e.message);
-        localStorage.removeItem('x1msg-wallet');
+        // Note: we intentionally keep x1msg-sig-<wallet> so that clicking
+        // Connect with the same wallet within 24h skips the wallet popup.
     }
 }
 
@@ -2924,29 +2837,10 @@ document.addEventListener('DOMContentLoaded', () => {
     console.log('X1 Chat initialized');
     initContextMenu();     // Message right-click menu + emoji reactions
     updateContactsList();  // Show demo contact immediately
-    // Wait longer for wallet extensions to inject their providers
-    const attemptReconnect = () => {
-        const hasWallet = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
-                          window.phantom?.solana || window.solana;
-        if (hasWallet) {
-            tryAutoReconnect();
-            setupWalletChangeListeners();
-        } else {
-            // Listen for wallet init events as fallback
-            const onInit = () => {
-                tryAutoReconnect();
-                setupWalletChangeListeners();
-            };
-            window.addEventListener('x1Wallet#initialized', onInit, { once: true });
-            window.addEventListener('solana#initialized', onInit, { once: true });
-            // Final fallback after 2 seconds
-            setTimeout(() => {
-                tryAutoReconnect();
-                setupWalletChangeListeners();
-            }, 2000);
-        }
-    };
-    setTimeout(attemptReconnect, 500);
+    // Clear any stale auto-session from localStorage.
+    // Always require explicit connect — never auto-restore across page loads.
+    clearStaleSessions();
+    setupWalletChangeListeners();
 
     // Send read receipts when user focuses the window/tab
     document.addEventListener('visibilitychange', () => {
