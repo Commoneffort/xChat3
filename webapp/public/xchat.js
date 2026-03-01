@@ -496,7 +496,35 @@ async function processIncomingMessage(msg) {
 
         const nonce = base58Decode(msg.nonce);
         const ciphertext = base58Decode(msg.ciphertext);
-        const plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
+
+        // Guard: if no session key (e.g. contact public key not yet fetched), skip silently
+        if (!contact.sessionKey) {
+            console.log('[Process] No session key yet for', contactAddress?.slice(0,8), '— skipping msg', msg.id);
+            // Remove from seenMessageIds so it can be retried once key is available
+            state.seenMessageIds.delete(msg.id);
+            return null;
+        }
+
+        let plaintext;
+        try {
+            plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
+        } catch (decryptErr) {
+            // AES-GCM tag mismatch — message was encrypted with a different session key
+            // (e.g. previous wallet account, key rotation). Show placeholder, don't crash.
+            console.log('[Process] Decrypt failed for msg', msg.id, '— likely key mismatch (account change or rotation). Showing placeholder.');
+            return {
+                id: msg.id,
+                from: msg.from,
+                to: msg.to,
+                content: '🔒 [Message encrypted with a different key — not decryptable]',
+                timestamp: msg.timestamp,
+                direction: isSent ? 'sent' : 'received',
+                contactAddress,
+                readAt: msg.readAt || null,
+                decryptFailed: true,
+            };
+        }
+
         const content = new TextDecoder().decode(plaintext);
 
         return {
@@ -510,7 +538,7 @@ async function processIncomingMessage(msg) {
             readAt: msg.readAt || null,
         };
     } catch (e) {
-        console.error('Decrypt failed:', e);
+        console.error('[Process] Unexpected error:', e);
         return null;
     }
 }
@@ -531,7 +559,19 @@ async function processIncomingStreamChunk(data) {
 
         const nonce = base58Decode(message.nonce);
         const ciphertext = base58Decode(message.ciphertext);
-        const plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
+
+        if (!contact.sessionKey) {
+            console.log('[Stream] No session key yet for', contactAddress?.slice(0,8), '— dropping chunk');
+            return null;
+        }
+
+        let plaintext;
+        try {
+            plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
+        } catch (decryptErr) {
+            console.log('[Stream] Decrypt failed for stream chunk — key mismatch, dropping chunk');
+            return null;
+        }
         const content = new TextDecoder().decode(plaintext);
 
         // Initialize stream tracking
