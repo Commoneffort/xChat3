@@ -62,6 +62,7 @@ const state = {
     walletProvider: null,
     privateKey: null,
     publicKey: null,
+    sigB58: null,             // Current session's wallet signature (in-memory only, never persisted)
     contacts: new Map(),      // address -> { publicKey, sessionKey, lastMessage, unread }
     messages: new Map(),      // address -> [messages]
     activeChat: null,
@@ -251,19 +252,10 @@ function decrypt(key, nonce, ciphertext) {
 // API
 // ============================================================================
 
-// Get the cached wallet signature (base58) for auth on API requests
+// Get the current session's wallet signature (base58) for backend auth.
+// In-memory only — never read from or written to localStorage.
 function getCachedSigB58() {
-    if (!state.wallet) return null;
-    const cacheKey = `x1msg-sig-${state.wallet}`;
-    const raw = localStorage.getItem(cacheKey);
-    if (!raw) return null;
-    try {
-        const parsed = JSON.parse(raw);
-        return parsed.sig || null;
-    } catch (e) {
-        // Legacy format (plain base58 string) — return as-is
-        return raw;
-    }
+    return state.sigB58 || null;
 }
 
 async function registerPublicKey(address, publicKey, provider, existingSignatureBytes) {
@@ -2619,49 +2611,27 @@ window.connectWallet = async function() {
         loadWalletState(walletAddress);
         loadReadMessages();
 
-        // Check for cached signature (with 24h TTL)
-        const SIG_TTL_MS = 86400000; // 24 hours
-        const cacheKey = `x1msg-sig-${walletAddress}`;
-        let signatureBytes = null;
-        const cachedRaw = localStorage.getItem(cacheKey);
+        // Always require a fresh signature on every connect — no caching.
+        // Caching signatures across page loads would allow stale sessions to persist
+        // regardless of which wallet account is currently active in the extension.
+        updateConnectOverlay('sign', walletAddress);
 
-        if (cachedRaw) {
-            try {
-                const parsed = JSON.parse(cachedRaw);
-                if (parsed.sig && parsed.ts && (Date.now() - parsed.ts < SIG_TTL_MS)) {
-                    signatureBytes = base58Decode(parsed.sig);
-                } else {
-                    // Expired or malformed — clear and re-sign
-                    localStorage.removeItem(cacheKey);
-                }
-            } catch (e) {
-                // Legacy format (plain base58 string) — treat as expired, migrate on re-sign
-                localStorage.removeItem(cacheKey);
-            }
+        const message = new TextEncoder().encode(SIGN_MESSAGE);
+        const { signature } = await provider.signMessage(message, 'utf8');
+        // X1 Wallet may return base64 string or Uint8Array - normalize to Uint8Array
+        let signatureBytes;
+        if (typeof signature === 'string') {
+            signatureBytes = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
+        } else {
+            signatureBytes = signature;
         }
-
-        if (!signatureBytes) {
-            // Update overlay to show wallet connected, needs signature
-            updateConnectOverlay('sign', walletAddress);
-
-            const message = new TextEncoder().encode(SIGN_MESSAGE);
-            const { signature } = await provider.signMessage(message, 'utf8');
-            // X1 Wallet may return base64 string or Uint8Array - normalize to Uint8Array
-            if (typeof signature === 'string') {
-                signatureBytes = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
-            } else {
-                signatureBytes = signature;
-            }
-            // Store with timestamp for TTL enforcement
-            const cacheEntry = JSON.stringify({ sig: base58Encode(signatureBytes), ts: Date.now() });
-            localStorage.setItem(cacheKey, cacheEntry);
-            // Wait for wallet popup to fully close before next signature request
-            await new Promise(r => setTimeout(r, 500));
-        }
+        // Wait for wallet popup to fully close before any follow-up actions
+        await new Promise(r => setTimeout(r, 500));
 
         const keyPair = deriveX25519KeyPair(signatureBytes);
         state.privateKey = keyPair.privateKey;
         state.publicKey = keyPair.publicKey;
+        state.sigB58 = base58Encode(signatureBytes); // In-memory only — never written to localStorage
 
         showToast('Registering encryption key...', 'info');
         const registered = await registerPublicKey(walletAddress, keyPair.publicKey, provider, signatureBytes);
@@ -2671,8 +2641,8 @@ window.connectWallet = async function() {
             state.walletProvider = null;
             state.privateKey = null;
             state.publicKey = null;
+            state.sigB58 = null;
             localStorage.removeItem('x1msg-wallet');
-            localStorage.removeItem(cacheKey);
             // Don't show error toast - registerPublicKey handles it for user rejection
             return;
         }
@@ -2725,6 +2695,7 @@ window.disconnectWallet = function() {
     state.walletProvider = null;
     state.privateKey = null;
     state.publicKey = null;
+    state.sigB58 = null;
     state.contacts.clear();
     state.messages.clear();
     state.activeChat = null;
@@ -2762,22 +2733,24 @@ window.disconnectWallet = function() {
 // cross-wallet way to verify which account is currently active in the extension
 // without triggering a popup or racing against extension injection timing.
 //
-// The connect flow already caches the signature with a 24h TTL, so clicking
-// "Connect Wallet" on a fresh page load will NOT prompt a wallet popup if the
-// same wallet signed recently — it just re-derives the keys instantly.
-//
-// Always require an explicit connect action on page load. Never auto-restore.
-//
-// Any cached x1msg-wallet entries from previous sessions are cleared on load.
+// Signatures are never cached to localStorage. Auth state is in-memory only.
+// Always require an explicit connect + wallet signature on every page load.
 // ============================================================================
 
 function clearStaleSessions() {
-    const cachedWallet = localStorage.getItem('x1msg-wallet');
-    if (cachedWallet) {
-        console.log('[Auth] Clearing stale auto-session for', cachedWallet);
-        localStorage.removeItem('x1msg-wallet');
-        // Note: we intentionally keep x1msg-sig-<wallet> so that clicking
-        // Connect with the same wallet within 24h skips the wallet popup.
+    // Clear x1msg-wallet (legacy auto-session key)
+    localStorage.removeItem('x1msg-wallet');
+
+    // Purge any leftover x1msg-sig-* entries from previous code versions
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('x1msg-sig-')) keysToRemove.push(key);
+    }
+    keysToRemove.forEach(k => localStorage.removeItem(k));
+
+    if (keysToRemove.length > 0) {
+        console.log('[Auth] Purged', keysToRemove.length, 'legacy sig cache entries');
     }
 }
 
