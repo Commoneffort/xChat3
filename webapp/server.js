@@ -167,6 +167,27 @@ function base58Decode(str) {
     return result;
 }
 
+// ============================================================================
+// WALLET SIGNATURE VERIFICATION (Issue 4 — auth for sensitive endpoints)
+// ============================================================================
+
+const AUTH_MESSAGE = 'X1 Encrypted Messaging - Sign to generate your encryption keys';
+
+function verifyWalletAuth(address, signatureB58) {
+    try {
+        const walletPubKey = base58Decode(address);
+        if (walletPubKey.length !== 32) return false;
+
+        const signatureBytes = base58Decode(signatureB58);
+        if (signatureBytes.length !== 64) return false;
+
+        const messageBytes = new TextEncoder().encode(AUTH_MESSAGE);
+        return ed25519.verify(signatureBytes, messageBytes, walletPubKey);
+    } catch (e) {
+        return false;
+    }
+}
+
 // Middleware
 app.use(express.json());
 
@@ -270,6 +291,12 @@ app.get('/api/stream/:address', (req, res) => {
     const address = req.params.address;
     const since = parseInt(req.query.since) || 0;
 
+    // Verify wallet signature before granting stream access
+    const sig = req.query.sig;
+    if (!sig || !verifyWalletAuth(address, sig)) {
+        return res.status(401).json({ error: 'Unauthorized — valid wallet signature required' });
+    }
+
     // Set SSE headers
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -351,9 +378,14 @@ app.post('/api/typing', (req, res) => {
 });
 
 app.post('/api/messages', (req, res) => {
-    const { from, to, nonce, ciphertext, stream_id, chunk_index, chunk_total, is_final } = req.body;
+    const { from, to, nonce, ciphertext, stream_id, chunk_index, chunk_total, is_final, sig } = req.body;
     if (!from || !to || !nonce || !ciphertext) {
         return res.status(400).json({ error: 'Missing fields' });
+    }
+
+    // Verify sender's wallet signature
+    if (!sig || !verifyWalletAuth(from, sig)) {
+        return res.status(401).json({ error: 'Unauthorized — valid wallet signature required' });
     }
 
     const message = {
