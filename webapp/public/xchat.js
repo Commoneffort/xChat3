@@ -2541,13 +2541,16 @@ function updateConnectOverlay(state, walletAddress = null) {
     if (!messageEl || !connectBtn) return;
 
     if (state === 'sign' && walletAddress) {
-        // Wallet connected, needs signature
-        messageEl.textContent = 'Sign the message in your wallet to create an encrypted session';
+        // Show the detected wallet address in full so user can verify it's the right account.
+        // Keep the button enabled so they can click "try again" after switching in their extension.
+        messageEl.textContent = 'Wallet detected — is this the right account?';
         if (walletInfoEl) walletInfoEl.style.display = 'block';
-        if (walletAddrEl) walletAddrEl.textContent = `${walletAddress.slice(0, 4)}...${walletAddress.slice(-4)}`;
-        connectBtn.textContent = 'Waiting for signature...';
-        connectBtn.disabled = true;
-        connectBtn.style.opacity = '0.7';
+        if (walletAddrEl) walletAddrEl.textContent = walletAddress; // full address, no truncation
+        connectBtn.textContent = 'Sign & Connect';
+        connectBtn.disabled = false;
+        connectBtn.style.opacity = '1';
+        // Wire the button to proceed with signing for this wallet
+        connectBtn.onclick = () => window._proceedWithSign && window._proceedWithSign();
     } else {
         // Reset to initial state
         messageEl.textContent = 'Connect your wallet to start secure, end-to-end encrypted messaging';
@@ -2560,21 +2563,17 @@ function updateConnectOverlay(state, walletAddress = null) {
 
 window.connectWallet = async function() {
     try {
-        // Check if wallet is already available
+        // Step 1: Find wallet provider
         let provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                        window.phantom?.solana || window.solana;
 
-        // If not found, wait for wallet initialization events (up to 3 seconds)
         if (!provider) {
             provider = await new Promise((resolve, reject) => {
                 const timeout = setTimeout(() => {
-                    // Final check before giving up
                     const p = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                               window.phantom?.solana || window.solana;
-                    if (p) resolve(p);
-                    else reject(new Error('timeout'));
+                    if (p) resolve(p); else reject(new Error('timeout'));
                 }, 3000);
-
                 const onInit = () => {
                     clearTimeout(timeout);
                     const p = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
@@ -2591,16 +2590,36 @@ window.connectWallet = async function() {
             return;
         }
 
-        // Disconnect first to force the wallet to present its account picker.
-        // Without this, connect() silently reuses the last-connected account.
-        console.log('[Connect] Clearing previous wallet connection...');
-        try { await provider.disconnect(); } catch (_) { /* ignore — wallet may not have been connected */ }
-
+        // Step 2: Get the currently active wallet account.
+        // We try connect() — but many wallets silently return whatever was last used.
+        // So we show the address to the user BEFORE signing and let them retry if wrong.
         console.log('[Connect] Requesting wallet connection...');
         const resp = await provider.connect();
         const walletAddress = resp.publicKey.toString();
 
-        // If a different wallet was already active, save its context before switching
+        // Step 3: Show the detected wallet address and wait for user to confirm by clicking "Sign & Connect".
+        // This is the only reliable way to handle wallets that don't show an account picker.
+        updateConnectOverlay('sign', walletAddress);
+
+        // Wrap the sign step in a promise that resolves when the user clicks "Sign & Connect"
+        await new Promise((resolve, reject) => {
+            window._proceedWithSign = resolve;
+            // Also allow rejecting if they want to cancel (future: add cancel button)
+        });
+        window._proceedWithSign = null;
+
+        // Step 4: Request signature for this wallet
+        const message = new TextEncoder().encode(SIGN_MESSAGE);
+        const { signature } = await provider.signMessage(message, 'utf8');
+        let signatureBytes;
+        if (typeof signature === 'string') {
+            signatureBytes = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
+        } else {
+            signatureBytes = signature;
+        }
+        await new Promise(r => setTimeout(r, 500));
+
+        // Step 5: Finalize state
         if (state.wallet && state.wallet !== walletAddress) {
             saveWalletState(state.wallet);
             disconnectSSE();
@@ -2609,51 +2628,30 @@ window.connectWallet = async function() {
         state.wallet = walletAddress;
         state.walletProvider = provider;
         localStorage.setItem('x1msg-wallet', walletAddress);
-
-        // Restore this wallet's context (or initialise a clean slate)
         loadWalletState(walletAddress);
         loadReadMessages();
-
-        // Always require a fresh signature on every connect — no caching.
-        // Caching signatures across page loads would allow stale sessions to persist
-        // regardless of which wallet account is currently active in the extension.
-        updateConnectOverlay('sign', walletAddress);
-
-        const message = new TextEncoder().encode(SIGN_MESSAGE);
-        const { signature } = await provider.signMessage(message, 'utf8');
-        // X1 Wallet may return base64 string or Uint8Array - normalize to Uint8Array
-        let signatureBytes;
-        if (typeof signature === 'string') {
-            signatureBytes = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
-        } else {
-            signatureBytes = signature;
-        }
-        // Wait for wallet popup to fully close before any follow-up actions
-        await new Promise(r => setTimeout(r, 500));
 
         const keyPair = deriveX25519KeyPair(signatureBytes);
         state.privateKey = keyPair.privateKey;
         state.publicKey = keyPair.publicKey;
-        state.sigB58 = base58Encode(signatureBytes); // In-memory only — never written to localStorage
+        state.sigB58 = base58Encode(signatureBytes);
 
         showToast('Registering encryption key...', 'info');
         const registered = await registerPublicKey(walletAddress, keyPair.publicKey, provider, signatureBytes);
         if (!registered) {
-            // Clean up partial state
             state.wallet = null;
             state.walletProvider = null;
             state.privateKey = null;
             state.publicKey = null;
             state.sigB58 = null;
             localStorage.removeItem('x1msg-wallet');
-            // Don't show error toast - registerPublicKey handles it for user rejection
             return;
         }
 
         document.getElementById('connectOverlay').classList.add('hidden');
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
-        restoreReactions(walletAddress);  // Restore after wallet fully confirmed
+        restoreReactions(walletAddress);
         connectSSE();
         showToast('Connected!', 'success');
         registerKemKey(state.wallet).catch(()=>{});

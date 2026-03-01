@@ -1383,6 +1383,10 @@
                     <span class="connected-dot"></span>
                     <span id="connectedWalletAddr">...</span>
                 </div>
+                <p id="wrongWalletMsg" style="font-size:12px;color:#aaa;margin:8px 0 0 0;">
+                    Wrong wallet? Switch accounts in your extension then
+                    <a href="#" onclick="window.connectWallet(); return false;" style="color:#7ef7c8;">try again</a>.
+                </p>
             </div>
             <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
         </div>
