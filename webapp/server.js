@@ -199,16 +199,20 @@ app.use((req, res, next) => {
     next();
 });
 
+// Redirect /xchat (legacy) to /xchat2/
+app.get('/xchat', (req, res) => res.redirect(302, '/xchat2/'));
+app.get('/xchat/', (req, res) => res.redirect(302, '/xchat2/'));
+
 // Redirect /xchat3 to /xchat3/ so relative paths resolve correctly
-app.get(['/xchat', '/xchat2', '/xchat3'], (req, res) => {
+app.get(['/xchat2', '/xchat3'], (req, res) => {
     if (!req.originalUrl.endsWith('/') && !req.originalUrl.includes('?')) {
         return res.redirect(301, req.originalUrl + '/');
     }
     res.sendFile(join(__dirname, 'public', 'xchat.html'));
 });
 
-// Also serve the HTML at /xchat3/ (with trailing slash)
-app.get(['/xchat/', '/xchat2/', '/xchat3/'], (req, res) => {
+// Also serve the HTML at /xchat2/ and /xchat3/ (with trailing slash)
+app.get(['/xchat2/', '/xchat3/'], (req, res) => {
     res.sendFile(join(__dirname, 'public', 'xchat.html'));
 });
 
