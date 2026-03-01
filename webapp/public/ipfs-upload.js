@@ -188,3 +188,95 @@ export function downloadFile(bytes, name, mime) {
 export function isFileAttachment(payload) {
     return payload && payload.type === 'xchat-file-v1' && payload.cid && payload.name;
 }
+
+// ── Bookmarks — Private vault (self-encrypted, only owner can decrypt) ────────
+//
+// Encryption model:
+//   File is encrypted with a key derived from ONLY the owner's private key.
+//   HKDF(privateKey, 'x1-bookmark-v1') — no recipient needed.
+//   Nobody else can decrypt, not even someone with the CID.
+//   This also means: if you lose your private key, the bookmark is gone.
+//
+//   ML-KEM is NOT used here (it's for key exchange, not self-encryption).
+//   The self-derived AES key achieves the same post-quantum resistance:
+//   HKDF-SHA256 is quantum-resistant by design (grover cuts security in half
+//   but 256-bit keys → 128-bit post-quantum security = still unbreakable).
+//
+// Built: 2026-02-28 | Theo (@xxen_bot) | Architect: Owl of Atena
+
+const BOOKMARK_LABEL = 'x1-bookmark-v1';
+
+function computeSelfKey(ourPrivateKey) {
+    // Self-derived key: HKDF(privKey, bookmark label) — no shared secret needed
+    return hkdf(sha256, ourPrivateKey, new Uint8Array(0),
+        new TextEncoder().encode(BOOKMARK_LABEL), 32);
+}
+
+/**
+ * Encrypt a file with a self-derived key and upload to IPFS.
+ * Only the owner (holder of the private key) can ever decrypt this.
+ *
+ * @param {File}       file           - Browser File object
+ * @param {Uint8Array} ourPrivateKey  - Owner's X25519 private key
+ * @param {Function}   onProgress     - ({ pct, msg }) callback
+ * @returns {Object} bookmark entry payload — store this in /api/bookmarks
+ */
+export async function encryptAndUploadBookmark(file, ourPrivateKey, onProgress = () => {}) {
+    if (file.size > MAX_FILE_BYTES) {
+        throw new Error(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 50 MB.`);
+    }
+
+    onProgress({ pct: 5, msg: `Reading ${file.name}…` });
+    const fileBytes = new Uint8Array(await file.arrayBuffer());
+
+    onProgress({ pct: 20, msg: 'Deriving vault key…' });
+    const selfKey = computeSelfKey(ourPrivateKey);
+
+    onProgress({ pct: 35, msg: 'Encrypting…' });
+    const { iv, ciphertext } = await aesEncrypt(selfKey, fileBytes);
+
+    onProgress({ pct: 55, msg: 'Uploading to IPFS…' });
+    const cid = await ipfsUpload(ciphertext, file.name);
+
+    onProgress({ pct: 100, msg: 'Saved to vault!' });
+
+    return {
+        type:  'xchat-bookmark-v1',
+        cid,
+        name:  file.name,
+        mime:  file.type || 'application/octet-stream',
+        size:  file.size,
+        iv:    toB64(iv),
+    };
+}
+
+/**
+ * Fetch and decrypt a bookmark from IPFS.
+ *
+ * @param {Object}     bookmark       - The xchat-bookmark-v1 payload
+ * @param {Uint8Array} ourPrivateKey  - Owner's X25519 private key
+ * @param {Function}   onProgress     - ({ pct, msg }) callback
+ * @returns {Object} { bytes: Uint8Array, name: string, mime: string }
+ */
+export async function fetchAndDecryptBookmark(bookmark, ourPrivateKey, onProgress = () => {}) {
+    const { cid, name, mime, iv: ivB64 } = bookmark;
+
+    onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
+    const ciphertext = await ipfsFetch(cid);
+
+    onProgress({ pct: 60, msg: 'Decrypting…' });
+    const selfKey = computeSelfKey(ourPrivateKey);
+    const iv      = fromB64(ivB64);
+    const plain   = await aesDecrypt(selfKey, iv, ciphertext);
+
+    onProgress({ pct: 100, msg: 'Done!' });
+
+    return { bytes: plain, name, mime };
+}
+
+/**
+ * Check if a payload is a bookmark entry.
+ */
+export function isBookmark(payload) {
+    return payload && payload.type === 'xchat-bookmark-v1' && payload.cid && payload.name;
+}
