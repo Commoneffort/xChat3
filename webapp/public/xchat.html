@@ -1228,7 +1228,7 @@
                             <span class="status-dot"></span>
                             <span>Offline</span>
                         </div>
-                        <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Disconnect wallet">
+                        <button class="disconnect-btn hidden" id="disconnectBtn" title="Disconnect wallet">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>
                             </svg>
@@ -1385,10 +1385,10 @@
                 </div>
                 <p id="wrongWalletMsg" style="font-size:12px;color:#aaa;margin:8px 0 0 0;">
                     Wrong wallet? Switch accounts in your extension then
-                    <a href="#" onclick="window.connectWallet(); return false;" style="color:#7ef7c8;">try again</a>.
+                    <a href="#" id="connectRetryLink" style="color:#7ef7c8;">try again</a>.
                 </p>
             </div>
-            <button class="connect-btn" id="connectBtn" onclick="(window.connectWallet||function(){window._earlyConnect=true})()">Connect Wallet</button>
+            <button class="connect-btn" id="connectBtn">Connect Wallet</button>
         </div>
     </div>
 

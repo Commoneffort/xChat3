@@ -2555,7 +2555,7 @@ function updateConnectOverlay(overlayState, walletAddress = null) {
         connectBtn.textContent = 'Sign & Connect';
         connectBtn.disabled = false;
         connectBtn.style.opacity = '1';
-        connectBtn.onclick = () => window._doSign && window._doSign();
+        connectBtn.onclick = () => { window._doSign && window._doSign(); connectBtn.onclick = null; };
     } else {
         // Reset to initial state
         messageEl.textContent = 'Connect your wallet to start secure, end-to-end encrypted messaging';
@@ -2564,7 +2564,7 @@ function updateConnectOverlay(overlayState, walletAddress = null) {
         connectBtn.textContent = 'Connect Wallet';
         connectBtn.disabled = false;
         connectBtn.style.opacity = '1';
-        connectBtn.onclick = () => window.connectWallet();
+        connectBtn.onclick = null; // listener wired at module load — don't override
     }
 }
 
@@ -3239,11 +3239,12 @@ window.connectWallet = async function() {
 
 console.log('[Lattice] ML-KEM-768 post-quantum layer loaded');
 
-// If the user clicked Connect Wallet before the module finished loading, fire it now
-if (window._earlyConnect) {
-    window._earlyConnect = false;
-    window.connectWallet();
-}
+// Wire all button handlers here — after the module is fully loaded.
+// Never use inline onclick with type="module" scripts; they're deferred and
+// inline handlers fire before the module executes, causing "not defined" errors.
+document.getElementById('connectBtn')?.addEventListener('click', () => window.connectWallet());
+document.getElementById('connectRetryLink')?.addEventListener('click', (e) => { e.preventDefault(); window.connectWallet(); });
+document.getElementById('disconnectBtn')?.addEventListener('click', () => window.disconnectWallet());
 
 // Debug
 window.chatState = state;
