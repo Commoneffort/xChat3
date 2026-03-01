@@ -69,6 +69,7 @@ const state = {
     sseConnection: null,
     seenMessageIds: new Set(),
     historyLoaded: false,     // Track if initial history has loaded
+    historyQueue: [],          // Buffer messages received before keys are prefetched
     pendingContacts: new Map(), // address -> Promise (prevent race conditions)
     lastSyncTimestamp: 0,     // Track last synced message timestamp for incremental sync
     readMessageIds: new Set(), // Track which messages have been read (persisted to localStorage)
@@ -667,6 +668,7 @@ function connectSSE() {
             if (data.type?.startsWith('lattice_')) { await handleLatticeSSEEvent(data); return; }
             if (data.type === 'connected') {
                 updateConnectionStatus(true);
+                state.historyQueue = []; // reset queue for fresh sync
                 console.log(`[SSE] Connected, syncing ${data.messageCount ?? '?'} messages since ${data.since ?? 0}`);
 
                 // For backward compatibility: if server doesn't send history_complete,
@@ -683,10 +685,34 @@ function connectSSE() {
                     }, 1500);
                 }
             } else if (data.type === 'history_complete') {
-                // History sync is complete, now safe to update UI
+                // Drain the history queue: prefetch all unique peer keys first, then process in order
+                const queued = state.historyQueue;
+                state.historyQueue = [];
+                const uniqueAddrs = new Set();
+                for (const qd of queued) {
+                    const msg = qd.message;
+                    if (msg) {
+                        const peer = msg.from === state.wallet ? msg.to : msg.from;
+                        if (peer) uniqueAddrs.add(peer);
+                    }
+                }
+                // Prefetch all peer keys in parallel (populate contacts map before processing)
+                if (uniqueAddrs.size > 0) {
+                    console.log(`[SSE] Prefetching keys for ${uniqueAddrs.size} peers...`);
+                    await Promise.all([...uniqueAddrs].map(addr => getOrCreateContact(addr)));
+                }
+                // Now process queued messages sequentially — keys are warm
+                for (const qd of queued) {
+                    if (qd.type === 'message') {
+                        const decrypted = await processIncomingMessage(qd.message);
+                        if (decrypted) addMessageToChat(decrypted.contactAddress, decrypted);
+                    } else if (qd.type === 'stream_chunk') {
+                        await processIncomingStreamChunk(qd);
+                    }
+                }
                 state.historyLoaded = true;
                 console.log('[SSE] History sync complete. Contacts:', state.contacts.size, 'Messages:', [...state.messages.values()].reduce((a, b) => a + b.length, 0));
-                saveReadMessages(); // Persist any newly read messages (e.g., sent messages)
+                saveReadMessages();
                 updateContactsList();
                 renderMessages();
             } else if (data.type === 'ping') {
@@ -709,6 +735,11 @@ function connectSSE() {
                 // Someone read our message - update to double checkmark
                 updateMessageReadStatus(data.messageId, data.readAt);
             } else if (data.type === 'stream_chunk') {
+                // Buffer during history load — drain in history_complete after key prefetch
+                if (!state.historyLoaded) {
+                    state.historyQueue.push(data);
+                    return;
+                }
                 const chunkInfo = await processIncomingStreamChunk(data);
                 if (chunkInfo) {
                     if (chunkInfo.direction === 'received') {
@@ -740,6 +771,15 @@ function connectSSE() {
                 const fname = data.file?.filename || 'file';
                 showToast(`📎 ${fname} — shared file available`, 'info');
             } else if (data.type === 'message') {
+                // Buffer during history load — drain in history_complete after key prefetch
+                if (!state.historyLoaded) {
+                    state.historyQueue.push(data);
+                    // Track timestamp for reconnect even while buffering
+                    if (data.message?.timestamp > state.lastSyncTimestamp) {
+                        state.lastSyncTimestamp = data.message.timestamp;
+                    }
+                    return;
+                }
                 const decrypted = await processIncomingMessage(data.message);
                 if (decrypted) {
                     // Clear typing indicator when message arrives
