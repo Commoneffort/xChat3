@@ -2764,21 +2764,36 @@ async function tryAutoReconnect() {
     if (!cachedWallet) return;
 
     // Issue 1: Check current wallet extension state before restoring session
+    // CRITICAL: if we cannot positively confirm the active wallet matches the cache, clear and force re-auth.
+    // A null response from connect() means we can't verify — treat it as a mismatch, not a pass.
     try {
         const provider = window.phantom?.solana || window.xfi?.solana || window.backpack?.solana ||
                          window.x1Wallet || window.x1 || window.x1_wallet || window.solana;
         if (provider) {
             const currentAccounts = await provider.connect({ onlyIfTrusted: true }).catch(() => null);
-            if (currentAccounts && currentAccounts.publicKey) {
-                const currentWallet = currentAccounts.publicKey.toString();
-                if (currentWallet !== cachedWallet) {
-                    // Wallet switched — clear stale session
-                    console.log('[Auto] Wallet extension account changed, clearing stale session');
-                    localStorage.removeItem('x1msg-wallet');
-                    localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
-                    return; // Force fresh auth
-                }
+            if (!currentAccounts || !currentAccounts.publicKey) {
+                // Cannot confirm wallet state — could be wallet locked, switched, or extension not ready.
+                // Be conservative: clear stale cache and force fresh auth.
+                console.log('[Auto] Cannot confirm wallet extension state, clearing stale session');
+                localStorage.removeItem('x1msg-wallet');
+                localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+                return;
             }
+            const currentWallet = currentAccounts.publicKey.toString();
+            if (currentWallet !== cachedWallet) {
+                // Wallet switched — clear stale session
+                console.log('[Auto] Wallet extension account changed, clearing stale session');
+                localStorage.removeItem('x1msg-wallet');
+                localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+                return; // Force fresh auth
+            }
+            // currentWallet === cachedWallet — confirmed match, safe to proceed
+        } else {
+            // No wallet extension detected at all — clear cache, force re-auth
+            console.log('[Auto] No wallet extension detected, clearing stale session');
+            localStorage.removeItem('x1msg-wallet');
+            localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+            return;
         }
     } catch (e) {
         // If we can't verify, be conservative — clear cache and force re-auth
