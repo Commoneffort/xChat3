@@ -2591,8 +2591,11 @@ window.connectWallet = async function() {
             return;
         }
 
-        // Always call connect() to ensure wallet is fully connected
-        // (publicKey may exist from previous session but wallet disconnected internally)
+        // Disconnect first to force the wallet to present its account picker.
+        // Without this, connect() silently reuses the last-connected account.
+        console.log('[Connect] Clearing previous wallet connection...');
+        try { await provider.disconnect(); } catch (_) { /* ignore — wallet may not have been connected */ }
+
         console.log('[Connect] Requesting wallet connection...');
         const resp = await provider.connect();
         const walletAddress = resp.publicKey.toString();
