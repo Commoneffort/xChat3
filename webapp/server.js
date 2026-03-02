@@ -208,12 +208,12 @@ app.get(['/xchat2', '/xchat3'], (req, res) => {
     if (!req.originalUrl.endsWith('/') && !req.originalUrl.includes('?')) {
         return res.redirect(301, req.originalUrl + '/');
     }
-    res.sendFile(join(__dirname, 'public', 'xchat.html'));
+    res.sendFile(join(__dirname, 'public', 'index.html'));
 });
 
 // Also serve the HTML at /xchat2/ and /xchat3/ (with trailing slash)
 app.get(['/xchat2/', '/xchat3/'], (req, res) => {
-    res.sendFile(join(__dirname, 'public', 'xchat.html'));
+    res.sendFile(join(__dirname, 'public', 'index.html'));
 });
 
 // Serve static files — JS/CSS never cached so updates take effect immediately

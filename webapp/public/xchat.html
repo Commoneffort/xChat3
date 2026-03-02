@@ -12,11 +12,8 @@
             "@noble/curves/ed25519": "https://esm.run/@noble/curves@1.4.0/ed25519",
             "@noble/hashes/hkdf": "https://esm.run/@noble/hashes@1.4.0/hkdf",
             "@noble/hashes/sha256": "https://esm.run/@noble/hashes@1.4.0/sha256",
-            "@noble/hashes/sha3.js": "https://esm.run/@noble/hashes@1.4.0/sha3",
-            "@noble/hashes/utils.js": "https://esm.run/@noble/hashes@1.4.0/utils",
             "@noble/ciphers/aes": "https://esm.run/@noble/ciphers@0.5.3/aes",
-            "@noble/ciphers/webcrypto": "https://esm.run/@noble/ciphers@0.5.3/webcrypto",
-            "@noble/post-quantum/ml-kem.js": "https://esm.sh/@noble/post-quantum@0.2.0/ml-kem.js"
+            "@noble/ciphers/webcrypto": "https://esm.run/@noble/ciphers@0.5.3/webcrypto"
         }
     }
     </script>
@@ -69,9 +66,9 @@
 
         /* Sidebar */
         .sidebar {
-            width: 320px;
-            min-width: 260px;
-            max-width: 380px;
+            width: 300px;
+            min-width: 300px;
+            max-width: 300px;
             background: var(--bg-secondary);
             border-right: 1px solid var(--border-color);
             display: flex !important;
@@ -478,17 +475,17 @@
         .messages-container {
             flex: 1;
             overflow-y: auto;
-            padding: 20px 24px;
+            padding: 20px;
             display: flex;
             flex-direction: column;
             gap: 6px;
-            max-width: 960px;
+            max-width: 800px;
             margin: 0 auto;
             width: 100%;
         }
 
         .message {
-            max-width: 70%;
+            max-width: 65%;
             padding: 6px 10px 6px 10px;
             position: relative;
             word-wrap: break-word;
@@ -615,7 +612,7 @@
 
         /* Input area */
         .input-area {
-            padding: 10px 20px 18px;
+            padding: 12px 20px 20px;
             background: var(--bg-primary);
             display: flex;
             justify-content: center;
@@ -624,15 +621,14 @@
         .input-wrapper {
             display: flex;
             align-items: flex-end;
-            gap: 8px;
-            max-width: 960px;
+            gap: 10px;
+            max-width: 700px;
             width: 100%;
         }
 
         .input-area textarea {
             flex: 1;
             padding: 12px 16px;
-            margin-right: 2px;
             background: var(--bg-secondary);
             border: 1px solid var(--border-color);
             border-radius: 24px;
@@ -643,7 +639,6 @@
             outline: none;
             max-height: 120px;
             line-height: 1.4;
-            overflow-y: hidden;
             transition: border-color 0.2s;
         }
 
@@ -663,7 +658,6 @@
             background: var(--bg-secondary);
             color: var(--text-secondary);
             cursor: pointer;
-            flex-shrink: 0;
             transition: all 0.2s;
             display: flex;
             align-items: center;
@@ -680,6 +674,118 @@
         .attach-btn:disabled {
             opacity: 0.5;
             cursor: not-allowed;
+        }
+
+        .pay-btn {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: 1px solid var(--border-color);
+            background: var(--bg-secondary);
+            color: var(--text-secondary);
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .pay-btn:hover {
+            background: var(--bg-hover);
+            color: var(--green);
+            border-color: var(--green);
+        }
+
+        .pay-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        /* Payment card styles */
+        .payment-card {
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            border-left: 3px solid var(--green);
+            border-radius: 8px;
+            padding: 12px 14px;
+            min-width: 200px;
+            max-width: 280px;
+        }
+
+        .payment-card.payment-confirmed {
+            border-left-color: var(--green);
+            background: rgba(34, 197, 94, 0.06);
+        }
+
+        .payment-card.payment-cancelled {
+            border-left-color: var(--text-muted);
+            background: rgba(107, 114, 128, 0.08);
+        }
+
+        .payment-card-header {
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            color: var(--text-muted);
+            margin-bottom: 8px;
+        }
+
+        .payment-amount {
+            font-size: 22px;
+            font-weight: 700;
+            color: var(--green);
+            margin-bottom: 4px;
+            font-family: 'SF Mono', Monaco, monospace;
+        }
+
+        .payment-memo {
+            font-size: 13px;
+            color: var(--text-secondary);
+            margin-bottom: 4px;
+        }
+
+        .payment-expires {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-bottom: 10px;
+        }
+
+        .payment-actions {
+            display: flex;
+            gap: 8px;
+        }
+
+        .payment-actions button {
+            padding: 6px 14px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+            border: none;
+        }
+
+        .payment-actions button.pay-action-btn {
+            background: var(--green);
+            color: #000;
+        }
+
+        .payment-actions button.pay-action-btn:hover {
+            background: #16a34a;
+        }
+
+        .payment-actions button.cancel-action-btn {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+        }
+
+        .payment-actions button.cancel-action-btn:hover {
+            background: var(--red-dim);
+            border-color: var(--red);
+            color: var(--red);
         }
 
         .send-btn {
@@ -874,58 +980,6 @@
             background: #16a34a;
         }
 
-        .modal-actions .danger-btn {
-            background: #e53e3e;
-            border: none;
-            color: #fff;
-        }
-
-        .modal-actions .danger-btn:hover {
-            background: #c53030;
-        }
-
-        .delete-modal-options {
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            margin: 8px 0 4px;
-        }
-
-        .delete-option {
-            display: flex;
-            flex-direction: column;
-            gap: 3px;
-            padding: 12px 14px;
-            border-radius: 8px;
-            border: 1px solid var(--border-color);
-            cursor: pointer;
-            transition: background 0.15s;
-        }
-
-        .delete-option:hover {
-            background: var(--bg-hover);
-        }
-
-        .delete-option.danger:hover {
-            background: rgba(229,62,62,0.08);
-            border-color: #e53e3e44;
-        }
-
-        .delete-option-title {
-            font-size: 13px;
-            font-weight: 600;
-            color: var(--text-primary);
-        }
-
-        .delete-option.danger .delete-option-title {
-            color: #e53e3e;
-        }
-
-        .delete-option-desc {
-            font-size: 11px;
-            color: var(--text-secondary);
-        }
-
         /* Toast */
         .toast-container {
             position: fixed;
@@ -990,28 +1044,6 @@
         ::-webkit-scrollbar-thumb:hover {
             background: var(--text-muted);
         }
-
-        /* Context menu */
-        #ctxCopy:hover { background: var(--bg-hover); }
-        #ctxDelete:hover { background: rgba(229,62,62,0.1); }
-        #ctxDeleteBoth:hover { background: rgba(229,62,62,0.1); }
-        .ctx-emoji {
-            font-size: 20px; cursor: pointer; padding: 2px 4px;
-            border-radius: 6px; transition: transform 0.1s;
-        }
-        .ctx-emoji:hover { transform: scale(1.3); background: var(--bg-hover); }
-
-        /* Reaction badge on messages */
-        .message-reactions {
-            display: flex; gap: 4px; flex-wrap: wrap;
-            margin-top: 4px; width: 100%;
-        }
-        .reaction-badge {
-            background: var(--bg-secondary); border: 1px solid var(--border-color);
-            border-radius: 12px; padding: 2px 8px; font-size: 13px;
-            cursor: pointer; user-select: none;
-        }
-        .reaction-badge:hover { border-color: var(--blue); }
 
         /* Avatar colors based on address */
         .avatar-1 { background: var(--green-dim) !important; color: var(--green) !important; }
@@ -1155,63 +1187,30 @@
         }
 
         /* Responsive */
-        /* Large desktop */
-        @media (min-width: 1600px) {
-            .sidebar { width: 400px; min-width: 360px; }
-            .messages-container { max-width: 1100px; padding: 24px 40px; }
-            .input-wrapper { max-width: 1100px; }
-            .input-area { padding: 10px 40px 24px; }
-        }
-
-        /* Desktop */
-        @media (min-width: 1200px) and (max-width: 1599px) {
-            .sidebar { width: 360px; min-width: 320px; }
-            .messages-container { max-width: 960px; padding: 24px 32px; }
-            .input-wrapper { max-width: 960px; }
-            .input-area { padding: 10px 32px 22px; }
-        }
-
-        /* Tablet: shrink sidebar, full-width input */
-        @media (min-width: 769px) and (max-width: 1024px) {
-            .sidebar { width: 220px !important; min-width: 220px !important; max-width: 220px !important; }
-            .messages-container { padding: 16px; }
-            .input-wrapper { max-width: 100%; }
-            .input-area { padding: 8px 16px 16px; }
-            .attach-btn { width: 38px; height: 38px; }
-            .send-btn { width: 38px; height: 38px; }
-        }
-
-        /* Phone: icon-only sidebar */
         @media (max-width: 768px) {
             .sidebar {
-                width: 56px !important;
-                min-width: 56px !important;
-                max-width: 56px !important;
-                flex-shrink: 0;
+                width: 64px;
+                min-width: 64px;
+                max-width: 64px;
             }
             .sidebar-header h1 span,
             .search-box,
             .contact-info,
             .contact-meta,
             .new-chat-btn span,
-            .wallet-badge,
-            .status span:last-child {
+            .wallet-badge {
                 display: none !important;
             }
-            .sidebar-header { padding: 8px; }
-            .sidebar-header-top { justify-content: center; padding-left: 10px; }
-            .status { justify-content: center; }
-            .contact-item { justify-content: center; padding: 10px 0; }
-            .new-chat-btn { width: 38px; height: 38px; border-radius: 8px; margin: 8px auto; padding: 0; }
-            .messages-container { padding: 10px; }
-            .input-wrapper { max-width: 100%; gap: 6px; }
-            .input-area { padding: 6px 10px 14px; }
-            .attach-btn { width: 36px; height: 36px; }
-            .send-btn { width: 36px; height: 36px; }
-            .input-area textarea { padding: 10px 12px; font-size: 16px; /* prevent iOS zoom */ }
-            .message { max-width: 85%; }
-            .message {
-                max-width: 85%;
+            .contact-item {
+                justify-content: center;
+                padding: 10px;
+            }
+            .new-chat-btn {
+                width: 40px;
+                height: 40px;
+                border-radius: 4px;
+                margin: 12px auto;
+                padding: 0;
             }
         }
     </style>
@@ -1228,7 +1227,7 @@
                             <span class="status-dot"></span>
                             <span>Offline</span>
                         </div>
-                        <button class="disconnect-btn hidden" id="disconnectBtn" title="Disconnect wallet">
+                        <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Disconnect wallet">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>
                             </svg>
@@ -1281,24 +1280,13 @@
                         <div class="chat-header-status" id="chatStatus">Encrypted</div>
                     </div>
                     <div class="chat-header-actions">
-                        <button id="callVoiceBtn" onclick="window.startCall && window.startCall(false)" title="Voice call" style="display:none">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07A19.5 19.5 0 013.07 9.81a19.79 19.79 0 01-3.07-8.67A2 2 0 012 0h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L6.11 7.5a16 16 0 006.39 6.39l1.85-1.85a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 13.88v3.04z"/></svg>
-                        </button>
-                        <button id="callVideoBtn" onclick="window.startCall && window.startCall(true)" title="Video call" style="display:none">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l4.553-2.069A1 1 0 0121 8.82v6.36a1 1 0 01-1.447.894L15 14M3 8a2 2 0 00-2 2v4a2 2 0 002 2h10a2 2 0 002-2v-4a2 2 0 00-2-2H3z"/></svg>
-                        </button>
-                        <button id="headerUploadBtn" onclick="triggerBookmarkUpload()" title="Upload file to Bookmarks" style="display:none">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
-                            </svg>
-                        </button>
-                        <button id="headerCopyBtn" onclick="copyAddress()" title="Copy address">
+                        <button onclick="copyAddress()" title="Copy address">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                                 <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
                             </svg>
                         </button>
-                        <button id="headerDeleteBtn" onclick="openDeleteConvModal()" title="Delete conversation">
+                        <button onclick="deleteConversation()" title="Delete conversation">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
                             </svg>
@@ -1336,6 +1324,12 @@
                                 <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
                             </svg>
                         </button>
+                        <button class="pay-btn" onclick="openPaymentModal()" id="payBtn" title="Send payment request">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect>
+                                <line x1="1" y1="10" x2="23" y2="10"></line>
+                            </svg>
+                        </button>
                         <input type="file" id="fileInput" style="display: none;" onchange="handleFileSelect(event)">
                         <textarea
                             id="messageInput"
@@ -1354,36 +1348,6 @@
         </div>
     </div>
 
-    <!-- Message Context Menu -->
-    <div id="msgContextMenu" style="
-        display:none; position:fixed; z-index:9999;
-        background:var(--bg-secondary); border:1px solid var(--border-color);
-        border-radius:10px; box-shadow:0 4px 20px rgba(0,0,0,0.4);
-        padding:6px; min-width:160px; font-size:13px;
-    ">
-        <div id="ctxEmojiRow" style="display:flex;gap:4px;padding:6px 8px;border-bottom:1px solid var(--border-color);margin-bottom:4px;">
-            <span class="ctx-emoji" data-emoji="👍">👍</span>
-            <span class="ctx-emoji" data-emoji="❤️">❤️</span>
-            <span class="ctx-emoji" data-emoji="😂">😂</span>
-            <span class="ctx-emoji" data-emoji="🔥">🔥</span>
-            <span class="ctx-emoji" data-emoji="😮">😮</span>
-            <span class="ctx-emoji" data-emoji="😢">😢</span>
-            <span class="ctx-emoji" data-emoji="🙏">🙏</span>
-        </div>
-        <div id="ctxCopy" style="padding:8px 12px;cursor:pointer;border-radius:6px;display:flex;align-items:center;gap:8px;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
-            Copy text
-        </div>
-        <div id="ctxDelete" style="padding:8px 12px;cursor:pointer;border-radius:6px;color:#e53e3e;display:flex;align-items:center;gap:8px;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
-            Delete for me
-        </div>
-        <div id="ctxDeleteBoth" style="padding:8px 12px;cursor:pointer;border-radius:6px;color:#e53e3e;display:none;align-items:center;gap:8px;border-top:1px solid rgba(229,62,62,0.2);">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/><line x1="9" y1="10" x2="9" y2="18"/><line x1="15" y1="10" x2="15" y2="18"/></svg>
-            Delete for both
-        </div>
-    </div>
-
     <!-- Connect Overlay -->
     <div class="connect-overlay" id="connectOverlay">
         <div class="connect-card">
@@ -1394,12 +1358,8 @@
                     <span class="connected-dot"></span>
                     <span id="connectedWalletAddr">...</span>
                 </div>
-                <p id="wrongWalletMsg" style="font-size:12px;color:#aaa;margin:8px 0 0 0;">
-                    Wrong wallet? Switch accounts in your extension then
-                    <a href="#" id="connectRetryLink" style="color:#7ef7c8;">try again</a>.
-                </p>
             </div>
-            <button class="connect-btn" id="connectBtn">Connect Wallet</button>
+            <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
         </div>
     </div>
 
@@ -1415,22 +1375,16 @@
         </div>
     </div>
 
-    <!-- Delete Conversation Modal -->
-    <div class="modal-overlay hidden" id="deleteConvModal">
+    <!-- Payment Modal -->
+    <div class="modal-overlay hidden" id="paymentModal">
         <div class="modal">
-            <h3>Delete Conversation</h3>
-            <div class="delete-modal-options">
-                <div class="delete-option" onclick="deleteForMe()">
-                    <span class="delete-option-title">Delete for me</span>
-                    <span class="delete-option-desc">Clears this conversation from your view only. The other person's copy is unaffected.</span>
-                </div>
-                <div class="delete-option danger" onclick="deleteForBoth()">
-                    <span class="delete-option-title">Delete for both</span>
-                    <span class="delete-option-desc">Permanently removes all messages between you and this contact from the server. Requires wallet signature.</span>
-                </div>
-            </div>
+            <h3>Request Payment</h3>
+            <div class="payment-recipient" id="paymentRecipient" style="font-size:12px;color:var(--text-muted,#aaa);margin-bottom:12px;font-family:monospace"></div>
+            <input type="number" id="paymentAmount" placeholder="Amount (XNT)" min="0" step="0.000000001">
+            <input type="text" id="paymentMemo" placeholder="What's it for? (memo)" style="margin-top:0">
             <div class="modal-actions">
-                <button class="cancel-btn" onclick="closeDeleteConvModal()">Cancel</button>
+                <button class="cancel-btn" onclick="closePaymentModal()">Cancel</button>
+                <button class="confirm-btn" onclick="sendPaymentRequest()">Send Request</button>
             </div>
         </div>
     </div>
@@ -1438,7 +1392,6 @@
     <!-- Toast Container -->
     <div class="toast-container" id="toastContainer"></div>
 
-    <script src="xchat-calls.js"></script>
     <script type="module" src="xchat.js"></script>
 </body>
 </html>

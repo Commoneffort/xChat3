@@ -6,8 +6,6 @@ import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
 import { gcm } from '@noble/ciphers/aes';
 import { randomBytes } from '@noble/ciphers/webcrypto';
-import { encryptAndUpload, fetchAndDecrypt, downloadFile, isFileAttachment, encryptAndUploadBookmark, fetchAndDecryptBookmark } from './ipfs-upload.js';
-import { HANDSHAKE_PROGRAM_ID, HANDSHAKE_TESTNET_RPC, handshakePDA } from './handshake-utils.js';
 
 // ============================================================================
 // CONSTANTS
@@ -19,7 +17,7 @@ const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 const DEMO_ADDRESS = 'DEMO';
 const DEMO_DELAY_BASE = 2400; // base ms between messages (3x slower)
 const DEMO_DELAY_RANDOM = () => 1000 + Math.random() * 4000; // 1-5 seconds random delay
-const STREAM_CHUNK_SIZE = 4096; // bytes — raised from 120 to avoid chunking normal messages
+const STREAM_CHUNK_SIZE = 120; // bytes
 const STREAM_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
 // Demo conversation messages - educational walkthrough
@@ -62,24 +60,18 @@ const state = {
     walletProvider: null,
     privateKey: null,
     publicKey: null,
-    sigB58: null,             // Current session's wallet signature (in-memory only, never persisted)
     contacts: new Map(),      // address -> { publicKey, sessionKey, lastMessage, unread }
     messages: new Map(),      // address -> [messages]
     activeChat: null,
     sseConnection: null,
     seenMessageIds: new Set(),
     historyLoaded: false,     // Track if initial history has loaded
-    historyQueue: [],          // Buffer messages received before keys are prefetched
     pendingContacts: new Map(), // address -> Promise (prevent race conditions)
     lastSyncTimestamp: 0,     // Track last synced message timestamp for incremental sync
     readMessageIds: new Set(), // Track which messages have been read (persisted to localStorage)
     incomingStreams: new Map(), // stream_id -> { from, to, contactAddress, chunkTotal, receivedChunks, createdAt }
-    bookmarks: [], // Array of bookmark objects: { id, cid, filename, mime_type, file_size, iv, timestamp, label }
+    replyTo: null,            // { id, content, direction } — message being quoted
 };
-
-// Per-wallet context cache — keyed by wallet address so switching wallets
-// preserves each user's own conversation history within the same page session.
-const walletStates = new Map();
 
 // ============================================================================
 // READ MESSAGE TRACKING (localStorage persistence)
@@ -253,13 +245,7 @@ function decrypt(key, nonce, ciphertext) {
 // API
 // ============================================================================
 
-// Get the current session's wallet signature (base58) for backend auth.
-// In-memory only — never read from or written to localStorage.
-function getCachedSigB58() {
-    return state.sigB58 || null;
-}
-
-async function registerPublicKey(address, publicKey, provider, existingSignatureBytes) {
+async function registerPublicKey(address, publicKey, provider) {
     const publicKeyB58 = base58Encode(publicKey);
 
     // First check if key is already registered
@@ -273,32 +259,23 @@ async function registerPublicKey(address, publicKey, provider, existingSignature
         // Continue to registration
     }
 
-    // Need to register - reuse existing signature to avoid second wallet popup
+    // Need to register - requires signature
     try {
-        let signatureB58;
-        if (existingSignatureBytes) {
-            console.log('[Register] Reusing existing signature for registration...');
-            // Send raw base64 directly - avoid base58 encode/decode round-trip
-            if (typeof existingSignatureBytes === 'string') {
-                signatureB58 = existingSignatureBytes; // already base64
-            } else {
-                signatureB58 = btoa(String.fromCharCode(...existingSignatureBytes)); // Uint8Array -> base64
-            }
-        } else {
-            const messageText = `X1 Messaging: Register encryption key ${publicKeyB58}`;
-            const messageBytes = new TextEncoder().encode(messageText);
-            console.log('[Register] Requesting signature for key registration...');
-            const { signature } = await provider.signMessage(messageBytes, 'utf8');
-            signatureB58 = base58Encode(signature);
-        }
+        const messageText = `X1 Messaging: Register encryption key ${publicKeyB58}`;
+        const messageBytes = new TextEncoder().encode(messageText);
+
+        console.log('[Register] Requesting signature for key registration...');
+        const { signature } = await provider.signMessage(messageBytes, 'utf8');
+        const signatureB58 = base58Encode(signature);
 
         const res = await fetch(`${API_BASE}/api/keys`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ address, x25519PublicKey: publicKeyB58, signature: signatureB58, reuseSign: !!existingSignatureBytes })
+            body: JSON.stringify({ address, x25519PublicKey: publicKeyB58, signature: signatureB58 })
         });
         return res.ok;
     } catch (e) {
+        // Check if user rejected
         const isUserRejection = e.message?.includes('User rejected') ||
                                 e.message?.includes('user rejected') ||
                                 e.code === 4001;
@@ -332,10 +309,6 @@ async function sendMessageToServer(from, to, nonce, ciphertext, streamMeta = nul
             payload.chunk_total = streamMeta.chunk_total;
             payload.is_final = streamMeta.is_final;
         }
-        // Include wallet signature for backend auth
-        const sigB58 = getCachedSigB58();
-        if (sigB58) payload.sig = sigB58;
-
         const res = await fetch(`${API_BASE}/api/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -411,13 +384,9 @@ function updateMessageReadStatus(messageId, readAt) {
 // ============================================================================
 
 async function getOrCreateContact(address) {
-    // Return existing contact — but recompute sessionKey if it was stripped on save
+    // Return existing contact
     if (state.contacts.has(address)) {
-        const c = state.contacts.get(address);
-        if (!c.sessionKey && c.publicKey && state.privateKey) {
-            c.sessionKey = computeSharedSecret(state.privateKey, c.publicKey);
-        }
-        return c;
+        return state.contacts.get(address);
     }
 
     // Check if we're already fetching this contact (prevent race condition)
@@ -478,10 +447,6 @@ async function processIncomingMessage(msg) {
     if (state.seenMessageIds.has(msg.id)) {
         return null;
     }
-    // Filter locally-deleted messages — don't re-add them from server history
-    if (loadDeletedIds().has(msg.id)) {
-        return null;
-    }
     state.seenMessageIds.add(msg.id);
 
     try {
@@ -498,10 +463,9 @@ async function processIncomingMessage(msg) {
         const nonce = base58Decode(msg.nonce);
         const ciphertext = base58Decode(msg.ciphertext);
 
-        // Guard: if no session key (e.g. contact public key not yet fetched), skip silently
+        // Guard: no session key yet — defer and allow retry
         if (!contact.sessionKey) {
-            console.log('[Process] No session key yet for', contactAddress?.slice(0,8), '— skipping msg', msg.id);
-            // Remove from seenMessageIds so it can be retried once key is available
+            console.log('[Process] No session key for', contactAddress?.slice(0,8), '— deferring msg', msg.id);
             state.seenMessageIds.delete(msg.id);
             return null;
         }
@@ -510,14 +474,13 @@ async function processIncomingMessage(msg) {
         try {
             plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
         } catch (decryptErr) {
-            // AES-GCM tag mismatch — message was encrypted with a different session key
-            // (e.g. previous wallet account, key rotation). Show placeholder, don't crash.
-            console.log('[Process] Decrypt failed for msg', msg.id, '— likely key mismatch (account change or rotation). Showing placeholder.');
+            // AES-GCM tag mismatch — different key (account switch / rotation)
+            console.log('[Process] Key mismatch for msg', msg.id, '— showing placeholder');
             return {
                 id: msg.id,
                 from: msg.from,
                 to: msg.to,
-                content: '🔒 [Message encrypted with a different key — not decryptable]',
+                content: '🔒 [Encrypted with a different key]',
                 timestamp: msg.timestamp,
                 direction: isSent ? 'sent' : 'received',
                 contactAddress,
@@ -527,12 +490,6 @@ async function processIncomingMessage(msg) {
         }
 
         const content = new TextDecoder().decode(plaintext);
-
-        // Route call signals to the calls module (don't render as chat messages)
-        if (content.startsWith('XCHAT_CALL:') && typeof window.tryHandleCallSignal === 'function') {
-            window.tryHandleCallSignal(content, msg.from);
-            return null;
-        }
 
         // Extract replyTo from JSON payload if present
         let replyTo = null;
@@ -578,7 +535,7 @@ async function processIncomingStreamChunk(data) {
         const ciphertext = base58Decode(message.ciphertext);
 
         if (!contact.sessionKey) {
-            console.log('[Stream] No session key yet for', contactAddress?.slice(0,8), '— dropping chunk');
+            console.log('[Stream] No session key for', contactAddress?.slice(0,8), '— dropping chunk');
             return null;
         }
 
@@ -586,7 +543,7 @@ async function processIncomingStreamChunk(data) {
         try {
             plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
         } catch (decryptErr) {
-            console.log('[Stream] Decrypt failed for stream chunk — key mismatch, dropping chunk');
+            console.log('[Stream] Key mismatch — dropping chunk');
             return null;
         }
         const content = new TextDecoder().decode(plaintext);
@@ -661,15 +618,12 @@ function connectSSE() {
     // Use in-memory timestamp for incremental sync (within session only)
     // On page refresh, messages Map is empty so we need full sync (since=0)
     const hasLocalMessages = state.messages.size > 0;
-    // Subtract 10s buffer to catch messages that arrived during connection drop
+    // Subtract 10s buffer to catch messages that arrived during reconnect gap
     // Duplicates are filtered by seenMessageIds
     const since = hasLocalMessages ? Math.max(0, state.lastSyncTimestamp - 10000) : 0;
 
-    // Include wallet signature for backend auth
-    const sigParam = getCachedSigB58();
-    const sigQuery = sigParam ? `&sig=${encodeURIComponent(sigParam)}` : '';
-    const url = `${API_BASE}/api/stream/${encodeURIComponent(state.wallet)}?since=${since}${sigQuery}`;
-    console.log('[SSE] Connecting to:', url.replace(/sig=[^&]+/, 'sig=***'), 'since:', since, 'hasLocalMessages:', hasLocalMessages);
+    const url = `${API_BASE}/api/stream/${encodeURIComponent(state.wallet)}?since=${since}`;
+    console.log('[SSE] Connecting to:', url, 'since:', since, 'hasLocalMessages:', hasLocalMessages);
 
     const eventSource = new EventSource(url);
 
@@ -681,10 +635,8 @@ function connectSSE() {
         try {
             const data = JSON.parse(event.data);
 
-            if (data.type?.startsWith('lattice_')) { await handleLatticeSSEEvent(data); return; }
             if (data.type === 'connected') {
                 updateConnectionStatus(true);
-                state.historyQueue = []; // reset queue for fresh sync
                 console.log(`[SSE] Connected, syncing ${data.messageCount ?? '?'} messages since ${data.since ?? 0}`);
 
                 // For backward compatibility: if server doesn't send history_complete,
@@ -701,61 +653,20 @@ function connectSSE() {
                     }, 1500);
                 }
             } else if (data.type === 'history_complete') {
-                // Drain the history queue: prefetch all unique peer keys first, then process in order
-                const queued = state.historyQueue;
-                state.historyQueue = [];
-                const uniqueAddrs = new Set();
-                for (const qd of queued) {
-                    const msg = qd.message;
-                    if (msg) {
-                        const peer = msg.from === state.wallet ? msg.to : msg.from;
-                        if (peer) uniqueAddrs.add(peer);
-                    }
-                }
-                // Prefetch all peer keys in parallel (populate contacts map before processing)
-                if (uniqueAddrs.size > 0) {
-                    console.log(`[SSE] Prefetching keys for ${uniqueAddrs.size} peers...`);
-                    await Promise.all([...uniqueAddrs].map(addr => getOrCreateContact(addr)));
-                }
-                // Now process queued messages sequentially — keys are warm
-                for (const qd of queued) {
-                    if (qd.type === 'message') {
-                        const decrypted = await processIncomingMessage(qd.message);
-                        if (decrypted) addMessageToChat(decrypted.contactAddress, decrypted);
-                    } else if (qd.type === 'stream_chunk') {
-                        await processIncomingStreamChunk(qd);
-                    }
-                }
+                // History sync is complete, now safe to update UI
                 state.historyLoaded = true;
                 console.log('[SSE] History sync complete. Contacts:', state.contacts.size, 'Messages:', [...state.messages.values()].reduce((a, b) => a + b.length, 0));
-                saveReadMessages();
+                saveReadMessages(); // Persist any newly read messages (e.g., sent messages)
                 updateContactsList();
                 renderMessages();
             } else if (data.type === 'ping') {
                 // Heartbeat
-            } else if (data.type === 'message_deleted') {
-                // Sender deleted a message — remove it from all chats
-                const deletedId = data.id;
-                saveDeletedId(deletedId);
-                for (const [addr, msgs] of state.messages) {
-                    const idx = msgs.findIndex(m => m.id === deletedId);
-                    if (idx !== -1) {
-                        msgs.splice(idx, 1);
-                        if (state.activeChat === addr) renderMessages();
-                        break;
-                    }
-                }
             } else if (data.type === 'typing') {
                 showTypingIndicator(data.from);
             } else if (data.type === 'read_receipt') {
                 // Someone read our message - update to double checkmark
                 updateMessageReadStatus(data.messageId, data.readAt);
             } else if (data.type === 'stream_chunk') {
-                // Buffer during history load — drain in history_complete after key prefetch
-                if (!state.historyLoaded) {
-                    state.historyQueue.push(data);
-                    return;
-                }
                 const chunkInfo = await processIncomingStreamChunk(data);
                 if (chunkInfo) {
                     if (chunkInfo.direction === 'received') {
@@ -782,20 +693,7 @@ function connectSSE() {
                         }
                     }
                 }
-            } else if (data.type === 'file_shared') {
-                // A peer shared a file in an active conversation
-                const fname = data.file?.filename || 'file';
-                showToast(`📎 ${fname} — shared file available`, 'info');
             } else if (data.type === 'message') {
-                // Buffer during history load — drain in history_complete after key prefetch
-                if (!state.historyLoaded) {
-                    state.historyQueue.push(data);
-                    // Track timestamp for reconnect even while buffering
-                    if (data.message?.timestamp > state.lastSyncTimestamp) {
-                        state.lastSyncTimestamp = data.message.timestamp;
-                    }
-                    return;
-                }
                 const decrypted = await processIncomingMessage(data.message);
                 if (decrypted) {
                     // Clear typing indicator when message arrives
@@ -877,67 +775,6 @@ function disconnectSSE() {
     state.historyLoaded = false;
 }
 
-// Snapshot the current chat context for a specific wallet address.
-function saveWalletState(address) {
-    if (!address) return;
-    // Strip sessionKey before saving — it's derived from privateKey which may change.
-    // It gets recomputed lazily in getOrCreateContact().
-    const contactsClean = new Map(
-        [...state.contacts].map(([k, v]) => [k, { publicKey: v.publicKey, sessionKey: null, lastMessage: v.lastMessage, unread: v.unread }])
-    );
-    // Persist reactions: Map<msgId, Map<emoji, count>> → plain object
-    const reactionsObj = {};
-    messageReactions.forEach((emojiMap, msgId) => {
-        reactionsObj[msgId] = Object.fromEntries(emojiMap);
-    });
-    walletStates.set(address, {
-        contacts: contactsClean,
-        messages: new Map([...state.messages].map(([k, v]) => [k, [...v]])),
-        activeChat: state.activeChat,
-        seenMessageIds: new Set(state.seenMessageIds),
-        historyLoaded: state.historyLoaded,
-        lastSyncTimestamp: state.lastSyncTimestamp,
-        readMessageIds: new Set(state.readMessageIds),
-        reactions: reactionsObj,
-        // pendingContacts and incomingStreams are transient — don't restore them
-    });
-    // Also persist to localStorage so reactions survive full page reload
-    try {
-        localStorage.setItem(`x1msg-reactions-${address}`, JSON.stringify(reactionsObj));
-    } catch (e) { /* quota exceeded — ignore */ }
-}
-
-// Restore a previously saved wallet context, or initialise a clean slate.
-function loadWalletState(address) {
-    const saved = walletStates.get(address);
-
-    // Reactions are restored separately via restoreReactions()
-
-    if (saved) {
-        state.contacts       = saved.contacts;
-        state.messages       = saved.messages;
-        state.activeChat     = saved.activeChat;
-        state.seenMessageIds = saved.seenMessageIds;
-        state.historyLoaded  = saved.historyLoaded;
-        state.lastSyncTimestamp = saved.lastSyncTimestamp;
-        state.readMessageIds = saved.readMessageIds;
-        state.pendingContacts = new Map();
-        state.incomingStreams  = new Map();
-        return true; // restored
-    }
-    // First time for this wallet — start fresh
-    state.contacts        = new Map();
-    state.messages        = new Map();
-    state.activeChat      = null;
-    state.seenMessageIds  = new Set();
-    state.historyLoaded   = false;
-    state.lastSyncTimestamp = 0;
-    state.readMessageIds  = new Set();
-    state.pendingContacts = new Map();
-    state.incomingStreams  = new Map();
-    return false;
-}
-
 function updateConnectionStatus(online) {
     const status = document.getElementById('connectionStatus');
     if (online) {
@@ -1010,27 +847,7 @@ function updateContactsList() {
 
         let html = '';
 
-        // Always show Bookmarks first (private file storage)
-        const isBookmarksActive = state.activeChat === 'BOOKMARKS';
-        const bookmarkCount = state.bookmarks?.length || 0;
-        html += `
-            <div class="contact-item ${isBookmarksActive ? 'active' : ''}" onclick="selectBookmarks()">
-                <div class="contact-avatar" style="background: linear-gradient(135deg, #f59e0b, #d97706);">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: white;">
-                        <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                    </svg>
-                </div>
-                <div class="contact-info">
-                    <div class="contact-name">Bookmarks</div>
-                    <div class="contact-preview">${bookmarkCount > 0 ? bookmarkCount + ' file' + (bookmarkCount > 1 ? 's' : '') : 'Your private files'}</div>
-                </div>
-                <div class="contact-meta">
-                    <div class="contact-time"></div>
-                </div>
-            </div>
-        `;
-
-        // Always show Demo contact second
+        // Always show Demo contact first
         const isDemoActive = state.activeChat === DEMO_ADDRESS;
         html += `
             <div class="contact-item ${isDemoActive ? 'active' : ''}" onclick="selectDemo()">
@@ -1234,13 +1051,12 @@ function pruneExpiredStreams() {
 
 
 // ============================================================================
-// REPLY-TO (quote a message on double-click)
+// REPLY-TO (quote a message)
 // ============================================================================
 
 window.setReplyTo = function(msgId, msgContent, msgDirection) {
     state.replyTo = { id: msgId, content: msgContent, direction: msgDirection };
     renderReplyBar();
-    document.getElementById('messageInput')?.focus();
 };
 
 window.clearReplyTo = function() {
@@ -1255,32 +1071,83 @@ function renderReplyBar() {
         return;
     }
     if (!bar) {
-        const inputArea = document.querySelector('.input-area') ||
-                          document.querySelector('.chat-input') ||
-                          document.getElementById('messageInput')?.closest('div');
+        // Insert above the input area
+        const inputArea = document.getElementById('inputArea') ||
+                          document.querySelector('.input-area') ||
+                          document.querySelector('.chat-input-container');
         if (!inputArea) return;
         bar = document.createElement('div');
         bar.id = 'replyBar';
-        bar.style.cssText = [
-            'display:flex', 'align-items:center', 'gap:8px',
-            'padding:6px 12px',
-            'background:rgba(255,255,255,0.05)',
-            'border-left:3px solid var(--accent,#7c3aed)',
-            'font-size:13px', 'color:var(--text-muted,#aaa)',
-            'border-radius:4px 4px 0 0',
-            'margin:0 0 0 0'
-        ].join(';');
+        bar.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 12px;' +
+            'background:rgba(255,255,255,0.05);border-left:3px solid var(--accent,#7c3aed);' +
+            'border-radius:4px 4px 0 0;font-size:13px;color:var(--text-muted,#aaa);';
         inputArea.insertBefore(bar, inputArea.firstChild);
     }
-    const preview = escapeHtml((state.replyTo.content || '').slice(0, 80));
-    bar.innerHTML =
-        '<div style="flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;">' +
-            '<span style="color:var(--accent,#7c3aed);font-weight:600;">↩ </span>' + preview +
-            (state.replyTo.content.length > 80 ? '…' : '') +
-        '</div>' +
-        '<button onclick="clearReplyTo()" title="Cancel reply" ' +
-            'style="background:none;border:none;color:var(--text-muted,#aaa);' +
-            'cursor:pointer;font-size:18px;line-height:1;padding:0 4px;">&times;</button>';
+    const preview = (state.replyTo.content || '').replace(/<[^>]+>/g, '').slice(0, 80);
+    bar.innerHTML = `
+        <div style="flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;">
+            <span style="color:var(--accent,#7c3aed);font-weight:600;">Replying to </span>${escapeHtml(preview)}${preview.length >= 80 ? '…' : ''}
+        </div>
+        <button onclick="clearReplyTo()" style="background:none;border:none;color:var(--text-muted,#aaa);cursor:pointer;font-size:16px;padding:0 4px;">&times;</button>
+    `;
+}
+
+// ============================================================================
+// PAYMENT MESSAGE RENDERING
+// ============================================================================
+
+function renderMessageContent(content, isSent) {
+    if (content.startsWith('__PAYMENT_REQUEST__:')) {
+        try {
+            const req = JSON.parse(content.slice(20));
+            const xntRaw = BigInt(req.amount);
+            const xntWhole = (xntRaw / 1_000_000_000n).toString();
+            const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+            const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
+            const expired = Date.now() > req.expiresAt;
+            const memoSafe = escapeHtml(req.memo || '');
+            const recipSafe = escapeHtml(req.recipientAddress || '');
+            const memoForAttr = (req.memo || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            const payBtn = !isSent && !expired
+                ? `<button class="pay-action-btn" onclick="confirmPayment('${req.id}','${recipSafe}','${req.amount}','${memoForAttr}')">Pay ${xnt}</button>`
+                : '';
+            const cancelBtn = isSent
+                ? `<button class="cancel-action-btn" onclick="cancelPayment('${req.id}')">Cancel</button>`
+                : '';
+            return `<div class="payment-card">
+        <div class="payment-card-header">💸 Payment Request</div>
+        <div class="payment-amount">${xnt}</div>
+        <div class="payment-memo">${memoSafe}</div>
+        <div class="payment-expires">${expired ? 'Expired' : 'Expires ' + new Date(req.expiresAt).toLocaleDateString()}</div>
+        <div class="payment-actions">${payBtn}${cancelBtn}</div>
+      </div>`;
+        } catch(e) { return escapeHtml(content); }
+    }
+    if (content.startsWith('__PAYMENT_CONFIRM__:')) {
+        try {
+            const conf = JSON.parse(content.slice(20));
+            const xntRaw = BigInt(conf.amount);
+            const xntWhole = (xntRaw / 1_000_000_000n).toString();
+            const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+            const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
+            const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
+            const txLink = conf.txSignature && conf.txSignature !== 'pending'
+                ? `<a href="${explorerUrl}" target="_blank" style="color:var(--accent,#7c3aed);font-size:11px;word-break:break-all;">View on Explorer ↗</a>`
+                : '<span style="color:var(--text-muted,#aaa);font-size:11px;">TX pending</span>';
+            return `<div class="payment-card payment-confirmed">
+        <div class="payment-card-header">✅ Payment Sent</div>
+        <div class="payment-amount">${xnt}</div>
+        <div class="payment-memo">Paid ${new Date(conf.paidAt).toLocaleString()}</div>
+        <div class="payment-actions">${txLink}</div>
+      </div>`;
+        } catch(e) { return escapeHtml(content); }
+    }
+    if (content.startsWith('__PAYMENT_CANCEL__:')) {
+        return `<div class="payment-card payment-cancelled">
+        <div class="payment-card-header">❌ Payment Cancelled</div>
+      </div>`;
+    }
+    return null; // null = use default rendering
 }
 
 function renderMessages() {
@@ -1361,27 +1228,32 @@ function renderMessages() {
 
             // Build file attachment HTML if present
             let fileHtml = '';
-            if (fileData && (fileData.fileId || isFileAttachment(fileData))) {
-                fileHtml = renderFileAttachment(fileData, direction, msg.from !== state.wallet ? msg.from : state.activeChat);
+            if (fileData && fileData.fileId) {
+                fileHtml = renderFileAttachment(fileData, direction);
             }
 
             // Build text content HTML
             let textHtml = '';
-            if (textContent) {
+            const paymentHtml = textContent ? renderMessageContent(textContent, direction === 'sent') : null;
+            if (paymentHtml !== null) {
+                textHtml = paymentHtml;
+            } else if (textContent) {
                 textHtml = renderMarkdown(textContent);
             }
 
-            // Quoted message block (reply-to)
+            // Build quoted/reply block if this message references another
             let quoteHtml = '';
             if (msg.replyTo && msg.replyTo.content) {
-                const qText = escapeHtml(msg.replyTo.content.slice(0, 100));
-                const qEllipsis = msg.replyTo.content.length > 100 ? '…' : '';
-                quoteHtml = `<div class="reply-quote" style="border-left:3px solid var(--accent,#7c3aed);padding:4px 8px;margin-bottom:4px;font-size:12px;color:var(--text-muted,#aaa);border-radius:2px;background:rgba(255,255,255,0.04);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${qText}${qEllipsis}</div>`;
+                const qPreview = escapeHtml((msg.replyTo.content || '').slice(0, 100));
+                quoteHtml = `<div class="reply-quote" style="border-left:3px solid var(--accent,#7c3aed);padding:4px 8px;margin-bottom:4px;font-size:12px;color:var(--text-muted,#aaa);border-radius:2px;background:rgba(255,255,255,0.04);">${qPreview}${msg.replyTo.content.length > 100 ? '…' : ''}</div>`;
             }
 
+            // Escape content for inline dblclick handler
+            const dblclickContent = (textContent || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
             html += `
                 <div class="message ${direction}${streamingClass}" data-msg-id="${msg.id}"
+                     ondblclick="setReplyTo('${msg.id}', '${dblclickContent.replace(/'/g, "'")}', '${direction}')">
                     ${quoteHtml}
                     ${fileHtml}
                     ${textHtml ? `<div class="message-content">${textHtml}${streamingDots}</div>` : ''}
@@ -1394,38 +1266,6 @@ function renderMessages() {
         }
 
         container.innerHTML = html;
-
-        // Re-render any existing reactions
-        messageReactions.forEach((_, msgId) => renderReactions(msgId));
-
-        // Attach right-click / long-press context menu to every message
-        container.querySelectorAll('.message[data-msg-id]').forEach(el => {
-            const msgId = el.dataset.msgId;
-            const msgText = el.querySelector('.message-content')?.textContent?.trim() || '';
-
-            const isSent = el.classList.contains('sent');
-            const msgDirection = isSent ? 'sent' : 'received';
-
-            // Double-click to quote/reply
-            el.addEventListener('dblclick', (e) => {
-                e.preventDefault();
-                setReplyTo(msgId, msgText, msgDirection);
-            });
-
-            // Right-click
-            el.addEventListener('contextmenu', (e) => {
-                e.preventDefault();
-                showCtxMenu(el, msgId, msgText, isSent);
-            });
-
-            // Long-press for mobile
-            let pressTimer;
-            el.addEventListener('pointerdown', () => {
-                pressTimer = setTimeout(() => showCtxMenu(el, msgId, msgText, isSent), 500);
-            });
-            el.addEventListener('pointerup', () => clearTimeout(pressTimer));
-            el.addEventListener('pointermove', () => clearTimeout(pressTimer));
-        });
 
         // Use requestAnimationFrame to ensure DOM is updated before scrolling
         requestAnimationFrame(() => {
@@ -1508,7 +1348,6 @@ function hideTypingIndicator(fromAddress) {
 window.selectChat = function(address) {
     try {
         state.activeChat = address;
-        clearReplyTo(); // clear any pending reply when switching chats
 
         // Clear unread and mark messages as read
         const contact = state.contacts.get(address);
@@ -1532,27 +1371,10 @@ window.selectChat = function(address) {
         }
 
         const chatName = document.getElementById('chatName');
-        if (chatName) {
-            chatName.innerHTML = `
-                <span title="${address}" style="cursor:pointer;" onclick="copyAddress()">${shortenAddress(address)}</span>
-                <button onclick="copyAddress()" title="Copy full address" style="background:none;border:none;cursor:pointer;padding:0 4px;color:var(--text-muted);vertical-align:middle;line-height:1;">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                        <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
-                    </svg>
-                </button>
-            `;
-        }
+        if (chatName) chatName.textContent = shortenAddress(address);
 
         const chatStatus = document.getElementById('chatStatus');
         if (chatStatus) chatStatus.textContent = 'End-to-end encrypted';
-
-        // Restore standard header actions (copy address + delete) when switching to a real chat
-        // Show call buttons for real chats (they're hidden by default in HTML)
-        const callVoiceBtn = document.getElementById('callVoiceBtn');
-        const callVideoBtn = document.getElementById('callVideoBtn');
-        if (callVoiceBtn) callVoiceBtn.style.display = '';
-        if (callVideoBtn) callVideoBtn.style.display = '';
 
         updateContactsList();
         renderMessages();
@@ -1566,7 +1388,10 @@ window.selectChat = function(address) {
             messageInput.placeholder = 'Type a message...';
             messageInput.focus();
         }
-    _updateLatticeUI(address);
+
+        // Show the pay button when a real chat is selected
+        const payBtn = document.getElementById('payBtn');
+        if (payBtn) payBtn.style.display = 'flex';
     } catch (e) {
         console.error('[selectChat] Error:', e);
     }
@@ -1574,10 +1399,9 @@ window.selectChat = function(address) {
 
 window.selectDemo = async function() {
     state.activeChat = DEMO_ADDRESS;
-
-    // Hide call buttons for demo view
-    ['callVoiceBtn','callVideoBtn','headerUploadBtn'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
-    ['headerCopyBtn','headerDeleteBtn'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = ''; });
+    // Hide pay button in demo mode
+    const payBtnDemo = document.getElementById('payBtn');
+    if (payBtnDemo) payBtnDemo.style.display = 'none';
 
     // Update UI
     const noChat = document.getElementById('noChat');
@@ -1635,392 +1459,12 @@ window.selectDemo = async function() {
     }
 };
 
-// ============================================================================
-// BOOKMARKS (Private file storage)
-// ============================================================================
-
-window.selectBookmarks = async function() {
-    state.activeChat = 'BOOKMARKS';
-
-    // Update UI
-    const noChat = document.getElementById('noChat');
-    const chatView = document.getElementById('chatView');
-
-    if (noChat) noChat.classList.add('hidden');
-    if (chatView) chatView.classList.remove('hidden');
-
-    const avatar = document.getElementById('chatAvatar');
-    if (avatar) {
-        avatar.innerHTML = `
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: white;">
-                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-            </svg>`;
-        avatar.className = 'avatar';
-        avatar.style.background = 'linear-gradient(135deg, #f59e0b, #d97706)';
-    }
-
-    const chatName = document.getElementById('chatName');
-    if (chatName) chatName.textContent = 'Bookmarks';
-
-    const chatStatus = document.getElementById('chatStatus');
-    if (chatStatus) chatStatus.textContent = 'Private file storage';
-
-    updateContactsList();
-
-    // Load bookmarks from server
-    await loadBookmarks();
-
-    // Render bookmarks view
-    renderBookmarksView();
-
-    // Enable input for bookmark uploads
-    const messageInput = document.getElementById('messageInput');
-    if (messageInput) {
-        messageInput.placeholder = 'Type a note or upload a file...';
-        messageInput.disabled = false;
-    }
-};
-
-async function loadBookmarks() {
-    if (!state.wallet) return;
-    try {
-        const res = await fetch(`${API_BASE}/api/bookmarks/${encodeURIComponent(state.wallet)}`);
-        if (res.ok) {
-            const data = await res.json();
-            state.bookmarks = data.bookmarks || [];
-        }
-    } catch (e) {
-        console.warn('[Bookmarks] Load failed:', e.message);
-        state.bookmarks = state.bookmarks || [];
-    }
-}
-
-window.triggerBookmarkUpload = function() {
-    const fileInput = document.getElementById('fileInput');
-    if (fileInput) fileInput.click();
-};
-
-function renderBookmarksView() {
-    const container = document.getElementById('messagesContainer');
-    if (!container) return;
-
-    // Swap header buttons for vault view
-    const _vv = (id, show) => { const el = document.getElementById(id); if (el) el.style.display = show ? '' : 'none'; };
-    _vv('callVoiceBtn', false); _vv('callVideoBtn', false);
-    _vv('headerUploadBtn', true); _vv('headerCopyBtn', false); _vv('headerDeleteBtn', false);
-
-    const bookmarks = state.bookmarks || [];
-
-    if (bookmarks.length === 0) {
-        container.innerHTML = `
-            <div style="flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--text-muted); padding: 40px; text-align: center;">
-                <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity: 0.5; margin-bottom: 16px;">
-                    <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
-                </svg>
-                <p style="font-size: 16px; margin-bottom: 8px;">No bookmarks yet</p>
-                <p style="font-size: 13px; opacity: 0.7;">Upload files to your private storage.<br>Only you can decrypt them.</p>
-            </div>
-        `;
-        return;
-    }
-
-    let html = `
-        <div style="padding: 16px 20px; border-bottom: 1px solid var(--border-color);">
-            <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 4px;">${bookmarks.length} file${bookmarks.length > 1 ? 's' : ''}</div>
-            <div style="font-size: 11px; color: var(--text-secondary);">Encrypted with your wallet key</div>
-        </div>
-    `;
-
-    for (const bm of bookmarks) {
-        const time = new Date(bm.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric' });
-        const isImage = bm.mime_type?.startsWith('image/');
-        const isVideo = bm.mime_type?.startsWith('video/');
-        const isAudio = bm.mime_type?.startsWith('audio/');
-
-        let iconSvg;
-        if (isVideo) {
-            iconSvg = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="15" height="10" rx="2" ry="2"/><path d="M17 9l5-3v12l-5-3V9z"/></svg>`;
-        } else if (isImage) {
-            iconSvg = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
-        } else if (isAudio) {
-            iconSvg = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
-        } else {
-            iconSvg = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/></svg>`;
-        }
-
-        html += `
-            <div class="bookmark-item" data-bookmark-id="${bm.id}" style="display: flex; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--border-color); cursor: pointer; transition: background 0.15s;" onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background=''">
-                <div style="width: 40px; height: 40px; border-radius: 8px; background: var(--bg-tertiary); display: flex; align-items: center; justify-content: center; margin-right: 12px; color: var(--text-secondary);">
-                    ${iconSvg}
-                </div>
-                <div style="flex: 1; min-width: 0;">
-                    <div style="font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary);">${escapeHtml(bm.filename)}</div>
-                    <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${formatFileSize(bm.file_size)} · ${time}</div>
-                </div>
-                <button onclick="deleteBookmark('${bm.id}', event)" style="background: none; border: none; cursor: pointer; padding: 8px; color: var(--text-muted); opacity: 0.6;" title="Delete">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>
-                </button>
-                <button onclick="downloadBookmark('${bm.id}', event)" style="background: none; border: none; cursor: pointer; padding: 8px; color: var(--green);" title="Download">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-                </button>
-            </div>
-        `;
-    }
-
-    container.innerHTML = html;
-}
-
-window.deleteBookmark = async function(id, event) {
-    if (event) event.stopPropagation();
-    if (!state.wallet) return;
-
-    if (!confirm('Delete this bookmark?')) return;
-
-    try {
-        const res = await fetch(`${API_BASE}/api/bookmarks/${id}`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ owner: state.wallet })
-        });
-
-        if (res.ok) {
-            state.bookmarks = (state.bookmarks || []).filter(bm => bm.id !== id);
-            renderBookmarksView();
-            updateContactsList();
-            showToast('Bookmark deleted', 'success');
-        }
-    } catch (e) {
-        console.error('[Bookmarks] Delete failed:', e);
-        showToast('Delete failed', 'error');
-    }
-};
-
-window.downloadBookmark = async function(id, event) {
-    if (event) event.stopPropagation();
-
-    const bm = (state.bookmarks || []).find(b => b.id === id);
-    if (!bm) return;
-
-    try {
-        showToast('Fetching from IPFS...', 'info');
-        const { bytes, name, mime } = await fetchAndDecryptBookmark(bm, state.privateKey, ({ msg }) => {
-            showToast(msg, 'info');
-        });
-        downloadFile(bytes, name, mime);
-        showToast('Downloaded!', 'success');
-    } catch (e) {
-        console.error('[Bookmarks] Download failed:', e);
-        showToast('Download failed: ' + e.message, 'error');
-    }
-};
-
 window.copyAddress = function() {
     if (state.activeChat) {
         navigator.clipboard.writeText(state.activeChat);
         showToast('Address copied!', 'success');
     }
 };
-
-// ── Message context menu (right-click or long-press) ─────────────────────────
-
-const ctxMenu = {
-    el: null,
-    msgId: null,
-    msgText: null,
-    isSent: false,
-};
-
-function initContextMenu() {
-    ctxMenu.el = document.getElementById('msgContextMenu');
-    if (!ctxMenu.el) return;
-
-    // Emoji reactions
-    ctxMenu.el.querySelectorAll('.ctx-emoji').forEach(btn => {
-        btn.addEventListener('click', () => {
-            if (!ctxMenu.msgId) return;
-            addReaction(ctxMenu.msgId, btn.dataset.emoji);
-            hideCtxMenu();
-        });
-    });
-
-    // Copy text
-    document.getElementById('ctxCopy').addEventListener('click', () => {
-        if (ctxMenu.msgText) {
-            navigator.clipboard.writeText(ctxMenu.msgText);
-            showToast('Copied!', 'success');
-        }
-        hideCtxMenu();
-    });
-
-    // Delete for me
-    document.getElementById('ctxDelete').addEventListener('click', () => {
-        if (ctxMenu.msgId) deleteMessage(ctxMenu.msgId, false);
-        hideCtxMenu();
-    });
-
-    // Delete for both (sent messages only)
-    const deleteBothEl = document.getElementById('ctxDeleteBoth');
-    if (deleteBothEl) {
-        deleteBothEl.addEventListener('click', () => {
-            if (ctxMenu.msgId) deleteMessage(ctxMenu.msgId, true);
-            hideCtxMenu();
-        });
-    }
-
-    // Click outside → close
-    document.addEventListener('click', (e) => {
-        if (ctxMenu.el && !ctxMenu.el.contains(e.target)) hideCtxMenu();
-    });
-}
-
-function showCtxMenu(msgEl, msgId, msgText, isSent) {
-    if (!ctxMenu.el) return;
-    ctxMenu.msgId = msgId;
-    ctxMenu.msgText = msgText;
-    ctxMenu.isSent = !!isSent;
-
-    // Show "Delete for both" only on sent messages
-    const deleteBothEl = document.getElementById('ctxDeleteBoth');
-    if (deleteBothEl) deleteBothEl.style.display = isSent ? 'flex' : 'none';
-
-    ctxMenu.el.style.display = 'block';
-
-    // Use live getBoundingClientRect — correct even mid-scroll
-    const msgRect = msgEl.getBoundingClientRect();
-    const menuW = ctxMenu.el.offsetWidth || 170;
-    const menuH = ctxMenu.el.offsetHeight || 120;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    // Show above the message by default, flip below if too close to top
-    let top  = msgRect.top - menuH - 6;
-    if (top < 8) top = msgRect.bottom + 6;
-
-    // Align to message left, clamp to viewport
-    let left = msgRect.left;
-    left = Math.max(8, Math.min(left, vw - menuW - 8));
-
-    // Clamp top too
-    top = Math.max(8, Math.min(top, vh - menuH - 8));
-
-    ctxMenu.el.style.top  = top  + 'px';
-    ctxMenu.el.style.left = left + 'px';
-}
-
-function hideCtxMenu() {
-    if (ctxMenu.el) ctxMenu.el.style.display = 'none';
-    ctxMenu.msgId = null;
-    ctxMenu.msgText = null;
-}
-
-// Reactions stored in memory + localStorage
-const messageReactions = new Map(); // msgId → Map(emoji → count)
-
-function persistReactions() {
-    if (!state.wallet) return;
-    const obj = {};
-    messageReactions.forEach((emojiMap, msgId) => {
-        if (emojiMap.size > 0) obj[msgId] = Object.fromEntries(emojiMap);
-    });
-    try {
-        localStorage.setItem(`x1msg-reactions-${state.wallet}`, JSON.stringify(obj));
-    } catch (e) { /* quota */ }
-}
-
-function restoreReactions(wallet) {
-    messageReactions.clear();
-    try {
-        const raw = localStorage.getItem(`x1msg-reactions-${wallet}`);
-        if (!raw) return;
-        const obj = JSON.parse(raw);
-        Object.entries(obj).forEach(([msgId, emojiMap]) => {
-            messageReactions.set(msgId, new Map(
-                Object.entries(emojiMap).map(([e, c]) => [e, Number(c)])
-            ));
-        });
-    } catch (e) { /* corrupt data */ }
-}
-
-function addReaction(msgId, emoji) {
-    if (!messageReactions.has(msgId)) messageReactions.set(msgId, new Map());
-    const map = messageReactions.get(msgId);
-    map.set(emoji, (map.get(emoji) || 0) + 1);
-    renderReactions(msgId);
-    persistReactions();
-}
-
-function renderReactions(msgId) {
-    const msgEl = document.querySelector(`.message[data-msg-id="${msgId}"]`);
-    if (!msgEl) return;
-    let reactEl = msgEl.querySelector('.message-reactions');
-    if (!reactEl) {
-        reactEl = document.createElement('div');
-        reactEl.className = 'message-reactions';
-        msgEl.appendChild(reactEl);
-    }
-    const map = messageReactions.get(msgId) || new Map();
-    reactEl.innerHTML = [...map.entries()]
-        .map(([emoji, count]) => `<span class="reaction-badge" onclick="toggleReaction('${msgId}','${emoji}')">${emoji} ${count}</span>`)
-        .join('');
-}
-
-window.toggleReaction = function(msgId, emoji) {
-    const map = messageReactions.get(msgId);
-    if (!map) return;
-    const cur = map.get(emoji) || 0;
-    if (cur <= 1) map.delete(emoji);
-    else map.set(emoji, cur - 1);
-    renderReactions(msgId);
-    persistReactions();
-};
-
-function getDeletedMsgKey() {
-    return state.wallet ? `x1msg-deleted-${state.wallet}` : null;
-}
-
-function loadDeletedIds() {
-    const key = getDeletedMsgKey();
-    if (!key) return new Set();
-    try { return new Set(JSON.parse(localStorage.getItem(key) || '[]')); }
-    catch (e) { return new Set(); }
-}
-
-function saveDeletedId(msgId) {
-    const key = getDeletedMsgKey();
-    if (!key) return;
-    const ids = loadDeletedIds();
-    ids.add(msgId);
-    // Keep max 500 deleted IDs to avoid localStorage bloat
-    const arr = [...ids].slice(-500);
-    try { localStorage.setItem(key, JSON.stringify(arr)); } catch (e) {}
-}
-
-function deleteMessage(msgId, forBoth = false) {
-    if (!state.activeChat) return;
-    const msgs = state.messages.get(state.activeChat);
-    if (!msgs) return;
-
-    const msg = msgs.find(m => m.id === msgId);
-    const isSender = msg && msg.direction === 'sent';
-
-    // Remove locally immediately for snappy UI
-    const idx = msgs.findIndex(m => m.id === msgId);
-    if (idx !== -1) msgs.splice(idx, 1);
-    saveDeletedId(msgId);
-    renderMessages();
-    showToast(forBoth ? 'Message deleted for both' : 'Message deleted', 'success');
-
-    // Delete from server only if forBoth and we're the sender
-    if (forBoth && isSender && state.wallet) {
-        fetch(`${API_BASE}/api/messages/single/${msgId}`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ senderAddress: state.wallet }),
-        }).then(res => {
-            if (!res.ok) res.json().then(d => console.warn('[Delete] Server error:', d.error));
-        }).catch(e => console.warn('[Delete] Server delete failed:', e.message));
-    }
-}
 
 window.copyWalletAddress = function() {
     if (state.wallet) {
@@ -2047,93 +1491,32 @@ function updateWalletDisplay() {
     }
 }
 
-// ============================================================================
-// DELETE CONVERSATION - Modal + two modes
-// ============================================================================
-
-window.openDeleteConvModal = function() {
-    if (!state.activeChat) return;
-    document.getElementById('deleteConvModal').classList.remove('hidden');
-};
-
-window.closeDeleteConvModal = function() {
-    document.getElementById('deleteConvModal').classList.add('hidden');
-};
-
-// Delete for me only — no server call, no signature needed
-window.deleteForMe = function() {
-    closeDeleteConvModal();
-    if (!state.activeChat) return;
-    const peer = state.activeChat;
-    state.messages.delete(peer);
-    const contact = state.contacts.get(peer);
-    if (contact) { contact.lastMessage = null; contact.unread = 0; }
-    state.activeChat = null;
-    updateContactsList();
-    renderMessages();
-    showToast('Conversation cleared', 'success');
-};
-
-// Delete for both — signed server request scoped to this conversation
-window.deleteForBoth = async function() {
-    closeDeleteConvModal();
-    if (!state.wallet || !state.activeChat) return;
-
-    // Re-acquire provider if lost after auto-reconnect
-    if (!state.walletProvider) {
-        state.walletProvider = window.x1Wallet || window.x1 || window.x1_wallet ||
-                               window.backpack || window.phantom?.solana || window.solana;
-    }
-    if (!state.walletProvider) {
-        showToast('Wallet provider missing — please reconnect', 'error');
-        return;
-    }
-
-    const peer = state.activeChat;
+window.deleteConversation = async function() {
+    if (!state.activeChat || !state.walletProvider) return;
 
     try {
         const messageText = `X1 Messaging: Delete my message history`;
         const messageBytes = new TextEncoder().encode(messageText);
-        showToast('Sign to confirm deletion...', 'info');
-
-        let signatureBytes;
-        try {
-            const result = await state.walletProvider.signMessage(messageBytes, 'utf8');
-            signatureBytes = result.signature || result;
-            if (!(signatureBytes instanceof Uint8Array)) {
-                signatureBytes = new Uint8Array(Object.values(signatureBytes));
-            }
-        } catch (e) {
-            if (e.message?.includes('User rejected') || e.code === 4001) {
-                showToast('Cancelled', 'info');
-                return;
-            }
-            throw e;
-        }
+        showToast('Sign to delete...', 'info');
+        const { signature } = await state.walletProvider.signMessage(messageBytes, 'utf8');
 
         const res = await fetch(`${API_BASE}/api/messages/${encodeURIComponent(state.wallet)}`, {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ signature: base58Encode(signatureBytes), peer })
+            body: JSON.stringify({ signature: base58Encode(signature) })
         });
 
-        const data = await res.json().catch(() => ({}));
-
         if (res.ok) {
-            state.messages.delete(peer);
-            const contact = state.contacts.get(peer);
-            if (contact) { contact.lastMessage = null; contact.unread = 0; }
-            state.activeChat = null;
+            state.messages.clear();
+            state.contacts.forEach(c => { c.lastMessage = null; c.unread = 0; });
             updateContactsList();
             renderMessages();
-            showToast(`Deleted ${data.deleted || 0} messages for both`, 'success');
-        } else {
-            console.error('[Delete] Server error:', data);
-            showToast(`Delete failed: ${data.error || res.status}`, 'error');
+            showToast('Messages deleted', 'success');
         }
     } catch (e) {
-        console.error('[Delete] Error:', e);
-        showToast(`Delete failed: ${e.message}`, 'error');
+        if (!e.message?.includes('User rejected')) {
+            showToast('Delete failed', 'error');
+        }
     }
 };
 
@@ -2149,6 +1532,126 @@ window.openNewChatModal = function() {
 
 window.closeNewChatModal = function() {
     document.getElementById('newChatModal').classList.add('hidden');
+};
+
+// ============================================================================
+// PAYMENT MODAL
+// ============================================================================
+
+window.openPaymentModal = function() {
+    if (!state.selectedContact && !state.activeChat) {
+        showToast('Select a chat first', 'error');
+        return;
+    }
+    const recipientEl = document.getElementById('paymentRecipient');
+    const contact = state.activeChat;
+    if (recipientEl && contact) {
+        recipientEl.textContent = contact;
+    }
+    document.getElementById('paymentAmount').value = '';
+    document.getElementById('paymentMemo').value = '';
+    document.getElementById('paymentModal').classList.remove('hidden');
+    document.getElementById('paymentAmount').focus();
+};
+
+window.closePaymentModal = function() {
+    document.getElementById('paymentModal').classList.add('hidden');
+};
+
+window.sendPaymentRequest = async function() {
+    const amountXnt = parseFloat(document.getElementById('paymentAmount').value);
+    if (!amountXnt || amountXnt <= 0) {
+        showToast('Enter a valid amount', 'error');
+        return;
+    }
+    const memo = document.getElementById('paymentMemo').value.trim() || 'Payment request';
+    const lamports = BigInt(Math.round(amountXnt * 1_000_000_000));
+    const req = {
+        id: crypto.randomUUID(),
+        amount: lamports.toString(),
+        token: 'XNT',
+        memo,
+        expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        recipientAddress: state.wallet,
+        requestedAt: Date.now()
+    };
+    const msgContent = '__PAYMENT_REQUEST__:' + JSON.stringify(req);
+    const input = document.getElementById('messageInput');
+    input.value = msgContent;
+    closePaymentModal();
+    await sendMessage();
+};
+
+window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
+    try {
+        if (!state.wallet || !state.walletProvider) {
+            showToast('Wallet not connected', 'error');
+            return;
+        }
+
+        showToast('Preparing transaction...', 'info');
+
+        // Build the transfer transaction using @solana/web3.js
+        const { Connection, PublicKey, SystemProgram, Transaction } =
+            await import('https://esm.sh/@solana/web3.js@1.95.3');
+
+        const connection = new Connection('https://rpc.testnet.x1.xyz', 'confirmed');
+        const fromPubkey = new PublicKey(state.wallet);
+        const toPubkey = new PublicKey(recipientAddress);
+        const lamports = Number(BigInt(amountStr));
+
+        const transaction = new Transaction().add(
+            SystemProgram.transfer({
+                fromPubkey,
+                toPubkey,
+                lamports,
+            })
+        );
+
+        const { blockhash } = await connection.getLatestBlockhash();
+        transaction.recentBlockhash = blockhash;
+        transaction.feePayer = fromPubkey;
+
+        // Sign and send via connected wallet
+        showToast('Approve in your wallet...', 'info');
+        const signed = await state.walletProvider.signTransaction(transaction);
+        const txSig = await connection.sendRawTransaction(signed.serialize());
+
+        // Wait for confirmation
+        showToast('Confirming...', 'info');
+        await connection.confirmTransaction(txSig, 'confirmed');
+
+        // Send confirmation message with real tx signature
+        const conf = {
+            requestId,
+            txSignature: txSig,
+            amount: amountStr,
+            paidAt: Date.now(),
+            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
+        };
+        const msgContent = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
+        const input = document.getElementById('messageInput');
+        input.value = msgContent;
+        await sendMessage();
+
+        showToast(`Paid! TX: ${txSig.slice(0, 8)}...`, 'success');
+
+    } catch (e) {
+        console.error('Payment failed:', e);
+        showToast('Payment failed: ' + (e.message || e), 'error');
+    }
+};
+
+window.cancelPayment = async function(requestId) {
+    const cancel = {
+        requestId,
+        reason: 'Cancelled by sender',
+        cancelledAt: Date.now()
+    };
+    const msgContent = '__PAYMENT_CANCEL__:' + JSON.stringify(cancel);
+    const input = document.getElementById('messageInput');
+    input.value = msgContent;
+    await sendMessage();
 };
 
 window.startNewChat = async function() {
@@ -2218,152 +1721,57 @@ window.clearFileSelection = function() {
     document.getElementById('filePreviewBar').classList.remove('visible');
 };
 
-// ── IPFS E2E File Upload ──────────────────────────────────────────────────────
-// Encrypts with the X25519 shared secret (same key as messages).
-// Recipient decrypts locally — IPFS sees only ciphertext.
-
 async function uploadFile(file) {
-    const progressBar  = document.getElementById('uploadProgress');
+    const progressBar = document.getElementById('uploadProgress');
     const progressFill = document.getElementById('uploadProgressFill');
     const progressText = document.getElementById('uploadProgressText');
 
-    if (!state.activeChat) {
-        showToast('❌ Upload failed: no active chat', 'error');
-        throw new Error('No active chat');
-    }
-    if (!state.privateKey) {
-        showToast('❌ Upload failed: wallet not connected', 'error');
-        throw new Error('Wallet not connected');
-    }
-
     fileState.uploading = true;
     progressBar.classList.add('visible');
-    progressText.textContent = 'Starting upload…';
     progressFill.style.width = '0%';
-
-    const onProgress = ({ pct, msg }) => {
-        progressFill.style.width = pct + '%';
-        progressText.textContent = msg;
-        console.log(`[Upload] ${pct}% — ${msg}`);
-    };
-
-    // ── BOOKMARKS mode: self-encrypted, stored privately ──────────────────
-    if (state.activeChat === 'BOOKMARKS') {
-        try {
-            const { cid, iv } = await encryptAndUploadBookmark(file, state.privateKey, onProgress);
-
-            // Register with server
-            const res = await fetch(`${API_BASE}/api/bookmarks`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    owner: state.wallet,
-                    cid,
-                    filename: file.name,
-                    mime_type: file.type,
-                    file_size: file.size,
-                    iv,
-                }),
-            });
-
-            if (!res.ok) throw new Error(`Server error: ${res.status}`);
-            const saved = await res.json();
-
-            // Update local state
-            state.bookmarks = state.bookmarks || [];
-            state.bookmarks.unshift(saved.bookmark || {
-                id: saved.id,
-                cid,
-                filename: file.name,
-                mime_type: file.type,
-                file_size: file.size,
-                iv,
-                timestamp: Date.now(),
-            });
-
-            fileState.uploading = false;
-            progressFill.style.width = '100%';
-            progressText.textContent = `✅ Saved to Bookmarks`;
-            setTimeout(() => progressBar.classList.remove('visible'), 3000);
-
-            renderBookmarksView();
-            updateContactsList();
-            showToast(`📎 ${file.name} saved to Bookmarks`, 'success');
-
-            return null; // No message to send
-        } catch (e) {
-            fileState.uploading = false;
-            progressFill.style.width = '100%';
-            progressFill.style.background = '#e53e3e';
-            progressText.textContent = `❌ Bookmark upload failed: ${e.message}`;
-            console.error('[Upload][Bookmark] ❌ Failed:', e);
-            setTimeout(() => {
-                progressBar.classList.remove('visible');
-                progressFill.style.background = '';
-            }, 5000);
-            throw e;
-        }
-    }
-
-    // ── Regular chat: E2E encrypted between sender and recipient ──────────
-    console.log('[Upload] state.activeChat:', state.activeChat);
-    console.log('[Upload] state.privateKey:', state.privateKey ? 'SET' : 'NULL');
-    const contact = state.contacts.get(state.activeChat);
-    console.log('[Upload] contact:', contact ? `publicKey=${contact.publicKey ? 'SET' : 'NULL'} sessionKey=${contact.sessionKey ? 'SET' : 'NULL'}` : 'NOT FOUND');
-
-    if (!contact?.publicKey) {
-        fileState.uploading = false;
-        progressBar.classList.remove('visible');
-        showToast('❌ Upload failed: recipient public key not found', 'error');
-        throw new Error('Recipient public key not found');
-    }
+    progressText.textContent = 'Uploading...';
 
     try {
-        const attachment = await encryptAndUpload(
-            file,
-            state.privateKey,
-            contact.publicKey,
-            onProgress
-        );
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('uploader', state.wallet);
 
-        // Register the shared file with the server so both parties can see it via SSE
-        try {
-            const pda = await handshakePDA(state.wallet, state.activeChat, 1);
-            await fetch(`${API_BASE}/api/files`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    cid: attachment.cid,
-                    filename: file.name,
-                    senderWallet: state.wallet,
-                    recipientWallet: state.activeChat,
-                    handshakePda: pda,
-                    kemVariant: 1,
-                    fileSize: file.size,
-                    mimeType: file.type,
-                }),
-            });
-        } catch (regErr) {
-            console.warn('[Upload] File registry failed (non-fatal):', regErr.message);
-        }
+        // Use XMLHttpRequest for progress tracking
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
 
-        fileState.uploading = false;
-        progressFill.style.width = '100%';
-        progressText.textContent = `✅ Uploaded to IPFS — CID: ${attachment.cid}`;
-        console.log('[Upload] ✅ Success! CID:', attachment.cid);
-        setTimeout(() => progressBar.classList.remove('visible'), 3000);
-        return attachment; // xchat-file-v1 payload — goes into message JSON
+            xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable) {
+                    const percent = Math.round((e.loaded / e.total) * 100);
+                    progressFill.style.width = percent + '%';
+                    progressText.textContent = `Uploading... ${percent}%`;
+                }
+            };
 
+            xhr.onload = () => {
+                fileState.uploading = false;
+                progressBar.classList.remove('visible');
+
+                if (xhr.status === 200) {
+                    const response = JSON.parse(xhr.responseText);
+                    resolve(response);
+                } else {
+                    reject(new Error('Upload failed'));
+                }
+            };
+
+            xhr.onerror = () => {
+                fileState.uploading = false;
+                progressBar.classList.remove('visible');
+                reject(new Error('Upload failed'));
+            };
+
+            xhr.open('POST', `${API_BASE}/api/files`);
+            xhr.send(formData);
+        });
     } catch (e) {
         fileState.uploading = false;
-        progressFill.style.width = '100%';
-        progressFill.style.background = '#e53e3e';
-        progressText.textContent = `❌ Upload failed: ${e.message}`;
-        console.error('[Upload] ❌ Failed:', e);
-        setTimeout(() => {
-            progressBar.classList.remove('visible');
-            progressFill.style.background = '';
-        }, 5000);
+        progressBar.classList.remove('visible');
         throw e;
     }
 }
@@ -2372,22 +1780,14 @@ function isImageMimeType(mimeType) {
     return mimeType && mimeType.startsWith('image/');
 }
 
-function renderFileAttachment(fileData, direction, contactAddress) {
-    // Handle both old local-file shape and new xchat-file-v1 IPFS shape
-    const isIPFS = isFileAttachment(fileData);
-    const name   = isIPFS ? fileData.name : (fileData.originalName || 'file');
-    const mime   = isIPFS ? fileData.mime : (fileData.mimeType || '');
-    const size   = isIPFS ? fileData.size : (fileData.size || 0);
-    const cid    = isIPFS ? fileData.cid  : null;
+function renderFileAttachment(fileData, direction) {
+    const { fileId, originalName, mimeType, size } = fileData;
+    const fileUrl = `${API_BASE}/api/files/${fileId}`;
 
-    // Legacy local files still use the old URL
-    const fileUrl = isIPFS ? null : `${API_BASE}/api/files/${fileData.fileId}`;
-
-    // Legacy local image preview (non-IPFS only — IPFS images need decrypt first)
-    if (!isIPFS && isImageMimeType(mime)) {
+    if (isImageMimeType(mimeType)) {
         return `
             <a href="${fileUrl}" target="_blank" rel="noopener">
-                <img src="${fileUrl}" alt="${escapeHtml(name)}" class="message-file-image" 
+                <img src="${fileUrl}" alt="${escapeHtml(originalName)}" class="message-file-image" 
                      onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
                 <div class="message-file" style="display: none;">
                     <div class="message-file-icon">
@@ -2398,7 +1798,7 @@ function renderFileAttachment(fileData, direction, contactAddress) {
                         </svg>
                     </div>
                     <div class="message-file-info">
-                        <div class="message-file-name">${escapeHtml(name)}</div>
+                        <div class="message-file-name">${escapeHtml(originalName)}</div>
                         <div class="message-file-size">${formatFileSize(size)}</div>
                     </div>
                 </div>
@@ -2406,83 +1806,9 @@ function renderFileAttachment(fileData, direction, contactAddress) {
         `;
     }
 
-    // ── IPFS E2E encrypted file ──────────────────────────────────────────────
-    if (isIPFS) {
-        const attachId = 'ipfs-' + cid.slice(0, 8);
-
-        // Pick icon SVG based on mime type
-        const isVideo = mime && mime.startsWith('video/');
-        const isImg   = mime && mime.startsWith('image/');
-        const isAudio = mime && mime.startsWith('audio/');
-        const iconSvg = isVideo
-            ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="2" y="7" width="15" height="10" rx="2" ry="2"/>
-                <path d="M17 9l5-3v12l-5-3V9z"/>
-               </svg>`
-            : isImg
-            ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
-                <circle cx="8.5" cy="8.5" r="1.5"/>
-                <path d="M21 15l-5-5L5 21"/>
-               </svg>`
-            : isAudio
-            ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
-               </svg>`
-            : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-                <path d="M7 11V7a5 5 0 0110 0v4"/>
-               </svg>`;
-
-        const typeLabel = isVideo ? '🎬 video' : isImg ? '🖼 image' : isAudio ? '🎵 audio' : '📎 file';
-
-        // Register a one-time click handler for decrypt+download
-        setTimeout(() => {
-            const el = document.getElementById(attachId);
-            if (!el) return;
-            el.addEventListener('click', async () => {
-                const contact = state.contacts.get(contactAddress || state.activeChat);
-                if (!contact?.publicKey) {
-                    showToast('Cannot decrypt: recipient public key missing', 'error');
-                    return;
-                }
-                el.style.opacity = '0.6';
-                el.title = 'Decrypting…';
-                try {
-                    const { bytes, name: n, mime: m } = await fetchAndDecrypt(
-                        fileData,
-                        state.privateKey,
-                        contact.publicKey,
-                        ({ msg }) => { el.title = msg; }
-                    );
-                    downloadFile(bytes, n, m);
-                    el.style.opacity = '1';
-                    el.title = 'Downloaded ✓';
-                    // Show a brief "saved" indicator
-                    const sizeEl = el.querySelector('.message-file-size');
-                    if (sizeEl) sizeEl.textContent = '✓ Saved to downloads';
-                } catch (e) {
-                    showToast('Decrypt failed: ' + e.message, 'error');
-                    el.style.opacity = '1';
-                    el.title = 'Decrypt failed';
-                }
-            });
-        }, 0);
-
-        return `
-            <div id="${attachId}" class="message-file" style="cursor:pointer;" title="Click to decrypt & download">
-                <div class="message-file-icon">${iconSvg}</div>
-                <div class="message-file-info">
-                    <div class="message-file-name">${escapeHtml(name)}</div>
-                    <div class="message-file-size">${formatFileSize(size)} · ${typeLabel} · 🔐 E2E · IPFS</div>
-                </div>
-            </div>
-        `;
-    }
-
-    // ── Legacy local file (server no longer stores files) ───────────────────
+    // Generic file attachment
     return `
-        <div class="message-file" style="opacity:0.5;cursor:default;" title="This file was stored locally and is no longer available">
+        <a href="${fileUrl}" target="_blank" rel="noopener" class="message-file">
             <div class="message-file-icon">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/>
@@ -2490,10 +1816,10 @@ function renderFileAttachment(fileData, direction, contactAddress) {
                 </svg>
             </div>
             <div class="message-file-info">
-                <div class="message-file-name">${escapeHtml(name)}</div>
-                <div class="message-file-size">${formatFileSize(size)} · unavailable (pre-IPFS)</div>
+                <div class="message-file-name">${escapeHtml(originalName)}</div>
+                <div class="message-file-size">${formatFileSize(size)}</div>
             </div>
-        </div>
+        </a>
     `;
 }
 
@@ -2509,25 +1835,6 @@ window.sendMessage = async function() {
     if (!content && !hasFile) return;
     if (!state.activeChat) return;
 
-    // ── BOOKMARKS mode: upload file only, no message ──────────────────────
-    if (state.activeChat === 'BOOKMARKS') {
-        if (hasFile) {
-            try {
-                await uploadFile(fileState.selectedFile);
-                clearFileSelection();
-            } catch (e) {
-                // toast already shown by uploadFile
-            }
-        }
-        if (content) {
-            // Text notes — placeholder for future note-type bookmarks
-            // showToast('Text notes coming soon', 'info');
-        }
-        input.value = '';
-        input.style.height = 'auto';
-        return;
-    }
-
     const contact = state.contacts.get(state.activeChat);
     if (!contact) {
         showToast('Contact not found', 'error');
@@ -2539,8 +1846,13 @@ window.sendMessage = async function() {
         let fileData = null;
         if (hasFile) {
             try {
-                // uploadFile returns a xchat-file-v1 IPFS attachment payload
-                fileData = await uploadFile(fileState.selectedFile);
+                const uploadResult = await uploadFile(fileState.selectedFile);
+                fileData = {
+                    fileId: uploadResult.fileId,
+                    originalName: uploadResult.originalName,
+                    mimeType: uploadResult.mimeType,
+                    size: uploadResult.size
+                };
                 clearFileSelection();
             } catch (e) {
                 showToast('File upload failed', 'error');
@@ -2548,33 +1860,23 @@ window.sendMessage = async function() {
             }
         }
 
-        // Build message content
-        // xchat-file-v1 payloads are self-describing; text is plain string for BC
+        // Build message content - include file metadata if present
         let messagePayload = {};
         if (fileData) {
-            messagePayload.file = fileData;   // { type:'xchat-file-v1', cid, name, mime, size, iv }
+            messagePayload.file = fileData;
         }
         if (content) {
             messagePayload.text = content;
         }
-        // Attach reply context if user quoted a message
+        // Attach reply context if user double-clicked a message
         if (state.replyTo) {
             messagePayload.replyTo = { id: state.replyTo.id, content: state.replyTo.content };
         }
+        const hasReplyOrFile = fileData || state.replyTo;
 
-        // Backward-compat: pure text (no file, no replyTo) stays as plain string, not JSON
-        const hasExtra = fileData || state.replyTo;
-        const finalContent = hasExtra ? JSON.stringify(messagePayload) : content;
-        // Post-quantum: wrap inner payload with ML-KEM-768 if session exists
-        let _pqContent = finalContent;
-        const _lSecret = state.latticeSessions?.get(state.activeChat);
-        if (_lSecret) {
-            try {
-                const { iv, ct } = await _latticeEncrypt(_lSecret, new TextEncoder().encode(finalContent));
-                _pqContent = LATTICE_MSG_PREFIX + _b2hex(iv) + ':' + _b2hex(ct);
-            } catch(_le) { console.warn('[Lattice] Encrypt failed, using X25519 only'); }
-        }
-        const plaintext = new TextEncoder().encode(_pqContent);
+        // If only text (no file/reply), use simple string format for backward compatibility
+        const finalContent = hasReplyOrFile ? JSON.stringify(messagePayload) : content;
+        const plaintext = new TextEncoder().encode(finalContent);
 
         if (plaintext.length > STREAM_CHUNK_SIZE) {
             const streamId = generateStreamId();
@@ -2643,11 +1945,10 @@ window.sendMessage = async function() {
             direction: 'sent',
             file: fileData,  // Include file data for rendering
             text: content,   // Include original text
-            replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : null,
         };
 
         addMessageToChat(state.activeChat, message);
-        contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.name || fileData.originalName || 'file'}` : '') };
+        contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.originalName}` : '') };
 
         input.value = '';
         input.style.height = 'auto';
@@ -2668,21 +1969,13 @@ window.handleKeyDown = function(event) {
     }
 };
 
-// Auto-resize textarea — show scrollbar only when multiline
+// Auto-resize textarea
 document.addEventListener('DOMContentLoaded', () => {
     const textarea = document.getElementById('messageInput');
     if (textarea) {
-        const resize = function() {
+        textarea.addEventListener('input', function() {
             this.style.height = 'auto';
-            const newHeight = Math.min(this.scrollHeight, 120);
-            this.style.height = newHeight + 'px';
-            // Show scrollbar only when content exceeds max-height
-            this.style.overflowY = this.scrollHeight > 120 ? 'auto' : 'hidden';
-        };
-        textarea.addEventListener('input', resize);
-        // Also handle paste
-        textarea.addEventListener('paste', function() {
-            setTimeout(() => resize.call(this), 0);
+            this.style.height = Math.min(this.scrollHeight, 120) + 'px';
         });
     }
 });
@@ -2691,7 +1984,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // WALLET CONNECTION
 // ============================================================================
 
-function updateConnectOverlay(overlayState, walletAddress = null) {
+function updateConnectOverlay(state, walletAddress = null) {
     const messageEl = document.getElementById('connectMessage');
     const walletInfoEl = document.getElementById('connectedWalletInfo');
     const walletAddrEl = document.getElementById('connectedWalletAddr');
@@ -2699,47 +1992,41 @@ function updateConnectOverlay(overlayState, walletAddress = null) {
 
     if (!messageEl || !connectBtn) return;
 
-    if (overlayState === 'waiting') {
-        // Waiting for wallet popup / signature
-        messageEl.textContent = 'Check your wallet extension...';
-        connectBtn.textContent = 'Waiting...';
+    if (state === 'sign' && walletAddress) {
+        // Wallet connected, needs signature
+        messageEl.textContent = 'Sign the message in your wallet to create an encrypted session';
+        if (walletInfoEl) walletInfoEl.style.display = 'block';
+        if (walletAddrEl) walletAddrEl.textContent = `${walletAddress.slice(0, 4)}...${walletAddress.slice(-4)}`;
+        connectBtn.textContent = 'Waiting for signature...';
         connectBtn.disabled = true;
         connectBtn.style.opacity = '0.7';
-        connectBtn.onclick = null;
-    } else if (overlayState === 'confirm' && walletAddress) {
-        // Show detected address — user must confirm it's the right wallet
-        messageEl.textContent = 'Confirm this is the right account:';
-        if (walletInfoEl) walletInfoEl.style.display = 'block';
-        if (walletAddrEl) walletAddrEl.textContent = walletAddress;
-        connectBtn.textContent = 'Sign & Connect';
-        connectBtn.disabled = false;
-        connectBtn.style.opacity = '1';
-        connectBtn.onclick = () => { window._doSign && window._doSign(); connectBtn.onclick = null; };
     } else {
         // Reset to initial state
         messageEl.textContent = 'Connect your wallet to start secure, end-to-end encrypted messaging';
         if (walletInfoEl) walletInfoEl.style.display = 'none';
-        if (walletAddrEl) walletAddrEl.textContent = '';
         connectBtn.textContent = 'Connect Wallet';
         connectBtn.disabled = false;
         connectBtn.style.opacity = '1';
-        connectBtn.onclick = null; // listener wired at module load — don't override
     }
 }
 
 window.connectWallet = async function() {
     try {
-        // Find wallet provider
+        // Check if wallet is already available
         let provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                        window.phantom?.solana || window.solana;
 
+        // If not found, wait for wallet initialization events (up to 3 seconds)
         if (!provider) {
             provider = await new Promise((resolve, reject) => {
                 const timeout = setTimeout(() => {
+                    // Final check before giving up
                     const p = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                               window.phantom?.solana || window.solana;
-                    if (p) resolve(p); else reject(new Error('timeout'));
+                    if (p) resolve(p);
+                    else reject(new Error('timeout'));
                 }, 3000);
+
                 const onInit = () => {
                     clearTimeout(timeout);
                     const p = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
@@ -2756,72 +2043,61 @@ window.connectWallet = async function() {
             return;
         }
 
-        // Show "waiting" state while we call connect()
-        updateConnectOverlay('waiting');
-
+        // Always call connect() to ensure wallet is fully connected
+        // (publicKey may exist from previous session but wallet disconnected internally)
+        console.log('[Connect] Requesting wallet connection...');
         const resp = await provider.connect();
         const walletAddress = resp.publicKey.toString();
-
-        // Show the detected address and wait for the user to explicitly click "Sign & Connect".
-        // This gives them a chance to see which account was picked and retry if wrong.
-        updateConnectOverlay('confirm', walletAddress);
-
-        await new Promise(resolve => { window._doSign = resolve; });
-        window._doSign = null;
-
-        // User confirmed — request signature
-        updateConnectOverlay('waiting');
-        const message = new TextEncoder().encode(SIGN_MESSAGE);
-        const { signature } = await provider.signMessage(message, 'utf8');
-        let signatureBytes;
-        if (typeof signature === 'string') {
-            signatureBytes = Uint8Array.from(atob(signature), c => c.charCodeAt(0));
-        } else {
-            signatureBytes = signature;
-        }
-        await new Promise(r => setTimeout(r, 300));
-
-        // Finalize session state
-        if (state.wallet && state.wallet !== walletAddress) {
-            saveWalletState(state.wallet);
-            disconnectSSE();
-        }
         state.wallet = walletAddress;
         state.walletProvider = provider;
         localStorage.setItem('x1msg-wallet', walletAddress);
-        loadWalletState(walletAddress);
         loadReadMessages();
+
+        // Check for cached signature
+        const cacheKey = `x1msg-sig-${walletAddress}`;
+        let signatureBytes = null;
+        const cached = localStorage.getItem(cacheKey);
+
+        if (cached) {
+            signatureBytes = base58Decode(cached);
+        } else {
+            // Update overlay to show wallet connected, needs signature
+            updateConnectOverlay('sign', walletAddress);
+
+            const message = new TextEncoder().encode(SIGN_MESSAGE);
+            const { signature } = await provider.signMessage(message, 'utf8');
+            signatureBytes = signature;
+            localStorage.setItem(cacheKey, base58Encode(signature));
+            // Wait for wallet popup to fully close before next signature request
+            await new Promise(r => setTimeout(r, 500));
+        }
 
         const keyPair = deriveX25519KeyPair(signatureBytes);
         state.privateKey = keyPair.privateKey;
         state.publicKey = keyPair.publicKey;
-        state.sigB58 = base58Encode(signatureBytes);
 
         showToast('Registering encryption key...', 'info');
-        const registered = await registerPublicKey(walletAddress, keyPair.publicKey, provider, signatureBytes);
+        const registered = await registerPublicKey(walletAddress, keyPair.publicKey, provider);
         if (!registered) {
+            // Clean up partial state
             state.wallet = null;
             state.walletProvider = null;
             state.privateKey = null;
             state.publicKey = null;
-            state.sigB58 = null;
             localStorage.removeItem('x1msg-wallet');
-            updateConnectOverlay('reset');
+            localStorage.removeItem(cacheKey);
+            // Don't show error toast - registerPublicKey handles it for user rejection
             return;
         }
 
         document.getElementById('connectOverlay').classList.add('hidden');
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
-        restoreReactions(walletAddress);
         connectSSE();
         showToast('Connected!', 'success');
-        registerKemKey(state.wallet).catch(()=>{});
-        checkPendingHandshakes().catch(()=>{});
 
     } catch (e) {
-        // Reset overlay and clear any pending confirm promise
-        window._doSign = null;
+        // Reset overlay to initial state
         updateConnectOverlay('reset');
 
         // Check if user rejected/cancelled the request
@@ -2846,30 +2122,21 @@ window.connectWallet = async function() {
 };
 
 window.disconnectWallet = function() {
-    // Save current wallet's context before tearing down
-    if (state.wallet) {
-        saveWalletState(state.wallet);
-    }
-
     // Disconnect SSE
     disconnectSSE();
 
-    // Clear active session state (context is preserved in walletStates)
+    // Clear state
     state.wallet = null;
     state.walletProvider = null;
     state.privateKey = null;
     state.publicKey = null;
-    state.sigB58 = null;
     state.contacts.clear();
     state.messages.clear();
     state.activeChat = null;
     state.seenMessageIds.clear();
     state.historyLoaded = false;
     state.pendingContacts.clear();
-    state.lastSyncTimestamp = 0;
     state.readMessageIds.clear();
-    state.incomingStreams.clear();
-    messageReactions.clear();
 
     // Clear localStorage
     const cachedWallet = localStorage.getItem('x1msg-wallet');
@@ -2891,79 +2158,51 @@ window.disconnectWallet = function() {
 };
 
 // ============================================================================
-// AUTO-RECONNECT — DISABLED FOR SECURITY
-// ============================================================================
-// Auto-reconnect from localStorage is fundamentally unsafe: there is no reliable
-// cross-wallet way to verify which account is currently active in the extension
-// without triggering a popup or racing against extension injection timing.
-//
-// Signatures are never cached to localStorage. Auth state is in-memory only.
-// Always require an explicit connect + wallet signature on every page load.
+// AUTO-RECONNECT
 // ============================================================================
 
-function clearStaleSessions() {
-    // Clear x1msg-wallet (legacy auto-session key)
-    localStorage.removeItem('x1msg-wallet');
+async function tryAutoReconnect() {
+    const cachedWallet = localStorage.getItem('x1msg-wallet');
+    if (!cachedWallet) return;
 
-    // Purge any leftover x1msg-sig-* entries from previous code versions
-    const keysToRemove = [];
-    for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith('x1msg-sig-')) keysToRemove.push(key);
-    }
-    keysToRemove.forEach(k => localStorage.removeItem(k));
+    const cacheKey = `x1msg-sig-${cachedWallet}`;
+    const cachedSig = localStorage.getItem(cacheKey);
+    if (!cachedSig) return;
 
-    if (keysToRemove.length > 0) {
-        console.log('[Auth] Purged', keysToRemove.length, 'legacy sig cache entries');
-    }
-}
+    try {
+        const signatureBytes = base58Decode(cachedSig);
+        const keyPair = deriveX25519KeyPair(signatureBytes);
 
-// ============================================================================
-// WALLET CHANGE DETECTION (Issue 3)
-// ============================================================================
-
-function setupWalletChangeListeners() {
-    const providers = [
-        window.phantom?.solana,
-        window.xfi?.solana,
-        window.backpack?.solana,
-        window.x1Wallet,
-        window.x1,
-        window.x1_wallet,
-        window.solana
-    ].filter(Boolean);
-
-    // Deduplicate providers (some may reference the same object)
-    const seen = new Set();
-    const uniqueProviders = providers.filter(p => {
-        if (seen.has(p)) return false;
-        seen.add(p);
-        return true;
-    });
-
-    uniqueProviders.forEach(provider => {
-        if (provider.on) {
-            provider.on('accountChanged', (newPublicKey) => {
-                if (newPublicKey) {
-                    const newAddr = newPublicKey.toString();
-                    if (state.wallet && newAddr !== state.wallet) {
-                        console.log('[Wallet] Account changed from', state.wallet.slice(0, 8), 'to', newAddr.slice(0, 8), '— forcing re-auth');
-                        window.disconnectWallet();
-                        showToast('Wallet account changed. Please reconnect.', 'info');
-                    }
-                } else {
-                    // Wallet disconnected entirely
-                    if (state.wallet) {
-                        console.log('[Wallet] Extension disconnected — forcing logout');
-                        window.disconnectWallet();
-                        showToast('Wallet disconnected.', 'info');
-                    }
-                }
-            });
+        const serverKey = await lookupPublicKey(cachedWallet);
+        if (!serverKey) {
+            localStorage.removeItem('x1msg-wallet');
+            return;
         }
-    });
 
-    console.log('[Wallet] Change listeners set up for', uniqueProviders.length, 'providers');
+        const ourKeyB58 = base58Encode(keyPair.publicKey);
+        const serverKeyB58 = base58Encode(serverKey);
+        if (ourKeyB58 !== serverKeyB58) {
+            localStorage.removeItem('x1msg-wallet');
+            return;
+        }
+
+        state.wallet = cachedWallet;
+        state.privateKey = keyPair.privateKey;
+        state.publicKey = keyPair.publicKey;
+        state.walletProvider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
+                               window.phantom?.solana || window.solana;
+        loadReadMessages();
+
+        document.getElementById('connectOverlay').classList.add('hidden');
+        document.getElementById('disconnectBtn')?.classList.remove('hidden');
+        updateWalletDisplay();
+        connectSSE();
+        console.log('[Auto] Restored session:', cachedWallet);
+
+    } catch (e) {
+        console.log('[Auto] Restore failed:', e.message);
+        localStorage.removeItem('x1msg-wallet');
+    }
 }
 
 // ============================================================================
@@ -2972,12 +2211,23 @@ function setupWalletChangeListeners() {
 
 document.addEventListener('DOMContentLoaded', () => {
     console.log('X1 Chat initialized');
-    initContextMenu();     // Message right-click menu + emoji reactions
     updateContactsList();  // Show demo contact immediately
-    // Clear any stale auto-session from localStorage.
-    // Always require explicit connect — never auto-restore across page loads.
-    clearStaleSessions();
-    setupWalletChangeListeners();
+    // Wait longer for wallet extensions to inject their providers
+    const attemptReconnect = () => {
+        const hasWallet = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
+                          window.phantom?.solana || window.solana;
+        if (hasWallet) {
+            tryAutoReconnect();
+        } else {
+            // Listen for wallet init events as fallback
+            const onInit = () => tryAutoReconnect();
+            window.addEventListener('x1Wallet#initialized', onInit, { once: true });
+            window.addEventListener('solana#initialized', onInit, { once: true });
+            // Final fallback after 2 seconds
+            setTimeout(tryAutoReconnect, 2000);
+        }
+    };
+    setTimeout(attemptReconnect, 500);
 
     // Send read receipts when user focuses the window/tab
     document.addEventListener('visibilitychange', () => {
@@ -2992,426 +2242,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 });
-
-// LATTICE (ML-KEM-768) — POST-QUANTUM KEY EXCHANGE
-// ============================================================================
-// Wired into the existing xChat flow:
-//   1. On connect — generate ML-KEM keypair, register KEM public key with server
-//   2. On new chat — if peer has a KEM key, auto-initiate handshake
-//   3. SSE — handle incoming handshake_request / completed / acknowledged events
-//   4. On send — if lattice session active, encrypt with lattice key (AES-256-GCM)
-//   5. On receive — if LATTICE_MSG prefix, decrypt with lattice key
-// ============================================================================
-
-const LATTICE_MSG_PREFIX = 'LATTICE_MSG:';
-const LATTICE_FILE_PREFIX = 'LATTICE_FILE:';
-
-// Extend state with lattice fields
-Object.assign(state, {
-    kemPrivateKey:    null,   // Uint8Array — ML-KEM-768 secret key (stays in memory)
-    kemPublicKey:     null,   // Uint8Array — ML-KEM-768 public key (registered with server)
-    latticeSessions:  new Map(), // address → Uint8Array(32) shared secret
-    pendingHandshakes: new Map(), // handshakeId → { address, kemSecretKey }
-});
-
-// --------------------------------------------------------------------------
-// KEM Crypto helpers (pure JS, same @noble/post-quantum used in lattice.ts)
-// --------------------------------------------------------------------------
-
-async function loadMlKem() {
-    // Lazy-load @noble/post-quantum from CDN (or bundled)
-    if (window._mlKem768) return window._mlKem768;
-    // In the webapp we import it as a module script from the build
-    // Fall back to dynamic import if running unbundled
-    try {
-        const mod = await import('https://esm.sh/@noble/post-quantum@0.2.0/ml-kem.js');
-        window._mlKem768 = mod.ml_kem768;
-        return window._mlKem768;
-    } catch {
-        console.warn('[Lattice] @noble/post-quantum not available — falling back to X25519 only');
-        return null;
-    }
-}
-
-async function latticeGenerateKeypair() {
-    const mlKem = await loadMlKem();
-    if (!mlKem) return null;
-    return mlKem.keygen(); // { publicKey: Uint8Array(1184), secretKey: Uint8Array(2400) }
-}
-
-async function latticeEncapsulate(theirPublicKey) {
-    const mlKem = await loadMlKem();
-    if (!mlKem) return null;
-    return mlKem.encapsulate(theirPublicKey); // { cipherText: Uint8Array(1088), sharedSecret: Uint8Array(32) }
-}
-
-async function latticeDecapsulate(ciphertext, ourSecretKey) {
-    const mlKem = await loadMlKem();
-    if (!mlKem) return null;
-    return mlKem.decapsulate(ciphertext, ourSecretKey); // Uint8Array(32)
-}
-
-function bytesToHexStr(bytes) {
-    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-function hexStrToBytes(hex) {
-    const arr = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < arr.length; i++) arr[i] = parseInt(hex.slice(i*2, i*2+2), 16);
-    return arr;
-}
-
-// AES-256-GCM via Web Crypto — for lattice-encrypted messages
-async function latticeEncrypt(sharedSecret, plaintext) {
-    const key = await crypto.subtle.importKey('raw', sharedSecret, { name: 'AES-GCM' }, false, ['encrypt']);
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, plaintext);
-    return { nonce, ciphertext: new Uint8Array(ct) };
-}
-
-async function latticeDecrypt(sharedSecret, nonce, ciphertext) {
-    const key = await crypto.subtle.importKey('raw', sharedSecret, { name: 'AES-GCM' }, false, ['decrypt']);
-    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ciphertext));
-}
-
-// --------------------------------------------------------------------------
-// Register KEM public key on connect
-// --------------------------------------------------------------------------
-
-async function registerKemKey(walletAddress) {
-    const kp = await latticeGenerateKeypair();
-    if (!kp) return; // noble/pq not available
-
-    state.kemPrivateKey = kp.secretKey;
-    state.kemPublicKey  = kp.publicKey;
-    const kemPublicKeyHex = bytesToHexStr(kp.publicKey);
-
-    // Cache in localStorage so we survive page refresh (only pub key, never secret)
-    localStorage.setItem(`x1msg-kem-pub-${walletAddress}`, kemPublicKeyHex);
-
-    try {
-        await fetch(`${API_BASE}/api/lattice/keys`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ address: walletAddress, kemPublicKey: kemPublicKeyHex }),
-        });
-        console.log('[Lattice] KEM public key registered');
-    } catch (e) {
-        console.warn('[Lattice] KEM registration failed:', e.message);
-    }
-}
-
-// --------------------------------------------------------------------------
-// Initiate handshake with a new peer (called from startNewChat / selectChat)
-// --------------------------------------------------------------------------
-
-async function initiateLatticeHandshake(peerAddress) {
-    if (!state.kemPublicKey || !state.wallet) return;
-    if (state.latticeSessions.has(peerAddress)) return; // already have a session
-
-    // Check if peer has a KEM public key
-    try {
-        const res = await fetch(`${API_BASE}/api/lattice/keys/${encodeURIComponent(peerAddress)}`);
-        if (!res.ok) return; // peer not registered for lattice — use X25519 only
-    } catch { return; }
-
-    // Post initiation
-    try {
-        const res = await fetch(`${API_BASE}/api/lattice/handshake/initiate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                initiator:    state.wallet,
-                responder:    peerAddress,
-                kemPublicKey: bytesToHexStr(state.kemPublicKey),
-            }),
-        });
-        const { handshakeId } = await res.json();
-        state.pendingHandshakes.set(handshakeId, { address: peerAddress, kemSecretKey: state.kemPrivateKey });
-        console.log(`[Lattice] Handshake initiated with ${peerAddress.slice(0,8)} (id=${handshakeId})`);
-    } catch (e) {
-        console.warn('[Lattice] Initiate failed:', e.message);
-    }
-}
-
-// --------------------------------------------------------------------------
-// Respond to an incoming handshake request
-// --------------------------------------------------------------------------
-
-async function respondToLatticeHandshake(handshakeId, initiatorAddress, kemPublicKeyHex) {
-    if (!state.wallet) return;
-
-    try {
-        const theirPublicKey = hexStrToBytes(kemPublicKeyHex);
-        const result = await latticeEncapsulate(theirPublicKey);
-        if (!result) return;
-
-        const { cipherText, sharedSecret } = result;
-
-        // Post ciphertext to server
-        await fetch(`${API_BASE}/api/lattice/handshake/${handshakeId}/respond`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ responder: state.wallet, ciphertext: bytesToHexStr(cipherText) }),
-        });
-
-        // We now have our shared secret
-        state.latticeSessions.set(initiatorAddress, sharedSecret);
-        console.log(`[Lattice] ✅ Session established with ${initiatorAddress.slice(0,8)}`);
-        updateChatSecurityBadge(initiatorAddress);
-        showToast(`🔐 Quantum-safe session with ${initiatorAddress.slice(0,6)}...`, 'success');
-    } catch (e) {
-        console.warn('[Lattice] Respond failed:', e.message);
-    }
-}
-
-// --------------------------------------------------------------------------
-// Finalize: initiator fetches ciphertext and derives shared secret
-// --------------------------------------------------------------------------
-
-async function finalizeLatticeHandshake(handshakeId) {
-    const pending = state.pendingHandshakes.get(handshakeId);
-    if (!pending || !pending.kemSecretKey) return;
-
-    try {
-        const res = await fetch(`${API_BASE}/api/lattice/handshake/${handshakeId}`);
-        const hs = await res.json();
-        if (hs.status !== 'completed' || !hs.ciphertext) return;
-
-        const ciphertext    = hexStrToBytes(hs.ciphertext);
-        const sharedSecret  = await latticeDecapsulate(ciphertext, pending.kemSecretKey);
-        if (!sharedSecret) return;
-
-        state.latticeSessions.set(pending.address, sharedSecret);
-        state.pendingHandshakes.delete(handshakeId);
-
-        // Acknowledge on server
-        await fetch(`${API_BASE}/api/lattice/handshake/${handshakeId}/acknowledge`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ initiator: state.wallet }),
-        });
-
-        console.log(`[Lattice] ✅ Session finalized with ${pending.address.slice(0,8)}`);
-        updateChatSecurityBadge(pending.address);
-        showToast(`🔐 Quantum-safe session with ${pending.address.slice(0,6)}...`, 'success');
-    } catch (e) {
-        console.warn('[Lattice] Finalize failed:', e.message);
-    }
-}
-
-// --------------------------------------------------------------------------
-// Check for pending handshakes on reconnect
-// --------------------------------------------------------------------------
-
-async function checkPendingHandshakes() {
-    if (!state.wallet) return;
-    try {
-        const res = await fetch(`${API_BASE}/api/lattice/handshake/pending/${encodeURIComponent(state.wallet)}`);
-        const data = await res.json();
-        const pending = Array.isArray(data) ? data : (data.handshakes || []);
-        for (const hs of pending) {
-            await respondToLatticeHandshake(hs.id, hs.initiator, hs.kemPublicKey);
-        }
-    } catch (e) {
-        console.warn('[Lattice] Pending check failed:', e.message);
-    }
-}
-
-// --------------------------------------------------------------------------
-// UI — security badge on chat header
-// --------------------------------------------------------------------------
-
-function updateChatSecurityBadge(address) {
-    if (state.activeChat !== address) return;
-    const chatStatus = document.getElementById('chatStatus');
-    if (!chatStatus) return;
-    if (state.latticeSessions.has(address)) {
-        chatStatus.innerHTML = '🔐 Post-quantum encrypted (ML-KEM-768)';
-        chatStatus.style.color = '#4ade80';
-    } else {
-        chatStatus.textContent = 'End-to-end encrypted';
-        chatStatus.style.color = '';
-    }
-}
-
-// --------------------------------------------------------------------------
-// Lattice-aware send: encrypt with lattice key if session exists
-// --------------------------------------------------------------------------
-
-const _originalSendMessage = window.sendMessage;
-window.sendMessage = async function() {
-    const input = document.getElementById('messageInput');
-    const content = input?.value?.trim();
-    if (!content || !state.activeChat) return;
-
-    const latticeSecret = state.latticeSessions.get(state.activeChat);
-    if (!latticeSecret) {
-        // No lattice session — use original X25519 path
-        return _originalSendMessage();
-    }
-
-    const contact = state.contacts.get(state.activeChat);
-    if (!contact) { showToast('Contact not found', 'error'); return; }
-
-    try {
-        const plaintext = new TextEncoder().encode(content);
-        const { nonce, ciphertext } = await latticeEncrypt(latticeSecret, plaintext);
-
-        // Wire format: LATTICE_MSG:<nonce_hex>:<ciphertext_hex>
-        const payload = LATTICE_MSG_PREFIX + bytesToHexStr(nonce) + ':' + bytesToHexStr(ciphertext);
-
-        // Re-encrypt the lattice payload with X25519 so the server sees only opaque bytes
-        // (dual-layer: quantum-resistant inner, X25519 outer for transport)
-        const outerBytes = new TextEncoder().encode(payload);
-        const { nonce: outerNonce, ciphertext: outerCt } = encrypt(contact.sessionKey, outerBytes);
-
-        const messageId = await sendMessageToServer(
-            state.wallet, state.activeChat,
-            base58Encode(outerNonce), base58Encode(outerCt)
-        );
-        if (!messageId) { showToast('Failed to send', 'error'); return; }
-
-        const message = {
-            id: messageId, from: state.wallet, to: state.activeChat,
-            content, timestamp: Date.now(), direction: 'sent',
-        };
-        addMessageToChat(state.activeChat, message);
-        contact.lastMessage = message;
-        input.value = '';
-        input.style.height = 'auto';
-        updateContactsList();
-        renderMessages();
-    } catch (e) {
-        console.error('[Lattice] Send failed:', e);
-        showToast('Send failed', 'error');
-    }
-};
-
-// --------------------------------------------------------------------------
-// Lattice-aware receive: detect and unwrap LATTICE_MSG prefix
-// --------------------------------------------------------------------------
-
-const _originalProcessIncoming = processIncomingMessage;
-window._latticeProcessIncoming = async function(msg) {
-    const result = await _originalProcessIncoming(msg);
-    if (!result) return result;
-
-    if (!result.content.startsWith(LATTICE_MSG_PREFIX)) return result;
-
-    // Inner content is lattice-encrypted — unwrap
-    const latticeSecret = state.latticeSessions.get(result.contactAddress);
-    if (!latticeSecret) {
-        result.content = '[Encrypted — no lattice session yet]';
-        return result;
-    }
-
-    try {
-        const inner = result.content.slice(LATTICE_MSG_PREFIX.length);
-        const [nonceHex, ctHex] = inner.split(':');
-        const plaintext = await latticeDecrypt(latticeSecret, hexStrToBytes(nonceHex), hexStrToBytes(ctHex));
-        result.content = new TextDecoder().decode(plaintext);
-    } catch (e) {
-        result.content = '[Lattice decrypt failed]';
-    }
-    return result;
-};
-
-// --------------------------------------------------------------------------
-// SSE: handle lattice handshake events
-// --------------------------------------------------------------------------
-
-const _handleLatticeSSEEvent = async (data) => {
-    if (data.type === 'lattice_handshake_request') {
-        // Someone wants to establish a quantum-safe session with us
-        const hs = await fetch(`${API_BASE}/api/lattice/handshake/${data.handshakeId}`)
-            .then(r => r.json()).catch(() => null);
-        if (hs) await respondToLatticeHandshake(data.handshakeId, hs.initiator, hs.kemPublicKey);
-
-    } else if (data.type === 'lattice_handshake_completed') {
-        // Our handshake was responded to — finalize
-        await finalizeLatticeHandshake(data.handshakeId);
-
-    } else if (data.type === 'lattice_handshake_acknowledged') {
-        // Both sides confirmed — update badge if in this chat
-        const pending = state.pendingHandshakes.get(data.handshakeId);
-        if (pending) updateChatSecurityBadge(pending.address);
-    }
-};
-
-// Patch connectSSE's eventSource.onmessage to route lattice events
-const _originalConnectSSE = connectSSE;
-window.connectSSE = connectSSE = function() {
-    _originalConnectSSE();
-    if (!state.sseConnection) return;
-    const origOnMessage = state.sseConnection.onmessage;
-    state.sseConnection.onmessage = async (event) => {
-        const data = JSON.parse(event.data);
-        if (data.type?.startsWith('lattice_')) {
-            await _handleLatticeSSEEvent(data);
-        } else {
-            await origOnMessage(event);
-        }
-    };
-};
-
-// --------------------------------------------------------------------------
-// Patch selectChat to trigger handshake when opening a conversation
-// --------------------------------------------------------------------------
-
-const _originalSelectChat = window.selectChat;
-
-function _updateLatticeUI(address) {
-    try {
-        const hasLattice = address && state.latticeSessions && state.latticeSessions.has(address);
-        // Update any lattice/PQ indicator in the chat header if present
-        const indicator = document.getElementById('latticeIndicator');
-        if (indicator) {
-            indicator.title = hasLattice ? 'Post-quantum encrypted' : 'Standard E2E encrypted';
-            indicator.classList.toggle('pq-active', !!hasLattice);
-        }
-    } catch (e) {
-        // UI element may not exist — safe to ignore
-    }
-}
-
-window.selectChat = async function(address) {
-    _originalSelectChat(address);
-    updateChatSecurityBadge(address);
-    // Kick off handshake in background if we don't have a session yet
-    if (!state.latticeSessions.has(address)) {
-        initiateLatticeHandshake(address).catch(() => {});
-    }
-};
-
-// --------------------------------------------------------------------------
-// Patch connectWallet to register KEM key and check pending handshakes
-// --------------------------------------------------------------------------
-
-const _originalConnectWallet = window.connectWallet;
-window.connectWallet = async function() {
-    await _originalConnectWallet();
-    if (state.wallet) {
-        await registerKemKey(state.wallet);
-        await checkPendingHandshakes();
-    }
-};
-
-console.log('[Lattice] ML-KEM-768 post-quantum layer loaded');
-
-// Wire button handlers after module loads.
-// connectBtn uses onclick (set dynamically by updateConnectOverlay) so we only need
-// the initial "Connect Wallet" listener here — updateConnectOverlay overwrites onclick
-// for the 'confirm' (Sign & Connect) and 'waiting' states.
-const _connectBtn = document.getElementById('connectBtn');
-if (_connectBtn) {
-    _connectBtn.addEventListener('click', () => {
-        // Only fire connectWallet if no specific onclick handler has been set
-        // (i.e. we're in the initial state, not the confirm/waiting state)
-        if (!_connectBtn.onclick) window.connectWallet();
-    });
-}
-document.getElementById('connectRetryLink')?.addEventListener('click', (e) => { e.preventDefault(); window.connectWallet(); });
-document.getElementById('disconnectBtn')?.addEventListener('click', () => window.disconnectWallet());
 
 // Debug
 window.chatState = state;
