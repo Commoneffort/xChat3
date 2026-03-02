@@ -60,3 +60,9 @@ export interface Message {
  * Callback for incoming messages
  */
 export type MessageHandler = (message: Message) => void;
+
+/**
+ * Callback for incoming payment-related messages.
+ * Receives the full PaymentRecord (request + status + optional confirmation/cancellation).
+ */
+export type PaymentHandler = (record: import('./payments/types.js').PaymentRecord) => void;

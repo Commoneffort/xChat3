@@ -28,7 +28,9 @@ import type {
   GetMessagesOptions,
   Message,
   MessageHandler,
+  PaymentHandler,
 } from './types.js';
+import type { PaymentClient } from './payments/client.js';
 
 /**
  * Main client for X1 E2E encrypted messaging (Solana-compatible)
@@ -42,6 +44,8 @@ export class MessagingClient {
   private sessionKeys: Map<string, Uint8Array> = new Map();
   private pendingChunks: Map<string, Envelope[]> = new Map();
   private messageHandlers: Set<MessageHandler> = new Set();
+  private paymentHandlers: Set<PaymentHandler> = new Set();
+  private paymentClient: PaymentClient | null = null;
   private unsubscribe: (() => void) | null = null;
 
   constructor(config: MessagingClientConfig) {
@@ -219,6 +223,25 @@ export class MessagingClient {
   }
 
   /**
+   * Attach a PaymentClient to handle incoming payment messages.
+   * Must be called before onMessage() for payment routing to work.
+   */
+  setPaymentClient(paymentClient: PaymentClient): void {
+    this.paymentClient = paymentClient;
+  }
+
+  /**
+   * Subscribe to incoming payment events (PAYMENT_REQUEST, PAYMENT_CONFIRM, PAYMENT_CANCEL).
+   * Returns an unsubscribe function.
+   */
+  onPayment(handler: PaymentHandler): () => void {
+    this.paymentHandlers.add(handler);
+    return () => {
+      this.paymentHandlers.delete(handler);
+    };
+  }
+
+  /**
    * Register a peer's X25519 public key for direct communication
    * @param address - Peer's Solana address (base58)
    * @param x25519PublicKey - Peer's X25519 public key for key exchange (32 bytes)
@@ -284,7 +307,7 @@ export class MessagingClient {
           stored.createdAt
         );
         if (message) {
-          this.notifyHandlers(message);
+          this.routeMessage(message);
         }
         return;
       }
@@ -305,7 +328,7 @@ export class MessagingClient {
           stored.createdAt
         );
         if (message) {
-          this.notifyHandlers(message);
+          this.routeMessage(message);
         }
       }
     } catch (error) {
@@ -351,6 +374,35 @@ export class MessagingClient {
       console.error('Failed to decrypt message:', error);
       return null;
     }
+  }
+
+  /**
+   * Route a decrypted message to payment handlers or regular message handlers.
+   * If a PaymentClient is attached and recognises the message as a payment event,
+   * the PaymentRecord is forwarded to all paymentHandlers; otherwise the message
+   * goes to the normal messageHandlers.
+   */
+  private routeMessage(message: Message): void {
+    // Try payment routing first
+    if (this.paymentClient && this.paymentHandlers.size > 0) {
+      const record = this.paymentClient.handleIncomingMessage(message);
+      if (record) {
+        for (const handler of this.paymentHandlers) {
+          try {
+            handler(record);
+          } catch (error) {
+            console.error('Error in payment handler:', error);
+          }
+        }
+        return;
+      }
+    } else if (this.paymentClient) {
+      // No payment subscribers but still let the PaymentClient store the record
+      this.paymentClient.handleIncomingMessage(message);
+    }
+
+    // Regular message
+    this.notifyHandlers(message);
   }
 
   /**

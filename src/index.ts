@@ -8,6 +8,7 @@ export type {
   GetMessagesOptions,
   Message,
   MessageHandler,
+  PaymentHandler,
 } from './types.js';
 
 // Crypto utilities
@@ -43,3 +44,23 @@ export type {
   GetMessagesOptions as StorageGetMessagesOptions,
 } from './storage/index.js';
 export { SQLiteAdapter } from './storage/index.js';
+
+// Payments
+export type {
+  PaymentRequest,
+  PaymentConfirmation,
+  PaymentCancellation,
+  PaymentStatus,
+  PaymentRecord,
+  RequestPaymentOptions,
+} from './payments/index.js';
+export {
+  encodePaymentRequest,
+  decodePaymentRequest,
+  encodePaymentConfirmation,
+  decodePaymentConfirmation,
+  encodePaymentCancellation,
+  decodePaymentCancellation,
+  PaymentStore,
+  PaymentClient,
+} from './payments/index.js';

@@ -7,10 +7,13 @@ export const PROTOCOL_VERSION = 0x01;
  * Message types
  */
 export enum MessageType {
-  HANDSHAKE = 0x01,   // Initial key exchange / session request
-  MESSAGE = 0x02,     // Encrypted message chunk
-  ACK = 0x03,         // Message receipt acknowledgment
-  KEY_ROTATE = 0x04,  // Session key rotation signal
+  HANDSHAKE = 0x01,        // Initial key exchange / session request
+  MESSAGE = 0x02,          // Encrypted message chunk
+  ACK = 0x03,              // Message receipt acknowledgment
+  KEY_ROTATE = 0x04,       // Session key rotation signal
+  PAYMENT_REQUEST = 0x05,  // Invoice / payment request
+  PAYMENT_CONFIRM = 0x06,  // Payment confirmation (tx signature)
+  PAYMENT_CANCEL = 0x07,   // Cancel/reject a payment request
 }
 
 /**
