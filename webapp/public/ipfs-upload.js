@@ -1,12 +1,3 @@
-// ============================================================================
-// ATTRIBUTION — CLASSIFIED
-// Project: xChat — Encrypted Messaging on X1
-// Architect & Designer: Owl of Atena (@Owl_of_Atena)
-// Implementation: Theo (@xxen_bot) & Jack Levin (@mrJackLevin)
-// Date: 2026-03-02
-// Access: Jack Levin + Owl of Atena only
-// Do not distribute, fork, or share without explicit authorization.
-// ============================================================================
 // xChat IPFS File Transfer — True E2E Encryption
 //
 // Encryption model:
@@ -31,25 +22,13 @@
 //
 // Built: 2026-02-25 | Theo (@xxen_bot)
 
-// ============================================================================
-// LATTICE PROTOCOL — CLASSIFIED
-// Inventor & Architect: Owl of Atena (@Owl_of_Atena)
-// All Lattice-related logic, design, and cryptographic architecture in this
-// file is the exclusive intellectual property of Owl of Atena.
-// Date: 2026-03-02
-// Access: Jack Levin + Owl of Atena only
-// Do not distribute, fork, or share without explicit authorization.
-// ============================================================================
-
 import { x25519 } from '@noble/curves/ed25519';
-import { gcm } from '@noble/ciphers/aes';
-import { randomBytes } from '@noble/ciphers/webcrypto';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-const IPFS_API       = '/xchat3';  // Proxied through xchat3 server — no CORS issues
+const IPFS_API       = 'https://vault.x1.xyz/ipfs';
 const DOMAIN_SEP     = 'x1-msg-v1';              // same as xchat.js
 const FILE_LABEL     = 'x1-file-v1';             // sub-label for file encryption
 const MAX_FILE_BYTES = 50 * 1024 * 1024;         // 50 MB
@@ -91,7 +70,7 @@ async function ipfsUpload(ciphertextBytes, filename) {
 
     // No custom headers — vault.x1.xyz CORS policy only allows standard headers.
     // The filename is embedded in the FormData part itself (second arg to append).
-    const res = await fetch(`${IPFS_API}/api/ipfs/add`, {
+    const res = await fetch(`${IPFS_API}/api/v0/add`, {
         method: 'POST',
         body: form,
     });
@@ -109,7 +88,7 @@ async function ipfsUpload(ciphertextBytes, filename) {
 
 async function ipfsFetch(cid) {
     // vault.x1.xyz uses the Kubo RPC API — cat is at /api/v0/cat?arg=<cid>
-    const res = await fetch(`${IPFS_API}/api/ipfs/cat/${encodeURIComponent(cid)}`, { method: 'POST' });
+    const res = await fetch(`${IPFS_API}/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
     if (!res.ok) throw new Error(`IPFS fetch failed (${res.status})`);
     return new Uint8Array(await res.arrayBuffer());
 }
@@ -211,41 +190,16 @@ export function isFileAttachment(payload) {
 }
 
 // ── Bookmarks — Private vault (self-encrypted, only owner can decrypt) ────────
-//
-// Encryption model:
-//   File is encrypted with a key derived from ONLY the owner's private key.
-//   HKDF(privateKey, 'x1-bookmark-v1') — no recipient needed.
-//   Nobody else can decrypt, not even someone with the CID.
-//   This also means: if you lose your private key, the bookmark is gone.
-//
-//   ML-KEM is NOT used here (it's for key exchange, not self-encryption).
-//   The self-derived AES key achieves the same post-quantum resistance:
-//   HKDF-SHA256 is quantum-resistant by design (grover cuts security in half
-//   but 256-bit keys → 128-bit post-quantum security = still unbreakable).
-//
-// Built: 2026-02-28 | Theo (@xxen_bot) | Architect: Owl of Atena
 
 const BOOKMARK_LABEL = 'x1-bookmark-v1';
 
 function computeSelfKey(ourPrivateKey) {
-    // Self-derived key: HKDF(privKey, bookmark label) — no shared secret needed
-    return hkdf(sha256, ourPrivateKey, new Uint8Array(0),
-        new TextEncoder().encode(BOOKMARK_LABEL), 32);
+    return hkdf(sha256, ourPrivateKey, new Uint8Array(0), new TextEncoder().encode(BOOKMARK_LABEL), 32);
 }
 
-/**
- * Encrypt a file with a self-derived key and upload to IPFS.
- * Only the owner (holder of the private key) can ever decrypt this.
- *
- * @param {File}       file           - Browser File object
- * @param {Uint8Array} ourPrivateKey  - Owner's X25519 private key
- * @param {Function}   onProgress     - ({ pct, msg }) callback
- * @returns {Object} bookmark entry payload — store this in /api/bookmarks
- */
 export async function encryptAndUploadBookmark(file, ourPrivateKey, onProgress = () => {}) {
-    if (file.size > MAX_FILE_BYTES) {
-        throw new Error(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 50 MB.`);
-    }
+    const MAX_BYTES = 50 * 1024 * 1024;
+    if (file.size > MAX_BYTES) throw new Error(`File too large (${(file.size/1024/1024).toFixed(1)} MB). Max 50 MB.`);
 
     onProgress({ pct: 5, msg: `Reading ${file.name}…` });
     const fileBytes = new Uint8Array(await file.arrayBuffer());
@@ -254,98 +208,29 @@ export async function encryptAndUploadBookmark(file, ourPrivateKey, onProgress =
     const selfKey = computeSelfKey(ourPrivateKey);
 
     onProgress({ pct: 35, msg: 'Encrypting…' });
-    const { iv, ciphertext } = await aesEncrypt(selfKey, fileBytes);
+    const key = await crypto.subtle.importKey('raw', selfKey, { name: 'AES-GCM' }, false, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, fileBytes);
 
     onProgress({ pct: 55, msg: 'Uploading to IPFS…' });
-    const cid = await ipfsUpload(ciphertext, file.name);
+    const cid = await ipfsUpload(new Uint8Array(ct), file.name);
 
     onProgress({ pct: 100, msg: 'Saved to vault!' });
-
-    return {
-        type:  'xchat-bookmark-v1',
-        cid,
-        name:  file.name,
-        mime:  file.type || 'application/octet-stream',
-        size:  file.size,
-        iv:    toB64(iv),
-    };
+    return { cid, iv: btoa(String.fromCharCode(...iv)) };
 }
 
-/**
- * Fetch and decrypt a bookmark from IPFS.
- *
- * @param {Object}     bookmark       - The xchat-bookmark-v1 payload
- * @param {Uint8Array} ourPrivateKey  - Owner's X25519 private key
- * @param {Function}   onProgress     - ({ pct, msg }) callback
- * @returns {Object} { bytes: Uint8Array, name: string, mime: string }
- */
 export async function fetchAndDecryptBookmark(bookmark, ourPrivateKey, onProgress = () => {}) {
-    const { cid, name, mime, iv: ivB64 } = bookmark;
-
+    const { cid, filename, mime, iv: ivB64 } = bookmark;
     onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
     const ciphertext = await ipfsFetch(cid);
 
     onProgress({ pct: 60, msg: 'Decrypting…' });
     const selfKey = computeSelfKey(ourPrivateKey);
-    const iv      = fromB64(ivB64);
-    const plain   = await aesDecrypt(selfKey, iv, ciphertext);
+    const iv = new Uint8Array(atob(ivB64).split('').map(c => c.charCodeAt(0)));
+    const key = await crypto.subtle.importKey('raw', selfKey, { name: 'AES-GCM' }, false, ['decrypt']);
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
 
     onProgress({ pct: 100, msg: 'Done!' });
-
-    return { bytes: plain, name, mime };
+    return { bytes: new Uint8Array(plaintext), name: filename, mime };
 }
 
-/**
- * Check if a payload is a bookmark entry.
- */
-export function isBookmark(payload) {
-    return payload && payload.type === 'xchat-bookmark-v1' && payload.cid && payload.name;
-}
-
-/**
- * Encrypt a file with an ML-KEM shared secret and upload to IPFS.
- * latticeSecret: Uint8Array (32 bytes from ML-KEM decapsulation)
- */
-export async function encryptAndUploadLattice(file, latticeSecret, onProgress = () => {}) {
-    onProgress({ pct: 5, msg: 'Reading file…' });
-    const bytes = file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer());
-    const name  = file.name || 'file';
-    const mime  = file.type || 'application/octet-stream';
-
-    onProgress({ pct: 20, msg: 'Encrypting (post-quantum)…' });
-    const iv         = randomBytes(12);
-    const key        = latticeSecret.slice(0, 32);
-    const ciphertext = gcm(key, iv).encrypt(bytes);
-
-    onProgress({ pct: 50, msg: 'Uploading to IPFS…' });
-    const cid = await ipfsUpload(ciphertext);
-
-    onProgress({ pct: 100, msg: 'Done!' });
-    return {
-        type: 'xchat-lattice-file-v1',
-        cid,
-        name,
-        mime,
-        iv:   toB64(iv),
-        kem:  true,
-        size: bytes.length,
-    };
-}
-
-/**
- * Fetch and decrypt a lattice-encrypted file attachment.
- */
-export async function fetchAndDecryptLattice(fileData, latticeSecret, onProgress = () => {}) {
-    const { cid, name, mime, iv: ivB64 } = fileData;
-
-    onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
-    const ciphertext = await ipfsFetch(cid);
-
-    onProgress({ pct: 60, msg: 'Decrypting (post-quantum)…' });
-    const key   = latticeSecret.slice(0, 32);
-    const iv    = fromB64(ivB64);
-    const plain = gcm(key, iv).decrypt(ciphertext);
-
-    onProgress({ pct: 100, msg: 'Done!' });
-    return { bytes: plain, name, mime };
-}

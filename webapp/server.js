@@ -1,33 +1,9 @@
-// ============================================================================
-// ATTRIBUTION — CLASSIFIED
-// Project: xChat — Encrypted Messaging on X1
-// Architect & Designer: Owl of Atena (@Owl_of_Atena)
-// Implementation: Theo (@xxen_bot) & Jack Levin (@mrJackLevin)
-// Date: 2026-03-02
-// Access: Jack Levin + Owl of Atena only
-// Do not distribute, fork, or share without explicit authorization.
-// ============================================================================
-// X1 Encrypted Messaging Server — xChat3
-// Architecture & Cryptographic Design: ⓧ Owl of Atena 🦉 (@Owl_of_Atena)
-// Privacy proxy (/api/proxy), SSE push, SQLite message store, ML-KEM handshake endpoints.
-// Implementation: Theo (@xxen_bot) | Built on X1 blockchain
-// ============================================================================
-// LATTICE PROTOCOL — CLASSIFIED
-// Inventor & Architect: Owl of Atena (@Owl_of_Atena)
-// All Lattice-related logic, design, and cryptographic architecture in this
-// file is the exclusive intellectual property of Owl of Atena.
-// Date: 2026-03-02
-// Access: Jack Levin + Owl of Atena only
-// Do not distribute, fork, or share without explicit authorization.
-// ============================================================================
-
+// X1 Encrypted Messaging Server - Secure Version with SSE + SQLite
 import express from 'express';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { readFileSync, existsSync } from 'fs';
 import { createServer } from 'https';
-import { get as httpsGet } from 'https';
-import { get as httpGet } from 'http';
 import { ed25519 } from '@noble/curves/ed25519';
 import Database from 'better-sqlite3';
 
@@ -42,20 +18,12 @@ const TLS_KEY = process.env.TLS_KEY || '/tmp/xchat-key.pem';
 const db = new Database(join(__dirname, 'data', 'messages.db'));
 db.pragma('journal_mode = WAL');
 
-// Runtime migrations
-for (const m of [
-    'ALTER TABLE keys ADD COLUMN sig_public_key TEXT DEFAULT NULL',
-    'ALTER TABLE messages ADD COLUMN sig TEXT DEFAULT NULL',
-    'ALTER TABLE messages ADD COLUMN msg_n INTEGER DEFAULT NULL',
-]) { try { db.exec(m); } catch (_) {} }
-
 // Create tables
 db.exec(`
     CREATE TABLE IF NOT EXISTS keys (
         address TEXT PRIMARY KEY,
         x25519_public_key TEXT NOT NULL,
         kem_public_key TEXT DEFAULT NULL,
-        sig_public_key TEXT DEFAULT NULL,
         created_at INTEGER DEFAULT (strftime('%s', 'now') * 1000)
     );
     CREATE TABLE IF NOT EXISTS lattice_handshakes (
@@ -81,9 +49,7 @@ db.exec(`
         stream_id TEXT DEFAULT NULL,
         chunk_index INTEGER DEFAULT NULL,
         chunk_total INTEGER DEFAULT NULL,
-        is_final BOOLEAN DEFAULT NULL,
-        sig TEXT DEFAULT NULL,
-        msg_n INTEGER DEFAULT NULL
+        is_final BOOLEAN DEFAULT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient, created_at);
@@ -135,16 +101,16 @@ try { db.exec('ALTER TABLE keys ADD COLUMN kem_public_key TEXT DEFAULT NULL'); }
 
 // Prepared statements
 const stmts = {
-    getKey: db.prepare('SELECT x25519_public_key, kem_public_key, sig_public_key FROM keys WHERE address = ?'),
-    setKey: db.prepare('INSERT INTO keys (address, x25519_public_key, kem_public_key, sig_public_key) VALUES (?, ?, (SELECT kem_public_key FROM keys WHERE address = ?), ?) ON CONFLICT(address) DO UPDATE SET x25519_public_key=excluded.x25519_public_key, sig_public_key=COALESCE(excluded.sig_public_key, keys.sig_public_key)'),
+    getKey: db.prepare('SELECT x25519_public_key, kem_public_key FROM keys WHERE address = ?'),
+    setKey: db.prepare('INSERT OR REPLACE INTO keys (address, x25519_public_key, kem_public_key) VALUES (?, ?, (SELECT kem_public_key FROM keys WHERE address = ?))'),
     setKemKey: db.prepare('UPDATE keys SET kem_public_key = ? WHERE address = ?'),
-    getAllKeys: db.prepare('SELECT address, x25519_public_key, kem_public_key, sig_public_key FROM keys'),
+    getAllKeys: db.prepare('SELECT address, x25519_public_key, kem_public_key FROM keys'),
     getHandshake: db.prepare('SELECT * FROM lattice_handshakes WHERE id = ?'),
     insertHandshake: db.prepare('INSERT INTO lattice_handshakes (id, initiator, responder, encapsulated_key, status, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
     getPendingHandshakes: db.prepare('SELECT * FROM lattice_handshakes WHERE responder = ? AND status = ?'),
     completeHandshake: db.prepare('UPDATE lattice_handshakes SET status = ?, completed_at = ? WHERE id = ?'),
 
-    insertMessage: db.prepare('INSERT INTO messages (id, sender, recipient, nonce, ciphertext, created_at, stream_id, chunk_index, chunk_total, is_final, sig, msg_n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+    insertMessage: db.prepare('INSERT INTO messages (id, sender, recipient, nonce, ciphertext, created_at, stream_id, chunk_index, chunk_total, is_final) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
     getMessages: db.prepare('SELECT * FROM messages WHERE recipient = ? AND created_at > ? ORDER BY created_at ASC'),
     getUserMessages: db.prepare('SELECT * FROM messages WHERE sender = ? OR recipient = ? ORDER BY created_at ASC'),
     getUserMessagesSince: db.prepare('SELECT * FROM messages WHERE (sender = ? OR recipient = ?) AND created_at >= ? ORDER BY created_at ASC'),
@@ -220,10 +186,10 @@ function verifySolanaSignature(signatureBytes, messageText, walletPubKey) {
 
 app.use(express.json());
 
-// Rewrite /xchat/api/*, /xchat2/api/*, /xchat3/api/* to /api/* for proxy compatibility
+// Rewrite /xchat/api/* or /xchat2/api/* to /api/* for proxy compatibility
 app.use((req, res, next) => {
-    if (req.path.startsWith('/xchat/api/') || req.path.startsWith('/xchat2/api/') || req.path.startsWith('/xchat3/api/')) {
-        req.url = req.url.replace(/^\/xchat[23]?\/api\//, '/api/');
+    if (req.path.startsWith('/xchat/api/') || req.path.startsWith('/xchat2/api/')) {
+        req.url = req.url.replace(/^\/xchat2?\/api\//, '/api/');
     }
     next();
 });
@@ -272,7 +238,7 @@ app.use((req, res, next) => {
 // ============================================================================
 
 app.post('/api/keys', (req, res) => {
-    const { address, x25519PublicKey, signature, sigPublicKey } = req.body;
+    const { address, x25519PublicKey, signature } = req.body;
 
     if (!address || !x25519PublicKey || !signature) {
         return res.status(400).json({ error: 'Missing address, x25519PublicKey, or signature' });
@@ -313,7 +279,7 @@ app.post('/api/keys', (req, res) => {
             return res.status(401).json({ error: 'Invalid signature' });
         }
 
-        stmts.setKey.run(address, x25519PublicKey, address, sigPublicKey || null);
+        stmts.setKey.run(address, x25519PublicKey, address);
         console.log(`[Keys] Registered: ${address.slice(0, 8)}...`);
         res.json({ success: true });
 
@@ -328,7 +294,7 @@ app.get('/api/keys/:address', (req, res) => {
     if (!row) {
         return res.status(404).json({ error: 'Not found' });
     }
-    res.json({ address: req.params.address, x25519PublicKey: row.x25519_public_key, kemPublicKey: row.kem_public_key || null, sigPublicKey: row.sig_public_key || null });
+    res.json({ address: req.params.address, x25519PublicKey: row.x25519_public_key, kemPublicKey: row.kem_public_key || null });
 });
 
 // ============================================================================
@@ -382,174 +348,47 @@ app.get('/api/lattice/keys/:address', (req, res) => {
 });
 
 // ============================================================================
-// LATTICE HANDSHAKE — server-side ML-KEM handshake flow
+// LATTICE HANDSHAKE — POST /api/lattice/handshake  GET /api/lattice/handshake/pending/:address
 // ============================================================================
-// API contract (matches client):
-//   POST /initiate        { initiator, responder, kemPublicKey } → { handshakeId }
-//   POST /:id/respond     { responder, ciphertext }              → { success }
-//   POST /:id/acknowledge { initiator }                          → { success }
-//   GET  /:id             → { id, status, ciphertext }
-//   GET  /pending/:addr   → { handshakes: [{id, initiator, kemPublicKey}] }
 
 app.post('/api/lattice/handshake/initiate', (req, res) => {
-    const { initiator, responder, kemPublicKey } = req.body;
-    if (!initiator || !responder || !kemPublicKey) {
-        return res.status(400).json({ error: 'Missing initiator, responder, or kemPublicKey' });
+    const { id, initiator, responder, encapsulatedKey } = req.body;
+    if (!id || !initiator || !responder || !encapsulatedKey) {
+        return res.status(400).json({ error: 'Missing required fields' });
     }
-    const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
     try {
-        // store kemPublicKey in encapsulated_key column at initiation stage
-        stmts.insertHandshake.run(id, initiator, responder, kemPublicKey, 'pending', Date.now());
+        stmts.insertHandshake.run(id, initiator, responder, encapsulatedKey, 'pending', Date.now());
         console.log(`[Lattice] Handshake ${id.slice(0,8)} from ${initiator.slice(0,8)} → ${responder.slice(0,8)}`);
-        // Push SSE to responder if online
-        const responderClients = sseClients.get(responder);
+        // Push SSE to responder
+        const responderClients = clients.get(responder);
         if (responderClients) {
-            const event = JSON.stringify({ type: 'lattice_handshake_request', handshakeId: id, initiator, kemPublicKey });
+            const event = JSON.stringify({ type: 'lattice_handshake_request', handshakeId: id, initiator, encapsulatedKey });
             for (const c of responderClients) { try { c.write(`data: ${event}\n\n`); } catch(e) {} }
         }
-        res.json({ handshakeId: id, success: true });
+        res.json({ success: true });
     } catch(e) {
         if (e.message?.includes('UNIQUE')) return res.status(409).json({ error: 'Handshake already exists' });
         res.status(500).json({ error: e.message });
     }
 });
 
-// Responder posts encapsulated ciphertext
-app.post('/api/lattice/handshake/:id/respond', (req, res) => {
-    const { id } = req.params;
-    const { ciphertext } = req.body;
-    if (!ciphertext) return res.status(400).json({ error: 'Missing ciphertext' });
-    const hs = stmts.getHandshake.get(id);
-    if (!hs) return res.status(404).json({ error: 'Handshake not found' });
-    db.prepare('UPDATE lattice_handshakes SET encapsulated_key = ?, status = ?, completed_at = ? WHERE id = ?')
-      .run(ciphertext, 'completed', Date.now(), id);
-    console.log(`[Lattice] Handshake ${id.slice(0,8)} responded`);
-    // Notify initiator via SSE
-    const initiatorClients = sseClients.get(hs.initiator);
-    if (initiatorClients) {
-        const event = JSON.stringify({ type: 'lattice_handshake_completed', handshakeId: id, responder: hs.responder });
-        for (const c of initiatorClients) { try { c.write(`data: ${event}\n\n`); } catch(e) {} }
-    }
-    res.json({ success: true });
-});
-
-// Legacy alias /complete → same as /respond
 app.post('/api/lattice/handshake/:id/complete', (req, res) => {
     const { id } = req.params;
-    const { ciphertext } = req.body;
-    if (!ciphertext) return res.status(400).json({ error: 'Missing ciphertext' });
     const hs = stmts.getHandshake.get(id);
     if (!hs) return res.status(404).json({ error: 'Handshake not found' });
-    db.prepare('UPDATE lattice_handshakes SET encapsulated_key = ?, status = ?, completed_at = ? WHERE id = ?')
-      .run(ciphertext, 'completed', Date.now(), id);
-    const initiatorClients = sseClients.get(hs.initiator);
+    stmts.completeHandshake.run('completed', Date.now(), id);
+    // Notify initiator
+    const initiatorClients = clients.get(hs.initiator);
     if (initiatorClients) {
         const event = JSON.stringify({ type: 'lattice_handshake_completed', handshakeId: id, responder: hs.responder });
         for (const c of initiatorClients) { try { c.write(`data: ${event}\n\n`); } catch(e) {} }
     }
     res.json({ success: true });
-});
-
-// Initiator acknowledges after decapsulating shared secret
-app.post('/api/lattice/handshake/:id/acknowledge', (req, res) => {
-    const { id } = req.params;
-    const hs = stmts.getHandshake.get(id);
-    if (!hs) return res.status(404).json({ error: 'Handshake not found' });
-    db.prepare('UPDATE lattice_handshakes SET status = ? WHERE id = ?').run('acknowledged', id);
-    console.log(`[Lattice] Handshake ${id.slice(0,8)} acknowledged`);
-    res.json({ success: true });
-});
-
-// Get a specific handshake by id (used by finalize step)
-app.get('/api/lattice/handshake/:id', (req, res) => {
-    const id = req.params.id;
-    const hs = stmts.getHandshake.get(id);
-    if (!hs) return res.status(404).json({ error: 'Not found' });
-    res.json({ id: hs.id, status: hs.status, ciphertext: hs.encapsulated_key, initiator: hs.initiator, responder: hs.responder });
 });
 
 app.get('/api/lattice/handshake/pending/:address', (req, res) => {
     const rows = stmts.getPendingHandshakes.all(req.params.address, 'pending');
-    // Return kemPublicKey (stored in encapsulated_key column at initiation step)
-    const dbHandshakes = rows.map(r => ({ id: r.id, initiator: r.initiator, kemPublicKey: r.encapsulated_key, createdAt: r.created_at }));
-    const onChain = (onChainPending.get(req.params.address) || []).map(e => ({ id: e.pda, initiator: e.initiator, pda: e.pda }));
-    res.json({ handshakes: [...dbHandshakes, ...onChain] });
-});
-
-// Get completed handshakes where this address is the initiator (for finalize-on-reconnect)
-app.get('/api/lattice/handshake/completed/:address', (req, res) => {
-    const rows = db.prepare('SELECT * FROM lattice_handshakes WHERE initiator = ? AND status = ?')
-                   .all(req.params.address, 'completed');
-    res.json({ handshakes: rows.map(r => ({ id: r.id, responder: r.responder, ciphertext: r.encapsulated_key })) });
-});
-
-// ============================================================================
-// LATTICE ON-CHAIN NOTIFY — forward SSE events for on-chain handshake steps
-// Also stores pending on-chain handshakes so reconnecting peers can catch up.
-// ============================================================================
-// In-memory: responder → [{ pda, initiator }]
-const onChainPending = new Map();
-
-app.post('/api/lattice/handshake/notify', (req, res) => {
-    const { type, pda, initiator, responder } = req.body;
-    if (!type || !pda) {
-        return res.status(400).json({ error: 'Missing type or pda' });
-    }
-
-    if (type === 'initiated') {
-        // Alice initiated on-chain → notify Bob
-        if (!initiator || !responder) return res.status(400).json({ error: 'Missing initiator/responder for initiated' });
-        const responderClients = sseClients.get(responder);
-        // Store for reconnecting peers
-        if (!onChainPending.has(responder)) onChainPending.set(responder, []);
-        const pendingList = onChainPending.get(responder);
-        if (!pendingList.find(e => e.pda === pda)) pendingList.push({ pda, initiator });
-
-        if (responderClients && responderClients.size > 0) {
-            const event = JSON.stringify({ type: 'lattice_handshake_request', pda, initiator });
-            for (const c of responderClients) {
-                try { c.write(`data: ${event}\n\n`); } catch(e) {}
-            }
-        }
-        console.log(`[Lattice] On-chain notify: initiated pda=${pda.slice(0,8)} ${initiator.slice(0,8)}→${responder.slice(0,8)}`);
-
-    } else if (type === 'completed') {
-        // Bob completed on-chain → notify Alice
-        // We derive initiator from the PDA if stored, otherwise broadcast attempt
-        // Since PDA-based handshakes aren't in DB, we use a heuristic:
-        // The pending party (Alice) is polling SSE. Send to all connected clients that have this PDA pending.
-        // We push to everyone connected with this SSE pattern — safe since the event is unauthenticated,
-        // and only Alice's pending state map will respond to it.
-        const event = JSON.stringify({ type: 'lattice_handshake_completed', pda });
-        let sent = 0;
-        for (const [, clientSet] of sseClients) {
-            for (const c of clientSet) {
-                try { c.write(`data: ${event}\n\n`); sent++; } catch(e) {}
-            }
-        }
-        // Clear pending entry — handshake done
-        for (const [wallet, list] of onChainPending) {
-            const idx = list.findIndex(e => e.pda === pda);
-            if (idx !== -1) { list.splice(idx, 1); if (list.length === 0) onChainPending.delete(wallet); }
-        }
-        console.log(`[Lattice] On-chain notify: completed pda=${pda.slice(0,8)} (sent to ${sent} clients)`);
-
-    } else if (type === 'acknowledged') {
-        // Alice acknowledged on-chain → notify Bob (for badge update)
-        const event = JSON.stringify({ type: 'lattice_handshake_acknowledged', pda });
-        let sent = 0;
-        for (const [, clientSet] of sseClients) {
-            for (const c of clientSet) {
-                try { c.write(`data: ${event}\n\n`); sent++; } catch(e) {}
-            }
-        }
-        console.log(`[Lattice] On-chain notify: acknowledged pda=${pda.slice(0,8)} (sent to ${sent} clients)`);
-
-    } else {
-        return res.status(400).json({ error: `Unknown notify type: ${type}` });
-    }
-
-    res.json({ success: true });
+    res.json({ handshakes: rows.map(r => ({ id: r.id, initiator: r.initiator, encapsulatedKey: r.encapsulated_key, createdAt: r.created_at })) });
 });
 
 // ============================================================================
@@ -641,13 +480,8 @@ app.post('/api/typing', (req, res) => {
 });
 
 app.post('/api/messages', (req, res) => {
-    const { from, to, nonce, ciphertext, stream_id, chunk_index, chunk_total, is_final, sig, msg_n } = req.body;
-    // Coerce ciphertext/nonce/from/to to strings if they came in as objects
-    const _from = typeof from === 'object' ? JSON.stringify(from) : String(from || '');
-    const _to = typeof to === 'object' ? JSON.stringify(to) : String(to || '');
-    const _nonce = typeof nonce === 'object' ? JSON.stringify(nonce) : String(nonce || '');
-    const _ciphertext = typeof ciphertext === 'object' ? JSON.stringify(ciphertext) : String(ciphertext || '');
-    if (!_from || !_to || !_nonce || !_ciphertext) {
+    const { from, to, nonce, ciphertext, stream_id, chunk_index, chunk_total, is_final } = req.body;
+    if (!from || !to || !nonce || !ciphertext) {
         return res.status(400).json({ error: 'Missing fields' });
     }
 
@@ -663,14 +497,18 @@ app.post('/api/messages', (req, res) => {
     };
 
     // Store message in SQLite
-    console.log("[DEBUG insertMessage]", JSON.stringify({id: message.id, from: typeof _from, to: typeof _to, nonce: typeof _nonce, ciphertext: typeof _ciphertext, stream_id: typeof stream_id, chunk_index: typeof chunk_index, chunk_total: typeof chunk_total, is_final: typeof is_final, sig: typeof sig, msg_n: typeof msg_n, msg_n_val: msg_n}));
     stmts.insertMessage.run(
-            message.id,
-            _from, _to, _nonce, _ciphertext,
-            message.timestamp,
-            stream_id || null, chunk_index ?? null, chunk_total ?? null, is_final ?? null,
-            sig ? String(sig) : null, (msg_n !== null && msg_n !== undefined) ? (typeof msg_n === 'object' ? JSON.stringify(msg_n) : String(msg_n)) : null
-        );
+        message.id,
+        from,
+        to,
+        nonce,
+        ciphertext,
+        message.timestamp,
+        message.stream_id,
+        message.chunk_index,
+        message.chunk_total,
+        message.is_final
+    );
 
     const eventType = message.stream_id ? 'stream_chunk' : 'message';
 
@@ -853,7 +691,7 @@ app.get('/api/debug/dump', (req, res) => {
         keys: keys.reduce((acc, r) => { acc[r.address] = r.x25519_public_key; return acc; }, {}),
         messages: messages.map(r => ({
             id: r.id, from: r.sender, to: r.recipient,
-            nonce: r.nonce, ciphertext: r.ciphertext, timestamp: r.created_at, sig: r.sig || undefined, msgN: r.msg_n ?? undefined,
+            nonce: r.nonce, ciphertext: r.ciphertext, timestamp: r.created_at,
             stream_id: r.stream_id || null,
             chunk_index: r.chunk_index ?? null,
             chunk_total: r.chunk_total ?? null,
@@ -926,7 +764,7 @@ app.post('/api/files', (req, res) => {
         const id = cid + ':' + senderWallet.slice(0, 8) + ':' + Date.now();
         const variant = Number.isFinite(Number(kemVariant)) ? Number(kemVariant) : 1;
         const size = Number.isFinite(Number(fileSize)) ? Number(fileSize) : 0;
-        stmts.insertSharedFile.run(id, cid, filename, senderWallet, recipientWallet, handshakePda, Date.now(), variant, size, mimeType || null);
+        db.insertSharedFile.run(id, cid, filename, senderWallet, recipientWallet, handshakePda, Date.now(), variant, size, mimeType || null);
         res.json({ ok: true, id });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -938,7 +776,7 @@ app.get('/api/files', (req, res) => {
     const { pda } = req.query;
     if (!pda) return res.status(400).json({ error: 'Missing pda query param' });
     try {
-        const files = stmts.getFilesByPda.all(pda);
+        const files = db.getFilesByPda.all(pda);
         res.json({ files });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -948,158 +786,11 @@ app.get('/api/files', (req, res) => {
 // DELETE /api/files/:cid — Remove a file from the session
 app.delete('/api/files/:cid', (req, res) => {
     try {
-        stmts.deleteFileByCid.run(req.params.cid);
+        db.deleteFileByCid.run(req.params.cid);
         res.json({ ok: true });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
-});
-
-
-
-// ============================================================================
-// CALL SIGNALING — WebRTC offer/answer/ICE relay
-// Signals arrive already X25519-encrypted from the client — server sees
-// only opaque blobs. Delivered via existing SSE; queued for offline peers.
-// ============================================================================
-
-const signalQueue = new Map(); // address -> [{signal, ts}]
-
-function pushSignal(toAddress, signal) {
-    const clients = sseClients.get(toAddress);
-    if (clients && clients.size > 0) {
-        const data = JSON.stringify({ type: 'call_signal', signal });
-        for (const c of clients) { try { c.write(`data: ${data}\n\n`); } catch(e) {} }
-        return true;
-    }
-    // Queue for offline peer (TTL 120s)
-    if (!signalQueue.has(toAddress)) signalQueue.set(toAddress, []);
-    const q = signalQueue.get(toAddress);
-    q.push({ signal, ts: Date.now() });
-    if (q.length > 50) q.splice(0, q.length - 50);
-    return false;
-}
-
-// POST /api/signal — relay a WebRTC signal to a peer
-app.post('/api/signal', (req, res) => {
-    const { from, to, signal } = req.body;
-    if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
-    const allowed = ['call-offer','call-answer','call-ice','call-reject','call-end'];
-    if (!allowed.includes(signal.type)) return res.status(400).json({ error: 'Invalid signal type' });
-    pushSignal(to, { ...signal, from });
-    console.log(`[Signal] ${signal.type} ${from.slice(0,8)}\u2192${to.slice(0,8)}`);
-    res.json({ ok: true });
-});
-
-// GET /api/signal/:address — drain queued signals (SSE reconnect catch-up)
-app.get('/api/signal/:address', (req, res) => {
-    const address = req.params.address;
-    const now = Date.now();
-    const queue = (signalQueue.get(address) || []).filter(e => now - e.ts < 120000);
-    signalQueue.delete(address);
-    res.json({ signals: queue.map(e => e.signal) });
-});
-
-// Prune stale signal queues every 60s
-setInterval(() => {
-    const now = Date.now();
-    for (const [addr, q] of signalQueue.entries()) {
-        const fresh = q.filter(e => now - e.ts < 120000);
-        if (fresh.length === 0) signalQueue.delete(addr);
-        else signalQueue.set(addr, fresh);
-    }
-}, 60000);
-
-
-// ============================================================================
-// IPFS PROXY — forwards /api/ipfs/* to local Kubo node (port 5001)
-// Solves CORS permanently: browser hits xchat3 origin, server proxies to IPFS.
-// Kubo node at 127.0.0.1:5001 is already running.
-// Uses native fetch (Node 18+) — no require(), ES module compatible.
-// ============================================================================
-
-app.post('/api/ipfs/add', async (req, res) => {
-    try {
-        // Collect raw body and forward as-is with same content-type
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        const body = Buffer.concat(chunks);
-        const ipfsRes = await fetch('http://127.0.0.1:5001/api/v0/add?pin=true', {
-            method: 'POST',
-            headers: { 'Content-Type': req.headers['content-type'] },
-            body,
-        });
-        const data = await ipfsRes.text();
-        res.status(ipfsRes.status)
-           .set('Content-Type', 'application/json')
-           .send(data);
-    } catch (e) {
-        res.status(502).json({ error: 'IPFS add failed: ' + e.message });
-    }
-});
-
-app.post('/api/ipfs/cat/:cid', async (req, res) => {
-    const cid = req.params.cid;
-    if (!/^[a-zA-Z0-9]{10,100}$/.test(cid)) return res.status(400).json({ error: 'Invalid CID' });
-    try {
-        const ipfsRes = await fetch(`http://127.0.0.1:5001/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
-        if (!ipfsRes.ok) return res.status(ipfsRes.status).json({ error: 'IPFS cat failed' });
-        const buf = Buffer.from(await ipfsRes.arrayBuffer());
-        res.status(200).set('Content-Type', 'application/octet-stream').send(buf);
-    } catch (e) {
-        res.status(502).json({ error: 'IPFS cat failed: ' + e.message });
-    }
-});
-
-// ─── Privacy Proxy ────────────────────────────────────────────────────────────
-// Strips query params (tracking tokens), forwards clean request, returns redirect.
-// Receiver's browser hits this endpoint — destination only sees the server's IP.
-// Rate-limited to prevent abuse.
-const _proxyHits = new Map(); // ip -> [timestamps]
-app.get('/api/proxy', (req, res) => {
-    const raw = req.query.url;
-    if (!raw) return res.status(400).send('Missing url');
-
-    let target;
-    try {
-        target = new URL(raw);
-    } catch {
-        return res.status(400).send('Invalid url');
-    }
-
-    // Only http/https allowed — block file://, data://, etc.
-    if (!['http:', 'https:'].includes(target.protocol)) {
-        return res.status(400).send('Protocol not allowed');
-    }
-
-    // Block private/internal addresses
-    const host = target.hostname.toLowerCase();
-    if (
-        host === 'localhost' ||
-        host.startsWith('127.') ||
-        host.startsWith('10.') ||
-        host.startsWith('192.168.') ||
-        host.startsWith('172.') ||
-        host.endsWith('.local') ||
-        host === '0.0.0.0' ||
-        host === '::1'
-    ) {
-        return res.status(403).send('Private addresses not allowed');
-    }
-
-    // Rate limit: 60 requests per IP per minute
-    const ip = req.ip || req.connection.remoteAddress || 'unknown';
-    const now = Date.now();
-    const hits = (_proxyHits.get(ip) || []).filter(t => now - t < 60000);
-    hits.push(now);
-    _proxyHits.set(ip, hits);
-    if (hits.length > 60) return res.status(429).send('Rate limit exceeded');
-
-    // Strip all query params (removes tracking tokens like utm_source, fbclid, etc.)
-    const clean = `${target.protocol}//${target.host}${target.pathname}`;
-
-    // Redirect to clean URL — client follows it, destination sees server IP
-    res.redirect(302, clean);
 });
 
 app.listen(PORT, () => {
