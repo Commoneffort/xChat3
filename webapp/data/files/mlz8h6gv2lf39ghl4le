@@ -1,0 +1,46 @@
+Hi Xentzu.
+
+After 6 months of clean validator performance something changed last week.
+
+I'm now seeing recurring outbound bandwidth spikes that started on 19th February, despite no changes to my server since it was provisioned in September 2025. The spikes correlate with credit drops and latency increases but self-resolve each time before recurring again. The issue recurred again today on 21st February, so this is now a pattern across multiple days rather than a single isolated event.
+
+My server specs:
+CPU: AMD Ryzen 9 7950X3D
+RAM: 192GB DDR5
+Disk: Samsung 990 PRO 4TB
+Bandwidth: 1Gbps unmetered
+OS: Ubuntu 24.04.3 LTS
+
+The server is lean — nothing other than x1console, fail2ban and ufw are running.
+
+I've ruled out server-side causes through extensive testing:
+- All hardware metrics are healthy
+- No skipped slots
+- Nothing changed server-side
+- Spikes are outbound not inbound
+- Vote latency returns cleanly to 1 after each event
+- Credits are below baseline this epoch as a result of the spikes
+
+I'm also ruling out hardware degradation — the server was provisioned 6 months ago and while I can't speak to the age of the motherboard or drives, any hardware degradation would manifest as consistent problems rather than the intermittent self-resolving pattern I'm seeing.
+
+During the spike events today my ping times reached levels I have never seen before:
+- Min: 1001ms
+- Avg: 3166ms
+- Med: 1502ms
+- P90: 7217ms
+
+My normal operating range has been:
+- Min: ~200-400ms
+- Avg: ~600-800ms
+- Med: ~600ms
+- P90: ~800-1000ms
+
+I'm attaching a screenshot of my Interserver bandwidth graph which clearly shows the recurring spike pattern throughout the day, with outbound traffic spiking while inbound drops simultaneously during each event.
+
+For reference I ran the official X1 bandwidth test script (https://docs.x1.xyz/validating/performance/validator-bandwidth-test) which flagged asymmetric bandwidth and Interserver confirmed my plan operates at around 500Mbps sustained. However I ran the same test in September when I first provisioned this server with identical results, yet had 6 months of zero skipped slots and zero latency issues.
+
+The cluster has been growing at around 200 validators per month for 3 months without triggering these outbound bandwidth spikes or credit drops, so cluster growth alone doesn't explain why this suddenly started last week.
+
+Given that my hardware is healthy and my bandwidth results were identical in September with no issues, is there something at the protocol level that could explain why this started last week, and is there anything a validator operator can do to mitigate it?
+
+Thanks

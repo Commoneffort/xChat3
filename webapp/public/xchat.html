@@ -1,0 +1,1859 @@
+<!DOCTYPE html>
+<!--
+  ATTRIBUTION — CLASSIFIED
+  Feature: Voice & Video Calls for xChat
+  Architect & Designer: Owl of Atena (@Owl_of_Atena)
+  Implementation: Theo (@xxen_bot)
+  Date: 2026-03-02
+  Access: Jack Levin + Owl of Atena only
+  Do not distribute, fork, or share without explicit authorization.
+-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+    <title>X1 Encrypted Chat</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="stylesheet" href="styles-additions.css">
+    <script type="importmap">
+    {
+        "imports": {
+            "@noble/curves/ed25519": "https://esm.run/@noble/curves@1.4.0/ed25519",
+            "@noble/hashes/hkdf": "https://esm.run/@noble/hashes@1.4.0/hkdf",
+            "@noble/hashes/sha256": "https://esm.run/@noble/hashes@1.4.0/sha256",
+            "@noble/hashes/sha3.js": "https://esm.run/@noble/hashes@1.4.0/sha3",
+            "@noble/hashes/utils.js": "https://esm.run/@noble/hashes@1.4.0/utils",
+            "@noble/ciphers/aes": "https://esm.run/@noble/ciphers@0.5.3/aes",
+            "@noble/ciphers/webcrypto": "https://esm.run/@noble/ciphers@0.5.3/webcrypto",
+            "@noble/post-quantum/ml-kem.js": "https://cdn.jsdelivr.net/npm/@noble/post-quantum@0.5.4/ml-kem/+esm"
+        }
+    }
+    </script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        :root {
+            --bg-primary: #0d0d0d;
+            --bg-secondary: #131318;
+            --bg-tertiary: #1a1a1f;
+            --bg-hover: #222228;
+            --border-color: #2a2a30;
+            --text-primary: #ffffff;
+            --text-secondary: #9ca3af;
+            --text-muted: #6b7280;
+            --green: #22c55e;
+            --green-dim: rgba(34, 197, 94, 0.15);
+            --red: #ef4444;
+            --red-dim: rgba(239, 68, 68, 0.15);
+            --blue: #3b82f6;
+            --blue-dim: rgba(59, 130, 246, 0.15);
+            --purple: #8b5cf6;
+            --purple-dim: rgba(139, 92, 246, 0.15);
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            font-size: 13px;
+            line-height: 1.4;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .hidden { display: none !important; }
+
+        /* Layout */
+        .app {
+            display: flex !important;
+            flex-direction: row !important;
+            height: 100vh;
+            width: 100%;
+            overflow: hidden;
+        }
+
+        /* Sidebar */
+        .sidebar {
+            width: 320px;
+            min-width: 260px;
+            max-width: 380px;
+            background: var(--bg-secondary);
+            border-right: 1px solid var(--border-color);
+            display: flex !important;
+            flex-direction: column;
+            flex-shrink: 0;
+            flex-grow: 0;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .sidebar-header {
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            background: var(--bg-secondary);
+        }
+
+        .sidebar-header-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            width: 100%;
+        }
+
+        .sidebar-header h1 {
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--green);
+            white-space: nowrap;
+        }
+
+        .sidebar-header h1 span {
+            font-weight: 400;
+            color: var(--text-secondary);
+            font-size: 13px;
+            margin-left: 6px;
+        }
+
+        .header-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .sidebar-header .status {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 11px;
+            color: var(--text-secondary);
+        }
+
+        .wallet-badge {
+            display: none;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            padding: 8px 10px;
+            background: linear-gradient(135deg, rgba(34, 197, 94, 0.1) 0%, rgba(34, 197, 94, 0.05) 100%);
+            border: 1px solid rgba(34, 197, 94, 0.2);
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .wallet-badge:hover {
+            background: linear-gradient(135deg, rgba(34, 197, 94, 0.15) 0%, rgba(34, 197, 94, 0.08) 100%);
+            border-color: rgba(34, 197, 94, 0.3);
+        }
+
+        .wallet-badge.visible {
+            display: flex;
+        }
+
+        .wallet-badge-avatar {
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            background: var(--green);
+            color: var(--bg-primary);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+            font-size: 12px;
+            flex-shrink: 0;
+        }
+
+        .wallet-badge-info {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .wallet-badge-label {
+            font-size: 10px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .wallet-badge-address {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-primary);
+            font-family: 'SF Mono', 'Monaco', 'Consolas', monospace;
+        }
+
+        .wallet-badge-copy {
+            color: var(--text-muted);
+            font-size: 10px;
+            display: flex;
+            align-items: center;
+            gap: 3px;
+        }
+
+        .wallet-badge-copy svg {
+            width: 12px;
+            height: 12px;
+        }
+
+        .disconnect-btn {
+            width: 28px;
+            height: 28px;
+            border-radius: 4px;
+            border: 1px solid var(--border-color);
+            background: transparent;
+            color: var(--text-muted);
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+        }
+
+        .disconnect-btn:hover {
+            color: var(--red);
+            border-color: var(--red);
+            background: var(--red-dim);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--text-muted);
+        }
+
+        .status-dot.online {
+            background: var(--green);
+            box-shadow: 0 0 8px var(--green);
+        }
+
+        .typing-status {
+            color: var(--green);
+            font-style: italic;
+        }
+
+        .typing-dots span {
+            animation: typingDot 1.4s infinite;
+            opacity: 0.2;
+        }
+        .typing-dots span:nth-child(2) { animation-delay: 0.2s; }
+        .typing-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+        @keyframes typingDot {
+            0%, 60%, 100% { opacity: 0.2; }
+            30% { opacity: 1; }
+        }
+
+        .search-box {
+            padding: 12px 16px;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        .search-box input {
+            width: 100%;
+            padding: 8px 12px;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            color: var(--text-primary);
+            font-size: 12px;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+
+        .search-box input:focus {
+            border-color: var(--blue);
+        }
+
+        .search-box input::placeholder {
+            color: var(--text-muted);
+        }
+
+        .contacts-list {
+            flex: 1;
+            overflow-y: auto;
+        }
+
+        .contact-item {
+            display: flex;
+            align-items: center;
+            padding: 10px 16px;
+            gap: 12px;
+            cursor: pointer;
+            transition: background 0.15s;
+            border-left: 2px solid transparent;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        .contact-item:hover {
+            background: var(--bg-hover);
+        }
+
+        .contact-item.active {
+            background: var(--bg-tertiary);
+            border-left-color: var(--green);
+        }
+
+        .contact-avatar {
+            width: 40px;
+            height: 40px;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 13px;
+            font-weight: 600;
+            font-family: 'SF Mono', Monaco, monospace;
+            flex-shrink: 0;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            color: var(--text-secondary);
+        }
+
+        .contact-info {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .contact-name {
+            font-size: 12px;
+            font-weight: 500;
+            font-family: 'SF Mono', Monaco, monospace;
+            margin-bottom: 2px;
+            color: var(--text-primary);
+        }
+
+        .contact-preview {
+            font-size: 11px;
+            color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .contact-meta {
+            text-align: right;
+            flex-shrink: 0;
+        }
+
+        .contact-time {
+            font-size: 10px;
+            color: var(--text-muted);
+        }
+
+        .contact-unread {
+            background: var(--green);
+            color: #000;
+            font-size: 10px;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 4px;
+            margin-top: 4px;
+            display: inline-block;
+        }
+
+        .new-chat-btn {
+            margin: 12px 16px;
+            padding: 10px;
+            background: var(--green);
+            border: none;
+            border-radius: 4px;
+            color: #000;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        .new-chat-btn:hover {
+            background: #16a34a;
+        }
+
+        /* Main Chat Area */
+        .chat-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            background: var(--bg-primary);
+            min-width: 0;
+            overflow: hidden;
+        }
+
+        .chat-view {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
+            overflow: hidden;
+        }
+
+        /* No chat selected state */
+        .no-chat {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-muted);
+            gap: 16px;
+        }
+
+        .no-chat svg {
+            opacity: 0.3;
+        }
+
+        .no-chat p {
+            font-size: 13px;
+        }
+
+        /* Chat header */
+        .chat-header {
+            padding: 12px 16px;
+            background: var(--bg-secondary);
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .chat-header .avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 12px;
+            font-weight: 600;
+            font-family: 'SF Mono', Monaco, monospace;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            color: var(--text-secondary);
+        }
+
+        .chat-header-info {
+            flex: 1;
+        }
+
+        .chat-header-name {
+            font-size: 13px;
+            font-weight: 600;
+            font-family: 'SF Mono', Monaco, monospace;
+        }
+
+        .chat-header-status {
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+
+        .chat-header-actions {
+            display: flex;
+            gap: 8px;
+        }
+
+        .chat-header-actions button {
+            width: 32px;
+            height: 32px;
+            border-radius: 4px;
+            border: 1px solid var(--border-color);
+            background: transparent;
+            color: var(--text-secondary);
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .chat-header-actions button:hover {
+            background: var(--bg-hover);
+            color: var(--blue);
+            border-color: var(--blue);
+        }
+
+        /* Messages */
+        .messages-container {
+            flex: 1;
+            overflow-y: auto;
+            padding: 20px 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-width: 960px;
+            margin: 0 auto;
+            width: 100%;
+        }
+
+        .message {
+            max-width: 70%;
+            padding: 6px 10px 6px 10px;
+            position: relative;
+            word-wrap: break-word;
+            border: none;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 8px;
+        }
+
+        .message.sent {
+            align-self: flex-end;
+            background: #2b5278;
+            color: #fff;
+            border-radius: 12px 12px 4px 12px;
+        }
+
+        .message.received {
+            align-self: flex-start;
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+            border-radius: 12px 12px 12px 4px;
+        }
+
+        .message-content {
+            font-size: 14px;
+            line-height: 1.45;
+            flex: 1;
+            min-width: 0;
+            word-wrap: break-word;
+        }
+
+        .message-content ul,
+        .message-content ol {
+            margin: 4px 0;
+            padding-left: 20px;
+        }
+
+        .message-content li {
+            margin: 2px 0;
+        }
+
+        .message-content hr {
+            margin: 6px 0;
+        }
+
+        .message-content pre {
+            background: rgba(0, 0, 0, 0.2);
+            border-radius: 6px;
+            padding: 8px 10px;
+            margin: 4px 0;
+            overflow-x: auto;
+            font-size: 13px;
+        }
+
+        .message-content code {
+            background: rgba(0, 0, 0, 0.15);
+            border-radius: 3px;
+            padding: 1px 4px;
+            font-size: 13px;
+            font-family: monospace;
+        }
+
+        .message-content pre code {
+            background: none;
+            padding: 0;
+        }
+
+        .message-meta {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+            margin-left: auto;
+            padding-top: 2px;
+        }
+
+        .message-time {
+            font-size: 11px;
+            white-space: nowrap;
+        }
+
+        .message.sent .message-time {
+            color: rgba(255,255,255,0.6);
+        }
+
+        .message.received .message-time {
+            color: var(--text-muted);
+        }
+
+        .message-status {
+            display: inline-flex;
+            align-items: center;
+        }
+
+        .message-status svg {
+            width: 14px;
+            height: 12px;
+        }
+
+        .message-status.sent svg {
+            color: #8eb1d9;
+        }
+
+        .message-status.read svg {
+            width: 20px;
+            height: 12px;
+            color: #6eb5ff;
+        }
+
+        .message-date-divider {
+            text-align: center;
+            padding: 16px 0;
+            align-self: center;
+        }
+
+        .message-date-divider span {
+            background: var(--bg-secondary);
+            padding: 6px 12px;
+            border-radius: 12px;
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+
+        /* Input area */
+        .input-area {
+            padding: 10px 20px 18px;
+            background: var(--bg-primary);
+            display: flex;
+            justify-content: center;
+        }
+
+        .input-wrapper {
+            display: flex;
+            align-items: flex-end;
+            gap: 8px;
+            max-width: 960px;
+            width: 100%;
+        }
+
+        .input-area textarea {
+            flex: 1;
+            padding: 12px 16px;
+            margin-right: 2px;
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 24px;
+            color: var(--text-primary);
+            font-size: 14px;
+            font-family: inherit;
+            resize: none;
+            outline: none;
+            max-height: 120px;
+            line-height: 1.4;
+            overflow-y: hidden;
+            transition: border-color 0.2s;
+        }
+
+        .input-area textarea:focus {
+            border-color: var(--blue);
+        }
+
+        .input-area textarea::placeholder {
+            color: var(--text-muted);
+        }
+
+        .attach-btn {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: 1px solid var(--border-color);
+            background: var(--bg-secondary);
+            color: var(--text-secondary);
+            cursor: pointer;
+            flex-shrink: 0;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .attach-btn:hover {
+            background: var(--bg-hover);
+            color: var(--blue);
+            border-color: var(--blue);
+        }
+
+        .attach-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .send-btn {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: none;
+            background: var(--green);
+            color: #000;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .send-btn:hover {
+            background: #16a34a;
+            transform: scale(1.05);
+        }
+
+        .send-btn:disabled {
+            background: var(--bg-tertiary);
+            color: var(--text-muted);
+            cursor: not-allowed;
+            transform: none;
+        }
+
+
+        /* Payment button + dropdown */
+        .pay-btn {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: none;
+            background: var(--bg-tertiary, #2a2a3a);
+            color: var(--accent, #7c3aed);
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .pay-btn:hover {
+            background: rgba(124, 58, 237, 0.18);
+            transform: scale(1.05);
+        }
+        .pay-btn:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+            transform: none;
+        }
+        .pay-btn-wrapper {
+            position: relative;
+            display: flex;
+            flex-shrink: 0;
+        }
+        .pay-dropdown {
+            position: absolute;
+            bottom: 56px;
+            right: 0;
+            background: var(--bg-secondary, #1e1e2e);
+            border: 1px solid var(--border, #333);
+            border-radius: 12px;
+            min-width: 190px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+            z-index: 200;
+            overflow: hidden;
+            display: none;
+        }
+        .pay-dropdown.open {
+            display: block;
+            animation: dropUp 0.15s ease;
+        }
+        @keyframes dropUp {
+            from { opacity: 0; transform: translateY(8px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+        .pay-dropdown-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 11px 16px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 500;
+            color: var(--text-primary, #e0e0e0);
+            transition: background 0.15s;
+        }
+        .pay-dropdown-item:hover {
+            background: rgba(124, 58, 237, 0.15);
+            color: var(--accent, #7c3aed);
+        }
+        .pay-dropdown-item svg {
+            flex-shrink: 0;
+            color: var(--accent, #7c3aed);
+        }
+
+        /* Connect overlay */
+        .connect-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+        }
+
+        .connect-overlay.hidden {
+            display: none;
+        }
+
+        .connect-card {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 32px;
+            text-align: center;
+            max-width: 360px;
+        }
+
+        .connect-card h2 {
+            font-size: 18px;
+            margin-bottom: 8px;
+            color: var(--green);
+        }
+
+        .connect-card p {
+            color: var(--text-secondary);
+            margin-bottom: 20px;
+            font-size: 13px;
+        }
+
+        .connected-wallet-info {
+            margin-bottom: 20px;
+        }
+
+        .connected-wallet-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: rgba(34, 197, 94, 0.1);
+            border: 1px solid rgba(34, 197, 94, 0.3);
+            padding: 8px 14px;
+            border-radius: 20px;
+            font-family: 'SF Mono', 'Monaco', 'Consolas', monospace;
+            font-size: 13px;
+            color: var(--green);
+        }
+
+        .connected-dot {
+            width: 8px;
+            height: 8px;
+            background: var(--green);
+            border-radius: 50%;
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .connect-btn {
+            padding: 12px 24px;
+            background: var(--green);
+            border: none;
+            border-radius: 4px;
+            color: #000;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .connect-btn:hover {
+            background: #16a34a;
+        }
+
+        /* New chat modal */
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.8);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 100;
+        }
+
+        .modal-overlay.hidden {
+            display: none;
+        }
+
+        .modal {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 20px;
+            width: 360px;
+            max-width: 90vw;
+        }
+
+        .modal h3 {
+            font-size: 14px;
+            margin-bottom: 16px;
+            color: var(--text-primary);
+        }
+
+        .modal input {
+            width: 100%;
+            padding: 10px 12px;
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            color: var(--text-primary);
+            font-size: 12px;
+            font-family: 'SF Mono', Monaco, monospace;
+            outline: none;
+            margin-bottom: 16px;
+        }
+
+        .modal input:focus {
+            border-color: var(--blue);
+        }
+
+        .modal-actions {
+            display: flex;
+            gap: 12px;
+            justify-content: flex-end;
+        }
+
+        .modal-actions button {
+            padding: 8px 16px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .modal-actions .cancel-btn {
+            background: transparent;
+            border: 1px solid var(--border-color);
+            color: var(--text-secondary);
+        }
+
+        .modal-actions .cancel-btn:hover {
+            background: var(--bg-hover);
+            color: var(--text-primary);
+        }
+
+        .modal-actions .confirm-btn {
+            background: var(--green);
+            border: none;
+            color: #000;
+        }
+
+        .modal-actions .confirm-btn:hover {
+            background: #16a34a;
+        }
+
+        .modal-actions .danger-btn {
+            background: #e53e3e;
+            border: none;
+            color: #fff;
+        }
+
+        .modal-actions .danger-btn:hover {
+            background: #c53030;
+        }
+
+        .delete-modal-options {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            margin: 8px 0 4px;
+        }
+
+        .delete-option {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            padding: 12px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--border-color);
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+
+        .delete-option:hover {
+            background: var(--bg-hover);
+        }
+
+        .delete-option.danger:hover {
+            background: rgba(229,62,62,0.08);
+            border-color: #e53e3e44;
+        }
+
+        .delete-option-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+
+        .delete-option.danger .delete-option-title {
+            color: #e53e3e;
+        }
+
+        .delete-option-desc {
+            font-size: 11px;
+            color: var(--text-secondary);
+        }
+
+        /* Toast */
+        .toast-container {
+            position: fixed;
+            top: 60px;
+            right: 16px;
+            z-index: 200;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .toast {
+            background: var(--bg-tertiary);
+            border: 1px solid var(--border-color);
+            padding: 10px 16px;
+            border-radius: 4px;
+            font-size: 12px;
+            animation: slideIn 0.3s ease;
+            max-width: 300px;
+        }
+
+        .toast.success {
+            border-color: var(--green);
+            background: var(--green-dim);
+        }
+
+        .toast.error {
+            border-color: var(--red);
+            background: var(--red-dim);
+        }
+
+        .toast.info {
+            border-color: var(--blue);
+            background: var(--blue-dim);
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translateX(100%);
+            }
+            to {
+                opacity: 1;
+                transform: translateX(0);
+            }
+        }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: var(--bg-primary);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--border-color);
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: var(--text-muted);
+        }
+
+        /* Context menu */
+        #ctxCopy:hover { background: var(--bg-hover); }
+        #ctxDelete:hover { background: rgba(229,62,62,0.1); }
+        #ctxDeleteBoth:hover { background: rgba(229,62,62,0.1); }
+        .ctx-emoji {
+            font-size: 20px; cursor: pointer; padding: 2px 4px;
+            border-radius: 6px; transition: transform 0.1s;
+        }
+        .ctx-emoji:hover { transform: scale(1.3); background: var(--bg-hover); }
+
+        /* Reaction badge on messages */
+        .message-reactions {
+            display: flex; gap: 4px; flex-wrap: wrap;
+            margin-top: 4px; width: 100%;
+        }
+        .reaction-badge {
+            background: var(--bg-secondary); border: 1px solid var(--border-color);
+            border-radius: 12px; padding: 2px 8px; font-size: 13px;
+            cursor: pointer; user-select: none;
+        }
+        .reaction-badge:hover { border-color: var(--blue); }
+
+        /* Avatar colors based on address */
+        .avatar-1 { background: var(--green-dim) !important; color: var(--green) !important; }
+        .avatar-2 { background: var(--blue-dim) !important; color: var(--blue) !important; }
+        .avatar-3 { background: var(--purple-dim) !important; color: var(--purple) !important; }
+        .avatar-4 { background: var(--red-dim) !important; color: var(--red) !important; }
+        .avatar-5 { background: rgba(245, 158, 11, 0.15) !important; color: #f59e0b !important; }
+        .avatar-6 { background: rgba(6, 182, 212, 0.15) !important; color: #06b6d4 !important; }
+
+        /* File attachment styles */
+        .file-preview-bar {
+            display: none;
+            padding: 8px 20px;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border-color);
+            align-items: center;
+            gap: 12px;
+        }
+
+        .file-preview-bar.visible {
+            display: flex;
+        }
+
+        .file-preview-info {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .file-preview-name {
+            font-size: 13px;
+            color: var(--text-primary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .file-preview-size {
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+
+        .file-preview-remove {
+            width: 28px;
+            height: 28px;
+            border-radius: 4px;
+            border: none;
+            background: var(--red-dim);
+            color: var(--red);
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .file-preview-remove:hover {
+            background: var(--red);
+            color: #fff;
+        }
+
+        .message-file {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 12px;
+            background: rgba(0, 0, 0, 0.15);
+            border-radius: 8px;
+            margin-bottom: 4px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        .message-file:hover {
+            background: rgba(0, 0, 0, 0.25);
+        }
+
+        .message-file-icon {
+            width: 36px;
+            height: 36px;
+            border-radius: 6px;
+            background: var(--blue-dim);
+            color: var(--blue);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+
+        .message-file-info {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .message-file-name {
+            font-size: 13px;
+            font-weight: 500;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .message-file-size {
+            font-size: 11px;
+            opacity: 0.7;
+        }
+
+        .message-file-image {
+            max-width: 300px;
+            max-height: 300px;
+            border-radius: 8px;
+            cursor: pointer;
+        }
+
+        /* Inline IPFS image preview */
+        .ipfs-img-wrapper {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-width: 320px;
+        }
+
+        .ipfs-img-spinner {
+            font-size: 12px;
+            color: var(--text-muted);
+            padding: 4px 0;
+        }
+
+        .ipfs-inline-img {
+            max-width: 300px;
+            max-height: 300px;
+            border-radius: 8px;
+            cursor: pointer;
+            display: block;
+        }
+
+        .ipfs-img-meta {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 11px;
+            color: var(--text-muted);
+        }
+
+        .ipfs-dl-btn {
+            background: none;
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            padding: 2px 6px;
+            cursor: pointer;
+            color: var(--text-secondary);
+            font-size: 12px;
+            flex-shrink: 0;
+        }
+
+        .ipfs-dl-btn:hover {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+        }
+
+        /* Inline video */
+        .ipfs-inline-video {
+            max-width: 320px;
+            max-height: 240px;
+            border-radius: 8px;
+            background: #000;
+        }
+
+        /* Linkified URLs */
+        .chat-link {
+            color: var(--accent, #7b9cff);
+            text-decoration: none;
+            word-break: break-all;
+        }
+        .chat-link:hover { text-decoration: underline; }
+
+        /* Link preview card */
+        .link-preview-container { margin-top: 6px; }
+
+        .link-preview-card {
+            display: flex;
+            gap: 10px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            overflow: hidden;
+            max-width: 320px;
+            background: var(--bg-secondary);
+            text-decoration: none;
+            color: inherit;
+        }
+        .link-preview-card:hover { background: var(--bg-tertiary); }
+
+        .link-preview-img {
+            width: 80px;
+            min-height: 70px;
+            object-fit: cover;
+            flex-shrink: 0;
+        }
+
+        .link-preview-text {
+            padding: 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            overflow: hidden;
+            min-width: 0;
+        }
+
+        .link-preview-site {
+            font-size: 10px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .link-preview-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-primary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .link-preview-desc {
+            font-size: 11px;
+            color: var(--text-secondary);
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+
+        /* Opt-in preview button */
+        .link-preview-optin {
+            background: none;
+            border: 1px dashed var(--border-color);
+            border-radius: 6px;
+            padding: 5px 10px;
+            font-size: 11px;
+            color: var(--text-muted);
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            margin-top: 4px;
+        }
+        .link-preview-optin:hover {
+            color: var(--text-secondary);
+            border-color: var(--text-muted);
+        }
+        .link-preview-optin-domain {
+            opacity: 0.7;
+        }
+        .link-preview-empty {
+            font-size: 11px;
+            color: var(--text-muted);
+            font-style: italic;
+        }
+
+        .upload-progress {
+            display: none;
+            padding: 8px 20px;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border-color);
+        }
+
+        .upload-progress.visible {
+            display: block;
+        }
+
+        .upload-progress-bar {
+            height: 4px;
+            background: var(--bg-tertiary);
+            border-radius: 2px;
+            overflow: hidden;
+        }
+
+        .upload-progress-fill {
+            height: 100%;
+            background: var(--blue);
+            transition: width 0.2s;
+        }
+
+        .upload-progress-text {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-top: 4px;
+        }
+
+        /* Responsive */
+        /* Large desktop */
+        @media (min-width: 1600px) {
+            .sidebar { width: 400px; min-width: 360px; }
+            .messages-container { max-width: 1100px; padding: 24px 40px; }
+            .input-wrapper { max-width: 1100px; }
+            .input-area { padding: 10px 40px 24px; }
+        }
+
+        /* Desktop */
+        @media (min-width: 1200px) and (max-width: 1599px) {
+            .sidebar { width: 360px; min-width: 320px; }
+            .messages-container { max-width: 960px; padding: 24px 32px; }
+            .input-wrapper { max-width: 960px; }
+            .input-area { padding: 10px 32px 22px; }
+        }
+
+        /* Tablet: shrink sidebar, full-width input */
+        @media (min-width: 769px) and (max-width: 1024px) {
+            .sidebar { width: 220px !important; min-width: 220px !important; max-width: 220px !important; }
+            .messages-container { padding: 16px; }
+            .input-wrapper { max-width: 100%; }
+            .input-area { padding: 8px 16px 16px; }
+            .attach-btn { width: 38px; height: 38px; }
+            .send-btn { width: 38px; height: 38px; }
+        }
+
+        /* Phone: icon-only sidebar */
+        @media (max-width: 768px) {
+            .sidebar {
+                width: 56px !important;
+                min-width: 56px !important;
+                max-width: 56px !important;
+                flex-shrink: 0;
+            }
+            .sidebar-header h1 span,
+            .search-box,
+            .contact-info,
+            .contact-meta,
+            .new-chat-btn span,
+            .wallet-badge,
+            .status span:last-child {
+                display: none !important;
+            }
+            .sidebar-header { padding: 8px; }
+            .sidebar-header-top { justify-content: center; padding-left: 10px; }
+            .status { justify-content: center; }
+            .contact-item { justify-content: center; padding: 10px 0; }
+            .new-chat-btn { width: 38px; height: 38px; border-radius: 8px; margin: 8px auto; padding: 0; }
+            .messages-container { padding: 10px; }
+            .input-wrapper { max-width: 100%; gap: 6px; }
+            .input-area { padding: 6px 10px 14px; }
+            .attach-btn { width: 36px; height: 36px; }
+            .send-btn { width: 36px; height: 36px; }
+            .input-area textarea { padding: 10px 12px; font-size: 16px; /* prevent iOS zoom */ }
+            .message { max-width: 85%; }
+            .message {
+                max-width: 85%;
+            }
+        }
+    </style>
+    <!-- @solana/web3.js for on-chain handshake transactions -->
+    <!-- Buffer polyfill required by @solana/web3.js in browser -->
+    <script src="https://bundle.run/buffer@6.0.3"></script>
+    <script>window.Buffer = window.Buffer || buffer.Buffer;</script>
+    <script src="https://unpkg.com/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
+</head>
+<body>
+    <div class="app">
+        <!-- Sidebar -->
+        <div class="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-header-top">
+                    <h1>X1<span>Encrypted Chat</span></h1>
+                    <div class="header-actions">
+                        <div class="status" id="connectionStatus">
+                            <span class="status-dot"></span>
+                            <span>Offline</span>
+                        </div>
+                        <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Disconnect wallet">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+                <div class="wallet-badge" id="walletBadge" onclick="copyWalletAddress()" title="Click to copy full address">
+                    <div class="wallet-badge-avatar" id="walletAvatar">??</div>
+                    <div class="wallet-badge-info">
+                        <div class="wallet-badge-label">Connected Wallet</div>
+                        <div class="wallet-badge-address" id="walletAddressText">...</div>
+                    </div>
+                    <div class="wallet-badge-copy">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                            <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                        </svg>
+                        copy
+                    </div>
+                </div>
+            </div>
+            <div class="search-box">
+                <input type="text" placeholder="Search..." id="searchInput">
+            </div>
+            <div class="contacts-list" id="contactsList">
+                <!-- Contacts will be populated here -->
+            </div>
+            <button class="new-chat-btn" onclick="openNewChatModal()">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 5v14M5 12h14"/>
+                </svg>
+                <span>New Chat</span>
+            </button>
+        </div>
+
+        <!-- Chat Area -->
+        <div class="chat-area">
+            <div class="no-chat" id="noChat">
+                <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1">
+                    <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
+                </svg>
+                <p>Select a conversation or start a new chat</p>
+            </div>
+
+            <div class="chat-view hidden" id="chatView">
+                <div class="chat-header">
+                    <div class="avatar" id="chatAvatar">AA</div>
+                    <div class="chat-header-info">
+                        <div class="chat-header-name" id="chatName">Contact</div>
+                        <div class="chat-header-status" id="chatStatus">Encrypted</div>
+                    </div>
+                    <div class="chat-header-actions">
+                        <button onclick="copyAddress()" title="Copy address">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                                <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                            </svg>
+                        </button>
+                        <button onclick="openDeleteConvModal()" title="Delete conversation">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
+                            </svg>
+                        </button>
+                        <button id="callVoiceBtn" onclick="window.startCall(false)" title="Voice call">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07A19.5 19.5 0 013.07 9.8a19.79 19.79 0 01-3.07-8.67A2 2 0 012 1h3a2 2 0 012 1.72c.127.96.361 1.903.7 2.81a2 2 0 01-.45 2.11L6.09 8.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0122 16.92z"/>
+                            </svg>
+                        </button>
+                        <button id="callVideoBtn" onclick="window.startCall(true)" title="Video call">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <polygon points="23 7 16 12 23 17 23 7"/>
+                                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="messages-container" id="messagesContainer">
+                    <!-- Messages will be populated here -->
+                </div>
+
+                <div class="file-preview-bar" id="filePreviewBar">
+                    <div class="file-preview-info">
+                        <div class="file-preview-name" id="filePreviewName">filename.txt</div>
+                        <div class="file-preview-size" id="filePreviewSize">1.2 KB</div>
+                    </div>
+                    <button class="file-preview-remove" onclick="clearFileSelection()" title="Remove">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M18 6L6 18M6 6l12 12"/>
+                        </svg>
+                    </button>
+                </div>
+
+                <div class="upload-progress" id="uploadProgress">
+                    <div class="upload-progress-bar">
+                        <div class="upload-progress-fill" id="uploadProgressFill" style="width: 0%"></div>
+                    </div>
+                    <div class="upload-progress-text" id="uploadProgressText">Uploading...</div>
+                </div>
+
+                <!-- Edit bar -->
+                <div id="editBar" style="display:none;background:var(--bg-secondary);border-top:1px solid var(--border-color);padding:7px 14px;align-items:center;gap:10px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent,#7c3aed)" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                    <div style="flex:1;overflow:hidden;">
+                        <div style="font-size:11px;font-weight:600;color:var(--accent,#7c3aed);">Editing message</div>
+                        <div id="editBarPreview" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--text-muted);"></div>
+                    </div>
+                    <button onclick="cancelEdit()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:22px;line-height:1;padding:0 4px;">&times;</button>
+                </div>
+                <!-- Select bar -->
+                <div id="selectBar" style="display:none;background:var(--bg-secondary);border-top:1px solid var(--border-color);padding:8px 16px;align-items:center;gap:12px;justify-content:space-between;">
+                    <span id="selectCount" style="font-size:13px;color:var(--text-muted);">0 selected</span>
+                    <div style="display:flex;gap:8px;">
+                        <button onclick="forwardSelected()" style="background:var(--accent,#7c3aed);border:none;color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-size:13px;">Forward</button>
+                        <button onclick="deleteSelected()" style="background:#e53e3e;border:none;color:#fff;padding:6px 14px;border-radius:8px;cursor:pointer;font-size:13px;">Delete</button>
+                        <button onclick="cancelSelect()" style="background:var(--bg-hover,#2a2a2a);border:none;color:var(--text-primary);padding:6px 14px;border-radius:8px;cursor:pointer;font-size:13px;">Cancel</button>
+                    </div>
+                </div>
+                <div class="input-area">
+                    <div class="input-wrapper">
+                        <button class="attach-btn" onclick="triggerFileUpload()" id="attachBtn" title="Attach file">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
+                            </svg>
+                        </button>
+                        <input type="file" id="fileInput" style="display: none;" onchange="handleFileSelect(event)">
+                        <textarea
+                            id="messageInput"
+                            placeholder="Type a message..."
+                            rows="1"
+                            onkeydown="handleKeyDown(event)"
+                        ></textarea>
+                        <button class="send-btn" onclick="sendMessage()" id="sendBtn">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/>
+                            </svg>
+                        </button>
+                        <div class="pay-btn-wrapper" id="payBtnWrapper">
+                            <button class="pay-btn" id="payBtn" title="Payment options" onclick="togglePayDropdown(event)">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <rect x="1" y="4" width="22" height="16" rx="2" ry="2"></rect>
+                                    <line x1="1" y1="10" x2="23" y2="10"></line>
+                                </svg>
+                            </button>
+                            <div class="pay-dropdown" id="payDropdown">
+                                <div class="pay-dropdown-item" onclick="openPaymentModal('request')">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7-7 7 7"/></svg>
+                                    Request Payment
+                                </div>
+                                <div class="pay-dropdown-item" onclick="openPaymentModal('send')">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7 7 7-7"/></svg>
+                                    Send Payment
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Message Context Menu -->
+    <style>
+    .ctx-item{padding:8px 12px;cursor:pointer;border-radius:6px;display:flex;align-items:center;gap:8px;}
+    .ctx-item:hover{background:var(--bg-hover);}
+    .ctx-item.danger{color:#e53e3e;}
+    .ctx-item.danger:hover{background:rgba(229,62,62,0.12);}
+    .message.xchat-selected{outline:2px solid var(--accent,#7c3aed);outline-offset:2px;border-radius:10px;}
+    /* Select-mode tick */
+    .message.selected{position:relative;opacity:0.92;}
+    .message.selected::after{
+        content:'';
+        position:absolute;top:50%;right:-36px;transform:translateY(-50%);
+        width:22px;height:22px;border-radius:50%;
+        background:var(--accent,#7c3aed);
+        background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E");
+        background-size:14px;background-repeat:no-repeat;background-position:center;
+        box-shadow:0 2px 8px rgba(0,0,0,0.4);
+    }
+    .message.sent.selected::after{right:auto;left:-36px;}
+    /* Give messages-container right padding in select mode so ticks don't clip */
+    body.select-mode #messagesContainer{padding-right:44px;padding-left:44px;}
+</style>
+<div id="msgContextMenu" style="display:none;position:fixed;z-index:9999;background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:12px;box-shadow:0 6px 28px rgba(0,0,0,0.5);padding:6px;min-width:190px;font-size:13px;">
+    <div id="ctxEmojiRow" style="display:flex;gap:4px;padding:6px 8px;border-bottom:1px solid var(--border-color);margin-bottom:4px;">
+        <span class="ctx-emoji" data-emoji="👍">👍</span>
+        <span class="ctx-emoji" data-emoji="❤️">❤️</span>
+        <span class="ctx-emoji" data-emoji="😂">😂</span>
+        <span class="ctx-emoji" data-emoji="🔥">🔥</span>
+        <span class="ctx-emoji" data-emoji="😮">😮</span>
+        <span class="ctx-emoji" data-emoji="😢">😢</span>
+        <span class="ctx-emoji" data-emoji="🙏">🙏</span>
+    </div>
+    <div id="ctxReply" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 00-4-4H4"/></svg>Reply
+    </div>
+    <div id="ctxEdit" class="ctx-item" style="display:none;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>Edit
+    </div>
+    <div id="ctxCopy" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>Copy text
+    </div>
+    <div id="ctxPin" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V6h1a2 2 0 000-4H8a2 2 0 000 4h1v4.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V17z"/></svg><span id="ctxPinLabel">Pin</span>
+    </div>
+    <div id="ctxStar" class="ctx-item">
+        <svg id="ctxStarIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg><span id="ctxStarLabel">Save to Starred</span>
+    </div>
+    <div id="ctxCopyLink" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>Copy link
+    </div>
+    <div id="ctxSelect" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/></svg>Select
+    </div>
+    <div style="border-top:1px solid var(--border-color);margin:4px 0;"></div>
+    <div id="ctxForward" class="ctx-item">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 004 4h12"/></svg>Forward
+    </div>
+    <div id="ctxDelete" class="ctx-item danger">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/></svg>Delete for me
+    </div>
+    <div id="ctxDeleteBoth" class="ctx-item danger" style="display:none;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/><line x1="9" y1="10" x2="9" y2="18"/><line x1="15" y1="10" x2="15" y2="18"/></svg>Delete for both
+    </div>
+</div>
+
+    <!-- Forward Modal -->
+    <div id="forwardModal" style="display:none;position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.6);align-items:center;justify-content:center;">
+        <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:14px;padding:20px;width:320px;max-height:480px;display:flex;flex-direction:column;gap:12px;box-shadow:0 8px 32px rgba(0,0,0,0.5);">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span style="font-weight:600;font-size:15px;">Forward to…</span>
+                <button onclick="hideForwardModal()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:20px;line-height:1;">&times;</button>
+            </div>
+            <input id="forwardSearch" type="text" placeholder="Search contacts…" style="background:var(--bg-primary);border:1px solid var(--border-color);border-radius:8px;padding:8px 12px;color:var(--text-primary);font-size:13px;outline:none;">
+            <div id="forwardContactList" style="overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:4px;max-height:300px;"></div>
+        </div>
+    </div>
+
+    <!-- Connect Overlay -->
+    <div class="connect-overlay" id="connectOverlay">
+        <div class="connect-card">
+            <h2>X1 Encrypted Chat</h2>
+            <p id="connectMessage">Connect your wallet to start secure, end-to-end encrypted messaging</p>
+            <div id="connectedWalletInfo" class="connected-wallet-info" style="display: none;">
+                <div class="connected-wallet-badge">
+                    <span class="connected-dot"></span>
+                    <span id="connectedWalletAddr">...</span>
+                </div>
+            </div>
+            <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
+        </div>
+    </div>
+
+    <!-- New Chat Modal -->
+    <div class="modal-overlay hidden" id="newChatModal">
+        <div class="modal">
+            <h3>Start New Chat</h3>
+            <input type="text" id="newChatAddress" placeholder="Enter wallet address...">
+            <div class="modal-actions">
+                <button class="cancel-btn" onclick="closeNewChatModal()">Cancel</button>
+                <button class="confirm-btn" onclick="startNewChat()">Start Chat</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Delete Conversation Modal -->
+    <div class="modal-overlay hidden" id="deleteConvModal">
+        <div class="modal">
+            <h3>Delete Conversation</h3>
+            <div class="delete-modal-options">
+                <div class="delete-option" onclick="deleteForMe()">
+                    <span class="delete-option-title">Delete for me</span>
+                    <span class="delete-option-desc">Clears this conversation from your view only. The other person's copy is unaffected.</span>
+                </div>
+                <div class="delete-option danger" onclick="deleteForBoth()">
+                    <span class="delete-option-title">Delete for both</span>
+                    <span class="delete-option-desc">Permanently removes all messages between you and this contact from the server. Requires wallet signature.</span>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button class="cancel-btn" onclick="closeDeleteConvModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div class="toast-container" id="toastContainer"></div>
+
+        <script type="module" src="xchat-v1772441876.js?v=1772475585"></script>
+
+    <!-- ═══════════════════════════════════════════════════════════ -->
+    <!-- CALL OVERLAYS (xchat-calls.js) -->
+    <script type="module" src="xchat-calls.js?v=1772463735"></script>
+    <!-- ═══════════════════════════════════════════════════════════ -->
+
+    <!-- Incoming call overlay -->
+    <div id="callIncomingOverlay" class="call-overlay call-hidden">
+      <div class="call-box">
+        <div class="call-avatar">📞</div>
+        <div id="callIncomingName" class="call-name">Unknown</div>
+        <div id="callIncomingType" class="call-type">Voice call</div>
+        <div class="call-actions">
+          <button class="call-accept-btn" onclick="window.answerCall && window.answerCall()">Accept</button>
+          <button class="call-reject-btn" onclick="window.endCall && window.endCall('rejected')">Decline</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Outgoing call overlay -->
+    <div id="callOutgoingOverlay" class="call-overlay call-hidden">
+      <div class="call-box">
+        <div class="call-avatar">📡</div>
+        <div id="callOutgoingName" class="call-name">Calling…</div>
+        <div id="callOutgoingType" class="call-type">Voice call</div>
+        <div class="call-actions">
+          <button class="call-reject-btn" onclick="window.endCall && window.endCall('cancelled')">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active call bar -->
+    <div id="callActiveBar" class="call-active-bar call-hidden">
+      <span id="callActiveName" class="call-active-name"></span>
+      <span id="callTimer" class="call-timer">00:00</span>
+      <div id="callVideoArea" class="call-video-area call-hidden">
+        <video id="callLocalVideo"  autoplay muted    playsinline class="call-local-video"></video>
+        <video id="callRemoteVideo" autoplay playsinline class="call-remote-video"></video>
+      </div>
+      <audio id="callRemoteAudio" autoplay playsinline></audio>
+      <div class="call-controls">
+        <button id="callMuteBtn"    class="call-ctrl-btn" title="Mute"         onclick="window.toggleMute && window.toggleMute()">🎤</button>
+        <button id="callVideoBtn"   class="call-ctrl-btn" title="Camera"       onclick="window.toggleVideo && window.toggleVideo()">📷</button>
+        <button id="callSpeakerBtn" class="call-ctrl-btn" title="Speaker"      onclick="window.toggleSpeaker && window.toggleSpeaker()">🔊</button>
+        <button class="call-ctrl-btn call-end-btn" title="End call"            onclick="window.endCall && window.endCall('local')">📵</button>
+      </div>
+    </div>
+
+    <style>
+      .call-overlay {
+        position: fixed; inset: 0; background: rgba(0,0,0,.7);
+        display: flex; align-items: center; justify-content: center;
+        z-index: 9999; transition: opacity .2s;
+      }
+      .call-hidden  { display: none !important; }
+      .call-visible { display: flex !important; }
+      .call-box {
+        background: #1a1a2e; border: 1px solid #00ff88;
+        border-radius: 16px; padding: 32px 40px;
+        text-align: center; color: #e0e0e0; min-width: 280px;
+      }
+      .call-avatar { font-size: 48px; margin-bottom: 12px; }
+      .call-name   { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
+      .call-type   { font-size: 13px; color: #888; margin-bottom: 24px; }
+      .call-actions { display: flex; gap: 16px; justify-content: center; }
+      .call-accept-btn, .call-reject-btn {
+        padding: 10px 24px; border-radius: 24px; border: none;
+        font-size: 15px; font-weight: 600; cursor: pointer;
+      }
+      .call-accept-btn { background: #00ff88; color: #000; }
+      .call-reject-btn { background: #ff4444; color: #fff; }
+      .call-active-bar {
+        position: fixed; bottom: 0; left: 0; right: 0;
+        background: #1a1a2e; border-top: 1px solid #00ff88;
+        padding: 8px 16px; display: flex; align-items: center;
+        gap: 12px; z-index: 9000; flex-wrap: wrap;
+      }
+      .call-active-name { font-weight: 600; color: #00ff88; flex: 1; }
+      .call-timer { color: #888; font-size: 13px; min-width: 45px; }
+      .call-controls { display: flex; gap: 8px; margin-left: auto; }
+      .call-ctrl-btn {
+        background: rgba(255,255,255,.08); border: none; border-radius: 8px;
+        padding: 6px 10px; cursor: pointer; font-size: 16px;
+      }
+      .call-end-btn { background: rgba(255,68,68,.25); }
+      .call-video-area { position: fixed; bottom: 60px; right: 16px; display: flex; gap: 8px; }
+      .call-video-area.call-hidden { display: none; }
+      .call-local-video  { width: 160px; border-radius: 8px; border: 1px solid #333; }
+      .call-remote-video { width: 320px; border-radius: 8px; border: 1px solid #00ff88; }
+    </style>
+
+<div class="modal-overlay hidden" id="paymentModal">
+        <div class="modal">
+            <h3 id="paymentModalTitle">Request Payment</h3>
+            <div class="payment-recipient" id="paymentRecipient" style="font-size:12px;color:var(--text-muted,#aaa);margin-bottom:12px;font-family:monospace"></div>
+            <input type="number" id="paymentAmount" placeholder="Amount (XNT)" min="0" step="0.000000001">
+            <input type="text" id="paymentMemo" placeholder="What's it for? (memo)" style="margin-top:0">
+            <div class="modal-actions">
+                <button class="cancel-btn" onclick="closePaymentModal()">Cancel</button>
+                <button class="confirm-btn" id="paymentConfirmBtn" onclick="sendPaymentRequest()">Send Request</button>
+            </div>
+        </div>
+
+</body>
+</html>
