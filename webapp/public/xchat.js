@@ -528,11 +528,27 @@ async function processIncomingMessage(msg) {
 
         const content = new TextDecoder().decode(plaintext);
 
+        // Route call signals to the calls module (don't render as chat messages)
+        if (content.startsWith('XCHAT_CALL:') && typeof window.tryHandleCallSignal === 'function') {
+            window.tryHandleCallSignal(content, msg.from);
+            return null;
+        }
+
+        // Extract replyTo from JSON payload if present
+        let replyTo = null;
+        try {
+            const parsed = JSON.parse(content);
+            if (parsed && typeof parsed === 'object' && parsed.replyTo) {
+                replyTo = parsed.replyTo;
+            }
+        } catch (_) {}
+
         return {
             id: msg.id,
             from: msg.from,
             to: msg.to,
             content,
+            replyTo,
             timestamp: msg.timestamp,
             direction: isSent ? 'sent' : 'received',
             contactAddress,
@@ -1216,6 +1232,57 @@ function pruneExpiredStreams() {
     }
 }
 
+
+// ============================================================================
+// REPLY-TO (quote a message on double-click)
+// ============================================================================
+
+window.setReplyTo = function(msgId, msgContent, msgDirection) {
+    state.replyTo = { id: msgId, content: msgContent, direction: msgDirection };
+    renderReplyBar();
+    document.getElementById('messageInput')?.focus();
+};
+
+window.clearReplyTo = function() {
+    state.replyTo = null;
+    renderReplyBar();
+};
+
+function renderReplyBar() {
+    let bar = document.getElementById('replyBar');
+    if (!state.replyTo) {
+        if (bar) bar.remove();
+        return;
+    }
+    if (!bar) {
+        const inputArea = document.querySelector('.input-area') ||
+                          document.querySelector('.chat-input') ||
+                          document.getElementById('messageInput')?.closest('div');
+        if (!inputArea) return;
+        bar = document.createElement('div');
+        bar.id = 'replyBar';
+        bar.style.cssText = [
+            'display:flex', 'align-items:center', 'gap:8px',
+            'padding:6px 12px',
+            'background:rgba(255,255,255,0.05)',
+            'border-left:3px solid var(--accent,#7c3aed)',
+            'font-size:13px', 'color:var(--text-muted,#aaa)',
+            'border-radius:4px 4px 0 0',
+            'margin:0 0 0 0'
+        ].join(';');
+        inputArea.insertBefore(bar, inputArea.firstChild);
+    }
+    const preview = escapeHtml((state.replyTo.content || '').slice(0, 80));
+    bar.innerHTML =
+        '<div style="flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;">' +
+            '<span style="color:var(--accent,#7c3aed);font-weight:600;">↩ </span>' + preview +
+            (state.replyTo.content.length > 80 ? '…' : '') +
+        '</div>' +
+        '<button onclick="clearReplyTo()" title="Cancel reply" ' +
+            'style="background:none;border:none;color:var(--text-muted,#aaa);' +
+            'cursor:pointer;font-size:18px;line-height:1;padding:0 4px;">&times;</button>';
+}
+
 function renderMessages() {
     try {
         const container = document.getElementById('messagesContainer');
@@ -1304,8 +1371,18 @@ function renderMessages() {
                 textHtml = renderMarkdown(textContent);
             }
 
+            // Quoted message block (reply-to)
+            let quoteHtml = '';
+            if (msg.replyTo && msg.replyTo.content) {
+                const qText = escapeHtml(msg.replyTo.content.slice(0, 100));
+                const qEllipsis = msg.replyTo.content.length > 100 ? '…' : '';
+                quoteHtml = `<div class="reply-quote" style="border-left:3px solid var(--accent,#7c3aed);padding:4px 8px;margin-bottom:4px;font-size:12px;color:var(--text-muted,#aaa);border-radius:2px;background:rgba(255,255,255,0.04);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${qText}${qEllipsis}</div>`;
+            }
+
+
             html += `
-                <div class="message ${direction}${streamingClass}" data-msg-id="${msg.id}">
+                <div class="message ${direction}${streamingClass}" data-msg-id="${msg.id}"
+                    ${quoteHtml}
                     ${fileHtml}
                     ${textHtml ? `<div class="message-content">${textHtml}${streamingDots}</div>` : ''}
                     <div class="message-meta">
@@ -1327,6 +1404,13 @@ function renderMessages() {
             const msgText = el.querySelector('.message-content')?.textContent?.trim() || '';
 
             const isSent = el.classList.contains('sent');
+            const msgDirection = isSent ? 'sent' : 'received';
+
+            // Double-click to quote/reply
+            el.addEventListener('dblclick', (e) => {
+                e.preventDefault();
+                setReplyTo(msgId, msgText, msgDirection);
+            });
 
             // Right-click
             el.addEventListener('contextmenu', (e) => {
@@ -1424,6 +1508,7 @@ function hideTypingIndicator(fromAddress) {
 window.selectChat = function(address) {
     try {
         state.activeChat = address;
+        clearReplyTo(); // clear any pending reply when switching chats
 
         // Clear unread and mark messages as read
         const contact = state.contacts.get(address);
@@ -1478,6 +1563,11 @@ window.selectChat = function(address) {
                     </svg>
                 </button>
             `;
+        }
+
+        // Inject voice/video call buttons if calls module is loaded
+        if (typeof window.injectCallButtons === 'function') {
+            window.injectCallButtons(address);
         }
 
         updateContactsList();
@@ -2486,9 +2576,14 @@ window.sendMessage = async function() {
         if (content) {
             messagePayload.text = content;
         }
+        // Attach reply context if user quoted a message
+        if (state.replyTo) {
+            messagePayload.replyTo = { id: state.replyTo.id, content: state.replyTo.content };
+        }
 
-        // Backward-compat: pure text stays as plain string, not JSON
-        const finalContent = fileData ? JSON.stringify(messagePayload) : content;
+        // Backward-compat: pure text (no file, no replyTo) stays as plain string, not JSON
+        const hasExtra = fileData || state.replyTo;
+        const finalContent = hasExtra ? JSON.stringify(messagePayload) : content;
         // Post-quantum: wrap inner payload with ML-KEM-768 if session exists
         let _pqContent = finalContent;
         const _lSecret = state.latticeSessions?.get(state.activeChat);
@@ -2538,6 +2633,7 @@ window.sendMessage = async function() {
 
             input.value = '';
             input.style.height = 'auto';
+            clearReplyTo();
             updateContactsList();
             renderMessages();
             return;
@@ -2566,6 +2662,7 @@ window.sendMessage = async function() {
             direction: 'sent',
             file: fileData,  // Include file data for rendering
             text: content,   // Include original text
+            replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : null,
         };
 
         addMessageToChat(state.activeChat, message);
@@ -2573,6 +2670,7 @@ window.sendMessage = async function() {
 
         input.value = '';
         input.style.height = 'auto';
+        clearReplyTo();
         updateContactsList();
         renderMessages();
 
