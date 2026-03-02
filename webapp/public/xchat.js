@@ -1548,27 +1548,11 @@ window.selectChat = function(address) {
         if (chatStatus) chatStatus.textContent = 'End-to-end encrypted';
 
         // Restore standard header actions (copy address + delete) when switching to a real chat
-        const headerActions = document.querySelector('.chat-header-actions');
-        if (headerActions) {
-            headerActions.innerHTML = `
-                <button onclick="copyAddress()" title="Copy address">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                        <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
-                    </svg>
-                </button>
-                <button onclick="openDeleteConvModal()" title="Delete conversation">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
-                    </svg>
-                </button>
-            `;
-        }
-
-        // Inject voice/video call buttons if calls module is loaded
-        if (typeof window.injectCallButtons === 'function') {
-            window.injectCallButtons(address);
-        }
+        // Show call buttons for real chats (they're hidden by default in HTML)
+        const callVoiceBtn = document.getElementById('callVoiceBtn');
+        const callVideoBtn = document.getElementById('callVideoBtn');
+        if (callVoiceBtn) callVoiceBtn.style.display = '';
+        if (callVideoBtn) callVideoBtn.style.display = '';
 
         updateContactsList();
         renderMessages();
@@ -1590,6 +1574,10 @@ window.selectChat = function(address) {
 
 window.selectDemo = async function() {
     state.activeChat = DEMO_ADDRESS;
+
+    // Hide call buttons for demo view
+    ['callVoiceBtn','callVideoBtn','headerUploadBtn'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+    ['headerCopyBtn','headerDeleteBtn'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = ''; });
 
     // Update UI
     const noChat = document.getElementById('noChat');
@@ -1716,17 +1704,10 @@ function renderBookmarksView() {
     const container = document.getElementById('messagesContainer');
     if (!container) return;
 
-    // Swap out chat header actions to show upload button instead of copy/delete
-    const headerActions = document.querySelector('.chat-header-actions');
-    if (headerActions) {
-        headerActions.innerHTML = `
-            <button onclick="triggerBookmarkUpload()" title="Upload file to Bookmarks">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
-                </svg>
-            </button>
-        `;
-    }
+    // Swap header buttons for vault view
+    const _vv = (id, show) => { const el = document.getElementById(id); if (el) el.style.display = show ? '' : 'none'; };
+    _vv('callVoiceBtn', false); _vv('callVideoBtn', false);
+    _vv('headerUploadBtn', true); _vv('headerCopyBtn', false); _vv('headerDeleteBtn', false);
 
     const bookmarks = state.bookmarks || [];
 

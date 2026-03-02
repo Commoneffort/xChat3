@@ -1281,13 +1281,24 @@
                         <div class="chat-header-status" id="chatStatus">Encrypted</div>
                     </div>
                     <div class="chat-header-actions">
-                        <button onclick="copyAddress()" title="Copy address">
+                        <button id="callVoiceBtn" onclick="window.startCall && window.startCall(false)" title="Voice call" style="display:none">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07A19.5 19.5 0 013.07 9.81a19.79 19.79 0 01-3.07-8.67A2 2 0 012 0h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L6.11 7.5a16 16 0 006.39 6.39l1.85-1.85a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 13.88v3.04z"/></svg>
+                        </button>
+                        <button id="callVideoBtn" onclick="window.startCall && window.startCall(true)" title="Video call" style="display:none">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l4.553-2.069A1 1 0 0121 8.82v6.36a1 1 0 01-1.447.894L15 14M3 8a2 2 0 00-2 2v4a2 2 0 002 2h10a2 2 0 002-2v-4a2 2 0 00-2-2H3z"/></svg>
+                        </button>
+                        <button id="headerUploadBtn" onclick="triggerBookmarkUpload()" title="Upload file to Bookmarks" style="display:none">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/>
+                            </svg>
+                        </button>
+                        <button id="headerCopyBtn" onclick="copyAddress()" title="Copy address">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                                 <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
                             </svg>
                         </button>
-                        <button onclick="openDeleteConvModal()" title="Delete conversation">
+                        <button id="headerDeleteBtn" onclick="openDeleteConvModal()" title="Delete conversation">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"/>
                             </svg>
