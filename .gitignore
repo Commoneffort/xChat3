@@ -5,5 +5,3 @@ node_modules/
 *.db-wal
 stanley-wallet.json
 .env
-*.bak
-*.bak.*

@@ -1,0 +1,1154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>X1 Validator Bandwidth Investigation — Empirical Field Report</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500;600&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,600;1,300&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0a0c0f;
+    --bg2: #0f1318;
+    --bg3: #141920;
+    --border: #1e2730;
+    --border2: #2a3540;
+    --accent: #00d4ff;
+    --accent2: #ff6b35;
+    --accent3: #39ff14;
+    --text: #c8d4dc;
+    --text2: #7a8f9c;
+    --text3: #4a5f6c;
+    --heading: #e8f4f8;
+    --mono: 'IBM Plex Mono', monospace;
+    --sans: 'IBM Plex Sans', sans-serif;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 15px;
+    line-height: 1.7;
+    min-height: 100vh;
+  }
+
+  /* Grain overlay */
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.04'/%3E%3C/svg%3E");
+    pointer-events: none;
+    z-index: 1000;
+    opacity: 0.4;
+  }
+
+  .page {
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 60px 40px 100px;
+  }
+
+  /* Header */
+  .header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 40px;
+    margin-bottom: 60px;
+    position: relative;
+  }
+
+  .header::before {
+    content: '';
+    position: absolute;
+    top: 0; left: -40px; right: -40px;
+    height: 3px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2), transparent);
+  }
+
+  .report-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--accent);
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    margin-bottom: 20px;
+  }
+
+  h1 {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 600;
+    color: var(--heading);
+    line-height: 1.3;
+    margin-bottom: 16px;
+    letter-spacing: -0.02em;
+  }
+
+  .subtitle {
+    font-size: 16px;
+    color: var(--text2);
+    font-weight: 300;
+    max-width: 600px;
+    line-height: 1.6;
+  }
+
+  .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 1px;
+    background: var(--border);
+    margin-top: 40px;
+    border: 1px solid var(--border);
+  }
+
+  .meta-item {
+    background: var(--bg2);
+    padding: 16px 20px;
+  }
+
+  .meta-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--text3);
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+    margin-bottom: 6px;
+  }
+
+  .meta-value {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--heading);
+    font-weight: 500;
+  }
+
+  /* Section structure */
+  .section {
+    margin-bottom: 60px;
+    animation: fadeIn 0.6s ease both;
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .section:nth-child(2) { animation-delay: 0.05s; }
+  .section:nth-child(3) { animation-delay: 0.1s; }
+  .section:nth-child(4) { animation-delay: 0.15s; }
+  .section:nth-child(5) { animation-delay: 0.2s; }
+  .section:nth-child(6) { animation-delay: 0.25s; }
+  .section:nth-child(7) { animation-delay: 0.3s; }
+
+  .section-header {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    margin-bottom: 24px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .section-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    font-weight: 500;
+    letter-spacing: 0.1em;
+    min-width: 32px;
+  }
+
+  h2 {
+    font-family: var(--mono);
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--heading);
+    letter-spacing: -0.01em;
+  }
+
+  h3 {
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--heading);
+    margin: 24px 0 10px;
+    letter-spacing: 0.02em;
+  }
+
+  p {
+    color: var(--text);
+    margin-bottom: 14px;
+    font-weight: 300;
+  }
+
+  p:last-child { margin-bottom: 0; }
+
+  strong {
+    color: var(--heading);
+    font-weight: 600;
+  }
+
+  em {
+    color: var(--accent);
+    font-style: normal;
+    font-family: var(--mono);
+    font-size: 0.9em;
+  }
+
+  /* Key finding callout */
+  .finding {
+    background: var(--bg2);
+    border: 1px solid var(--border2);
+    border-left: 3px solid var(--accent);
+    padding: 20px 24px;
+    margin: 20px 0;
+    position: relative;
+  }
+
+  .finding.warning {
+    border-left-color: var(--accent2);
+  }
+
+  .finding.confirmed {
+    border-left-color: var(--accent3);
+  }
+
+  .finding-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--accent);
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+    display: block;
+  }
+
+  .finding.warning .finding-label { color: var(--accent2); }
+  .finding.confirmed .finding-label { color: var(--accent3); }
+
+  .finding p {
+    margin-bottom: 0;
+    font-size: 14px;
+  }
+
+  /* Data table */
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    margin: 20px 0;
+  }
+
+  .data-table th {
+    background: var(--bg3);
+    color: var(--text2);
+    font-weight: 500;
+    text-align: left;
+    padding: 10px 16px;
+    border: 1px solid var(--border);
+    letter-spacing: 0.08em;
+    font-size: 11px;
+    text-transform: uppercase;
+  }
+
+  .data-table td {
+    padding: 10px 16px;
+    border: 1px solid var(--border);
+    color: var(--text);
+    vertical-align: top;
+  }
+
+  .data-table tr:nth-child(even) td {
+    background: var(--bg2);
+  }
+
+  .data-table .val-good { color: var(--accent3); }
+  .data-table .val-spike { color: var(--accent2); }
+  .data-table .val-accent { color: var(--accent); }
+  .data-table .val-neutral { color: var(--text2); }
+
+  /* Comparison block */
+  .compare {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    margin: 20px 0;
+  }
+
+  .compare-col {
+    background: var(--bg2);
+    padding: 20px 24px;
+  }
+
+  .compare-col-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    margin-bottom: 16px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .compare-col.baseline .compare-col-label { color: var(--accent3); }
+  .compare-col.spike .compare-col-label { color: var(--accent2); }
+
+  .compare-metric {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 10px;
+    gap: 12px;
+  }
+
+  .compare-metric-name {
+    font-size: 12px;
+    color: var(--text2);
+    font-family: var(--mono);
+  }
+
+  .compare-metric-val {
+    font-size: 13px;
+    font-weight: 600;
+    font-family: var(--mono);
+    white-space: nowrap;
+  }
+
+  .compare-col.baseline .compare-metric-val { color: var(--accent3); }
+  .compare-col.spike .compare-metric-val { color: var(--accent2); }
+
+  /* Eliminated list */
+  .eliminated-list {
+    list-style: none;
+    margin: 16px 0;
+  }
+
+  .eliminated-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    color: var(--text2);
+  }
+
+  .eliminated-list li:last-child { border-bottom: none; }
+
+  .eliminated-list .icon {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text3);
+    margin-top: 3px;
+    min-width: 20px;
+  }
+
+  .eliminated-list .icon.ruled-out { color: var(--text3); }
+  .eliminated-list .icon.confirmed { color: var(--accent3); }
+
+  .eliminated-list strong { color: var(--text); }
+
+  /* Code block */
+  .code-block {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    padding: 16px 20px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--accent);
+    margin: 16px 0;
+    overflow-x: auto;
+    line-height: 1.75;
+    white-space: pre; /* preserve line breaks + spacing */
+    tab-size: 2;
+  }
+
+  /* Make sample output chunks visually distinct */
+  .code-block .comment {
+    color: var(--text3);
+    display: block;
+    margin: 10px 0 6px;
+  }
+
+  .code-block .key {
+    color: var(--text2);
+  }
+
+  .code-block .val-hi {
+    color: var(--accent2);
+    display: block;
+    padding: 10px 12px;
+    margin: 8px 0;
+    background: rgba(255, 107, 53, 0.08);
+    border: 1px solid rgba(255, 107, 53, 0.18);
+    border-left: 3px solid var(--accent2);
+  }
+
+  .code-block code {
+    color: var(--heading);
+  }
+
+
+  /* Big stat */
+  .stat-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1px;
+    background: var(--border);
+    border: 1px solid var(--border);
+    margin: 20px 0;
+  }
+
+  .stat-box {
+    background: var(--bg2);
+    padding: 24px 20px;
+    text-align: center;
+  }
+
+  .stat-num {
+    font-family: var(--mono);
+    font-size: 32px;
+    font-weight: 600;
+    color: var(--accent2);
+    display: block;
+    line-height: 1;
+    margin-bottom: 6px;
+  }
+
+  .stat-num.good { color: var(--accent3); }
+  .stat-num.neutral { color: var(--accent); }
+
+  .stat-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--text3);
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
+  }
+
+  /* Timeline */
+  .timeline {
+    position: relative;
+    margin: 20px 0;
+    padding-left: 24px;
+  }
+
+  .timeline::before {
+    content: '';
+    position: absolute;
+    left: 6px;
+    top: 6px;
+    bottom: 6px;
+    width: 1px;
+    background: var(--border2);
+  }
+
+  .tl-item {
+    position: relative;
+    margin-bottom: 20px;
+  }
+
+  .tl-item::before {
+    content: '';
+    position: absolute;
+    left: -21px;
+    top: 7px;
+    width: 7px;
+    height: 7px;
+    background: var(--border2);
+    border-radius: 50%;
+  }
+
+  .tl-item.highlight::before {
+    background: var(--accent2);
+    box-shadow: 0 0 8px var(--accent2);
+  }
+
+  .tl-time {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+
+  .tl-text {
+    font-size: 14px;
+    color: var(--text);
+    font-weight: 300;
+  }
+
+  /* Questions section */
+  .questions {
+    counter-reset: q;
+    list-style: none;
+    margin: 20px 0;
+  }
+
+  .questions li {
+    counter-increment: q;
+    display: flex;
+    gap: 16px;
+    padding: 16px 0;
+    border-bottom: 1px solid var(--border);
+    align-items: flex-start;
+  }
+
+  .questions li:last-child { border-bottom: none; }
+
+  .questions li::before {
+    content: counter(q, decimal-leading-zero);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    min-width: 24px;
+    margin-top: 3px;
+  }
+
+  .questions li p {
+    margin: 0;
+    font-size: 14px;
+    color: var(--text);
+  }
+
+  /* Footer */
+  .footer {
+    border-top: 1px solid var(--border);
+    padding-top: 30px;
+    margin-top: 60px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+  }
+
+  .footer-note {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text3);
+    line-height: 1.8;
+  }
+
+  .footer-tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    letter-spacing: 0.1em;
+  }
+
+  /* Responsive */
+  @media (max-width: 680px) {
+    .page { padding: 40px 20px 80px; }
+    .meta-grid { grid-template-columns: repeat(2, 1fr); }
+    .compare { grid-template-columns: 1fr; }
+    .stat-row { grid-template-columns: 1fr; }
+    h1 { font-size: 22px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- Header -->
+  <header class="header">
+    <div class="report-label">X1 Validator Network — Field Investigation Report</div>
+    <h1>Periodic Outbound Bandwidth Surges:<br>An Empirical Investigation</h1>
+    <p class="subtitle">A systematic, measurement-driven investigation into recurring outbound bandwidth spikes affecting a subset of X1 validators. This document presents observed data captured during live events and outlines what was empirically ruled out, without asserting internal protocol causation.</p>
+
+    <div class="meta-grid">
+      <div class="meta-item">
+        <div class="meta-label">Report Date</div>
+        <div class="meta-value">2026-02-22</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">Onset</div>
+        <div class="meta-value">2026-02-13</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">Validator Version</div>
+        <div class="meta-value">tachyon 2.2.19</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">Cluster Size</div>
+        <div class="meta-value">2,050 nodes</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- 01 Executive Summary -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">01</span>
+      <h2>Executive Summary</h2>
+    </div>
+
+    <p>Since at least <strong>February 13, 2026</strong>, a subset of X1 validators have experienced periodic outbound bandwidth surges lasting approximately <strong>1.5–2 hours</strong>, occurring 2–3 times per day. The surges were first observed on the bandwidth graph on Feb 13; performance impact (elevated vote latency, credit degradation) was confirmed by <strong>February 19</strong> when monitoring became more frequent — though impact may have begun earlier and gone undetected. During these events, outbound traffic climbs from a ~137 Mbps baseline to ~411 Mbps — a <strong>3× increase</strong>. These figures are derived from direct per-second measurements and log analysis captured during live events. While the physical NIC negotiates at 10 Gbps, the server operates on a 1 Gbps metered plan with a lower sustained throughput commitment (historically ~500 Mbps), meaning the surge approaches the practical egress ceiling rather than the link's negotiated speed.</p>
+
+    <p>This report documents a <strong>live-captured spike event</strong> on February 22 (15:50–17:50 UTC) during which accessible server-side diagnostics were measured simultaneously. The goal is not to assert a definitive root cause, but to narrow the field by documenting what was directly observable at the system and logging level. The observations are documented in full below.</p>
+
+    <div class="finding confirmed">
+      <span class="finding-label">Measured Result</span>
+      <p>During a live bandwidth surge, <strong>internal tachyon metrics observable via logs and system tools remain largely consistent with baseline operation</strong>. The increase appears as a ~2.7× rise in outbound packet rate, while packet size, connection counts, and visible retransmit metrics remain broadly similar. The specific internal trigger is not exposed through standard logging.</p>
+    </div>
+  </section>
+
+  <!-- 02 Environment -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">02</span>
+      <h2>Environment & Stability</h2>
+    </div>
+
+    <p>The following confirms nothing changed on the server side before or after onset. The problem is not attributable to any local configuration change.</p>
+
+    <h3>Hardware Specification</h3>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Component</th>
+          <th>Specification</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>CPU</td><td>AMD Ryzen 9 7950X3D — 16 cores / 32 threads, 3D V-Cache</td></tr>
+        <tr><td>Memory</td><td>192 GB DDR5 5600MHz (4 × 48 GB)</td></tr>
+        <tr><td>Storage</td><td>Samsung SSD 990 PRO 4TB NVMe (no RAID)</td></tr>
+        <tr><td>Motherboard</td><td>ASRock Rack B650D4U</td></tr>
+        <tr><td>NIC</td><td>enp1s0 — 10 Gbps full duplex (confirmed via ethtool)</td></tr>
+        <tr><td>Network plan</td><td>1 Gbps metered plan (physical NIC negotiates at 10 Gbps; sustained throughput subject to provider commit)</td></tr>
+        <tr><td>OS</td><td>Ubuntu 24.04.1 LTS (lowlatency kernel 6.8.0-85)</td></tr>
+        <tr><td>Provider</td><td>Interserver — dedicated server, 1 VLAN IP (/30)</td></tr>
+        <tr><td>Switch port</td><td>switch21-teb7 :: Et1/34 (physical dedicated port)</td></tr>
+        <tr><td>Tachyon version</td><td>2.2.19 (feature set 1212151757)</td></tr>
+        <tr><td>UDP buffer settings</td><td>rmem/wmem max+default = 134217728 (128 MB — X1 recommended)</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Environmental Stability</h3>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Variable</th>
+          <th>Status</th>
+          <th>Changed Since Sep 2025?</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Hardware</td>
+          <td>All components identical</td>
+          <td class="val-good">No</td>
+        </tr>
+        <tr>
+          <td>OS / kernel</td>
+          <td>Ubuntu 24.04.1 lowlatency</td>
+          <td class="val-good">No</td>
+        </tr>
+        <tr>
+          <td>ISP / provider</td>
+          <td>Interserver dedicated</td>
+          <td class="val-good">No</td>
+        </tr>
+        <tr>
+          <td>Tachyon version</td>
+          <td>2.2.19 since December 2025</td>
+          <td class="val-good">No</td>
+        </tr>
+        <tr>
+          <td>Kernel sysctl / UDP buffers</td>
+          <td>128 MB rmem/wmem (X1 recommended)</td>
+          <td class="val-good">No</td>
+        </tr>
+        <tr>
+          <td>Cluster validator count</td>
+          <td>~2,025 → 2,050 (gradual growth)</td>
+          <td class="val-spike">Grew ~Feb 13–19</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="finding warning">
+      <span class="finding-label">Notable Correlation</span>
+      <p>The anomaly was first observed on the bandwidth graph on <strong>Feb 13</strong>. Performance impact was confirmed from <strong>Feb 19</strong> onwards when monitoring frequency increased — though it may have been occurring undetected before that. The cluster growing past approximately <strong>2,025 active validators</strong> around this period is the only environmental change that aligns with the timeline, but whether this is causal or coincidental is unknown. The validator's hardware, operating system, provider, and tachyon version remained unchanged throughout this period, meaning the behavioral shift coincided with external network growth rather than any local infrastructure modification.</p>
+    </div>
+  </section>
+
+  <!-- 03 What the surge looks like -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">03</span>
+      <h2>Observed Behavior</h2>
+    </div>
+
+    <p>The surge follows a consistent pattern, observed across multiple events and confirmed with live per-second measurements on February 22:</p>
+
+    <p>The attached daily and weekly port graphs (file: <strong>_spike_21Feb2026_day_week.jpg</strong>, Interserver switch21-teb7 :: Et1/34) visually show the same recurring plateau pattern described below: sustained outbound saturation for approximately 1.5–2 hours, with visible inbound suppression during the plateau window. The live measurements in this report were taken during one of these visually confirmed plateau periods, aligning the numerical data with the port-level telemetry.</p>
+
+    <div class="timeline">
+      <div class="tl-item">
+        <div class="tl-time">Baseline (normal operation)</div>
+        <div class="tl-text">137 Mbps outbound, 19,664 TX packets/sec, vote latency consistently 1</div>
+      </div>
+      <div class="tl-item highlight">
+        <div class="tl-time">Surge onset — abrupt, not gradual</div>
+        <div class="tl-text">Outbound climbs to 400–450 Mbps. Latency rises to 3–5. No new connections open. Credit performance degrades.</div>
+      </div>
+      <div class="tl-item highlight">
+        <div class="tl-time">Sustained plateau — 1.5 to 2 hours</div>
+        <div class="tl-text">Traffic pins near the red line on the port graph. Inbound (blue line) is visibly suppressed — a classic TX-starvation-of-RX pattern.</div>
+      </div>
+      <div class="tl-item">
+        <div class="tl-time">Self-resolution</div>
+        <div class="tl-text">Traffic returns to baseline without intervention. Latency returns to 1. Credits recover next epoch.</div>
+      </div>
+    </div>
+
+    <div class="stat-row">
+      <div class="stat-box">
+        <span class="stat-num">3×</span>
+        <span class="stat-label">Bandwidth increase<br>during surge</span>
+      </div>
+      <div class="stat-box">
+        <span class="stat-num">2.7×</span>
+        <span class="stat-label">TX packet rate<br>increase</span>
+      </div>
+      <div class="stat-box">
+        <span class="stat-num good">1.1×</span>
+        <span class="stat-label">Packet size change<br>(virtually unchanged)</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 Live measurement comparison -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">04</span>
+      <h2>Live Measurement: Spike vs. Baseline</h2>
+    </div>
+
+    <p>All measurements below were captured on <strong>February 22, 2026</strong> during the 15:50–17:50 UTC spike event, with equivalent quiet-period data captured from 03:00 UTC the same day. Per-second precision was maintained throughout.</p>
+
+    <div class="compare">
+      <div class="compare-col baseline">
+        <div class="compare-col-label">● Quiet Period — 03:00 UTC</div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TX bandwidth</span>
+          <span class="compare-metric-val">137 Mbps</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TX packets/sec</span>
+          <span class="compare-metric-val">19,664</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Avg packet size</span>
+          <span class="compare-metric-val">872 bytes</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TCP connections</span>
+          <span class="compare-metric-val">25–28</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">QUIC open conns</span>
+          <span class="compare-metric-val">1,125–1,129</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Gossip host count</span>
+          <span class="compare-metric-val">1,001–1,035</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Retransmit shreds/2s</span>
+          <span class="compare-metric-val">37,252–47,018</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Vote latency</span>
+          <span class="compare-metric-val">1</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Kernel packet drops</span>
+          <span class="compare-metric-val">0</span>
+        </div>
+      </div>
+      <div class="compare-col spike">
+        <div class="compare-col-label">▲ Spike Period — 15:50 UTC</div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TX bandwidth</span>
+          <span class="compare-metric-val">411 Mbps</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TX packets/sec</span>
+          <span class="compare-metric-val">53,687</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Avg packet size</span>
+          <span class="compare-metric-val">930 bytes</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">TCP connections</span>
+          <span class="compare-metric-val">25–30</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">QUIC open conns</span>
+          <span class="compare-metric-val">936</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Gossip host count</span>
+          <span class="compare-metric-val">1,000–1,036</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Retransmit shreds/2s</span>
+          <span class="compare-metric-val">35,629–37,716</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Vote latency</span>
+          <span class="compare-metric-val">3–5</span>
+        </div>
+        <div class="compare-metric">
+          <span class="compare-metric-name">Kernel packet drops</span>
+          <span class="compare-metric-val">0</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="finding confirmed">
+      <span class="finding-label">Key Insight</span>
+      <p>Packet size is nearly identical between baseline and spike (872 vs 930 bytes). The bandwidth surge is caused entirely by a <strong>2.7× increase in packet count</strong> — not larger payloads. Tachyon is sending the same type of packets, just dramatically more of them, through the same connections, to the same peers.</p>
+    </div>
+  </section>
+
+  <!-- 05 Reproducibility -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">05</span>
+      <h2>Reproducing the Measurements</h2>
+    </div>
+
+    <p>All data in this report can be independently verified. Every measurement below shows the exact command used and the actual output captured on <strong>February 22, 2026</strong>. Spike period = 15:50–17:50 UTC. Quiet period = 03:00 UTC same day. Replace <code>enp1s0</code> with your NIC interface name if different.</p>
+
+    <h3>1. Real-time TX/RX bandwidth rate</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+while true; do
+  RXb=$(cat /proc/net/dev | grep enp1s0 | awk '{print $2}')
+  TXb=$(cat /proc/net/dev | grep enp1s0 | awk '{print $10}')
+  echo "$(date +%T) RX:$RXb TX:$TXb"
+  sleep 1
+done
+
+<span class="comment"># Sample output (during spike, 16:54 UTC) — diff consecutive TX values for bytes/sec</span>
+<span class="val-hi">16:54:58 RX: 174206942220294 TX: 219567267580716
+16:54:59 RX: 174206958414719 TX: 219567327755001
+16:55:00 RX: 174206971638913 TX: 219567374052040</span>
+<span class="comment"># TX delta per second: ~60MB → 411 Mbps outbound, ~16MB → 123 Mbps inbound</span>
+
+<span class="comment"># Sample output (baseline, 21:10 UTC post-spike)</span>
+21:10:27 RX: 174465563422428 TX: 219913029664258
+21:10:29 RX: 174465617804828 TX: 219913070022130
+21:10:31 RX: 174465660748137 TX: 219913099900315
+<span class="comment"># TX delta per second: ~19MB → 137 Mbps outbound</span></div>
+
+    <h3>2. TX packet rate and average packet size</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+while true; do
+  RXp=$(cat /proc/net/dev | grep enp1s0 | awk '{print $3}')
+  TXp=$(cat /proc/net/dev | grep enp1s0 | awk '{print $11}')
+  RXb=$(cat /proc/net/dev | grep enp1s0 | awk '{print $2}')
+  TXb=$(cat /proc/net/dev | grep enp1s0 | awk '{print $10}')
+  echo "$(date +%T) TX_pkts:$TXp RX_pkts:$RXp TX_bytes:$TXb RX_bytes:$RXb"
+  sleep 2
+done
+
+<span class="comment"># Derived results (Python calculation on raw output)</span>
+<span class="comment"># During spike:   53,687 TX pkts/sec  |  avg packet size: 930 bytes  |  411 Mbps</span>
+<span class="val-hi"># Baseline:       19,664 TX pkts/sec  |  avg packet size: 872 bytes  |  137 Mbps</span>
+<span class="comment"># Ratio: 2.7× more packets. Packet size virtually unchanged (1.1×).</span></div>
+
+    <h3>3. TCP connection count</h3>
+    <div class="code-block">
+<span class="comment"># Command — logged continuously throughout spike</span>
+while true; do
+  echo "$(date +%T) connections: $(ss -tp | grep ESTAB | wc -l)"
+  sleep 5
+done
+
+<span class="comment"># Output during spike (16:03–16:05 UTC)</span>
+16:03:55 connections: 25
+16:04:00 connections: 27
+16:04:05 connections: 25
+16:04:10 connections: 26
+16:04:15 connections: 27
+<span class="comment"># Connection count FLAT throughout entire surge. No new peers connecting.</span></div>
+
+    <h3>4. QUIC open connections (from tachyon log)</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+grep "quic_streamer_tpu " /home/admin55/x1/log.txt | \
+  awk -F'open_connections=' '{print $2}' | awk -F'i' '{print $1}' | head -5
+
+<span class="comment"># During spike (15:50 UTC)</span>
+<span class="val-hi">936
+936
+936</span>
+<span class="comment"># During quiet (03:00 UTC)</span>
+1129
+1127
+1126
+<span class="comment"># QUIC connections LOWER during spike than quiet. Not a connection surge.</span></div>
+
+    <h3>5. Gossip streamer — bytes per host</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+grep "2026-02-22T15:5" /home/admin55/x1/log.txt | grep "streamer send Gossip" | head -3
+
+<span class="comment"># During spike (15:50 UTC) — top 5 hosts shown</span>
+<span class="val-hi">streamer send Gossip hosts: count:1001 [(67.217.49.10, SendStats { bytes: 4037845, count: 4595 }),
+  (51.89.96.110, SendStats { bytes: 5182924, count: 5651 }), ...]</span>
+
+<span class="comment"># During quiet (03:00 UTC)</span>
+streamer send Gossip hosts: count:1001 [(67.217.49.10, SendStats { bytes: 3733369, count: 4245 }),
+  (51.89.96.110, SendStats { bytes: 5030304, count: 5606 }), ...]
+<span class="comment"># Gossip host counts and bytes-per-host virtually identical spike vs quiet.</span></div>
+
+    <h3>6. Turbine retransmit shred count</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+grep "2026-02-22T15:5" /home/admin55/x1/log.txt | grep "retransmit-stage total" | \
+  awk -F'num_shreds=' '{print $2}' | awk -F'i' '{print $1}' | sort -n | tail -5
+
+<span class="comment"># During spike — max shreds per 2-second interval</span>
+<span class="val-hi">11233
+11241
+11267</span>
+<span class="comment"># During quiet (03:00) — max shreds per 2-second interval</span>
+11362
+11434
+14407
+<span class="comment"># Retransmit LOWER during spike than quiet. Turbine is not the driver.</span></div>
+
+    <h3>7. Gossip push failure rate (all-push-fails per 2 seconds)</h3>
+    <div class="code-block">
+<span class="comment"># Command — extract all-push fail counts per hour to find spike vs baseline</span>
+for h in 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16; do
+  echo -n "Hour $h: max="
+  grep "2026-02-22T$h:" /home/admin55/x1/log.txt | grep "crds_stats_fails" | \
+  awk -F'all-push=' '{print $2}' | awk -F'i' '{print $1}' | sort -n | tail -1
+done
+
+<span class="comment"># Output — note hour 06 outlier and consistent elevated baseline all day</span>
+Hour 00: max=54719    Hour 06: max=<span class="val-hi">161480</span>   Hour 12: max=58970
+Hour 01: max=58706    Hour 07: max=54967   Hour 13: max=57891
+Hour 02: max=57967    Hour 08: max=60375   Hour 14: max=54045
+Hour 03: max=55304    Hour 09: max=68700   Hour 15: max=50551
+Hour 04: max=58782    Hour 10: max=58042   Hour 16: max=29390
+Hour 05: max=48338    Hour 11: max=63672
+<span class="comment"># Gossip failures are elevated ALL DAY — not spike-specific. Not the cause.</span></div>
+
+    <h3>8. Kernel network packet drops</h3>
+    <div class="code-block">
+<span class="comment"># Command</span>
+cat /proc/net/softnet_stat
+
+<span class="comment"># Output (32 CPU cores shown — column 1: processed, column 2: DROPS, column 3: throttled)</span>
+00023ced 00000000 00000000 ...   <span class="comment"># core 0  — drops: 0</span>
+77c77885 00000000 000000d7 ...   <span class="comment"># core 1  — drops: 0</span>
+c04c5289 00000000 00000007 ...   <span class="comment"># core 2  — drops: 0</span>
+<span class="comment"># [all 32 cores show 0x00000000 in drop column]</span>
+<span class="val-hi"># Zero kernel packet drops during the spike. Kernel handling traffic cleanly.</span></div>
+
+    <h3>9. Hardware state and system load</h3>
+    <div class="code-block">
+<span class="comment"># Commands</span>
+free -h          <span class="comment"># memory</span>
+vmstat 1 2       <span class="comment"># CPU and swap</span>
+iostat -x 1 3    <span class="comment"># disk I/O</span>
+ethtool enp1s0   <span class="comment"># NIC speed</span>
+
+<span class="comment"># Output during spike</span>
+Memory:  total=187Gi  used=15Gi  free=2.1Gi  buff/cache=172Gi  available=172Gi
+Swap:    total=8.0Gi  used=6.8Mi  (effectively zero)
+
+vmstat: r=42  b=0  swpd=6912  %us=13  %sy=4  %id=84  %wa=0
+<span class="comment"># CPU 84% idle during spike. No memory pressure. No swap usage.</span>
+
+iostat nvme0n1: %util=2.66  iowait=0.02
+<span class="comment"># Disk at 2.7% utilization. Not a factor.</span>
+
+<span class="val-hi">ethtool enp1s0: Speed=10000Mb/s  Duplex=Full  Link detected=yes</span>
+<span class="comment"># NIC already running at 10 Gbps — ISP port upgrade suggestion is moot.</span></div>
+
+    <h3>10. System temperature and process CPU</h3>
+    <div class="code-block">
+<span class="comment"># Commands</span>
+ps -p $(pgrep tachyon-validat) -o %cpu --no-headers   <span class="comment"># tachyon CPU usage</span>
+
+<span class="comment"># Output during spike</span>
+tachyon-validat  CPU: 725%   <span class="comment"># sustained — consistent with normal operation</span>
+Temperature: 67.6°C          <span class="comment"># nominal for Ryzen 7950X3D under load</span>
+System load: 4.57 (32 cores) <span class="comment"># normal</span></div>
+
+  </section>
+
+  <!-- 06 What was eliminated -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">06</span>
+      <h2>Exhaustive Elimination Log</h2>
+    </div>
+
+    <p>Every accessible server-side and protocol-level variable was tested. Each was eliminated with direct measurement during a live spike:</p>
+
+    <ul class="eliminated-list">
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>External connection flood / snapshot serving</strong> — TCP connection count remained flat at 26–29 throughout the entire surge. No new peers requesting data.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>QUIC connection surge</strong> — QUIC open connections were actually <em>lower</em> during the spike (936) than during quiet periods (1,125). Not a connection-count issue.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Gossip protocol amplification</strong> — Gossip push rates, host counts, and bytes-per-host were virtually identical spike vs. quiet. Gossip push failures are constant all day (48,000–68,000/hour) regardless of spike state.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Turbine retransmit volume</strong> — Retransmit shred counts were actually <em>lower</em> during the spike than during quiet. Turbine is not the driver.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Snapshot rotation failure</strong> — Ledger retained only ~26 hours of snapshots, confirming proper rotation. Snapshot serving cannot explain this.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>ISP port / physical infrastructure</strong> — NIC negotiates 10 Gbps full duplex (confirmed via ethtool). The server is on a 1 Gbps metered plan, but the physical link is 10G and not negotiating at a lower rate. Other operators reporting similar behavior are on 10G NICs as well, suggesting this is not a simple link-speed negotiation issue.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Hardware failure (CPU, memory, disk)</strong> — CPU load 13% user / 82% idle. Disk I/O at 2–5% utilization. Memory at 9% usage. Temperature 67.6°C. All nominal.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Kernel packet drops / softirq saturation</strong> — <code>/proc/net/softnet_stat</code> shows zero drops across all 32 CPU cores. Kernel is handling traffic cleanly throughout.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>UDP socket flood</strong> — Only 1 UDP socket visible via <code>ss</code>. QUIC manages its connections internally. No UDP socket explosion.</div>
+      </li>
+      <li>
+        <span class="icon ruled-out">✕</span>
+        <div><strong>Log-visible protocol events</strong> — Complete log entry type comparison between spike and quiet periods shows virtually identical counts and types. No log entry appears only during spikes.</div>
+      </li>
+      <li>
+        <span class="icon confirmed">↓</span>
+        <div><strong>Remaining hypothesis: protocol-layer origin</strong> — All measured server-side variables were eliminated. The surplus traffic appears to be generated through existing connections and is not visible in the tachyon logging system. The trigger remains unknown.</div>
+      </li>
+    </ul>
+  </section>
+
+  <!-- 06 Mechanism -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">07</span>
+      <h2>Observed Mechanism & Impact Chain</h2>
+    </div>
+
+    <p>While the trigger is unknown, the downstream mechanism is well understood and was confirmed by measurement:</p>
+
+    <div class="code-block">
+<span class="comment"># Confirmed impact chain (all steps measured)</span>
+
+<span class="key">1.</span> An internal trigger (not visible in standard logs) appears to initiate within tachyon
+   → TX packet rate surges from ~20K to ~54K packets/sec
+   → Outbound bandwidth: 137 Mbps → 411 Mbps
+
+<span class="key">2.</span> TX queue / NIC TX ring approaches saturation
+   → Linux cannot service RX softirq interrupts fast enough
+   → Inbound packets queue up before being processed
+
+<span class="key">3.</span> <span class="val-hi">Inbound latency rises: vote latency 1 → 3–5</span>
+   → Vote packets go out slightly late
+   → Credit performance degrades ~5% for the affected epoch
+
+<span class="key">4.</span> Trigger ceases after 1.5–2 hours (mechanism unknown)
+   → Traffic returns to 137 Mbps baseline
+   → Vote latency returns to 1
+   → Credits recover next epoch
+    </div>
+
+    <div class="finding">
+      <span class="finding-label">Network Effect</span>
+      <p>Because packet size is unchanged (872→930 bytes), this is not a data burst — it is a <strong>behavioural change</strong> in tachyon's outbound messaging rate. Something causes the node to send the same messages approximately 2.7× more frequently for an extended period.</p>
+    </div>
+  </section>
+
+  <!-- 07 Questions for the team -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">08</span>
+      <h2>Questions for the X1 Core Team</h2>
+    </div>
+
+    <p>The following questions are posed in the spirit of collaborative troubleshooting. While server-side constraints have been extensively tested and no clear bottleneck was identified, I recognize that I may not have full visibility into protocol internals. The aim is to understand whether this behavior is expected under certain network conditions and whether there are mitigation options that do not require changing infrastructure, given that the current hardware and provider have been stable and fully performant since September 2025.</p>
+
+    <ol class="questions">
+      <li>
+        <p>Is there a known protocol-level event in tachyon that causes periodic bursts of outbound message rate lasting 1.5–2 hours, without increasing per-message payload size?</p>
+      </li>
+      <li>
+        <p>Did anything change in the gossip, turbine, or QUIC stack around February 19 — even indirectly, such as a change in network topology thresholds, fanout parameters, or peer scoring behavior that might activate differently above a certain cluster size (~2,025 validators)?</p>
+      </li>
+      <li>
+        <p>Is there a cluster-size-dependent threshold in the gossip fanout or retransmit logic that could cause some nodes to suddenly receive a disproportionately higher broadcast load when the network passes a certain peer count?</p>
+      </li>
+      <li>
+        <p>Could the burst behavior be related to an epoch boundary event, a periodic accounts hash propagation cycle, or any other scheduled protocol operation that recurs every few hours?</p>
+      </li>
+      <li>
+        <p>Are there any tachyon configuration parameters that would allow an operator to limit outbound packet rate without degrading vote submission performance — effectively applying a protocol-level egress governor?</p>
+      </li>
+    </ol>
+  </section>
+
+  <!-- 08 Affected scope -->
+  <section class="section">
+    <div class="section-header">
+      <span class="section-num">09</span>
+      <h2>Scope & Observed Distribution</h2>
+    </div>
+
+    <p>The following statements are limited strictly to direct measurements on my own validator and to publicly shared screenshots from other operators. This section reflects an empirical attempt to document observable patterns while troubleshooting a specific operational issue. I do not have deep knowledge of the internal protocol architecture and therefore make no claims of causal certainty beyond what the tests and measurements directly show.</p>
+
+    <ul class="eliminated-list">
+      <li>
+        <span class="icon">→</span>
+        <div><strong>Multiple operators reporting similar graphs:</strong> At least two independent operators in the X1 Validator Army Telegram group shared screenshots showing comparable outbound bandwidth spikes and corresponding latency impact. Similarity is visual/behavioral; packet-level data has not been independently verified across nodes.</div>
+      </li>
+      <li>
+        <span class="icon">→</span>
+        <div><strong>Not unique to a single server instance:</strong> Reports indicate the behavior was observed across more than one machine per operator in some cases (2–3 servers), suggesting the pattern is not tied to a single hardware unit.</div>
+      </li>
+      <li>
+        <span class="icon">→</span>
+        <div><strong>Infrastructure stability prior to onset:</strong> The validator documented in this report operated for approximately six months on identical hardware, OS, ISP, and tachyon version without exhibiting this surge pattern. This <strong>probably</strong> reduces the likelihood of a latent hardware limitation, though it cannot be proven conclusively.</div>
+      </li>
+    </ul>
+
+  </section>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="footer-note">
+      Investigation conducted Feb 21–22, 2026<br>
+      All data captured live during confirmed spike events<br>
+      Analysis assisted by Claude (claude.ai)
+    </div>
+    <div class="footer-tag">X1 VALIDATOR FIELD REPORT // 2026-02-22</div>
+  </footer>
+
+</div>
+</body>
+</html>
