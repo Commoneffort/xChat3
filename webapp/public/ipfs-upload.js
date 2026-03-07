@@ -70,7 +70,7 @@ async function ipfsUpload(ciphertextBytes, filename) {
 
     // No custom headers — vault.x1.xyz CORS policy only allows standard headers.
     // The filename is embedded in the FormData part itself (second arg to append).
-    const res = await fetch(`${IPFS_API}/api/v0/add`, {
+    const res = await fetch(`${IPFS_API}/api/v0/add?pin=true`, {
         method: 'POST',
         body: form,
     });

@@ -1,0 +1,167 @@
+/**
+ * xchat-pq-chain.js — xChat PQ On-Chain Identity Anchor
+ *
+ * Stores a 32-byte key_hash on-chain as a tamper-evident commitment.
+ * Full ML-KEM-768 keys (1184 bytes) exceed Solana's 1232-byte tx limit
+ * and are distributed via the relay (GET /api/identity/:wallet).
+ *
+ * Program: EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc (X1 testnet)
+ * PDA:     ["xchat-id", stealth_id (32 bytes)]
+ */
+
+export const XCHAT_PQ_PROGRAM_ID = 'EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc';
+export const X1_TESTNET_RPC      = 'https://rpc.testnet.x1.xyz';
+export const X1_TESTNET_WSS      = 'wss://rpc.testnet.x1.xyz/';
+
+// Anchor discriminators — SHA256("global:<ix>")[0:8] / SHA256("account:<Type>")[0:8]
+const IX_ANCHOR_IDENTITY  = new Uint8Array([102, 134, 142, 96, 127, 151, 150, 229]);
+const DISC_XCHAT_IDENTITY = new Uint8Array([52, 150, 233, 149, 123, 199, 177, 246]);
+
+const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+const MEMO_PROGRAM   = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
+
+// ── PDA Derivation ────────────────────────────────────────────────────────────
+
+/**
+ * Derive the XChatIdentity PDA for a stealth ID.
+ * Seeds: ["xchat-id", stealth_id (32 bytes)]
+ */
+export function deriveIdentityPDA(stealthId, web3) {
+    const { PublicKey } = web3;
+    const [pda] = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-id'), stealthId],
+        new PublicKey(XCHAT_PQ_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+// ── Identity Anchoring ────────────────────────────────────────────────────────
+
+/**
+ * Anchor a PQ identity on-chain. Stores stealthId + key_hash (64 bytes total).
+ * Instruction data: 8 + 32 (stealth_id) + 32 (key_hash) = 72 bytes — fits in tx.
+ *
+ * @param {object} params
+ * @param {string}     params.rpcUrl
+ * @param {object}     params.wallet        - connected wallet provider
+ * @param {string}     params.walletAddress
+ * @param {Uint8Array} params.stealthId     - 32 bytes = SHA-256(ml_kem_pubkey)
+ * @param {Uint8Array} params.keyHash       - 32 bytes = SHA-256(ml_kem_pubkey || sign_pubkey)
+ * @param {object}     params.web3          - @solana/web3.js
+ * @returns {string} transaction signature
+ */
+export async function anchorIdentity(params) {
+    const { rpcUrl, wallet, walletAddress, stealthId, keyHash, web3 } = params;
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const walletPk   = new PublicKey(walletAddress);
+    const programPk  = new PublicKey(XCHAT_PQ_PROGRAM_ID);
+    const pdaAddress = deriveIdentityPDA(stealthId, web3);
+    const pdaPk      = new PublicKey(pdaAddress);
+
+    // Instruction data: [8 disc][32 stealth_id][32 key_hash] = 72 bytes
+    const data = new Uint8Array(72);
+    data.set(IX_ANCHOR_IDENTITY, 0);
+    data.set(stealthId,  8);
+    data.set(keyHash,   40);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: walletPk, isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,    isSigner: false,  isWritable: true  },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    // Memo instruction — visible in wallet popup and explorers
+    const memoText = 'xChat · Post-Quantum Stealth Identity · ML-KEM-768 on X1';
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM),
+        keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
+        data: new TextEncoder().encode(memoText),
+    });
+
+    const tx = new Transaction().add(ix).add(memoIx);
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    tx.recentBlockhash = blockhash;
+    tx.feePayer        = walletPk;
+
+    const { signature } = await wallet.signAndSendTransaction(tx);
+    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    return signature;
+}
+
+/**
+ * Look up a stealthId anchor on-chain.
+ * Returns { stealthId, keyHash, anchoredAt } or null if not anchored.
+ */
+export async function lookupIdentityAnchor(stealthIdB58, rpcUrl, web3) {
+    const stealthId  = b58decodeSimple(stealthIdB58);
+    const pdaAddress = deriveIdentityPDA(stealthId, web3);
+
+    const resp = await rpcCall(rpcUrl, 'getAccountInfo', [
+        pdaAddress,
+        { encoding: 'base64', commitment: 'confirmed' }
+    ]);
+
+    const info = resp?.result?.value;
+    if (!info?.data) return null;
+
+    const raw = base64ToBytes(info.data[0]);
+    if (raw.length < 81) return null;
+
+    // Layout: [8 disc][32 stealth_id][32 key_hash][8 anchored_at][1 bump]
+    return {
+        stealthId:  raw.slice(8, 40),
+        keyHash:    raw.slice(40, 72),
+        anchoredAt: Number(readI64LE(raw, 72)),
+    };
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+async function rpcCall(url, method, params) {
+    const res = await fetch(url, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return res.json();
+}
+
+function strToBytes(s) { return new TextEncoder().encode(s); }
+
+function base64ToBytes(b64) {
+    return new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)));
+}
+
+export function b64encode(bytes) { return btoa(String.fromCharCode(...bytes)); }
+export function b64decode(s)     { return new Uint8Array(atob(s).split('').map(c => c.charCodeAt(0))); }
+
+function readI64LE(buf, offset) {
+    const lo = BigInt(buf[offset] | (buf[offset+1]<<8) | (buf[offset+2]<<16) | (buf[offset+3]<<24));
+    const hi = BigInt(buf[offset+4] | (buf[offset+5]<<8) | (buf[offset+6]<<16) | (buf[offset+7]<<24));
+    return (hi << 32n) | lo;
+}
+
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function b58decodeSimple(s) {
+    let zeros = 0;
+    for (const c of s) { if (c === '1') zeros++; else break; }
+    const bytes = [];
+    for (const c of s) {
+        const v = B58.indexOf(c);
+        if (v < 0) throw new Error(`bad base58: ${c}`);
+        let carry = v;
+        for (let i = 0; i < bytes.length; i++) {
+            carry += bytes[i] * 58; bytes[i] = carry & 0xff; carry >>= 8;
+        }
+        while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+    }
+    const out = new Uint8Array(zeros + bytes.length);
+    for (let i = 0; i < bytes.length; i++) out[zeros + bytes.length - 1 - i] = bytes[i];
+    return out;
+}

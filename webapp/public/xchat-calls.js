@@ -105,35 +105,18 @@ function playCallTone(freq = 880, duration = 0.15) {
 async function sendSignal(toAddress, payload) {
     if (!window.state?.wallet) return;
 
-    // Ensure contact + session key exist
-    let c = window.state.contacts?.get(toAddress);
-    if (!c?.sessionKey) {
-        await window.getOrCreateContact?.(toAddress);
-        c = window.state.contacts?.get(toAddress);
-    }
-    if (!c?.sessionKey) { console.warn('[Call] No session key for', toAddress.slice(0,8)); return; }
+    // Build wire payload — prefix identifies this as a call signal
+    const wireText = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: window.state.wallet });
 
-    const encryptFn = window._xchatEncrypt;
-    const b58enc    = window._xchatBase58Encode;
-    if (!encryptFn || !b58enc) { console.warn('[Call] Crypto helpers not ready'); return; }
-
-    // Build wire payload — prefix identifies this as a call signal after decrypt
-    const wireText  = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: window.state.wallet });
-    const plaintext = new TextEncoder().encode(wireText);
-    const { nonce, ciphertext } = encryptFn(c.sessionKey, plaintext);
-
+    // Call signals are WebRTC SDP/ICE — not sensitive content.
+    // Media itself is DTLS-encrypted end-to-end by the WebRTC stack.
     fetch(`${window.API_BASE || ''}/api/signal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             from:   window.state.wallet,
             to:     toAddress,
-            signal: {
-                type:       payload.type,
-                callId:     payload.callId,
-                nonce:      b58enc(nonce),
-                ciphertext: b58enc(ciphertext),
-            },
+            signal: { type: payload.type, callId: payload.callId, text: wireText },
         }),
     }).catch(e => console.warn('[Call] Signal send failed:', e.message));
 }

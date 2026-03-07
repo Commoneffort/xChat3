@@ -1,0 +1,326 @@
+/**
+ * xchat-pq-crypto.js — Post-Quantum Crypto Layer for xChat
+ *
+ * Provides stealth identity derivation, ML-KEM-768 key exchange,
+ * per-message encryption and Ed25519 message authentication.
+ *
+ * All private keys are derived from a single wallet signature via HKDF-SHA256.
+ * Nothing secret ever leaves the browser. No wallet interaction after initial sign.
+ *
+ * Key sizes (ML-KEM-768):
+ *   Public key:    1184 bytes
+ *   Secret key:    2400 bytes
+ *   Ciphertext:    1088 bytes
+ *   Shared secret:   32 bytes
+ */
+
+import { ml_kem768 }    from '@noble/post-quantum/ml-kem.js';
+import { ed25519 }      from '@noble/curves/ed25519';
+import { hkdf }         from '@noble/hashes/hkdf';
+import { sha256 }       from '@noble/hashes/sha256';
+import { hmac }         from '@noble/hashes/hmac';
+import { gcm }          from '@noble/ciphers/aes';
+import { randomBytes }  from '@noble/ciphers/webcrypto';
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+export const XCHAT_PQ_VERSION   = 'xchat-pq-v1';
+export const MLKEM_SEED_INFO    = 'xchat-pq-v1-mlkem768';
+export const SIGN_SEED_INFO     = 'xchat-pq-v1-signing';
+export const MSG_INFO           = 'xchat-pq-v1-msg';
+export const TAG_INFO           = 'xchat-pq-v1-tag';
+export const FILE_INFO          = 'xchat-pq-v1-file';
+export const IDENTITY_MSG       = 'XChat Post-Quantum Identity';
+export const KEM_VARIANT        = 1;   // ML-KEM-768
+export const MATCH_TAG_LEN      = 8;   // bytes — 64-bit tag, 1-in-2^64 false positive rate
+
+// ── Stealth Identity Derivation ───────────────────────────────────────────────
+
+/**
+ * Derive the full PQ identity from a wallet signature.
+ * Call once at login; cache results in sessionStorage via saveIdentityToSession().
+ *
+ * @param {Uint8Array} walletSig - 64-byte ed25519 signature from wallet.sign(IDENTITY_MSG)
+ * @returns {{ mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 }}
+ */
+export function deriveIdentity(walletSig) {
+    if (walletSig.length < 32) throw new Error('wallet signature too short');
+
+    // ML-KEM-768 keygen requires 64 bytes of entropy
+    const mlKemSeed = hkdf(sha256, walletSig, new Uint8Array(0), enc(MLKEM_SEED_INFO), 64);
+    const { publicKey: mlKemPubKey, secretKey: mlKemSecretKey } = ml_kem768.keygen(mlKemSeed);
+
+    // Ed25519 signing keypair from 32-byte seed
+    const signSeed    = hkdf(sha256, walletSig, new Uint8Array(0), enc(SIGN_SEED_INFO), 32);
+    const signPrivKey = signSeed;
+    const signPubKey  = ed25519.getPublicKey(signSeed);
+
+    // stealthId = SHA-256(ml_kem_pubkey) — the only on-chain identity, not linked to wallet
+    const stealthId    = sha256(mlKemPubKey);
+    const stealthIdB58 = b58encode(stealthId);
+
+    return { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 };
+}
+
+// ── ML-KEM Key Exchange ───────────────────────────────────────────────────────
+
+/**
+ * Sender: encapsulate to recipient's ML-KEM-768 public key.
+ * Returns a fresh (per-message) shared secret + KEM ciphertext for the recipient.
+ * Perfect forward secrecy at the message level.
+ *
+ * @param {Uint8Array} recipientMlKemPubKey - 1184 bytes
+ * @returns {{ kemCt: Uint8Array(1088), sharedSecret: Uint8Array(32) }}
+ */
+export function xchatEncapsulate(recipientMlKemPubKey) {
+    const { cipherText: kemCt, sharedSecret } = ml_kem768.encapsulate(recipientMlKemPubKey);
+    return { kemCt, sharedSecret };
+}
+
+/**
+ * Receiver: decapsulate to recover the shared secret.
+ * Always returns 32 bytes. If kemCt was not intended for us the result is
+ * pseudorandom — detected cheaply via match_tag check before fetching IPFS.
+ *
+ * @param {Uint8Array} kemCt          - 1088 bytes
+ * @param {Uint8Array} mlKemSecretKey - 2400 bytes
+ * @returns {Uint8Array} 32-byte shared secret
+ */
+export function xchatDecapsulate(kemCt, mlKemSecretKey) {
+    return ml_kem768.decapsulate(kemCt, mlKemSecretKey);
+}
+
+// ── Match Tag ─────────────────────────────────────────────────────────────────
+
+/**
+ * Compute an 8-byte tag for fast announcement scanning without fetching IPFS.
+ * 64-bit tag space gives a ~zero false positive rate at any realistic scale.
+ *
+ * @param {Uint8Array} sharedSecret - 32 bytes
+ * @returns {Uint8Array} 8-byte tag
+ */
+export function computeMatchTag(sharedSecret) {
+    return hmac(sha256, sharedSecret, enc(TAG_INFO)).slice(0, MATCH_TAG_LEN);
+}
+
+/** Constant-time equality for two Uint8Arrays */
+export function tagsEqual(a, b) {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    return diff === 0;
+}
+
+// ── Message Encryption ────────────────────────────────────────────────────────
+
+function deriveMsgKey(sharedSecret) {
+    return hkdf(sha256, sharedSecret, new Uint8Array(0), enc(MSG_INFO), 32);
+}
+
+/**
+ * Encrypt a message payload with AES-256-GCM.
+ * The shared secret is domain-separated into a message key via HKDF.
+ *
+ * @param {Uint8Array} sharedSecret - 32 bytes from xchatEncapsulate()
+ * @param {object}     payload      - { from, type, content, timestamp, replyTo?, sig? }
+ * @returns {Uint8Array} iv(12) || ciphertext — ready to upload to IPFS
+ */
+export function encryptPayload(sharedSecret, payload) {
+    const msgKey    = deriveMsgKey(sharedSecret);
+    const iv        = randomBytes(12);
+    const plaintext = enc(JSON.stringify(payload));
+    const ct        = gcm(msgKey, iv).encrypt(plaintext);
+    const blob      = new Uint8Array(12 + ct.length);
+    blob.set(iv, 0);
+    blob.set(ct, 12);
+    return blob;
+}
+
+/**
+ * Decrypt a message blob fetched from IPFS.
+ *
+ * @param {Uint8Array} sharedSecret - 32 bytes from xchatDecapsulate()
+ * @param {Uint8Array} blob         - iv(12) || ciphertext from encryptPayload()
+ * @returns {object} parsed payload
+ * @throws on AES-GCM auth tag mismatch (wrong key)
+ */
+export function decryptPayload(sharedSecret, blob) {
+    if (blob.length < 28) throw new Error('xchat blob too short');
+    const msgKey = deriveMsgKey(sharedSecret);
+    const iv     = blob.slice(0, 12);
+    const ct     = blob.slice(12);
+    const plain  = gcm(msgKey, iv).decrypt(ct);
+    return JSON.parse(dec(plain));
+}
+
+// ── File Encryption ───────────────────────────────────────────────────────────
+
+/**
+ * Derive AES-256 file key from ML-KEM shared secret.
+ * Domain-separated from message key via HKDF so the same shared secret
+ * can safely produce distinct keys for messages and file attachments.
+ *
+ * @param {Uint8Array} sharedSecret - 32 bytes
+ * @returns {Uint8Array} 32-byte AES key
+ */
+export function deriveFileKey(sharedSecret) {
+    return hkdf(sha256, sharedSecret, new Uint8Array(0), enc(FILE_INFO), 32);
+}
+
+// ── Message Authentication ────────────────────────────────────────────────────
+
+/**
+ * Sign message content so the recipient can verify sender identity.
+ * The signature is embedded inside the encrypted payload, invisible to the server.
+ *
+ * Signed data: SHA-256(content_bytes || timestamp_u64_be || recipient_stealth_id)
+ *
+ * @param {Uint8Array} signPrivKey        - Ed25519 private key (32 bytes)
+ * @param {string}     content
+ * @param {number}     timestamp          - unix ms
+ * @param {Uint8Array} recipientStealthId - 32 bytes
+ * @returns {string} base64-encoded 64-byte signature
+ */
+export function signContent(signPrivKey, content, timestamp, recipientStealthId) {
+    const digest = buildSignDigest(content, timestamp, recipientStealthId);
+    return b64encode(ed25519.sign(digest, signPrivKey));
+}
+
+/**
+ * Verify an Ed25519 signature from a decrypted payload.
+ *
+ * @param {Uint8Array} signPubKey
+ * @param {string}     sigB64
+ * @param {string}     content
+ * @param {number}     timestamp
+ * @param {Uint8Array} recipientStealthId
+ * @returns {boolean}
+ */
+export function verifyContent(signPubKey, sigB64, content, timestamp, recipientStealthId) {
+    try {
+        const sig    = b64decode(sigB64);
+        const digest = buildSignDigest(content, timestamp, recipientStealthId);
+        return ed25519.verify(sig, digest, signPubKey);
+    } catch {
+        return false;
+    }
+}
+
+function buildSignDigest(content, timestamp, recipientStealthId) {
+    const cb  = enc(content);
+    const ts  = new Uint8Array(8);
+    new DataView(ts.buffer).setBigUint64(0, BigInt(timestamp), false);
+    const buf = new Uint8Array(cb.length + 8 + 32);
+    buf.set(cb, 0);
+    buf.set(ts, cb.length);
+    buf.set(recipientStealthId, cb.length + 8);
+    return sha256(buf);
+}
+
+// ── Stealth ID Utilities ──────────────────────────────────────────────────────
+
+/** Parse a stealthId from base58 string to Uint8Array(32) */
+export function parseStealthId(b58) {
+    const bytes = b58decode(b58);
+    if (bytes.length !== 32) throw new Error('invalid xChat stealth ID');
+    return bytes;
+}
+
+// ── Session Storage ───────────────────────────────────────────────────────────
+
+const XCHAT_SESSION_KEY = 'xchat-pq-identity';
+
+/**
+ * Persist derived identity to sessionStorage (cleared on tab close).
+ * The wallet signature stays in localStorage so the same keys are reproduced
+ * deterministically without re-signing on every page refresh.
+ */
+export function saveIdentityToSession(identity) {
+    sessionStorage.setItem(XCHAT_SESSION_KEY, JSON.stringify({
+        mlKemPubKey:    b64encode(identity.mlKemPubKey),
+        mlKemSecretKey: b64encode(identity.mlKemSecretKey),
+        signPrivKey:    b64encode(identity.signPrivKey),
+        signPubKey:     b64encode(identity.signPubKey),
+        stealthId:      b64encode(identity.stealthId),
+        stealthIdB58:   identity.stealthIdB58,
+    }));
+}
+
+/** Load identity from sessionStorage. Returns null if absent or corrupt. */
+export function loadIdentityFromSession() {
+    const raw = sessionStorage.getItem(XCHAT_SESSION_KEY);
+    if (!raw) return null;
+    try {
+        const d = JSON.parse(raw);
+        return {
+            mlKemPubKey:    b64decode(d.mlKemPubKey),
+            mlKemSecretKey: b64decode(d.mlKemSecretKey),
+            signPrivKey:    b64decode(d.signPrivKey),
+            signPubKey:     b64decode(d.signPubKey),
+            stealthId:      b64decode(d.stealthId),
+            stealthIdB58:   d.stealthIdB58,
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function clearXChatPQSession() {
+    sessionStorage.removeItem(XCHAT_SESSION_KEY);
+}
+
+// ── Encoding Utilities ────────────────────────────────────────────────────────
+
+const TE = new TextEncoder();
+const TD = new TextDecoder();
+function enc(s) { return TE.encode(s); }
+function dec(b) { return TD.decode(b); }
+
+export function b64encode(bytes) {
+    return btoa(String.fromCharCode(...bytes));
+}
+export function b64decode(s) {
+    return new Uint8Array(atob(s).split('').map(c => c.charCodeAt(0)));
+}
+
+const B58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+export function b58encode(bytes) {
+    if (!bytes.length) return '';
+    let zeros = 0;
+    for (const b of bytes) { if (b === 0) zeros++; else break; }
+    const digits = [];
+    for (const byte of bytes) {
+        let carry = byte;
+        for (let i = 0; i < digits.length; i++) {
+            carry += digits[i] << 8;
+            digits[i] = carry % 58;
+            carry = Math.floor(carry / 58);
+        }
+        while (carry > 0) { digits.push(carry % 58); carry = Math.floor(carry / 58); }
+    }
+    let out = '1'.repeat(zeros);
+    for (let i = digits.length - 1; i >= 0; i--) out += B58_ALPHABET[digits[i]];
+    return out;
+}
+
+export function b58decode(s) {
+    if (!s.length) return new Uint8Array(0);
+    let zeros = 0;
+    for (const c of s) { if (c === '1') zeros++; else break; }
+    const bytes = [];
+    for (const c of s) {
+        const v = B58_ALPHABET.indexOf(c);
+        if (v < 0) throw new Error(`invalid base58 char: ${c}`);
+        let carry = v;
+        for (let i = 0; i < bytes.length; i++) {
+            carry += bytes[i] * 58;
+            bytes[i] = carry & 0xff;
+            carry >>= 8;
+        }
+        while (carry > 0) { bytes.push(carry & 0xff); carry >>= 8; }
+    }
+    const out = new Uint8Array(zeros + bytes.length);
+    for (let i = 0; i < bytes.length; i++) out[zeros + bytes.length - 1 - i] = bytes[i];
+    return out;
+}

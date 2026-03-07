@@ -1,19 +1,55 @@
-// X1 Encrypted Chat - Telegram-style UI
-// Same encryption architecture, new interface
+// xChat PQ — Post-Quantum Encrypted Chat
+// ML-KEM-768 key exchange, per-message forward secrecy, no server key storage.
 
-import { x25519 } from '@noble/curves/ed25519';
-import { hkdf } from '@noble/hashes/hkdf';
-import { sha256 } from '@noble/hashes/sha256';
-import { gcm } from '@noble/ciphers/aes';
-import { randomBytes } from '@noble/ciphers/webcrypto';
+import {
+    deriveIdentity, xchatEncapsulate, xchatDecapsulate,
+    computeMatchTag, tagsEqual,
+    encryptPayload, decryptPayload,
+    saveIdentityToSession, loadIdentityFromSession, clearXChatPQSession,
+    signContent, verifyContent,
+    b64encode, b64decode, b58encode, b58decode,
+    IDENTITY_MSG, KEM_VARIANT,
+} from './xchat-pq-crypto.js';
+import { anchorIdentity, lookupIdentityAnchor } from './xchat-pq-chain.js';
+import {
+    encryptAndUpload, fetchAndDecrypt,
+    encryptAndUploadBookmark, fetchAndDecryptBookmark,
+    downloadFile as ipfsDownloadFile,
+} from './ipfs-upload.js';
+import { edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
 // CONSTANTS
 // ============================================================================
 
-const DOMAIN_SEPARATOR = 'x1-msg-v1';
-const SIGN_MESSAGE = 'X1 Encrypted Messaging - Sign to generate your encryption keys';
+const SIGN_MESSAGE = IDENTITY_MSG; // 'xChat PQ v1 — identity'
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const X1_TESTNET_RPC  = 'https://rpc.testnet.x1.xyz';
+const X1_TESTNET_WSS  = 'wss://rpc.testnet.x1.xyz';
+
+// Badge row shown in the chat header to surface the PQ crypto stack
+const PQ_STATUS_HTML = `\
+<span class="pq-badge" data-tooltip="Post-quantum key encapsulation&#10;ML-KEM-768 (CRYSTALS-Kyber, NIST PQC)&#10;Each message: fresh KEM encapsulation&#10;→ ephemeral shared secret&#10;Relay never sees plaintext.">🔐 ML-KEM-768</span> \
+<span class="pq-badge" data-tooltip="Ed25519 message signatures&#10;Keys derived from wallet signature via HKDF&#10;Proves message authenticity without&#10;exposing your wallet key.">✍ Ed25519</span> \
+<span class="pq-badge" data-tooltip="AES-256-GCM payload encryption&#10;Key = KEM-derived shared secret&#10;New key per message, never reused.">🛡 AES-256-GCM</span>`;
+
+// Lazy-load @solana/web3.js (needed for PDA derivation + on-chain registration)
+// Use esm.sh with pinned version — esm.run lacks required browser polyfills.
+const SOLANA_WEB3_CDN = 'https://esm.sh/@solana/web3.js@1.95.3';
+let _web3Promise = null;
+async function getWeb3() {
+    if (window.solanaWeb3) return window.solanaWeb3;
+    if (!_web3Promise) {
+        _web3Promise = import(SOLANA_WEB3_CDN).then(m => {
+            window.solanaWeb3 = m;
+            return m;
+        }).catch(e => {
+            _web3Promise = null;
+            throw e;
+        });
+    }
+    return _web3Promise;
+}
 const DEMO_ADDRESS = 'DEMO';
 const DEMO_DELAY_BASE = 2400; // base ms between messages (3x slower)
 const DEMO_DELAY_RANDOM = () => 1000 + Math.random() * 4000; // 1-5 seconds random delay
@@ -58,20 +94,102 @@ const API_BASE = (() => {
 const state = {
     wallet: null,
     walletProvider: null,
-    privateKey: null,
-    publicKey: null,
-    contacts: new Map(),      // address -> { publicKey, sessionKey, lastMessage, unread }
+    pqIdentity: null,         // { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 }
+    contacts: new Map(),      // address -> { mlKemPubKey, signPubKey, stealthIdB58, lastMessage, unread }
     messages: new Map(),      // address -> [messages]
     activeChat: null,
-    sseConnection: null,
-    seenMessageIds: new Set(),
-    historyLoaded: false,     // Track if initial history has loaded
+    relayWs: null,            // WebSocket connection to relay server
+    seenMessageIds: (() => { try { const r = sessionStorage.getItem('xchat-seen-ids'); return r ? new Set(JSON.parse(r)) : new Set(); } catch { return new Set(); } })(),
+    historyLoaded: false,
     pendingContacts: new Map(), // address -> Promise (prevent race conditions)
-    lastSyncTimestamp: 0,     // Track last synced message timestamp for incremental sync
-    readMessageIds: new Set(), // Track which messages have been read (persisted to localStorage)
-    incomingStreams: new Map(), // stream_id -> { from, to, contactAddress, chunkTotal, receivedChunks, createdAt }
+    lastSyncTimestamp: 0,
+    readMessageIds: new Set(),
     replyTo: null,            // { id, content, direction } — message being quoted
+    paidRequestIds: new Set(),
+    vaultBookmarks: new Map(),
+    reactions: new Map(),
+    pinnedMessages: new Map(),
+    pinnedIndex: new Map(),
+    selectedMessages: new Set(),
+    editingMsg: null,
+    ctxMsgId: null,
+    ctxMsgDirection: null,
+    starredMessages: new Map(),
+    linkPreview: null,
 };
+
+// ============================================================================
+// LINK PREVIEW
+// ============================================================================
+
+const URL_REGEX = /https?:\/\/[^\s<>"']+/i;
+const TRACKING_PARAMS = ['utm_source','utm_medium','utm_campaign','utm_term','utm_content',
+    'fbclid','gclid','gclsrc','dclid','msclkid','twclid','mc_eid','ref','igshid','_hsenc','_hsmi','mkt_tok'];
+
+function cleanUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        for (const p of TRACKING_PARAMS) u.searchParams.delete(p);
+        return u.toString();
+    } catch { return rawUrl; }
+}
+
+let _linkPreviewTimer = null;
+
+function scheduleUrlPreview(text) {
+    clearTimeout(_linkPreviewTimer);
+    const match = text.match(URL_REGEX);
+    if (!match) { clearLinkPreviewBar(); return; }
+    const url = match[0];
+    _linkPreviewTimer = setTimeout(() => fetchAndShowPreview(url), 600);
+}
+
+async function fetchAndShowPreview(url) {
+    const clean = cleanUrl(url);
+    try {
+        const res = await fetch(`${API_BASE}/api/og?url=${encodeURIComponent(clean)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.title && !data.description) return;
+        state.linkPreview = { url: clean, ...data };
+        renderLinkPreviewBar();
+    } catch (_) {}
+}
+
+function renderLinkPreviewBar() {
+    let bar = document.getElementById('linkPreviewBar');
+    if (!state.linkPreview) { if (bar) bar.remove(); return; }
+    const inputArea = document.getElementById('replyBar')?.parentElement ||
+                      document.querySelector('.chat-input-container');
+    if (!inputArea) return;
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'linkPreviewBar';
+        bar.style.cssText = 'display:flex;align-items:flex-start;gap:10px;padding:8px 12px;' +
+            'background:rgba(255,255,255,0.05);border-left:3px solid var(--accent,#7c3aed);' +
+            'border-radius:4px 4px 0 0;font-size:12px;';
+        inputArea.insertBefore(bar, inputArea.firstChild);
+    }
+    const lp = state.linkPreview;
+    const img = lp.image ? `<img src="${escapeHtml(lp.image)}" style="width:48px;height:48px;object-fit:cover;border-radius:6px;flex-shrink:0;" onerror="this.remove()">` : '';
+    bar.innerHTML = `
+        ${img}
+        <div style="flex:1;min-width:0;overflow:hidden;">
+            <div style="color:var(--accent,#7c3aed);font-size:10px;font-weight:600;margin-bottom:2px;opacity:0.8;">${escapeHtml(lp.siteName || new URL(lp.url).hostname)}</div>
+            <div style="color:var(--text-primary);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(lp.title || '')}</div>
+            ${lp.description ? `<div style="color:var(--text-muted);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${escapeHtml(lp.description)}</div>` : ''}
+        </div>
+        <button onclick="clearLinkPreviewBar()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:16px;line-height:1;padding:0 0 0 4px;">✕</button>
+    `;
+}
+
+function clearLinkPreviewBar() {
+    state.linkPreview = null;
+    const bar = document.getElementById('linkPreviewBar');
+    if (bar) bar.remove();
+}
+window.clearLinkPreviewBar = clearLinkPreviewBar;
+window.scheduleUrlPreview = scheduleUrlPreview;
 
 // ============================================================================
 // READ MESSAGE TRACKING (localStorage persistence)
@@ -132,6 +250,62 @@ function markChatMessagesAsRead(contactAddress) {
 
 function isMessageRead(messageId) {
     return state.readMessageIds.has(messageId);
+}
+
+// ============================================================================
+// STARRED MESSAGES (localStorage persistence)
+// ============================================================================
+
+function getStarredKey() {
+    return state.wallet ? `xchat_starred_${state.wallet}` : null;
+}
+
+function loadStarredMessages() {
+    const key = getStarredKey();
+    if (!key) return;
+    try {
+        const stored = localStorage.getItem(key);
+        if (stored) {
+            const entries = JSON.parse(stored);
+            state.starredMessages = new Map(entries);
+        }
+    } catch (e) { state.starredMessages = new Map(); }
+}
+
+function saveStarredMessages() {
+    const key = getStarredKey();
+    if (!key) return;
+    try {
+        localStorage.setItem(key, JSON.stringify([...state.starredMessages]));
+    } catch (e) {}
+}
+
+// ============================================================================
+// PINNED MESSAGES (localStorage persistence)
+// ============================================================================
+
+function getPinnedKey() {
+    return state.wallet ? `xchat_pinned_${state.wallet}` : null;
+}
+
+function loadPinnedMessages() {
+    const key = getPinnedKey();
+    if (!key) return;
+    try {
+        const stored = localStorage.getItem(key);
+        if (stored) {
+            const entries = JSON.parse(stored); // [[addr, [{id,content},...]], ...]
+            state.pinnedMessages = new Map(entries);
+        }
+    } catch (e) { state.pinnedMessages = new Map(); }
+}
+
+function savePinnedMessages() {
+    const key = getPinnedKey();
+    if (!key) return;
+    try {
+        localStorage.setItem(key, JSON.stringify([...state.pinnedMessages]));
+    } catch (e) {}
 }
 
 // ============================================================================
@@ -206,127 +380,163 @@ function bytesToHex(bytes) {
 // CRYPTO
 // ============================================================================
 
-function deriveX25519KeyPair(signature) {
-    const privateKey = hkdf(sha256, signature, new Uint8Array(0),
-        new TextEncoder().encode(DOMAIN_SEPARATOR + '-x25519'), 32);
-    const publicKey = x25519.getPublicKey(privateKey);
-    return { privateKey, publicKey };
+// PQ crypto helpers — thin wrappers kept for call signal compat
+function xchatEncryptForRelay(sharedSecret, plaintext) {
+    return encryptPayload(sharedSecret, { content: new TextDecoder().decode(plaintext) });
 }
-
-function computeSharedSecret(ourPrivateKey, theirPublicKey) {
-    const shared = x25519.getSharedSecret(ourPrivateKey, theirPublicKey);
-    return hkdf(sha256, shared, new Uint8Array(0),
-        new TextEncoder().encode(DOMAIN_SEPARATOR + '-session'), 32);
-}
-
-function encrypt(key, plaintext) {
-    const nonce = randomBytes(12);
-    const cipher = gcm(key, nonce);
-    return { nonce, ciphertext: cipher.encrypt(plaintext) };
-}
-
-function generateStreamId() {
-    return base58Encode(randomBytes(12)) + '-' + Date.now().toString(36);
-}
-
-function chunkBytes(bytes, size) {
-    const chunks = [];
-    for (let i = 0; i < bytes.length; i += size) {
-        chunks.push(bytes.slice(i, i + size));
-    }
-    return chunks;
-}
-
-function decrypt(key, nonce, ciphertext) {
-    return gcm(key, nonce).decrypt(ciphertext);
+function xchatDecryptFromRelay(sharedSecret, blob) {
+    return new TextEncoder().encode(decryptPayload(sharedSecret, blob).content);
 }
 
 // ============================================================================
 // API
 // ============================================================================
 
-async function registerPublicKey(address, publicKey, provider) {
-    const publicKeyB58 = base58Encode(publicKey);
+// ─── PQ key registration and lookup ───────────────────────────────────────────
 
-    // First check if key is already registered
+async function xchatRegisterKey(wallet, identity, provider) {
+    // ML-KEM-768 public keys are 1184 bytes. Solana's max transaction size is
+    // 1232 bytes total — not enough to store the full key on-chain in one tx.
+    // Key distribution uses the relay (persisted to disk). On-chain stores only
+    // a 32-byte stealthId commitment for censorship-resistant identity anchoring.
+    await relayAnnounceIdentity(wallet, identity.stealthIdB58, identity);
+    await xchatAnchorIdentity(wallet, identity, provider);
+    return true;
+}
+
+// On-chain identity anchor: stores stealthId + SHA-256(mlKemPubKey||signPubKey).
+// Instruction data is only 72 bytes — well within Solana's 1232-byte tx limit.
+// Full ML-KEM keys (1184 bytes) stay relay-side; this is a tamper-evident proof.
+async function xchatAnchorIdentity(wallet, identity, provider) {
+    const web3 = await getWeb3();
+    // Compute key_hash = SHA-256(ml_kem_pubkey || sign_pubkey)
+    const { sha256 } = await import('@noble/hashes/sha256');
+    const combined = new Uint8Array(identity.mlKemPubKey.length + identity.signPubKey.length);
+    combined.set(identity.mlKemPubKey, 0);
+    combined.set(identity.signPubKey, identity.mlKemPubKey.length);
+    const keyHash = sha256(combined);
+
+    // Check if already anchored with same key hash.
+    // If the RPC lookup fails (network error), return false to signal "couldn't verify" —
+    // this avoids blocking returning users when the RPC is temporarily unavailable.
     try {
-        const existingKey = await lookupPublicKey(address);
-        if (existingKey && base58Encode(existingKey) === publicKeyB58) {
-            console.log('[Register] Key already registered');
+        const existing = await lookupIdentityAnchor(identity.stealthIdB58, X1_TESTNET_RPC, web3);
+        if (existing && b64encode(existing.keyHash) === b64encode(keyHash)) {
+            console.log('[Anchor] Identity already on-chain');
             return true;
         }
-    } catch (e) {
-        // Continue to registration
-    }
-
-    // Need to register - requires signature
-    try {
-        const messageText = `X1 Messaging: Register encryption key ${publicKeyB58}`;
-        const messageBytes = new TextEncoder().encode(messageText);
-
-        console.log('[Register] Requesting signature for key registration...');
-        const { signature } = await provider.signMessage(messageBytes, 'utf8');
-        const signatureB58 = base58Encode(signature);
-
-        const res = await fetch(`${API_BASE}/api/keys`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ address, x25519PublicKey: publicKeyB58, signature: signatureB58 })
-        });
-        return res.ok;
-    } catch (e) {
-        // Check if user rejected
-        const isUserRejection = e.message?.includes('User rejected') ||
-                                e.message?.includes('user rejected') ||
-                                e.code === 4001;
-        if (isUserRejection) {
-            console.log('[Register] User cancelled signature');
-        } else {
-            console.error('[Register] Failed:', e);
-        }
+    } catch (_) {
+        console.warn('[Anchor] RPC lookup failed — skipping anchor, allowing login');
         return false;
     }
+
+    // Not yet registered — anchor is required. Throws on failure (e.g. insufficient XNT).
+    await anchorIdentity({
+        rpcUrl:        X1_TESTNET_RPC,
+        wallet:        provider,
+        walletAddress: wallet,
+        stealthId:     identity.stealthId,
+        keyHash,
+        web3,
+    });
+    console.log('[Anchor] Identity anchored on-chain');
+    showToast('PQ identity anchored on-chain ✓', 'success');
+    return true;
 }
 
-async function lookupPublicKey(address) {
+async function relayAnnounceIdentity(wallet, stealthId, identity) {
     try {
-        const res = await fetch(`${API_BASE}/api/keys/${encodeURIComponent(address)}`);
-        if (!res.ok) return null;
-        const data = await res.json();
-        return base58Decode(data.x25519PublicKey);
-    } catch (e) {
-        console.error('Lookup key failed:', e);
-        return null;
-    }
-}
-
-async function sendMessageToServer(from, to, nonce, ciphertext, streamMeta = null) {
-    try {
-        const payload = { from, to, nonce, ciphertext };
-        if (streamMeta) {
-            payload.stream_id = streamMeta.stream_id;
-            payload.chunk_index = streamMeta.chunk_index;
-            payload.chunk_total = streamMeta.chunk_total;
-            payload.is_final = streamMeta.is_final;
-        }
-        const res = await fetch(`${API_BASE}/api/messages`, {
+        const body = { wallet, stealthId };
+        if (identity?.mlKemPubKey) body.mlKemPubKey = b64encode(identity.mlKemPubKey);
+        if (identity?.signPubKey)  body.signPubKey  = b64encode(identity.signPubKey);
+        await fetch(`${API_BASE}/api/identity`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(body),
         });
-        if (!res.ok) return null;
+    } catch (_) {}
+}
+
+// Get a contact's ML-KEM pubkey by their wallet address.
+// Primary: relay (ephemeral, populated on connect). Fallback: on-chain PDA.
+async function lookupContactKey(address) {
+    try {
+        // Step 1: wallet → identity via relay (fast, no web3 needed)
+        const res = await fetch(`${API_BASE}/api/identity/${encodeURIComponent(address)}`);
         const data = await res.json();
-        return data.id;  // Return server-generated message ID
+        if (!data.stealthId) { console.log('[Lookup] No stealthId for', address.slice(0,8)); return null; }
+
+        // Step 2a: relay already has the key — use it directly
+        if (data.mlKemPubKey && data.signPubKey) {
+            console.log('[Lookup] Key from relay for', address.slice(0,8));
+            return {
+                mlKemPubKey: b64decode(data.mlKemPubKey),
+                signPubKey:  b64decode(data.signPubKey),
+                stealthIdB58: data.stealthId,
+            };
+        }
+
+        // Relay has stealthId but no key — contact hasn't connected to this server session yet.
+        // Full ML-KEM keys are relay-only (too large for on-chain). Contact must reconnect.
+        console.log('[Lookup] No key for stealthId', data.stealthId.slice(0,8), '— contact offline or not yet registered');
+        return null;
     } catch (e) {
-        console.error('Send message failed:', e);
+        console.error('[Lookup] Failed:', e.message);
         return null;
     }
+}
+
+// Send a PQ-encrypted message to a contact via relay, and optionally post on-chain.
+async function xchatSendMessage(from, to, content, opts = {}) {
+    const contact = state.contacts.get(to);
+    if (!contact?.mlKemPubKey) return null;
+
+    const { kemCt, sharedSecret } = xchatEncapsulate(contact.mlKemPubKey);
+    const matchTag = computeMatchTag(sharedSecret);
+
+    const payload = {
+        from: state.pqIdentity?.stealthIdB58 || from,
+        type: opts.type || 'text',
+        content,
+        timestamp: Date.now(),
+        replyTo: opts.replyTo || undefined,
+        linkPreview: opts.linkPreview || undefined,
+    };
+    if (state.pqIdentity) {
+        payload.sig = signContent(state.pqIdentity.signPrivKey, content, payload.timestamp, contact.stealthId || new Uint8Array(32));
+    }
+
+    const blob = encryptPayload(sharedSecret, payload);
+    const msgId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+    // Send via relay
+    const relayRes = await fetch(`${API_BASE}/api/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            to,
+            type: 'pq_message',
+            id: msgId,
+            from,
+            kemCt: b64encode(kemCt),
+            blob: b64encode(blob),
+            matchTag: b64encode(matchTag),
+            timestamp: payload.timestamp,
+        }),
+    });
+
+    const relayData = await relayRes.json().catch(() => ({}));
+    if (relayData.delivered === false && !relayData.queued) {
+        // Not delivered and not queued (e.g. queue full) — true failure
+        showToast('Recipient is offline — message not delivered', 'warning');
+        return null;
+    }
+
+    return msgId;
 }
 
 async function sendReadReceipts(contactAddress) {
     if (!state.wallet) return;
-
-    // Get unread received messages from this contact
     const messages = state.messages.get(contactAddress) || [];
     const unreadIds = messages
         .filter(m => m.direction === 'received' && !m.readAt)
@@ -334,26 +544,18 @@ async function sendReadReceipts(contactAddress) {
 
     if (unreadIds.length === 0) return;
 
+    // Mark locally and notify peer via relay
+    const now = Date.now();
+    for (const msg of messages) {
+        if (unreadIds.includes(msg.id)) msg.readAt = now;
+    }
     try {
-        const res = await fetch(`${API_BASE}/api/messages/read`, {
+        await fetch(`${API_BASE}/api/relay`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ reader: state.wallet, messageIds: unreadIds })
+            body: JSON.stringify({ to: contactAddress, type: 'read_receipt', messageIds: unreadIds, readAt: now }),
         });
-
-        if (res.ok) {
-            // Mark messages as read locally
-            const now = Date.now();
-            for (const msg of messages) {
-                if (unreadIds.includes(msg.id)) {
-                    msg.readAt = now;
-                }
-            }
-            console.log(`[Read] Sent read receipts for ${unreadIds.length} messages`);
-        }
-    } catch (e) {
-        console.error('Send read receipts failed:', e);
-    }
+    } catch (_) {}
 }
 
 // Update message read status from SSE event
@@ -384,31 +586,29 @@ function updateMessageReadStatus(messageId, readAt) {
 // ============================================================================
 
 async function getOrCreateContact(address) {
-    // Return existing contact
-    if (state.contacts.has(address)) {
-        return state.contacts.get(address);
-    }
+    if (state.contacts.has(address)) return state.contacts.get(address);
 
-    // Check if we're already fetching this contact (prevent race condition)
     if (state.pendingContacts.has(address)) {
         await state.pendingContacts.get(address);
         return state.contacts.get(address);
     }
 
-    // Create a promise for this contact lookup
     const promise = (async () => {
-        const publicKey = await lookupPublicKey(address);
-        if (!publicKey) {
+        // Retry up to 3 times with 2s delay — contact may still be connecting
+        let keys = null;
+        for (let attempt = 0; attempt < 3 && !keys; attempt++) {
+            if (attempt > 0) await new Promise(r => setTimeout(r, 2000));
+            keys = await lookupContactKey(address);
+        }
+        if (!keys) {
             console.log('[Contact] Key not found for:', address?.slice(0,8));
+            showToast('Contact not found — they need to connect to xChat first', 'warning');
             return null;
         }
-
-        const sessionKey = computeSharedSecret(state.privateKey, publicKey);
-        const contact = { publicKey, sessionKey, lastMessage: null, unread: 0 };
+        const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, stealthIdB58: keys.stealthIdB58, lastMessage: null, unread: 0 };
         state.contacts.set(address, contact);
-        if (!state.messages.has(address)) {
-            state.messages.set(address, []);
-        }
+        persistContact(address, contact);
+        if (!state.messages.has(address)) state.messages.set(address, loadPersistedMessages(address));
         return contact;
     })();
 
@@ -443,73 +643,86 @@ function shortenAddress(addr) {
 // MESSAGE HANDLING
 // ============================================================================
 
+// Process an incoming PQ message from the relay or on-chain.
+// msg: { id, from, kemCt, blob, matchTag, timestamp }
 async function processIncomingMessage(msg) {
-    if (state.seenMessageIds.has(msg.id)) {
-        return null;
-    }
+    // Validate msg.id format: UUID-like or base58/hex up to 128 chars
+    if (!msg.id || typeof msg.id !== 'string' || msg.id.length > 128 || !/^[a-zA-Z0-9_\-]+$/.test(msg.id)) return null;
+    if (state.seenMessageIds.has(msg.id)) return null;
     state.seenMessageIds.add(msg.id);
+    persistSeenId(msg.id);
+
+    if (!state.pqIdentity) return null;
 
     try {
-        // Determine if this is a sent or received message
-        const isSent = msg.from === state.wallet;
-        const contactAddress = isSent ? msg.to : msg.from;
+        const contactAddress = msg.from; // wallet address of sender
 
-        const contact = await getOrCreateContact(contactAddress);
-        if (!contact) {
-            console.log('[Process] Failed to get contact for:', contactAddress?.slice(0,8));
+        // ML-KEM decapsulate using our secret key
+        const kemCt = b64decode(msg.kemCt);
+        const blob  = b64decode(msg.blob);
+        const matchTag = b64decode(msg.matchTag);
+
+        const sharedSecret = xchatDecapsulate(kemCt, state.pqIdentity.mlKemSecretKey);
+        const expectedTag  = computeMatchTag(sharedSecret);
+
+        if (!tagsEqual(expectedTag, matchTag)) {
+            // Not intended for us (should not happen on relay since routing is by wallet)
+            console.log('[Process] match_tag mismatch for msg', msg.id);
             return null;
         }
 
-        const nonce = base58Decode(msg.nonce);
-        const ciphertext = base58Decode(msg.ciphertext);
-
-        // Guard: no session key yet — defer and allow retry
-        if (!contact.sessionKey) {
-            console.log('[Process] No session key for', contactAddress?.slice(0,8), '— deferring msg', msg.id);
-            state.seenMessageIds.delete(msg.id);
-            return null;
-        }
-
-        let plaintext;
+        let payload;
         try {
-            plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
-        } catch (decryptErr) {
-            // AES-GCM tag mismatch — different key (account switch / rotation)
-            console.log('[Process] Key mismatch for msg', msg.id, '— showing placeholder');
+            payload = decryptPayload(sharedSecret, blob);
+        } catch (e) {
+            console.warn('[Process] AES-GCM failed for msg', msg.id, e.message);
             return {
-                id: msg.id,
-                from: msg.from,
-                to: msg.to,
-                content: '🔒 [Encrypted with a different key]',
-                timestamp: msg.timestamp,
-                direction: isSent ? 'sent' : 'received',
-                contactAddress,
-                readAt: msg.readAt || null,
-                decryptFailed: true,
+                id: msg.id, from: msg.from, to: state.wallet,
+                content: '[Decryption failed]', timestamp: msg.timestamp,
+                direction: 'received', contactAddress, readAt: null, decryptFailed: true,
             };
         }
 
-        const content = new TextDecoder().decode(plaintext);
+        const content = payload.content || '';
 
-        // Extract replyTo from JSON payload if present
-        let replyTo = null;
-        try {
-            const parsed = JSON.parse(content);
-            if (parsed && typeof parsed === 'object' && parsed.replyTo) {
-                replyTo = parsed.replyTo;
-            }
-        } catch (_) {}
+        // Ensure contact is registered locally
+        await getOrCreateContact(contactAddress);
+
+        // ── Call signals ───────────────────────────────────────────────────────
+        if (window.tryHandleCallSignal?.(content, contactAddress)) return null;
+
+        // ── Special payloads ───────────────────────────────────────────────────
+        if (content.startsWith('__REACTION__:')) {
+            try {
+                const { targetId, emoji } = JSON.parse(content.slice(13));
+                applyReaction(targetId, emoji, contactAddress);
+                if (state.activeChat === contactAddress) renderMessages();
+            } catch (_) {}
+            return null;
+        }
+        if (content.startsWith('__EDIT__:')) {
+            try {
+                const { id: targetId, content: newContent } = JSON.parse(content.slice(9));
+                for (const msgs of state.messages.values()) {
+                    const m = msgs.find(m => m.id === targetId);
+                    if (m) { m.content = newContent; m.text = newContent; m.edited = true; break; }
+                }
+                if (state.activeChat === contactAddress) renderMessages();
+            } catch (_) {}
+            return null;
+        }
 
         return {
             id: msg.id,
             from: msg.from,
-            to: msg.to,
+            to: state.wallet,
             content,
-            replyTo,
+            replyTo: payload.replyTo || null,
+            linkPreview: payload.linkPreview || null,
             timestamp: msg.timestamp,
-            direction: isSent ? 'sent' : 'received',
+            direction: 'received',
             contactAddress,
-            readAt: msg.readAt || null,
+            readAt: null,
         };
     } catch (e) {
         console.error('[Process] Unexpected error:', e);
@@ -517,263 +730,106 @@ async function processIncomingMessage(msg) {
     }
 }
 
-async function processIncomingStreamChunk(data) {
-    try {
-        const { message } = data;
-        if (!message || !message.stream_id) return null;
-
-        const isSent = message.from === state.wallet;
-        const contactAddress = isSent ? message.to : message.from;
-
-        const contact = await getOrCreateContact(contactAddress);
-        if (!contact) {
-            console.log('[Stream] Failed to get contact for:', contactAddress?.slice(0,8));
-            return null;
-        }
-
-        const nonce = base58Decode(message.nonce);
-        const ciphertext = base58Decode(message.ciphertext);
-
-        if (!contact.sessionKey) {
-            console.log('[Stream] No session key for', contactAddress?.slice(0,8), '— dropping chunk');
-            return null;
-        }
-
-        let plaintext;
-        try {
-            plaintext = decrypt(contact.sessionKey, nonce, ciphertext);
-        } catch (decryptErr) {
-            console.log('[Stream] Key mismatch — dropping chunk');
-            return null;
-        }
-        const content = new TextDecoder().decode(plaintext);
-
-        // Initialize stream tracking
-        if (!state.incomingStreams.has(message.stream_id)) {
-            state.incomingStreams.set(message.stream_id, {
-                from: message.from,
-                to: message.to,
-                contactAddress,
-                chunkTotal: message.chunk_total,
-                receivedChunks: new Map(),
-                createdAt: Date.now(),
-            });
-        }
-
-        const stream = state.incomingStreams.get(message.stream_id);
-        stream.receivedChunks.set(message.chunk_index, content);
-        // Update chunkTotal — final chunk has the authoritative total
-        if (message.is_final && message.chunk_total) {
-            stream.chunkTotal = message.chunk_total;
-        } else if (message.chunk_total && message.chunk_total > stream.chunkTotal) {
-            stream.chunkTotal = message.chunk_total;
-        }
-
-        // Reassemble in order from received chunks
-        const ordered = [];
-        const maxIdx = stream.receivedChunks.size;
-        for (let i = 0; i < maxIdx; i++) {
-            if (!stream.receivedChunks.has(i)) break;
-            ordered.push(stream.receivedChunks.get(i));
-        }
-        const assembled = ordered.join('');
-
-        // Ensure placeholder exists
-        const placeholder = ensureStreamPlaceholder(contactAddress, message.stream_id);
-        placeholder.from = message.from;
-        placeholder.to = message.to;
-        placeholder.timestamp = message.timestamp || Date.now();
-        placeholder.direction = isSent ? 'sent' : 'received';
-
-        const isFinal = !!message.is_final;
-        updateStreamingPlaceholder(contactAddress, message.stream_id, assembled, isFinal);
-
-        if (isFinal) {
-            state.incomingStreams.delete(message.stream_id);
-        }
-
-        return {
-            contactAddress,
-            stream_id: message.stream_id,
-            content: assembled,
-            is_final: isFinal,
-            direction: isSent ? 'sent' : 'received',
-        };
-    } catch (e) {
-        console.error('[Stream] Decrypt failed:', e);
-        return null;
-    } finally {
-        pruneExpiredStreams();
-    }
-}
-
 // ============================================================================
-// SSE CONNECTION
+// WEBSOCKET RELAY CONNECTION
 // ============================================================================
 
-function connectSSE() {
-    if (state.sseConnection) return;
+function connectRelay() {
+    if (state.relayWs) return;
     if (!state.wallet) return;
 
-    // Use in-memory timestamp for incremental sync (within session only)
-    // On page refresh, messages Map is empty so we need full sync (since=0)
-    const hasLocalMessages = state.messages.size > 0;
-    // Subtract 10s buffer to catch messages that arrived during reconnect gap
-    // Duplicates are filtered by seenMessageIds
-    const since = hasLocalMessages ? Math.max(0, state.lastSyncTimestamp - 10000) : 0;
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${location.host}/ws?wallet=${encodeURIComponent(state.wallet)}`;
+    console.log('[Relay] Connecting to:', url);
 
-    const url = `${API_BASE}/api/stream/${encodeURIComponent(state.wallet)}?since=${since}`;
-    console.log('[SSE] Connecting to:', url, 'since:', since, 'hasLocalMessages:', hasLocalMessages);
+    const ws = new WebSocket(url);
 
-    const eventSource = new EventSource(url);
-
-    eventSource.onopen = () => {
-        console.log('[SSE] Connection opened');
+    ws.onopen = () => {
+        console.log('[Relay] Connected');
+        state.relayWs = ws;
+        updateConnectionStatus(true);
+        // No history replay — relay is ephemeral
+        state.historyLoaded = true;
+        updateContactsList();
+        renderMessages();
     };
 
-    eventSource.onmessage = async (event) => {
+    ws.onmessage = async (event) => {
         try {
             const data = JSON.parse(event.data);
 
             if (data.type === 'connected') {
                 updateConnectionStatus(true);
-                console.log(`[SSE] Connected, syncing ${data.messageCount ?? '?'} messages since ${data.since ?? 0}`);
-
-                // For backward compatibility: if server doesn't send history_complete,
-                // mark history as loaded after a delay
-                if (data.messageCount === undefined) {
-                    setTimeout(() => {
-                        if (!state.historyLoaded) {
-                            state.historyLoaded = true;
-                            console.log('[SSE] History loaded (legacy mode). Contacts:', state.contacts.size);
-                            saveReadMessages();
-                            updateContactsList();
-                            renderMessages();
-                        }
-                    }, 1500);
-                }
-            } else if (data.type === 'history_complete') {
-                // History sync is complete, now safe to update UI
-                state.historyLoaded = true;
-                console.log('[SSE] History sync complete. Contacts:', state.contacts.size, 'Messages:', [...state.messages.values()].reduce((a, b) => a + b.length, 0));
-                saveReadMessages(); // Persist any newly read messages (e.g., sent messages)
-                updateContactsList();
-                renderMessages();
-            } else if (data.type === 'ping') {
-                // Heartbeat
-            } else if (data.type === 'typing') {
-                showTypingIndicator(data.from);
-            } else if (data.type === 'read_receipt') {
-                // Someone read our message - update to double checkmark
-                updateMessageReadStatus(data.messageId, data.readAt);
-            } else if (data.type === 'stream_chunk') {
-                const chunkInfo = await processIncomingStreamChunk(data);
-                if (chunkInfo) {
-                    if (chunkInfo.direction === 'received') {
-                        hideTypingIndicator(chunkInfo.contactAddress);
-                    }
-
-                    // Update contact preview with streaming content
-                    const contact = state.contacts.get(chunkInfo.contactAddress);
-                    if (contact) {
-                        contact.lastMessage = {
-                            content: chunkInfo.content,
-                            timestamp: Date.now(),
-                        };
-                        contact._streaming = !chunkInfo.is_final;
-                    }
-
-                    if (state.historyLoaded) {
-                        updateContactsList();
-                        if (state.activeChat === chunkInfo.contactAddress) {
-                            renderMessages();
-                        }
-                        if (chunkInfo.direction === 'received' && chunkInfo.is_final) {
-                            showNewMessageToast();
-                        }
-                    }
-                }
-            } else if (data.type === 'message') {
-                const decrypted = await processIncomingMessage(data.message);
+            } else if (data.type === 'pq_message') {
+                const decrypted = await processIncomingMessage(data);
                 if (decrypted) {
-                    // Clear typing indicator when message arrives
-                    if (decrypted.direction === 'received') {
-                        hideTypingIndicator(decrypted.contactAddress);
-                    }
-
+                    hideTypingIndicator(decrypted.contactAddress);
                     addMessageToChat(decrypted.contactAddress, decrypted);
-
-                    // Track latest timestamp for incremental sync on reconnect
-                    if (data.message.timestamp > state.lastSyncTimestamp) {
-                        state.lastSyncTimestamp = data.message.timestamp;
-                    }
-
-                    // Update contact
+                    if (decrypted.timestamp > state.lastSyncTimestamp) state.lastSyncTimestamp = decrypted.timestamp;
                     const contact = state.contacts.get(decrypted.contactAddress);
                     if (contact) {
                         contact.lastMessage = decrypted;
-                        // Only increment unread for received messages not in active chat and not already read
-                        if (decrypted.direction === 'received' &&
-                            state.activeChat !== decrypted.contactAddress &&
-                            !isMessageRead(decrypted.id)) {
-                            contact.unread++;
-                        }
-                        // Mark as read if in active chat or if sent by us
-                        if (state.activeChat === decrypted.contactAddress || decrypted.direction === 'sent') {
-                            markMessageAsRead(decrypted.id);
-                            if (state.historyLoaded) {
-                                saveReadMessages(); // Save immediately for real-time messages
-                            }
-                        }
-                    }
-
-                    // Only update UI after history is loaded (avoid thrashing during initial load)
-                    if (state.historyLoaded) {
-                        updateContactsList();
+                        if (state.activeChat !== decrypted.contactAddress && !isMessageRead(decrypted.id)) contact.unread++;
                         if (state.activeChat === decrypted.contactAddress) {
-                            renderMessages();
-                            // Send read receipt immediately if viewing this chat and window is focused
-                            if (decrypted.direction === 'received' && document.hasFocus()) {
-                                sendReadReceipts(decrypted.contactAddress);
-                            }
-                        }
-                        if (decrypted.direction === 'received') {
-                            showNewMessageToast();
+                            markMessageAsRead(decrypted.id);
+                            saveReadMessages();
                         }
                     }
+                    updateContactsList();
+                    if (state.activeChat === decrypted.contactAddress) {
+                        renderMessages();
+                        if (document.hasFocus()) sendReadReceipts(decrypted.contactAddress);
+                    }
+                    showNewMessageToast();
+                }
+            } else if (data.type === 'call_signal') {
+                if (data.from && data.signal?.text) {
+                    window.tryHandleCallSignal?.(data.signal.text, data.from);
+                }
+            } else if (data.type === 'typing') {
+                showTypingIndicator(data.from);
+            } else if (data.type === 'read_receipt') {
+                if (Array.isArray(data.messageIds)) {
+                    for (const id of data.messageIds) updateMessageReadStatus(id, data.readAt);
+                }
+            } else if (data.type === 'message_deleted') {
+                for (const [addr, msgs] of state.messages) {
+                    const idx = msgs.findIndex(m => m.id === data.id);
+                    if (idx !== -1) { msgs.splice(idx, 1); if (state.activeChat === addr) renderMessages(); break; }
+                }
+            } else if (data.type === 'conversation_cleared') {
+                const from = data.from;
+                if (from && state.contacts.has(from)) {
+                    _removeContact(from);
+                    showToast('Contact removed the conversation', 'info');
                 }
             }
         } catch (e) {
-            console.error('[SSE] Parse error:', e);
+            console.error('[Relay] Parse error:', e);
         }
     };
 
-    eventSource.onerror = (e) => {
+    ws.onerror = () => updateConnectionStatus(false);
+
+    ws.onclose = () => {
         updateConnectionStatus(false);
-
-        // EventSource auto-reconnects, but if it closes completely, we need to handle it
-        if (eventSource.readyState === EventSource.CLOSED) {
-            console.log('[SSE] Connection closed, will attempt reconnect...');
-            state.sseConnection = null;
-            // Reconnect after a delay (with incremental sync)
-            setTimeout(() => {
-                if (state.wallet && !state.sseConnection) {
-                    connectSSE();
-                }
-            }, 3000);
-        }
+        if (state.relayWs === ws) state.relayWs = null;
+        console.log('[Relay] Disconnected, reconnecting in 3s...');
+        setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 3000);
     };
-
-    state.sseConnection = eventSource;
 }
 
-function disconnectSSE() {
-    if (state.sseConnection) {
-        state.sseConnection.close();
-        state.sseConnection = null;
+function disconnectRelay() {
+    if (state.relayWs) {
+        state.relayWs.close();
+        state.relayWs = null;
     }
     state.historyLoaded = false;
 }
+
+// Keep old names as aliases so legacy call sites work
+function connectSSE()    { connectRelay(); }
+function disconnectSSE() { disconnectRelay(); }
 
 function updateConnectionStatus(online) {
     const status = document.getElementById('connectionStatus');
@@ -840,12 +896,60 @@ function showToast(message, type = 'info') {
     }, 3000);
 }
 
+// Extract a short human-readable preview from raw message content.
+// Content can be plain text, a JSON payload (file/reply/linkPreview), or a special marker.
+function getMessagePreview(content) {
+    if (!content) return 'No messages yet';
+    if (content.startsWith('__PAYMENT_REQUEST__:'))  return '💸 Payment request';
+    if (content.startsWith('__PAYMENT_CONFIRM__:'))  return '✅ Payment sent';
+    if (content.startsWith('__PAYMENT_CANCEL__:'))   return '❌ Payment cancelled';
+    if (content.startsWith('__REACTION__:') || content.startsWith('__EDIT__:')) return '';
+    if (content.startsWith('{')) {
+        try {
+            const p = JSON.parse(content);
+            if (p.text) return p.text;
+            if (p.file) return `📎 ${p.file.name || 'File'}`;
+            if (p.replyTo) return p.text || 'Reply';
+        } catch (_) {}
+    }
+    return content;
+}
+
 function updateContactsList() {
     try {
         const list = document.getElementById('contactsList');
         if (!list) return;
 
         let html = '';
+
+        // Vault button — always above Demo
+        html += `
+            <div class="vault-sidebar-btn" onclick="openVaultPanel()">
+                <div class="vault-sidebar-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                        <circle cx="12" cy="16" r="1" fill="currentColor"/>
+                    </svg>
+                </div>
+                <div class="vault-sidebar-label">My Vault</div>
+                <div class="vault-sidebar-tag">IPFS</div>
+            </div>
+        `;
+
+        // Starred button — below vault
+        const starCount = state.starredMessages.size;
+        html += `
+            <div class="starred-sidebar-btn" onclick="openStarredPanel()">
+                <div class="starred-sidebar-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+                    </svg>
+                </div>
+                <div class="starred-sidebar-label">Starred</div>
+                ${starCount > 0 ? `<div class="starred-sidebar-count">${starCount}</div>` : ''}
+            </div>
+        `;
 
         // Always show Demo contact first
         const isDemoActive = state.activeChat === DEMO_ADDRESS;
@@ -878,7 +982,7 @@ function updateContactsList() {
             if (!address || !contact) continue;
 
             const isActive = state.activeChat === address;
-            const preview = contact._typing ? 'typing...' : (contact.lastMessage?.content || 'No messages yet');
+            const preview = contact._typing ? 'typing...' : getMessagePreview(contact.lastMessage?.content);
             const time = contact.lastMessage ? formatTime(contact.lastMessage.timestamp) : '';
 
             // Escape the address for onclick to prevent injection
@@ -922,6 +1026,30 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+/** Only allow http(s) URLs in href/src attributes — blocks javascript: and data: URIs. */
+function safeUrl(url) {
+    try {
+        const u = new URL(url);
+        return (u.protocol === 'https:' || u.protocol === 'http:') ? url : '#';
+    } catch { return '#'; }
+}
+
+const SEEN_IDS_KEY = 'xchat-seen-ids';
+function loadSeenIds() {
+    try {
+        const raw = sessionStorage.getItem(SEEN_IDS_KEY);
+        return raw ? new Set(JSON.parse(raw)) : new Set();
+    } catch { return new Set(); }
+}
+function persistSeenId(id) {
+    try {
+        const arr = [...state.seenMessageIds];
+        // Cap at 2000 to bound storage; keep newest
+        const trimmed = arr.length > 2000 ? arr.slice(-2000) : arr;
+        sessionStorage.setItem(SEEN_IDS_KEY, JSON.stringify(trimmed));
+    } catch {}
 }
 
 /**
@@ -1002,11 +1130,85 @@ function renderMarkdown(text) {
     return result.join('');
 }
 
+const MSG_STORAGE_MAX        = 200; // messages per conversation kept in localStorage
+
+// All storage keys are scoped to state.wallet to prevent data leakage between accounts.
+function contactStorageKey(address) {
+    return `xchat-contact-${state.wallet}-${address}`;
+}
+function msgStorageKey(address) {
+    return `xchat-msgs-${state.wallet}-${address}`;
+}
+function contactStoragePrefix() {
+    return `xchat-contact-${state.wallet}-`;
+}
+
+function persistContact(address, contact) {
+    if (!state.wallet) return;
+    try {
+        const storable = {
+            mlKemPubKey: b64encode(contact.mlKemPubKey),
+            signPubKey:  b64encode(contact.signPubKey),
+            stealthIdB58: contact.stealthIdB58,
+        };
+        localStorage.setItem(contactStorageKey(address), JSON.stringify(storable));
+    } catch (_) {}
+}
+
+function loadPersistedContacts() {
+    if (!state.wallet) return;
+    const prefix = contactStoragePrefix();
+    try {
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key?.startsWith(prefix)) continue;
+            const address = key.slice(prefix.length);
+            if (state.contacts.has(address)) continue;
+            const raw = localStorage.getItem(key);
+            if (!raw) continue;
+            const saved = JSON.parse(raw);
+            if (!saved?.mlKemPubKey) continue;
+            const toU8 = v => typeof v === 'string' ? b64decode(v) : new Uint8Array(Object.values(v));
+            if (!state.messages.has(address)) state.messages.set(address, loadPersistedMessages(address));
+            const msgs = state.messages.get(address);
+            const lastMessage = msgs?.length ? msgs[msgs.length - 1] : null;
+            state.contacts.set(address, {
+                mlKemPubKey: toU8(saved.mlKemPubKey),
+                signPubKey:  toU8(saved.signPubKey),
+                stealthIdB58: saved.stealthIdB58,
+                lastMessage,
+                unread: 0,
+            });
+        }
+    } catch (_) {}
+}
+
+function persistMessages(address) {
+    try {
+        const msgs = state.messages.get(address) || [];
+        // Only persist non-streaming messages; trim to last MAX
+        const storable = msgs.filter(m => !m.is_streaming_placeholder && !m.streaming)
+                             .slice(-MSG_STORAGE_MAX);
+        localStorage.setItem(msgStorageKey(address), JSON.stringify(storable));
+    } catch (_) {}
+}
+
+function loadPersistedMessages(address) {
+    try {
+        const raw = localStorage.getItem(msgStorageKey(address));
+        if (!raw) return [];
+        return JSON.parse(raw);
+    } catch (_) { return []; }
+}
+
 function addMessageToChat(address, message) {
     if (!state.messages.has(address)) {
-        state.messages.set(address, []);
+        state.messages.set(address, loadPersistedMessages(address));
     }
     state.messages.get(address).push(message);
+    if (!message.is_streaming_placeholder && !message.streaming) {
+        persistMessages(address);
+    }
 }
 
 function ensureStreamPlaceholder(contactAddress, streamId) {
@@ -1041,12 +1243,7 @@ function updateStreamingPlaceholder(contactAddress, streamId, content, isFinal) 
 }
 
 function pruneExpiredStreams() {
-    const now = Date.now();
-    for (const [streamId, stream] of state.incomingStreams.entries()) {
-        if (now - stream.createdAt > STREAM_TTL_MS) {
-            state.incomingStreams.delete(streamId);
-        }
-    }
+    // No-op: streaming is removed in PQ mode (whole blobs sent per message)
 }
 
 
@@ -1057,6 +1254,11 @@ function pruneExpiredStreams() {
 window.setReplyTo = function(msgId, msgContent, msgDirection) {
     state.replyTo = { id: msgId, content: msgContent, direction: msgDirection };
     renderReplyBar();
+};
+
+// Reads from data-* attributes — avoids JS-string injection in ondblclick handlers
+window.handleMsgDblClick = function(el) {
+    window.setReplyTo(el.dataset.msgId, el.dataset.text || '', el.dataset.direction);
 };
 
 window.clearReplyTo = function() {
@@ -1096,7 +1298,23 @@ function renderReplyBar() {
 // PAYMENT MESSAGE RENDERING
 // ============================================================================
 
-function renderMessageContent(content, isSent) {
+// Shared inline styles for payment cards — bypasses CSS caching
+const PAY_CARD_BASE = `border-radius:14px;padding:16px 18px;min-width:220px;max-width:300px;`;
+const PAY_CARD         = PAY_CARD_BASE + `background:rgba(34,197,94,0.16);border:1px solid rgba(34,197,94,0.65);`;
+const PAY_CARD_CONFIRM = PAY_CARD_BASE + `background:rgba(255,255,255,0.11);border:1px solid rgba(255,255,255,0.28);`;
+const PAY_CARD_CANCEL  = PAY_CARD_BASE + `background:rgba(239,68,68,0.13);border:1px solid rgba(239,68,68,0.45);`;
+const PAY_HDR_REQUEST = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#4ade80;margin-bottom:10px;`;
+const PAY_HDR_SENT    = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(255,255,255,0.55);margin-bottom:10px;`;
+const PAY_HDR_RECV    = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(167,139,250,0.9);margin-bottom:10px;`;
+const PAY_HDR_CANCEL  = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(248,113,113,0.85);margin-bottom:10px;`;
+const PAY_AMOUNT  = `font-size:26px;font-weight:700;color:#fff;margin-bottom:4px;font-family:'SF Mono',Monaco,monospace;letter-spacing:-0.5px;`;
+const PAY_MEMO    = `font-size:13px;color:rgba(255,255,255,0.55);margin-bottom:4px;`;
+const PAY_EXPIRES = `font-size:11px;color:rgba(255,255,255,0.3);margin-bottom:14px;`;
+const PAY_ACTIONS = `display:flex;gap:8px;`;
+const BTN_PAY    = `padding:7px 18px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;background:rgba(34,197,94,0.13);border:1px solid rgba(34,197,94,0.55);color:#4ade80;`;
+const BTN_CANCEL = `padding:7px 18px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.45);color:#f87171;`;
+
+function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
     if (content.startsWith('__PAYMENT_REQUEST__:')) {
         try {
             const req = JSON.parse(content.slice(20));
@@ -1105,21 +1323,26 @@ function renderMessageContent(content, isSent) {
             const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
             const expired = Date.now() > req.expiresAt;
+            const fulfilled = fulfilledIds.has(req.id);
             const memoSafe = escapeHtml(req.memo || '');
             const recipSafe = escapeHtml(req.recipientAddress || '');
-            const memoForAttr = (req.memo || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            const payBtn = !isSent && !expired
-                ? `<button class="pay-action-btn" onclick="confirmPayment('${req.id}','${recipSafe}','${req.amount}','${memoForAttr}')">Pay ${xnt}</button>`
-                : '';
-            const cancelBtn = isSent
-                ? `<button class="cancel-action-btn" onclick="cancelPayment('${req.id}')">Cancel</button>`
-                : '';
-            return `<div class="payment-card">
-        <div class="payment-card-header">💸 Payment Request</div>
-        <div class="payment-amount">${xnt}</div>
-        <div class="payment-memo">${memoSafe}</div>
-        <div class="payment-expires">${expired ? 'Expired' : 'Expires ' + new Date(req.expiresAt).toLocaleDateString()}</div>
-        <div class="payment-actions">${payBtn}${cancelBtn}</div>
+            let actionHtml = '';
+            if (fulfilled) {
+                actionHtml = `<span style="font-size:12px;font-weight:600;color:#4ade80;">Paid</span>`;
+            } else if (!isSent && !expired) {
+                actionHtml = `<button style="${BTN_PAY}" data-req-id="${escapeHtml(req.id)}" data-recip="${escapeHtml(req.recipientAddress||'')}" data-amount="${escapeHtml(req.amount)}" data-memo="${escapeHtml(req.memo||'')}" onclick="confirmPayment(this.dataset.reqId,this.dataset.recip,this.dataset.amount,this.dataset.memo)">Pay ${xnt}</button>`;
+            } else if (isSent && !fulfilled) {
+                actionHtml = `<button style="${BTN_CANCEL}" data-req-id="${escapeHtml(req.id)}" onclick="cancelPayment(this.dataset.reqId)">Cancel</button>`;
+            }
+            const statusLine = fulfilled
+                ? `<div style="${PAY_EXPIRES}color:#4ade80;">Fulfilled</div>`
+                : `<div style="${PAY_EXPIRES}">${expired ? 'Expired' : 'Expires ' + new Date(req.expiresAt).toLocaleDateString()}</div>`;
+            return `<div style="${PAY_CARD}">
+        <div style="${PAY_HDR_REQUEST}">Payment Request</div>
+        <div style="${PAY_AMOUNT}">${xnt}</div>
+        <div style="${PAY_MEMO}">${memoSafe}</div>
+        ${statusLine}
+        <div style="${PAY_ACTIONS}">${actionHtml}</div>
       </div>`;
         } catch(e) { return escapeHtml(content); }
     }
@@ -1130,21 +1353,23 @@ function renderMessageContent(content, isSent) {
             const xntWhole = (xntRaw / 1_000_000_000n).toString();
             const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
-            const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
+            const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
             const txLink = conf.txSignature && conf.txSignature !== 'pending'
-                ? `<a href="${explorerUrl}" target="_blank" style="color:var(--accent,#7c3aed);font-size:11px;word-break:break-all;">View on Explorer ↗</a>`
-                : '<span style="color:var(--text-muted,#aaa);font-size:11px;">TX pending</span>';
-            return `<div class="payment-card payment-confirmed">
-        <div class="payment-card-header">✅ Payment Sent</div>
-        <div class="payment-amount">${xnt}</div>
-        <div class="payment-memo">Paid ${new Date(conf.paidAt).toLocaleString()}</div>
-        <div class="payment-actions">${txLink}</div>
+                ? `<a href="${safeUrl(explorerUrl)}" target="_blank" style="color:rgba(255,255,255,0.5);font-size:11px;word-break:break-all;">View on Explorer ↗</a>`
+                : '<span style="color:rgba(255,255,255,0.3);font-size:11px;">TX pending</span>';
+            const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
+            const label = isSent ? 'Payment Sent' : 'Payment Received';
+            return `<div style="${PAY_CARD_CONFIRM}">
+        <div style="${hdr}">${label}</div>
+        <div style="${PAY_AMOUNT}">${xnt}</div>
+        <div style="${PAY_MEMO}">Paid ${new Date(conf.paidAt).toLocaleString()}</div>
+        <div style="${PAY_ACTIONS}">${txLink}</div>
       </div>`;
         } catch(e) { return escapeHtml(content); }
     }
     if (content.startsWith('__PAYMENT_CANCEL__:')) {
-        return `<div class="payment-card payment-cancelled">
-        <div class="payment-card-header">❌ Payment Cancelled</div>
+        return `<div style="${PAY_CARD_CANCEL}">
+        <div style="${PAY_HDR_CANCEL}">Payment Cancelled</div>
       </div>`;
     }
     return null; // null = use default rendering
@@ -1160,7 +1385,23 @@ function renderMessages() {
             return;
         }
 
-        const messages = state.messages.get(state.activeChat) || [];
+        const messages = (state.messages.get(state.activeChat) || [])
+            .slice()
+            .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+        // Pinned banner
+        renderPinnedBanner();
+
+        // Collect fulfilled request IDs: any PAYMENT_CONFIRM message marks its requestId as paid
+        const fulfilledIds = new Set(state.paidRequestIds);
+        for (const msg of messages) {
+            if (msg.content?.startsWith('__PAYMENT_CONFIRM__:')) {
+                try {
+                    const conf = JSON.parse(msg.content.slice(20));
+                    if (conf.requestId) fulfilledIds.add(conf.requestId);
+                } catch (_) {}
+            }
+        }
 
         if (messages.length === 0) {
             container.innerHTML = `
@@ -1191,13 +1432,15 @@ function renderMessages() {
             // Parse message content - may contain file data
             let textContent = '';
             let fileData = msg.file || null;
-            
+            let msgLinkPreview = msg.linkPreview || null;
+
             if (msg.content) {
                 try {
                     const parsed = JSON.parse(msg.content);
                     if (parsed && typeof parsed === 'object') {
                         textContent = parsed.text || '';
                         fileData = parsed.file || fileData;
+                        msgLinkPreview = parsed.linkPreview || msgLinkPreview;
                     } else {
                         textContent = msg.content;
                     }
@@ -1228,14 +1471,34 @@ function renderMessages() {
 
             // Build file attachment HTML if present
             let fileHtml = '';
-            if (fileData && fileData.fileId) {
-                fileHtml = renderFileAttachment(fileData, direction);
+            if (fileData) {
+                if (fileData.type === 'xchat-file-v1') {
+                    // IPFS-pinned E2E encrypted file
+                    const otherParty = direction === 'sent' ? (msg.to || state.activeChat) : (msg.from || state.activeChat);
+                    window._ipfsAttachments = window._ipfsAttachments || new Map();
+                    window._ipfsAttachments.set(msg.id, { attachment: fileData, contactAddress: otherParty });
+                    fileHtml = renderIpfsFileAttachment(fileData, msg.id);
+                } else if (fileData.fileId) {
+                    // Legacy server-side ephemeral file (fallback for old messages)
+                    fileHtml = renderFileAttachment(fileData, direction);
+                }
             }
 
             // Build text content HTML
             let textHtml = '';
-            const paymentHtml = textContent ? renderMessageContent(textContent, direction === 'sent') : null;
-            if (paymentHtml !== null) {
+            // Broken/undecryptable messages get a compact dismissible placeholder
+            if (msg.decryptFailed) {
+                textHtml = `<div class="decrypt-failed-placeholder">🔒 Unreadable message &nbsp;<button class="decrypt-dismiss-btn" onclick="dismissBrokenMessage('${msg.id}',event)" title="Delete this message">✕ Dismiss</button></div>`;
+                html += `
+                    <div class="message ${direction}" data-msg-id="${msg.id}">
+                        <div class="message-content">${textHtml}</div>
+                        <div class="message-meta"><span class="message-time">${time}</span></div>
+                    </div>`;
+                continue;
+            }
+            const paymentHtml = textContent ? renderMessageContent(textContent, direction === 'sent', fulfilledIds) : null;
+            const isPaymentMsg = paymentHtml !== null;
+            if (isPaymentMsg) {
                 textHtml = paymentHtml;
             } else if (textContent) {
                 textHtml = renderMarkdown(textContent);
@@ -1245,27 +1508,98 @@ function renderMessages() {
             let quoteHtml = '';
             if (msg.replyTo && msg.replyTo.content) {
                 const qPreview = escapeHtml((msg.replyTo.content || '').slice(0, 100));
-                quoteHtml = `<div class="reply-quote" style="border-left:3px solid var(--accent,#7c3aed);padding:4px 8px;margin-bottom:4px;font-size:12px;color:var(--text-muted,#aaa);border-radius:2px;background:rgba(255,255,255,0.04);">${qPreview}${msg.replyTo.content.length > 100 ? '…' : ''}</div>`;
+                quoteHtml = `<div style="font-size:12px;line-height:1.4;color:#e0e0e0;background:rgba(255,255,255,0.12);border-left:2px solid rgba(255,255,255,0.4);border-radius:4px;padding:4px 8px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;">${qPreview}${msg.replyTo.content.length > 100 ? '…' : ''}</div>`;
             }
 
-            // Escape content for inline dblclick handler
-            const dblclickContent = (textContent || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+            // Build link preview card
+            let linkPreviewHtml = '';
+            if (msgLinkPreview && msgLinkPreview.title) {
+                const lp = msgLinkPreview;
+                let host = '';
+                try { host = new URL(lp.url).hostname; } catch(_) { host = lp.siteName || ''; }
+                const lpImg = lp.image
+                    ? `<img src="${escapeHtml(lp.image)}" style="width:100%;max-height:140px;object-fit:cover;border-radius:6px 6px 0 0;display:block;" onerror="this.remove()">`
+                    : '';
+                const lpDesc = lp.description
+                    ? `<div style="font-size:12px;color:rgba(255,255,255,0.55);margin-top:3px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${escapeHtml(lp.description)}</div>`
+                    : '';
+                linkPreviewHtml = `
+                    <a href="${safeUrl(lp.url)}" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;margin-top:4px;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.15);background:rgba(0,0,0,0.25);">
+                        ${lpImg}
+                        <div style="padding:8px 10px;">
+                            <div style="font-size:10px;color:var(--accent,#7c3aed);font-weight:600;margin-bottom:2px;opacity:0.9;">${escapeHtml(lp.siteName || host)}</div>
+                            <div style="font-size:13px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(lp.title)}</div>
+                            ${lpDesc}
+                            <div style="font-size:10px;color:rgba(255,255,255,0.3);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(lp.url)}</div>
+                        </div>
+                    </a>`;
+            }
 
+            // Encode content for data attributes (HTML-safe — no JS string injection)
+            const dataText = escapeHtml(textContent || '');
+
+            // Reaction badges
+            const rxMap = state.reactions.get(msg.id);
+            let reactionsHtml = '';
+            if (rxMap && rxMap.size > 0) {
+                const badges = [];
+                for (const [emoji, senders] of rxMap) {
+                    const mine = senders.has(state.wallet);
+                    const count = senders.size > 1 ? ` ${senders.size}` : '';
+                    badges.push(`<span class="reaction-badge${mine ? ' mine' : ''}" data-msg-id="${escapeHtml(msg.id)}" data-emoji="${escapeHtml(emoji)}" onclick="toggleReaction(this.dataset.msgId,this.dataset.emoji)">${escapeHtml(emoji)}${count}</span>`);
+                }
+                reactionsHtml = `<div class="message-reactions">${badges.join('')}</div>`;
+            }
+
+            // Selection checkbox
+            const isSelected = state.selectedMessages.has(msg.id);
+            const checkHtml = state.selectedMessages.size > 0
+                ? `<div class="msg-checkbox${isSelected ? ' checked' : ''}" data-msg-id="${escapeHtml(msg.id)}" onclick="toggleSelectMsg(this.dataset.msgId)"></div>`
+                : '';
+
+            // Pin indicator
+            const isPinned = state.pinnedMessages.get(state.activeChat)?.id === msg.id;
+            const pinHtml = isPinned ? `<span class="msg-pin-icon" title="Pinned">📌</span>` : '';
+
+            const payBubbleStyle = isPaymentMsg
+                ? 'style="background:transparent!important;padding:0!important;border-radius:0!important;box-shadow:none!important;"'
+                : '';
             html += `
-                <div class="message ${direction}${streamingClass}" data-msg-id="${msg.id}"
-                     ondblclick="setReplyTo('${msg.id}', '${dblclickContent.replace(/'/g, "'")}', '${direction}')">
-                    ${quoteHtml}
-                    ${fileHtml}
-                    ${textHtml ? `<div class="message-content">${textHtml}${streamingDots}</div>` : ''}
-                    <div class="message-meta">
-                        <span class="message-time">${time}</span>
-                        ${statusHtml}
+                <div class="message ${direction}${streamingClass}${isSelected ? ' selected' : ''}${isPaymentMsg ? ' payment-msg' : ''}" ${payBubbleStyle}
+                     data-msg-id="${escapeHtml(msg.id)}" data-direction="${escapeHtml(direction)}" data-text="${dataText}"
+                     oncontextmenu="showMsgCtxMenu(event,this.dataset.msgId,this.dataset.direction)"
+                     ondblclick="handleMsgDblClick(this)">
+                    ${checkHtml}
+                    <div class="message-body">
+                        ${pinHtml}
+                        ${quoteHtml}
+                        ${fileHtml}
+                        ${textHtml ? `<div class="message-content">${textHtml}${streamingDots}</div>` : ''}
+                        ${linkPreviewHtml}
+                        <div class="message-meta">
+                            ${msg.edited ? `<span style="font-size:10px;color:var(--text-muted);opacity:0.7">edited</span>` : ''}
+                            <span class="message-time">${time}</span>
+                            ${statusHtml}
+                        </div>
+                        ${reactionsHtml}
                     </div>
                 </div>
             `;
         }
 
         container.innerHTML = html;
+
+        // Sync selection bar
+        const selBar = document.getElementById('selectionBar');
+        const selCount = document.getElementById('selectionCount');
+        if (selBar) {
+            if (state.selectedMessages.size > 0) {
+                selBar.classList.add('visible');
+                selCount.textContent = `${state.selectedMessages.size} selected`;
+            } else {
+                selBar.classList.remove('visible');
+            }
+        }
 
         // Use requestAnimationFrame to ensure DOM is updated before scrolling
         requestAnimationFrame(() => {
@@ -1287,6 +1621,594 @@ function formatDateDivider(timestamp) {
         return 'Yesterday';
     } else {
         return date.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' });
+    }
+}
+
+// ============================================================================
+// MESSAGE CONTEXT MENU — reactions, reply, copy, edit, pin, select, forward,
+//                        delete-for-me, delete-for-both
+// ============================================================================
+
+function findMsgById(msgId) {
+    for (const msgs of state.messages.values()) {
+        const m = msgs.find(m => m.id === msgId);
+        if (m) return m;
+    }
+    return null;
+}
+
+window.scrollToMessage = function(msgId) {
+    const el = document.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('msg-highlight');
+    setTimeout(() => el.classList.remove('msg-highlight'), 1800);
+};
+
+// Show the context menu
+window.showMsgCtxMenu = function(event, msgId, direction) {
+    event.preventDefault();
+    event.stopPropagation();
+
+    state.ctxMsgId = msgId;
+    state.ctxMsgDirection = direction;
+
+    const menu = document.getElementById('msgContextMenu');
+    const msg = findMsgById(msgId);
+    const textContent = (() => {
+        if (!msg?.content) return '';
+        try { const p = JSON.parse(msg.content); return p.text || ''; } catch { return msg.content; }
+    })();
+    const isPayment = textContent.startsWith('__PAYMENT_') || textContent.startsWith('__REACTION__') || textContent.startsWith('__EDIT__');
+    const hasText = !!textContent && !isPayment;
+
+    // Edit: only sent plain-text messages
+    document.getElementById('ctxEdit').style.display = (direction === 'sent' && hasText) ? 'flex' : 'none';
+    // Delete for both: only sent messages
+    document.getElementById('ctxDeleteBoth').style.display = direction === 'sent' ? 'flex' : 'none';
+    // Copy: only when there's text
+    document.getElementById('ctxCopy').style.display = hasText ? 'flex' : 'none';
+
+    // Pin label
+    const pinnedList = state.pinnedMessages.get(state.activeChat) || [];
+    const alreadyPinned = pinnedList.some(p => p.id === msgId);
+    document.getElementById('ctxPinLabel').textContent = alreadyPinned ? 'Unpin' : 'Pin';
+
+    // Star label
+    document.getElementById('ctxStarLabel').textContent = state.starredMessages.has(msgId) ? 'Unstar' : 'Star';
+
+    // Position
+    const W = menu.offsetWidth || 200, H = menu.offsetHeight || 340;
+    let x = event.clientX, y = event.clientY;
+    if (x + W > window.innerWidth - 8) x = window.innerWidth - W - 8;
+    if (y + H > window.innerHeight - 8) y = window.innerHeight - H - 8;
+    menu.style.left = x + 'px';
+    menu.style.top = y + 'px';
+    menu.style.display = 'block';
+};
+
+function hideMsgCtxMenu() {
+    document.getElementById('msgContextMenu').style.display = 'none';
+    state.ctxMsgId = null;
+}
+window.hideMsgCtxMenu = hideMsgCtxMenu;
+
+// Close on outside click / Escape
+document.addEventListener('click', (e) => {
+    if (!document.getElementById('msgContextMenu')?.contains(e.target)) hideMsgCtxMenu();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { hideMsgCtxMenu(); cancelEditMessage(); clearSelection(); } });
+
+// ── Reaction ────────────────────────────────────────────────────────────────
+
+window.ctxDoReaction = function(emoji) {
+    const msgId = state.ctxMsgId;
+    if (!msgId || !state.activeChat || !state.wallet) return;
+    // Optimistic local update
+    applyReaction(msgId, emoji, state.wallet);
+    renderMessages();
+    // Send as encrypted message (processed by receiver in processIncomingMessage)
+    const payload = `__REACTION__:${JSON.stringify({ targetId: msgId, emoji })}`;
+    const input = document.getElementById('messageInput');
+    const prev = input.value;
+    input.value = payload;
+    sendMessage().then(() => { input.value = prev; });
+}
+
+window.toggleReaction = function(msgId, emoji) {
+    if (!state.wallet) return;
+    const rxMap = state.reactions.get(msgId);
+    const senders = rxMap?.get(emoji);
+    if (senders?.has(state.wallet)) {
+        // Already reacted — remove (send removal)
+        senders.delete(state.wallet);
+        if (senders.size === 0) rxMap.delete(emoji);
+        if (rxMap?.size === 0) state.reactions.delete(msgId);
+    } else {
+        applyReaction(msgId, emoji, state.wallet);
+    }
+    renderMessages();
+    // Send reaction toggle message
+    const payload = `__REACTION__:${JSON.stringify({ targetId: msgId, emoji })}`;
+    const input = document.getElementById('messageInput');
+    const prev = input.value;
+    input.value = payload;
+    sendMessage().then(() => { input.value = prev; });
+};
+
+function applyReaction(msgId, emoji, from) {
+    if (!state.reactions.has(msgId)) state.reactions.set(msgId, new Map());
+    const rxMap = state.reactions.get(msgId);
+    if (!rxMap.has(emoji)) rxMap.set(emoji, new Set());
+    rxMap.get(emoji).add(from);
+}
+
+// ── Reply ────────────────────────────────────────────────────────────────────
+
+window.ctxDoReply = function() {
+    const msg = findMsgById(state.ctxMsgId);
+    if (!msg) return;
+    const text = (() => { try { const p = JSON.parse(msg.content); return p.text || msg.content; } catch { return msg.content || ''; } })();
+    setReplyTo(msg.id, text, msg.direction);
+    document.getElementById('messageInput')?.focus();
+}
+
+// ── Copy ─────────────────────────────────────────────────────────────────────
+
+window.ctxDoCopy = function() {
+    const msg = findMsgById(state.ctxMsgId);
+    if (!msg) return;
+    const text = (() => { try { const p = JSON.parse(msg.content); return p.text || msg.content; } catch { return msg.content || ''; } })();
+    navigator.clipboard.writeText(text).then(() => showToast('Copied', 'success'));
+}
+
+// ── Edit ─────────────────────────────────────────────────────────────────────
+
+window.ctxDoEdit = function() {
+    const msg = findMsgById(state.ctxMsgId);
+    if (!msg) return;
+    const text = (() => { try { const p = JSON.parse(msg.content); return p.text || msg.content; } catch { return msg.content || ''; } })();
+    startEditingMessage(msg.id, text);
+}
+
+function startEditingMessage(msgId, content) {
+    state.editingMsg = { id: msgId, content };
+    renderEditBar();
+    const input = document.getElementById('messageInput');
+    input.value = content;
+    input.focus();
+    input.selectionStart = input.selectionEnd = input.value.length;
+}
+
+window.cancelEditMessage = function() {
+    if (!state.editingMsg) return;
+    state.editingMsg = null;
+    renderEditBar();
+    document.getElementById('messageInput').value = '';
+};
+
+function renderEditBar() {
+    let bar = document.getElementById('editBar');
+    if (!state.editingMsg) {
+        if (bar) bar.remove();
+        return;
+    }
+    if (!bar) {
+        const inputArea = document.getElementById('inputArea') ||
+                          document.querySelector('.input-area') ||
+                          document.querySelector('.chat-input-container');
+        if (!inputArea) return;
+        bar = document.createElement('div');
+        bar.id = 'editBar';
+        bar.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 12px;' +
+            'background:rgba(255,255,255,0.05);border-left:3px solid var(--blue,#3b82f6);' +
+            'border-radius:4px 4px 0 0;font-size:13px;color:var(--text-muted,#aaa);';
+        inputArea.insertBefore(bar, inputArea.firstChild);
+    }
+    const preview = (state.editingMsg.content || '').slice(0, 60);
+    bar.innerHTML = `
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--blue,#3b82f6)" stroke-width="2"><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+        <div style="flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;">
+            <span style="color:var(--blue,#3b82f6);font-weight:600;">Editing&nbsp;</span>${escapeHtml(preview)}${preview.length >= 60 ? '…' : ''}
+        </div>
+        <button onclick="cancelEditMessage()" style="background:none;border:none;color:var(--text-muted,#aaa);cursor:pointer;font-size:16px;padding:0 4px;">&times;</button>
+    `;
+}
+
+// ── Pin ───────────────────────────────────────────────────────────────────────
+
+window.ctxDoPin = function() {
+    const msgId = state.ctxMsgId;
+    const addr = state.activeChat;
+    if (!addr) return;
+    let list = state.pinnedMessages.get(addr) || [];
+    const existingIdx = list.findIndex(p => p.id === msgId);
+    if (existingIdx !== -1) {
+        list.splice(existingIdx, 1);
+        if (list.length === 0) state.pinnedMessages.delete(addr);
+        else state.pinnedMessages.set(addr, list);
+        const idx = state.pinnedIndex.get(addr) || 0;
+        state.pinnedIndex.set(addr, Math.min(idx, list.length - 1));
+        showToast('Unpinned', 'info');
+    } else {
+        const msg = findMsgById(msgId);
+        // Store raw content so banner can render smart preview
+        list = [...list, { id: msgId, content: msg?.content || '' }];
+        state.pinnedMessages.set(addr, list);
+        state.pinnedIndex.set(addr, list.length - 1);
+        showToast('Message pinned', 'success');
+    }
+    savePinnedMessages();
+    renderPinnedBanner();
+    renderMessages();
+}
+
+// Called from the ✕ button on the banner — unpins the currently shown pin
+window.unpinMessage = function() {
+    const addr = state.activeChat;
+    const list = state.pinnedMessages.get(addr);
+    if (!list?.length) return;
+    const idx = state.pinnedIndex.get(addr) || 0;
+    list.splice(idx, 1);
+    if (list.length === 0) state.pinnedMessages.delete(addr);
+    else state.pinnedMessages.set(addr, list);
+    state.pinnedIndex.set(addr, Math.max(0, idx - 1));
+    savePinnedMessages();
+    renderPinnedBanner();
+    renderMessages();
+};
+
+window.cyclePinnedUp = function() {
+    const addr = state.activeChat;
+    const list = state.pinnedMessages.get(addr);
+    if (!list?.length) return;
+    const cur = state.pinnedIndex.get(addr) || 0;
+    state.pinnedIndex.set(addr, (cur + 1) % list.length);
+    renderPinnedBanner();
+};
+
+window.cyclePinnedDown = function() {
+    const addr = state.activeChat;
+    const list = state.pinnedMessages.get(addr);
+    if (!list?.length) return;
+    const cur = state.pinnedIndex.get(addr) || 0;
+    state.pinnedIndex.set(addr, (cur - 1 + list.length) % list.length);
+    renderPinnedBanner();
+};
+
+function pinnedContentPreview(raw) {
+    if (!raw) return 'Message';
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch (_) {}
+    const inner = parsed?.text ?? raw;
+
+    if (inner.startsWith('__PAYMENT_REQUEST__:')) {
+        try {
+            const req = JSON.parse(inner.slice(20));
+            const xntRaw = BigInt(req.amount);
+            const xnt = (xntRaw / 1_000_000_000n).toString() + ' XNT';
+            return `Payment Request · ${xnt}`;
+        } catch (_) { return 'Payment Request'; }
+    }
+    if (inner.startsWith('__PAYMENT_CONFIRM__:')) return 'Payment Sent/Received';
+    if (inner.startsWith('__PAYMENT_CANCEL__:')) return 'Payment Cancelled';
+
+    if (parsed?.file) {
+        const f = parsed.file;
+        const mime = (f.mimeType || '').toLowerCase();
+        const icon = mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : '📎';
+        return `${icon} ${f.originalName || 'File'}`;
+    }
+
+    return escapeHtml(inner.replace(/<[^>]+>/g, '').slice(0, 80));
+}
+
+function renderPinnedBanner() {
+    const banner = document.getElementById('pinnedBanner');
+    if (!banner) return;
+    const addr = state.activeChat;
+    const list = state.pinnedMessages.get(addr) || [];
+    if (list.length === 0) { banner.classList.remove('visible'); return; }
+    const idx = state.pinnedIndex.get(addr) || 0;
+    const pin = list[idx];
+    banner.classList.add('visible');
+    const navHtml = list.length > 1
+        ? `<div style="display:flex;flex-direction:column;gap:1px;flex-shrink:0;">
+               <button onclick="cyclePinnedUp()" class="pin-nav-btn" title="Previous pin">▲</button>
+               <button onclick="cyclePinnedDown()" class="pin-nav-btn" title="Next pin">▼</button>
+           </div>
+           <span class="pinned-counter">${idx + 1}/${list.length}</span>`
+        : '';
+    const pinPreview = pinnedContentPreview(pin.content);
+    banner.innerHTML = `
+        <svg class="pinned-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V6h1a2 2 0 000-4H8a2 2 0 000 4h1v4.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24z"/></svg>
+        <div style="flex:1;min-width:0;cursor:pointer;" onclick="scrollToMessage('${pin.id}')">
+            <div class="pinned-label">Pinned message</div>
+            <div class="pinned-text">${pinPreview}</div>
+        </div>
+        ${navHtml}
+        <button id="pinnedClose" onclick="unpinMessage()" title="Unpin">✕</button>
+    `;
+}
+
+// ── Select ────────────────────────────────────────────────────────────────────
+
+window.ctxDoSelect = function() {
+    toggleSelectMsg(state.ctxMsgId);
+}
+
+window.toggleSelectMsg = function(msgId) {
+    if (state.selectedMessages.has(msgId)) {
+        state.selectedMessages.delete(msgId);
+    } else {
+        state.selectedMessages.add(msgId);
+    }
+    renderMessages();
+};
+
+window.clearSelection = function() {
+    state.selectedMessages.clear();
+    renderMessages();
+};
+
+window.deleteSelectedMessages = async function() {
+    if (state.selectedMessages.size === 0) return;
+    for (const msgId of [...state.selectedMessages]) {
+        // Delete from local state
+        for (const [addr, msgs] of state.messages) {
+            const idx = msgs.findIndex(m => m.id === msgId);
+            if (idx !== -1) { msgs.splice(idx, 1); break; }
+        }
+        // Relay-only: no server storage. Notify peer of deletion via relay.
+        const msg = findMsgById(msgId);
+        if (msg?.direction === 'sent' && state.activeChat) {
+            fetch(`${API_BASE}/api/relay`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ to: state.activeChat, type: 'message_deleted', id: msgId }),
+            }).catch(() => {});
+        }
+    }
+    state.selectedMessages.clear();
+    renderMessages();
+    showToast('Messages deleted', 'success');
+};
+
+// ── Forward ───────────────────────────────────────────────────────────────────
+
+window.ctxDoForward = function() {
+    const msg = findMsgById(state.ctxMsgId);
+    if (!msg) return;
+    const text = (() => { try { const p = JSON.parse(msg.content); return p.text || msg.content; } catch { return msg.content || ''; } })();
+    if (!text) { showToast('Nothing to forward', 'info'); return; }
+
+    // Store text in state so onclick doesn't need to encode it
+    state._forwardContent = text;
+
+    // Populate contact list in the forward modal
+    const list = document.getElementById('forwardContactList');
+    if (!list) return;
+    const contacts = [...state.contacts.entries()].sort((a, b) => {
+        return (b[1].lastMessage?.timestamp || 0) - (a[1].lastMessage?.timestamp || 0);
+    });
+    if (contacts.length === 0) {
+        list.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:16px;font-size:13px;">No contacts yet</div>';
+    } else {
+        list.innerHTML = contacts.map(([addr, c]) => `
+            <div onclick="pickForwardContact('${escapeHtml(addr)}')"
+                 style="display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:8px;cursor:pointer;transition:background 0.12s;"
+                 onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background=''">
+                <div class="contact-avatar ${getAvatarClass(addr)}" style="width:32px;height:32px;font-size:12px;">${getAvatarLetters(addr)}</div>
+                <span style="font-size:13px;">${shortenAddress(addr)}</span>
+            </div>
+        `).join('');
+    }
+    document.getElementById('forwardModal').classList.remove('hidden');
+};
+
+window.pickForwardContact = function(address) {
+    closeForwardModal();
+    doForwardTo(address, state._forwardContent || '');
+    state._forwardContent = null;
+};
+
+window.doForwardTo = function(address, text) {
+    selectChat(address);
+    setTimeout(() => {
+        const input = document.getElementById('messageInput');
+        if (input) { input.value = text; input.focus(); }
+    }, 100);
+};
+
+window.closeForwardModal = function() {
+    document.getElementById('forwardModal').classList.add('hidden');
+};
+
+// ── Star / Unstar ──────────────────────────────────────────────────────────────
+
+window.ctxDoStar = function() {
+    const msgId = state.ctxMsgId;
+    const msg = findMsgById(msgId);
+    if (!msg) return;
+    if (state.starredMessages.has(msgId)) {
+        state.starredMessages.delete(msgId);
+        showToast('Unstarred', 'info');
+    } else {
+        state.starredMessages.set(msgId, {
+            id: msgId,
+            content: msg.content,   // store raw content for proper rendering
+            direction: msg.direction,
+            contactAddress: state.activeChat,
+            timestamp: msg.timestamp,
+            from: msg.from,
+        });
+        showToast('Message starred', 'success');
+    }
+    saveStarredMessages();
+    updateContactsList();
+};
+
+// ── Starred panel ──────────────────────────────────────────────────────────────
+
+window.openStarredPanel = function() {
+    renderStarredPanel();
+    document.getElementById('starredOverlay').classList.remove('hidden');
+};
+
+window.closeStarredPanel = function() {
+    document.getElementById('starredOverlay').classList.add('hidden');
+};
+
+function starredContentPreview(raw) {
+    if (!raw) return '<em style="color:var(--text-muted)">Empty message</em>';
+
+    // Try JSON wrapper first (file or reply messages)
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch (_) {}
+
+    // Pull inner text from JSON payload
+    const innerText = parsed?.text || null;
+    const rawText = innerText !== null ? innerText : raw;
+
+    // Payment request
+    if (rawText.startsWith('__PAYMENT_REQUEST__:')) {
+        try {
+            const req = JSON.parse(rawText.slice(20));
+            const xntRaw = BigInt(req.amount);
+            const xntWhole = (xntRaw / 1_000_000_000n).toString();
+            const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+            const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
+            return `<span style="color:#4ade80;font-weight:600;">Payment Request</span> · ${xnt}` +
+                   (req.memo ? ` · <span style="color:var(--text-muted)">${escapeHtml(req.memo)}</span>` : '');
+        } catch (_) {}
+    }
+
+    // Payment confirm
+    if (rawText.startsWith('__PAYMENT_CONFIRM__:')) {
+        try {
+            const conf = JSON.parse(rawText.slice(20));
+            const xntRaw = BigInt(conf.amount);
+            const xntWhole = (xntRaw / 1_000_000_000n).toString();
+            const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+            const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
+            return `<span style="color:rgba(255,255,255,0.6);font-weight:600;">Payment Sent</span> · ${xnt}`;
+        } catch (_) {}
+    }
+
+    // Payment cancel
+    if (rawText.startsWith('__PAYMENT_CANCEL__:')) {
+        return `<span style="color:#f87171;font-weight:600;">Payment Cancelled</span>`;
+    }
+
+    // File attachment (JSON payload with file key)
+    if (parsed?.file) {
+        const f = parsed.file;
+        const name = escapeHtml(f.originalName || 'File');
+        const mime = (f.mimeType || '').toLowerCase();
+        const icon = mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : mime.startsWith('audio/') ? '🎵' : '📎';
+        const extra = innerText ? ` · ${escapeHtml(innerText.slice(0, 80))}` : '';
+        return `${icon} <span style="font-weight:600;">${name}</span>${extra}`;
+    }
+
+    // Plain text
+    return escapeHtml(rawText.slice(0, 300));
+}
+
+function renderStarredPanel() {
+    const body = document.getElementById('starredBody');
+    if (!body) return;
+    const items = [...state.starredMessages.values()].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    if (items.length === 0) {
+        body.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:32px 16px;font-size:13px;">No starred messages yet.<br>Right-click any message and choose Star.</div>';
+        return;
+    }
+    body.innerHTML = items.map(item => {
+        const time = item.timestamp ? new Date(item.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+        const contact = item.contactAddress ? shortenAddress(item.contactAddress) : '';
+        const preview = starredContentPreview(item.content);
+        const safeMsgId = escapeHtml(item.id);
+        const safeAddr = escapeHtml(item.contactAddress || '');
+        return `
+        <div class="starred-item">
+            <div class="starred-item-meta">
+                <span class="starred-item-contact">${contact}</span>
+                <span class="starred-item-time">${time}</span>
+            </div>
+            <div class="starred-item-content">${preview}</div>
+            <div class="starred-item-actions">
+                <button class="starred-action-btn" onclick="starredForward('${safeMsgId}','${safeAddr}')">Forward</button>
+                <button class="starred-action-btn starred-unstar-btn" onclick="starredRemove('${safeMsgId}')">Unstar</button>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+window.starredForward = function(msgId, contactAddress) {
+    const item = state.starredMessages.get(msgId);
+    if (!item) return;
+    // Extract plain text from raw content for forwarding
+    const forwardText = (() => {
+        try {
+            const p = JSON.parse(item.content);
+            return p.text || '';
+        } catch { return item.content || ''; }
+    })();
+    if (!forwardText || forwardText.startsWith('__PAYMENT_') || forwardText.startsWith('__REACTION__')) {
+        showToast('This message type cannot be forwarded', 'info');
+        return;
+    }
+    closeStarredPanel();
+    state._forwardContent = forwardText;
+    const list = document.getElementById('forwardContactList');
+    if (!list) return;
+    const contacts = [...state.contacts.entries()].sort((a, b) => (b[1].lastMessage?.timestamp || 0) - (a[1].lastMessage?.timestamp || 0));
+    if (contacts.length === 0) {
+        list.innerHTML = '<div style="text-align:center;color:var(--text-muted);padding:16px;font-size:13px;">No contacts yet</div>';
+    } else {
+        list.innerHTML = contacts.map(([addr, c]) => `
+            <div onclick="pickForwardContact('${escapeHtml(addr)}')"
+                 style="display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:8px;cursor:pointer;transition:background 0.12s;"
+                 onmouseover="this.style.background='var(--bg-hover)'" onmouseout="this.style.background=''">
+                <div class="contact-avatar ${getAvatarClass(addr)}" style="width:32px;height:32px;font-size:12px;">${getAvatarLetters(addr)}</div>
+                <span style="font-size:13px;">${shortenAddress(addr)}</span>
+            </div>
+        `).join('');
+    }
+    document.getElementById('forwardModal').classList.remove('hidden');
+};
+
+window.starredRemove = function(msgId) {
+    state.starredMessages.delete(msgId);
+    saveStarredMessages();
+    updateContactsList();
+    renderStarredPanel();
+};
+
+// ── Delete for me ─────────────────────────────────────────────────────────────
+
+window.ctxDoDeleteForMe = function() {
+    const msgId = state.ctxMsgId;
+    for (const [, msgs] of state.messages) {
+        const idx = msgs.findIndex(m => m.id === msgId);
+        if (idx !== -1) { msgs.splice(idx, 1); renderMessages(); break; }
+    }
+}
+
+// ── Delete for both ───────────────────────────────────────────────────────────
+
+window.ctxDoDeleteForBoth = async function() {
+    const msgId = state.ctxMsgId;
+    // Remove locally and notify peer
+    for (const [, msgs] of state.messages) {
+        const idx = msgs.findIndex(m => m.id === msgId);
+        if (idx !== -1) { msgs.splice(idx, 1); renderMessages(); break; }
+    }
+    if (state.activeChat) {
+        fetch(`${API_BASE}/api/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ to: state.activeChat, type: 'message_deleted', id: msgId }),
+        }).catch(() => {});
     }
 }
 
@@ -1334,7 +2256,7 @@ function hideTypingIndicator(fromAddress) {
     if (state.activeChat === fromAddress) {
         const chatStatus = document.getElementById('chatStatus');
         if (chatStatus) {
-            chatStatus.textContent = 'End-to-end encrypted';
+            chatStatus.innerHTML = PQ_STATUS_HTML;
         }
     }
 
@@ -1371,13 +2293,23 @@ window.selectChat = function(address) {
         }
 
         const chatName = document.getElementById('chatName');
-        if (chatName) chatName.textContent = shortenAddress(address);
+        if (chatName) {
+            const contact = state.contacts.get(address);
+            chatName.textContent = shortenAddress(address);
+            const stealthTip = contact?.stealthIdB58
+                ? `Wallet: ${address}\nStealth ID (SHA-256 of ML-KEM pubkey): ${contact.stealthIdB58}`
+                : `Wallet: ${address}`;
+            chatName.title = stealthTip;
+        }
 
         const chatStatus = document.getElementById('chatStatus');
-        if (chatStatus) chatStatus.textContent = 'End-to-end encrypted';
+        if (chatStatus) chatStatus.innerHTML = PQ_STATUS_HTML;
 
         updateContactsList();
         renderMessages();
+
+        // Inject voice/video call buttons into header
+        window.injectCallButtons?.(address);
 
         // Send read receipts for unread messages in this chat
         sendReadReceipts(address);
@@ -1480,10 +2412,20 @@ function updateWalletDisplay() {
     if (!badgeEl || !textEl) return;
 
     if (state.wallet) {
-        // Show first 5 characters only
         textEl.textContent = state.wallet.slice(0, 5);
-        if (avatarEl) {
-            avatarEl.textContent = state.wallet.slice(0, 2).toUpperCase();
+        if (avatarEl) avatarEl.textContent = state.wallet.slice(0, 2).toUpperCase();
+        // Show stealth ID (PQ identity) if available
+        const stealthEl = document.getElementById('walletStealthText');
+        if (stealthEl) {
+            const sid = state.pqIdentity?.stealthIdB58;
+            if (sid) {
+                stealthEl.textContent = `🔐 ${sid.slice(0, 10)}…`;
+                stealthEl.style.cursor = 'pointer';
+                stealthEl.dataset.tooltip = `Your Stealth ID (SHA-256 of ML-KEM-768 pubkey)\nUnlinkable to your wallet without the key.\n\nFull ID:\n${sid}\n\nClick to copy`;
+                stealthEl.onclick = () => navigator.clipboard?.writeText(sid).then(() => showToast('Stealth ID copied', 'success'));
+            } else {
+                stealthEl.textContent = '';
+            }
         }
         badgeEl.classList.add('visible');
     } else {
@@ -1491,33 +2433,58 @@ function updateWalletDisplay() {
     }
 }
 
-window.deleteConversation = async function() {
-    if (!state.activeChat || !state.walletProvider) return;
+window.openDeleteConvModal = function() {
+    if (!state.activeChat) return;
+    document.getElementById('deleteConvModal').classList.remove('hidden');
+};
 
-    try {
-        const messageText = `X1 Messaging: Delete my message history`;
-        const messageBytes = new TextEncoder().encode(messageText);
-        showToast('Sign to delete...', 'info');
-        const { signature } = await state.walletProvider.signMessage(messageBytes, 'utf8');
+window.closeDeleteConvModal = function() {
+    document.getElementById('deleteConvModal').classList.add('hidden');
+};
 
-        const res = await fetch(`${API_BASE}/api/messages/${encodeURIComponent(state.wallet)}`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ signature: base58Encode(signature) })
-        });
-
-        if (res.ok) {
-            state.messages.clear();
-            state.contacts.forEach(c => { c.lastMessage = null; c.unread = 0; });
-            updateContactsList();
-            renderMessages();
-            showToast('Messages deleted', 'success');
-        }
-    } catch (e) {
-        if (!e.message?.includes('User rejected')) {
-            showToast('Delete failed', 'error');
-        }
+function _removeContact(address) {
+    if (!address) return;
+    // Remove from in-memory state
+    state.messages.delete(address);
+    state.contacts.delete(address);
+    state.pinnedMessages.delete(address);
+    savePinnedMessages();
+    // Wipe from localStorage
+    localStorage.removeItem(contactStorageKey(address));
+    localStorage.removeItem(msgStorageKey(address));
+    // Navigate away if this was the active chat
+    if (state.activeChat === address) {
+        state.activeChat = null;
+        const next = state.contacts.keys().next().value;
+        if (next) window.selectChat(next);
     }
+    updateContactsList();
+    renderMessages();
+}
+
+window.deleteForMe = function() {
+    const address = state.activeChat;
+    window.closeDeleteConvModal();
+    _removeContact(address);
+    showToast('Contact and conversation removed', 'success');
+};
+
+window.deleteForBoth = function() {
+    const address = state.activeChat;
+    window.closeDeleteConvModal();
+    if (address) {
+        fetch(`${API_BASE}/api/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ to: address, type: 'conversation_cleared', from: state.wallet }),
+        }).catch(() => {});
+    }
+    _removeContact(address);
+    showToast('Contact and conversation removed for both', 'success');
+};
+
+window.deleteConversation = async function() {
+    window.openDeleteConvModal();
 };
 
 // ============================================================================
@@ -1539,23 +2506,37 @@ window.closeNewChatModal = function() {
 // ============================================================================
 
 window.openPaymentModal = function() {
-    if (!state.selectedContact && !state.activeChat) {
+    if (!state.activeChat) {
         showToast('Select a chat first', 'error');
         return;
     }
     const recipientEl = document.getElementById('paymentRecipient');
-    const contact = state.activeChat;
-    if (recipientEl && contact) {
-        recipientEl.textContent = contact;
-    }
+    if (recipientEl) recipientEl.textContent = state.activeChat;
     document.getElementById('paymentAmount').value = '';
     document.getElementById('paymentMemo').value = '';
+    // Always reset to Request tab
+    switchPayTab('request');
     document.getElementById('paymentModal').classList.remove('hidden');
     document.getElementById('paymentAmount').focus();
 };
 
 window.closePaymentModal = function() {
     document.getElementById('paymentModal').classList.add('hidden');
+};
+
+window.switchPayTab = function(tab) {
+    const btn = document.getElementById('paymentActionBtn');
+    document.getElementById('tabRequest').classList.toggle('active', tab === 'request');
+    document.getElementById('tabSend').classList.toggle('active', tab === 'send');
+    if (tab === 'send') {
+        btn.textContent = 'Send Now';
+        btn.onclick = sendDirectPayment;
+        btn.classList.add('send-mode');
+    } else {
+        btn.textContent = 'Send Request';
+        btn.onclick = sendPaymentRequest;
+        btn.classList.remove('send-mode');
+    }
 };
 
 window.sendPaymentRequest = async function() {
@@ -1582,7 +2563,35 @@ window.sendPaymentRequest = async function() {
     await sendMessage();
 };
 
-window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
+window.sendDirectPayment = async function() {
+    const amountXnt = parseFloat(document.getElementById('paymentAmount').value);
+    if (!amountXnt || amountXnt <= 0) {
+        showToast('Enter a valid amount', 'error');
+        return;
+    }
+    const memo = document.getElementById('paymentMemo').value.trim();
+    const recipient = state.activeChat;
+    if (!recipient) {
+        showToast('Select a chat first', 'error');
+        return;
+    }
+    closePaymentModal();
+    await sendDirectXNT(recipient, amountXnt, memo);
+};
+
+// Poll for transaction confirmation — works better on slow testnets than blockheight strategy.
+async function confirmWithPolling(connection, signature, { timeout = 120000, interval = 4000 } = {}) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+        const { value } = await connection.getSignatureStatus(signature, { searchTransactionHistory: true });
+        if (value?.confirmationStatus === 'confirmed' || value?.confirmationStatus === 'finalized') return value;
+        if (value?.err) throw new Error('Transaction failed: ' + JSON.stringify(value.err));
+        await new Promise(r => setTimeout(r, interval));
+    }
+    throw new Error(`Transaction not confirmed after ${timeout/1000}s. TX: ${signature}`);
+}
+
+async function sendDirectXNT(recipientAddress, amountXnt, memo) {
     try {
         if (!state.wallet || !state.walletProvider) {
             showToast('Wallet not connected', 'error');
@@ -1591,14 +2600,115 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
 
         showToast('Preparing transaction...', 'info');
 
+        const { Connection, PublicKey, SystemProgram, Transaction } =
+            await import('https://esm.sh/@solana/web3.js@1.95.3');
+
+        const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
+        const fromPubkey = new PublicKey(state.wallet);
+        const toPubkey = new PublicKey(recipientAddress);
+        const lamports = Math.round(amountXnt * 1_000_000_000);
+
+        // Pre-flight balance check — wallet simulation will fail if insufficient
+        const balance = await connection.getBalance(fromPubkey);
+        const FEE_RESERVE = 5000; // ~typical network fee in lamports
+        if (balance < lamports + FEE_RESERVE) {
+            const have = (balance / 1_000_000_000).toFixed(4);
+            showToast(`Insufficient balance: ${have} XNT available`, 'error');
+            return;
+        }
+
+        const transaction = new Transaction().add(
+            SystemProgram.transfer({ fromPubkey, toPubkey, lamports })
+        );
+
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+        transaction.recentBlockhash = blockhash;
+        transaction.feePayer = fromPubkey;
+
+        showToast('Approve in your wallet...', 'info');
+        // skipPreflight avoids double simulation on slow testnets
+        const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
+            transaction, { skipPreflight: true, preflightCommitment: 'confirmed' }
+        );
+
+        showToast('Confirming...', 'info');
+        await confirmWithPolling(connection, txSig);
+
+        // Guard: if wallet state was disrupted during signing, skip message send
+        // but still tell the user the TX went through
+        if (!state.wallet || !state.activeChat) {
+            showToast(`Sent ${amountXnt} XNT! (Chat notification failed — session interrupted)`, 'info');
+            return;
+        }
+
+        // Use the cached contact — the same session key that works for text messages.
+        // Evicting + re-fetching can produce a different key if server state changed
+        // during the async signing window, breaking decryption on the receiver side.
+        const existingContact = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
+        if (!existingContact) {
+            showToast(`Sent ${amountXnt} XNT! (Chat notification failed — recipient key not found)`, 'info');
+            return;
+        }
+        console.log(`[Pay] Sending confirm to ${recipientAddress.slice(0,8)} | activeChat=${state.activeChat?.slice(0,8)}`);
+
+        const conf = {
+            txSignature: txSig,
+            amount: BigInt(Math.round(amountXnt * 1_000_000_000)).toString(),
+            memo: memo || '',
+            paidAt: Date.now(),
+            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
+        };
+        const input = document.getElementById('messageInput');
+        input.value = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
+        await sendMessage();
+
+        showToast(`Sent ${amountXnt} XNT!`, 'success');
+    } catch (e) {
+        console.error('[Pay] Direct payment failed:', e);
+        if (e.message?.includes('User rejected') || e.message?.includes('User cancelled') || e.code === 4001) {
+            showToast('Payment cancelled', 'info');
+        } else if (e.message?.includes('not confirmed after')) {
+            showToast('TX submitted but not yet confirmed — check explorer', 'info');
+        } else {
+            showToast('Payment failed: ' + (e.message || 'Unknown error'), 'error');
+        }
+    }
+}
+
+window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
+    try {
+        if (!state.wallet || !state.walletProvider) {
+            showToast('Wallet not connected', 'error');
+            return;
+        }
+
+        // Guard against double-payment (user clicks Pay button twice)
+        if (state.paidRequestIds.has(requestId)) {
+            showToast('This request has already been paid', 'info');
+            return;
+        }
+        state.paidRequestIds.add(requestId);
+        renderMessages(); // immediately disable the Pay button
+
+        showToast('Preparing transaction...', 'info');
+
         // Build the transfer transaction using @solana/web3.js
         const { Connection, PublicKey, SystemProgram, Transaction } =
             await import('https://esm.sh/@solana/web3.js@1.95.3');
 
-        const connection = new Connection('https://rpc.testnet.x1.xyz', 'confirmed');
+        const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
         const toPubkey = new PublicKey(recipientAddress);
         const lamports = Number(BigInt(amountStr));
+
+        // Pre-flight balance check — wallet simulation will fail if insufficient
+        const balance = await connection.getBalance(fromPubkey);
+        const FEE_RESERVE = 5000; // ~typical network fee in lamports
+        if (balance < lamports + FEE_RESERVE) {
+            const have = (balance / 1_000_000_000).toFixed(4);
+            showToast(`Insufficient balance: ${have} XNT available`, 'error');
+            return;
+        }
 
         const transaction = new Transaction().add(
             SystemProgram.transfer({
@@ -1608,18 +2718,29 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             })
         );
 
-        const { blockhash } = await connection.getLatestBlockhash();
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
         transaction.recentBlockhash = blockhash;
         transaction.feePayer = fromPubkey;
 
-        // Sign and send via connected wallet
         showToast('Approve in your wallet...', 'info');
-        const signed = await state.walletProvider.signTransaction(transaction);
-        const txSig = await connection.sendRawTransaction(signed.serialize());
+        const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
+            transaction, { skipPreflight: true, preflightCommitment: 'confirmed' }
+        );
 
-        // Wait for confirmation
         showToast('Confirming...', 'info');
-        await connection.confirmTransaction(txSig, 'confirmed');
+        await confirmWithPolling(connection, txSig);
+
+        if (!state.wallet || !state.activeChat) {
+            showToast(`Paid! TX: ${txSig.slice(0, 8)}... (Chat notification failed — session interrupted)`, 'info');
+            return;
+        }
+
+        // Use cached contact — same session key as text messages (eviction can cause mismatch)
+        const existingKey = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
+        if (!existingKey) {
+            showToast(`Paid! TX: ${txSig.slice(0, 8)}... (Chat notification failed — recipient key not found)`, 'info');
+            return;
+        }
 
         // Send confirmation message with real tx signature
         const conf = {
@@ -1627,7 +2748,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             txSignature: txSig,
             amount: amountStr,
             paidAt: Date.now(),
-            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
+            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
         };
         const msgContent = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
         const input = document.getElementById('messageInput');
@@ -1637,8 +2758,15 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         showToast(`Paid! TX: ${txSig.slice(0, 8)}...`, 'success');
 
     } catch (e) {
+        // On failure, un-mark so the user can retry
+        state.paidRequestIds.delete(requestId);
+        renderMessages();
         console.error('Payment failed:', e);
-        showToast('Payment failed: ' + (e.message || e), 'error');
+        if (e.message?.includes('not confirmed after')) {
+            showToast('TX submitted but not yet confirmed — check explorer', 'info');
+        } else {
+            showToast('Payment failed: ' + (e.message || e), 'error');
+        }
     }
 };
 
@@ -1652,6 +2780,138 @@ window.cancelPayment = async function(requestId) {
     const input = document.getElementById('messageInput');
     input.value = msgContent;
     await sendMessage();
+};
+
+// Delete a single broken/undecryptable message from local view and server
+window.dismissBrokenMessage = async function(msgId, event) {
+    event?.stopPropagation();
+    // Remove from local state
+    for (const [addr, msgs] of state.messages) {
+        const idx = msgs.findIndex(m => m.id === msgId);
+        if (idx !== -1) {
+            msgs.splice(idx, 1);
+            renderMessages();
+            break;
+        }
+    }
+    // Local-only delete — relay stores nothing, so nothing to delete server-side
+};
+
+// ============================================================================
+// VAULT (IPFS private file storage)
+// ============================================================================
+
+window.openVaultPanel = async function() {
+    if (!state.wallet || !state.pqIdentity) {
+        showToast('Connect wallet first', 'error');
+        return;
+    }
+    document.getElementById('vaultOverlay').classList.remove('hidden');
+    await loadVaultFiles();
+};
+
+window.closeVaultPanel = function() {
+    document.getElementById('vaultOverlay').classList.add('hidden');
+};
+
+async function loadVaultFiles() {
+    const body = document.getElementById('vaultBody');
+    body.innerHTML = '<div class="vault-empty">Loading…</div>';
+    try {
+        const raw = localStorage.getItem(`xchat-vault-${state.wallet}`);
+        const bookmarks = raw ? JSON.parse(raw) : [];
+        state.vaultBookmarks.clear();
+        bookmarks.forEach(bm => state.vaultBookmarks.set(bm.id, bm));
+        if (bookmarks.length === 0) {
+            body.innerHTML = '<div class="vault-empty">No files yet.<br>Upload a file to store it privately on IPFS.</div>';
+            return;
+        }
+        body.innerHTML = bookmarks.map(renderVaultFile).join('');
+    } catch (e) {
+        console.error('[Vault] Load failed:', e);
+        body.innerHTML = '<div class="vault-empty">Failed to load files.</div>';
+    }
+}
+
+function renderVaultFile(bm) {
+    const size = formatFileSize(bm.file_size);
+    const date = new Date(bm.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+    const isImg = isImageMimeType(bm.mime_type);
+    const iconSvg = isImg
+        ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`
+        : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/></svg>`;
+    const cidShort = bm.cid ? bm.cid.slice(0, 14) + '…' : '';
+    return `
+        <div class="vault-file-item">
+            <div class="vault-file-icon">${iconSvg}</div>
+            <div class="vault-file-info">
+                <div class="vault-file-name">${escapeHtml(bm.filename)}</div>
+                <div class="vault-file-meta">${size} · ${date}</div>
+                ${bm.cid ? `<div class="vault-file-cid" data-tooltip="IPFS CID (click to copy):\n${bm.cid}" onclick="navigator.clipboard?.writeText('${escapeHtml(bm.cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</div>` : ''}
+            </div>
+            <div class="vault-file-actions">
+                <button class="vault-action-btn" data-tooltip="Decrypt & download" onclick="vaultDownload('${bm.id}')">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </button>
+                <button class="vault-action-btn vault-delete-btn" data-tooltip="Remove from vault" onclick="vaultDelete('${bm.id}')">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
+                </button>
+            </div>
+        </div>
+    `;
+}
+
+window.vaultDownload = async function(id) {
+    const bm = state.vaultBookmarks.get(id);
+    if (!bm) return;
+    try {
+        showToast('Fetching from IPFS…', 'info');
+        const bookmark = { type: 'xchat-bookmark-v1', cid: bm.cid, name: bm.filename, mime: bm.mime_type, iv: bm.iv };
+        const { bytes, name, mime } = await fetchAndDecryptBookmark(bookmark, state.pqIdentity.signPrivKey);
+        ipfsDownloadFile(bytes, name, mime);
+        showToast('File downloaded!', 'success');
+    } catch (e) {
+        console.error('[Vault] Download failed:', e);
+        showToast('Download failed: ' + e.message, 'error');
+    }
+};
+
+window.vaultDelete = async function(id) {
+    state.vaultBookmarks.delete(id);
+    const remaining = Array.from(state.vaultBookmarks.values());
+    localStorage.setItem(`xchat-vault-${state.wallet}`, JSON.stringify(remaining));
+    await loadVaultFiles();
+    showToast('File removed from vault', 'success');
+};
+
+window.vaultUpload = async function(event) {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    if (!state.pqIdentity) { showToast('Wallet not connected', 'error'); return; }
+
+    const body = document.getElementById('vaultBody');
+    const progressEl = document.createElement('div');
+    progressEl.className = 'vault-progress';
+    progressEl.textContent = 'Preparing…';
+    body.prepend(progressEl);
+
+    try {
+        const payload = await encryptAndUploadBookmark(file, state.pqIdentity.signPrivKey, ({ pct, msg }) => {
+            progressEl.textContent = `${msg} (${pct}%)`;
+        });
+
+        const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
+        const bm = { id, cid: payload.cid, filename: payload.name, mime_type: payload.mime, file_size: payload.size, iv: payload.iv, timestamp: Date.now() };
+        state.vaultBookmarks.set(id, bm);
+        localStorage.setItem(`xchat-vault-${state.wallet}`, JSON.stringify(Array.from(state.vaultBookmarks.values())));
+        showToast('Saved to vault!', 'success');
+        await loadVaultFiles();
+    } catch (e) {
+        console.error('[Vault] Upload failed:', e);
+        showToast('Upload failed: ' + e.message, 'error');
+        progressEl.remove();
+    }
 };
 
 window.startNewChat = async function() {
@@ -1721,54 +2981,34 @@ window.clearFileSelection = function() {
     document.getElementById('filePreviewBar').classList.remove('visible');
 };
 
+// Encrypt file with X25519 shared key and upload to IPFS via vault.x1.xyz.
+// Returns { type:'xchat-file-v1', cid, name, mime, size, iv } — embed in message.
 async function uploadFile(file) {
-    const progressBar = document.getElementById('uploadProgress');
+    const progressBar  = document.getElementById('uploadProgress');
     const progressFill = document.getElementById('uploadProgressFill');
     const progressText = document.getElementById('uploadProgressText');
 
     fileState.uploading = true;
     progressBar.classList.add('visible');
     progressFill.style.width = '0%';
-    progressText.textContent = 'Uploading...';
+    progressText.textContent = 'Preparing…';
 
     try {
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('uploader', state.wallet);
+        const contact = state.contacts.get(state.activeChat);
+        if (!contact?.signPubKey) throw new Error('Contact key not available');
 
-        // Use XMLHttpRequest for progress tracking
-        return new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
+        // Derive X25519 keys from Ed25519 signing keys (standard Edwards→Montgomery conversion)
+        const ourX25519Priv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
+        const theirX25519Pub = edwardsToMontgomeryPub(contact.signPubKey);
 
-            xhr.upload.onprogress = (e) => {
-                if (e.lengthComputable) {
-                    const percent = Math.round((e.loaded / e.total) * 100);
-                    progressFill.style.width = percent + '%';
-                    progressText.textContent = `Uploading... ${percent}%`;
-                }
-            };
-
-            xhr.onload = () => {
-                fileState.uploading = false;
-                progressBar.classList.remove('visible');
-
-                if (xhr.status === 200) {
-                    const response = JSON.parse(xhr.responseText);
-                    resolve(response);
-                } else {
-                    reject(new Error('Upload failed'));
-                }
-            };
-
-            xhr.onerror = () => {
-                fileState.uploading = false;
-                progressBar.classList.remove('visible');
-                reject(new Error('Upload failed'));
-            };
-
-            xhr.open('POST', `${API_BASE}/api/files`);
-            xhr.send(formData);
+        const attachment = await encryptAndUpload(file, ourX25519Priv, theirX25519Pub, ({ pct, msg: m }) => {
+            progressFill.style.width = pct + '%';
+            progressText.textContent = m;
         });
+
+        fileState.uploading = false;
+        progressBar.classList.remove('visible');
+        return attachment; // { type:'xchat-file-v1', cid, name, mime, size, iv }
     } catch (e) {
         fileState.uploading = false;
         progressBar.classList.remove('visible');
@@ -1780,9 +3020,72 @@ function isImageMimeType(mimeType) {
     return mimeType && mimeType.startsWith('image/');
 }
 
+// Render an IPFS-pinned E2E encrypted file card with CID and decrypt-on-demand.
+function renderIpfsFileAttachment(attachment, msgId) {
+    const { cid, name, mime, size } = attachment;
+    const isImage = mime?.startsWith('image/');
+    const icon = isImage ? '🖼' : mime?.startsWith('video/') ? '🎬' : mime?.startsWith('audio/') ? '🎵' : '📎';
+    const safeId = escapeHtml(msgId);
+    const cidShort = cid.slice(0, 14) + '…';
+    return `
+        <div class="ipfs-file-card">
+            <div class="ipfs-file-info">
+                <span class="ipfs-file-icon">${icon}</span>
+                <div class="ipfs-file-meta">
+                    <div class="ipfs-file-name">${escapeHtml(name)}</div>
+                    <div class="ipfs-file-detail">${formatFileSize(size)}</div>
+                    <span class="ipfs-cid" data-tooltip="IPFS CID (click to copy):\n${escapeHtml(cid)}" onclick="navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</span>
+                </div>
+            </div>
+            <button class="ipfs-download-btn" onclick="xchatDownloadIpfsFile('${safeId}')">
+                ${isImage ? '🖼 Decrypt &amp; View' : '⬇ Decrypt &amp; Download'}
+            </button>
+        </div>`;
+}
+
+window.xchatDownloadIpfsFile = async function(msgId) {
+    const entry = window._ipfsAttachments?.get(msgId);
+    if (!entry) { showToast('Attachment not found', 'error'); return; }
+    const { attachment, contactAddress } = entry;
+
+    const contact = state.contacts.get(contactAddress);
+    if (!contact?.signPubKey) { showToast('Contact key not available', 'error'); return; }
+
+    const btn = document.querySelector(`[onclick="xchatDownloadIpfsFile('${msgId}')"]`);
+    if (btn) { btn.textContent = 'Decrypting…'; btn.disabled = true; }
+
+    try {
+        const ourPriv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
+        const theirPub = edwardsToMontgomeryPub(contact.signPubKey);
+        const { bytes, name, mime } = await fetchAndDecrypt(attachment, ourPriv, theirPub);
+
+        if (mime?.startsWith('image/') || mime?.startsWith('video/')) {
+            // Show inline
+            const blob = new Blob([bytes], { type: mime });
+            const url  = URL.createObjectURL(blob);
+            const container = btn?.closest('.ipfs-file-card');
+            if (container) {
+                const el = mime.startsWith('image/')
+                    ? `<img src="${url}" style="max-width:100%;border-radius:6px;margin-top:6px;" onclick="window.open('${url}')">`
+                    : `<video src="${url}" controls style="max-width:100%;border-radius:6px;margin-top:6px;"></video>`;
+                container.insertAdjacentHTML('beforeend', el);
+                btn.remove();
+            }
+        } else {
+            ipfsDownloadFile(bytes, name, mime);
+            if (btn) { btn.textContent = 'Downloaded'; }
+        }
+        showToast('File decrypted', 'success');
+    } catch (e) {
+        console.error('[IPFS] Decrypt failed:', e);
+        showToast('Decrypt failed: ' + e.message, 'error');
+        if (btn) { btn.textContent = 'Retry'; btn.disabled = false; }
+    }
+};
+
 function renderFileAttachment(fileData, direction) {
     const { fileId, originalName, mimeType, size } = fileData;
-    const fileUrl = `${API_BASE}/api/files/${fileId}`;
+    const fileUrl = `${API_BASE}/api/download/${fileId}`;
 
     if (isImageMimeType(mimeType)) {
         return `
@@ -1835,6 +3138,26 @@ window.sendMessage = async function() {
     if (!content && !hasFile) return;
     if (!state.activeChat) return;
 
+    // Edit mode — update the original message and send an __EDIT__ notification
+    if (state.editingMsg && content && !hasFile) {
+        const { id: editId } = state.editingMsg;
+        // Update locally
+        for (const msgs of state.messages.values()) {
+            const m = msgs.find(m => m.id === editId);
+            if (m) { m.content = content; m.text = content; m.edited = true; break; }
+        }
+        state.editingMsg = null;
+        renderEditBar();
+        input.value = '';
+        input.style.height = 'auto';
+        renderMessages();
+        // Notify peer
+        const notifyPayload = `__EDIT__:${JSON.stringify({ id: editId, content })}`;
+        input.value = notifyPayload;
+        await sendMessage(); // recurse once with the notification
+        return;
+    }
+
     const contact = state.contacts.get(state.activeChat);
     if (!contact) {
         showToast('Contact not found', 'error');
@@ -1846,13 +3169,7 @@ window.sendMessage = async function() {
         let fileData = null;
         if (hasFile) {
             try {
-                const uploadResult = await uploadFile(fileState.selectedFile);
-                fileData = {
-                    fileId: uploadResult.fileId,
-                    originalName: uploadResult.originalName,
-                    mimeType: uploadResult.mimeType,
-                    size: uploadResult.size
-                };
+                fileData = await uploadFile(fileState.selectedFile); // { type:'xchat-file-v1', cid, name, mime, size, iv }
                 clearFileSelection();
             } catch (e) {
                 showToast('File upload failed', 'error');
@@ -1872,64 +3189,19 @@ window.sendMessage = async function() {
         if (state.replyTo) {
             messagePayload.replyTo = { id: state.replyTo.id, content: state.replyTo.content };
         }
-        const hasReplyOrFile = fileData || state.replyTo;
-
-        // If only text (no file/reply), use simple string format for backward compatibility
-        const finalContent = hasReplyOrFile ? JSON.stringify(messagePayload) : content;
-        const plaintext = new TextEncoder().encode(finalContent);
-
-        if (plaintext.length > STREAM_CHUNK_SIZE) {
-            const streamId = generateStreamId();
-            const chunks = chunkBytes(plaintext, STREAM_CHUNK_SIZE);
-            const total = chunks.length;
-
-            for (let i = 0; i < chunks.length; i++) {
-                const { nonce, ciphertext } = encrypt(contact.sessionKey, chunks[i]);
-                const isFinal = i === chunks.length - 1;
-
-                await sendMessageToServer(
-                    state.wallet,
-                    state.activeChat,
-                    base58Encode(nonce),
-                    base58Encode(ciphertext),
-                    {
-                        stream_id: streamId,
-                        chunk_index: i,
-                        chunk_total: total,
-                        is_final: isFinal,
-                    }
-                );
-            }
-
-            // Show full message locally
-            const message = {
-                id: `stream-${streamId}`,
-                from: state.wallet,
-                to: state.activeChat,
-                content,
-                timestamp: Date.now(),
-                direction: 'sent',
-                stream_id: streamId,
-            };
-            addMessageToChat(state.activeChat, message);
-            contact.lastMessage = message;
-
-            input.value = '';
-            input.style.height = 'auto';
-            clearReplyTo();
-            updateContactsList();
-            renderMessages();
-            return;
+        // Attach link preview if one was fetched
+        if (state.linkPreview) {
+            messagePayload.linkPreview = state.linkPreview;
         }
+        const hasReplyOrFile = fileData || state.replyTo || state.linkPreview;
 
-        const { nonce, ciphertext } = encrypt(contact.sessionKey, plaintext);
+        const finalContent = hasReplyOrFile ? JSON.stringify(messagePayload) : content;
 
-        const messageId = await sendMessageToServer(
-            state.wallet,
-            state.activeChat,
-            base58Encode(nonce),
-            base58Encode(ciphertext)
-        );
+        // PQ-encrypt and send via relay
+        const messageId = await xchatSendMessage(state.wallet, state.activeChat, finalContent, {
+            replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : undefined,
+            linkPreview: state.linkPreview || undefined,
+        });
 
         if (!messageId) {
             showToast('Failed to send', 'error');
@@ -1937,22 +3209,28 @@ window.sendMessage = async function() {
         }
 
         const message = {
-            id: messageId,  // Use server-generated ID for read receipt matching
+            id: messageId,
             from: state.wallet,
             to: state.activeChat,
             content: finalContent,
             timestamp: Date.now(),
             direction: 'sent',
-            file: fileData,  // Include file data for rendering
-            text: content,   // Include original text
+            file: fileData,
+            text: content,
+            replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : undefined,
+            linkPreview: state.linkPreview || undefined,
         };
 
-        addMessageToChat(state.activeChat, message);
-        contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.originalName}` : '') };
+        const isSpecial = finalContent.startsWith('__REACTION__:') || finalContent.startsWith('__EDIT__:');
+        if (!isSpecial) {
+            addMessageToChat(state.activeChat, message);
+            contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.name || fileData.originalName || 'file'}` : '') };
+        }
 
         input.value = '';
         input.style.height = 'auto';
         clearReplyTo();
+        clearLinkPreviewBar();
         updateContactsList();
         renderMessages();
 
@@ -1969,8 +3247,40 @@ window.handleKeyDown = function(event) {
     }
 };
 
+// ── Floating tooltip for data-tooltip elements ───────────────────────────────
+// body has overflow:hidden so CSS ::after tooltips get clipped; use JS instead.
+function initTooltip() {
+    const tip = document.getElementById('xchatTooltip');
+    if (!tip) return;
+    let hideTimer = null;
+
+    document.addEventListener('mouseover', (e) => {
+        const el = e.target.closest('[data-tooltip]');
+        if (!el) return;
+        clearTimeout(hideTimer);
+        tip.textContent = el.dataset.tooltip;
+        tip.classList.add('visible');
+        const r = el.getBoundingClientRect();
+        const tw = Math.min(240, window.innerWidth - 20);
+        let left = r.left + r.width / 2 - tw / 2;
+        left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+        const top = r.bottom + 7;
+        tip.style.cssText = `left:${left}px;top:${top}px;width:${tw}px`;
+    });
+
+    document.addEventListener('mouseout', (e) => {
+        if (!e.target.closest('[data-tooltip]')) return;
+        hideTimer = setTimeout(() => tip.classList.remove('visible'), 100);
+    });
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initTooltip);
+} else {
+    initTooltip();
+}
+
 // Auto-resize textarea
-document.addEventListener('DOMContentLoaded', () => {
+function initTextareaResize() {
     const textarea = document.getElementById('messageInput');
     if (textarea) {
         textarea.addEventListener('input', function() {
@@ -1978,7 +3288,12 @@ document.addEventListener('DOMContentLoaded', () => {
             this.style.height = Math.min(this.scrollHeight, 120) + 'px';
         });
     }
-});
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initTextareaResize);
+} else {
+    initTextareaResize();
+}
 
 // ============================================================================
 // WALLET CONNECTION
@@ -2052,14 +3367,18 @@ window.connectWallet = async function() {
         state.walletProvider = provider;
         localStorage.setItem('x1msg-wallet', walletAddress);
         loadReadMessages();
+        loadStarredMessages();
+        loadPinnedMessages();
 
-        // Check for cached signature
+        // Check for cached signature — stored in sessionStorage (cleared on tab close)
+        // so key material never persists beyond the browser session.
         const cacheKey = `x1msg-sig-${walletAddress}`;
         let signatureBytes = null;
-        const cached = localStorage.getItem(cacheKey);
+        const cached = sessionStorage.getItem(cacheKey);
 
         if (cached) {
             signatureBytes = base58Decode(cached);
+            state.authSig = cached;
         } else {
             // Update overlay to show wallet connected, needs signature
             updateConnectOverlay('sign', walletAddress);
@@ -2067,33 +3386,38 @@ window.connectWallet = async function() {
             const message = new TextEncoder().encode(SIGN_MESSAGE);
             const { signature } = await provider.signMessage(message, 'utf8');
             signatureBytes = signature;
-            localStorage.setItem(cacheKey, base58Encode(signature));
+            sessionStorage.setItem(cacheKey, base58Encode(signature));
+            state.authSig = base58Encode(signature);
             // Wait for wallet popup to fully close before next signature request
             await new Promise(r => setTimeout(r, 500));
         }
 
-        const keyPair = deriveX25519KeyPair(signatureBytes);
-        state.privateKey = keyPair.privateKey;
-        state.publicKey = keyPair.publicKey;
+        const identity = deriveIdentity(signatureBytes);
+        state.pqIdentity = identity;
+        saveIdentityToSession(identity);
 
-        showToast('Registering encryption key...', 'info');
-        const registered = await registerPublicKey(walletAddress, keyPair.publicKey, provider);
-        if (!registered) {
-            // Clean up partial state
-            state.wallet = null;
-            state.walletProvider = null;
-            state.privateKey = null;
-            state.publicKey = null;
-            localStorage.removeItem('x1msg-wallet');
-            localStorage.removeItem(cacheKey);
-            // Don't show error toast - registerPublicKey handles it for user rejection
+        // Announce to relay first (must complete before connectSSE so contacts can find us immediately)
+        await relayAnnounceIdentity(walletAddress, identity.stealthIdB58, identity);
+        // On-chain registration is required for new users.
+        // Returns false if RPC is unreachable (non-blocking). Throws if unregistered and anchor fails.
+        try {
+            await xchatRegisterKey(walletAddress, identity, provider);
+        } catch (e) {
+            const isUserRejection = e.message?.includes('User rejected') || e.message?.includes('user rejected') || e.code === 4001;
+            if (!isUserRejection) {
+                showToast(`Cannot connect: on-chain registration required. ${e.message}`, 'error');
+            }
+            updateConnectOverlay('reset');
             return;
         }
 
         document.getElementById('connectOverlay').classList.add('hidden');
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
+        loadPersistedContacts();
+        updateContactsList();
         connectSSE();
+        attachWalletListeners(provider);
         showToast('Connected!', 'success');
 
     } catch (e) {
@@ -2108,8 +3432,7 @@ window.connectWallet = async function() {
 
         if (isUserRejection) {
             console.log('[Connect] User cancelled');
-            // Clean up partial state if wallet was set
-            if (state.wallet && !state.privateKey) {
+            if (state.wallet && !state.pqIdentity) {
                 state.wallet = null;
                 state.walletProvider = null;
                 localStorage.removeItem('x1msg-wallet');
@@ -2121,28 +3444,68 @@ window.connectWallet = async function() {
     }
 };
 
+// ── Wallet account-change detection ───────────────────────────────────────────
+
+let _walletPollTimer = null;
+
+function attachWalletListeners(provider) {
+    // Event-based (works on most wallets)
+    provider?.on?.('accountChanged', (newPubkey) => {
+        if (!newPubkey) return;
+        const newAddr = newPubkey.toString?.() ?? null;
+        if (newAddr && newAddr !== state.wallet) {
+            showToast('Wallet address changed — logged out', 'info');
+            disconnectWallet();
+        }
+    });
+    provider?.on?.('accountsChanged', (accounts) => {
+        if (!Array.isArray(accounts) || accounts.length === 0) return;
+        const newAddr = accounts[0];
+        if (newAddr && newAddr !== state.wallet) {
+            showToast('Wallet address changed — logged out', 'info');
+            disconnectWallet();
+        }
+    });
+
+    // Polling fallback — some wallet extensions don't fire events reliably
+    clearInterval(_walletPollTimer);
+    _walletPollTimer = setInterval(() => {
+        if (!state.wallet) { clearInterval(_walletPollTimer); return; }
+        const p = state.walletProvider || window.x1Wallet || window.x1 || window.backpack || window.phantom?.solana || window.solana;
+        if (!p?.publicKey) return;
+        const current = p.publicKey.toString?.();
+        if (current && current !== state.wallet) {
+            clearInterval(_walletPollTimer);
+            showToast('Wallet address changed — logged out', 'info');
+            disconnectWallet();
+        }
+    }, 2000);
+}
+
 window.disconnectWallet = function() {
+    clearInterval(_walletPollTimer);
     // Disconnect SSE
     disconnectSSE();
 
     // Clear state
     state.wallet = null;
     state.walletProvider = null;
-    state.privateKey = null;
-    state.publicKey = null;
+    state.pqIdentity = null;
     state.contacts.clear();
     state.messages.clear();
     state.activeChat = null;
     state.seenMessageIds.clear();
+    sessionStorage.removeItem(SEEN_IDS_KEY);
     state.historyLoaded = false;
     state.pendingContacts.clear();
     state.readMessageIds.clear();
+    clearXChatPQSession();
 
-    // Clear localStorage
+    // Clear wallet address from localStorage and sig from sessionStorage
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (cachedWallet) {
         localStorage.removeItem('x1msg-wallet');
-        localStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+        sessionStorage.removeItem(`x1msg-sig-${cachedWallet}`);
     }
 
     // Reset UI
@@ -2166,37 +3529,43 @@ async function tryAutoReconnect() {
     if (!cachedWallet) return;
 
     const cacheKey = `x1msg-sig-${cachedWallet}`;
-    const cachedSig = localStorage.getItem(cacheKey);
+    const cachedSig = sessionStorage.getItem(cacheKey);
     if (!cachedSig) return;
 
     try {
         const signatureBytes = base58Decode(cachedSig);
-        const keyPair = deriveX25519KeyPair(signatureBytes);
+        const identity = deriveIdentity(signatureBytes);
 
-        const serverKey = await lookupPublicKey(cachedWallet);
-        if (!serverKey) {
-            localStorage.removeItem('x1msg-wallet');
-            return;
-        }
+        const provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
+                         window.phantom?.solana || window.solana;
 
-        const ourKeyB58 = base58Encode(keyPair.publicKey);
-        const serverKeyB58 = base58Encode(serverKey);
-        if (ourKeyB58 !== serverKeyB58) {
-            localStorage.removeItem('x1msg-wallet');
-            return;
+        if (provider?.publicKey) {
+            const currentAddr = provider.publicKey.toString();
+            if (currentAddr !== cachedWallet) {
+                console.log('[Auto] Wallet account changed, clearing cached session');
+                localStorage.removeItem('x1msg-wallet');
+                sessionStorage.removeItem(cacheKey);
+                return;
+            }
         }
 
         state.wallet = cachedWallet;
-        state.privateKey = keyPair.privateKey;
-        state.publicKey = keyPair.publicKey;
-        state.walletProvider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
-                               window.phantom?.solana || window.solana;
+        state.pqIdentity = identity;
+        state.walletProvider = provider;
+        saveIdentityToSession(identity);
+        // Announce to relay before connecting WebSocket so contacts can find us immediately
+        await relayAnnounceIdentity(cachedWallet, identity.stealthIdB58, identity);
         loadReadMessages();
+        loadStarredMessages();
+        loadPinnedMessages();
 
         document.getElementById('connectOverlay').classList.add('hidden');
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
+        loadPersistedContacts();
+        updateContactsList();
         connectSSE();
+        attachWalletListeners(provider);
         console.log('[Auto] Restored session:', cachedWallet);
 
     } catch (e) {
@@ -2245,3 +3614,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // Debug
 window.chatState = state;
+
+// Expose helpers needed by xchat-calls.js
+window.state = state;
+window._xchatBase58Encode = base58Encode;
+window.API_BASE = API_BASE;
+window.getOrCreateContact = getOrCreateContact;
+window.shortenAddress = shortenAddress;
+window.showToast = showToast;

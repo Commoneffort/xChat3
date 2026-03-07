@@ -2,7 +2,7 @@
 // Triggered by /pay <amount> [memo] in the message box
 // Payment flow: parse command → confirm modal → wallet transfer → encrypted xchat-pay-v1 message
 
-const X1_RPC = 'https://rpc.testnet.x1.xyz';
+const X1_RPC = 'https://rpc.mainnet.x1.xyz';
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
 // ─── Message type tag ───────────────────────────────────────────────────────
@@ -121,7 +121,7 @@ export function renderPaymentBubble(payload, direction) {
     }
 
     const short = `${data.toWallet?.slice(0, 6)}…${data.toWallet?.slice(-4)}`;
-    const explorerUrl = `https://explorer.testnet.x1.xyz/tx/${data.txSignature}`;
+    const explorerUrl = `https://explorer.x1.xyz/tx/${data.txSignature}`;
     const memoHtml = data.memo
         ? `<div class="pay-bubble-memo">${escapeHtmlLocal(data.memo)}</div>`
         : '';
