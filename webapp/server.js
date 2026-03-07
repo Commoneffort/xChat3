@@ -87,6 +87,17 @@ app.use((req, res, next) => {
     next();
 });
 
+// Security headers
+app.use((req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    if (req.secure) {
+        res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+    }
+    next();
+});
+
 app.use(express.json({ limit: '5mb' }));
 
 // Rewrite /xchat/api/* or /xchat2/api/* or /xchat3/api/* to /api/* for proxy compatibility
@@ -140,6 +151,13 @@ app.post('/api/identity', (req, res) => {
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(wallet) || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(stealthId)) {
         return res.status(400).json({ error: 'Invalid address format' });
     }
+    // Key length checks: ML-KEM-768 pubkey = 1184 bytes (base64 ~1580 chars); Ed25519 pubkey = 32 bytes (base64 ~44 chars)
+    if (mlKemPubKey && (typeof mlKemPubKey !== 'string' || mlKemPubKey.length < 1400 || mlKemPubKey.length > 1700)) {
+        return res.status(400).json({ error: 'Invalid mlKemPubKey length' });
+    }
+    if (signPubKey && (typeof signPubKey !== 'string' || signPubKey.length < 40 || signPubKey.length > 50)) {
+        return res.status(400).json({ error: 'Invalid signPubKey length' });
+    }
     const existing = identityMap.get(wallet);
     if (existing && existing.stealthId !== stealthId) {
         // Reject attempts to re-register with a different stealthId (poisoning prevention)
@@ -163,7 +181,8 @@ app.get('/api/identity/:wallet', (req, res) => {
 // (files are AES-256-GCM encrypted client-side before upload).
 
 const fileStore = new Map(); // fileId → { data: Buffer, mime: string, expires: number }
-const FILE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const FILE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const FILE_STORE_MAX_MB = 500;       // total in-memory cap across all files
 
 setInterval(() => {
     const now = Date.now();
@@ -171,6 +190,13 @@ setInterval(() => {
 }, 5 * 60 * 1000);
 
 app.post('/api/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    // Enforce total in-memory cap
+    let totalMB = 0;
+    for (const f of fileStore.values()) totalMB += f.data.length / (1024 * 1024);
+    if (totalMB > FILE_STORE_MAX_MB) {
+        return res.status(507).json({ error: 'File store full — try again shortly' });
+    }
     const mime         = req.headers['x-file-mime'] || 'application/octet-stream';
     const originalName = decodeURIComponent(req.headers['x-file-name'] || 'file');
     const size         = req.body.length;
@@ -207,7 +233,9 @@ setInterval(() => {
 }, 60_000);
 
 function getClientIp(req) {
-    return req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
+    // Do NOT trust X-Forwarded-For — it can be forged to bypass rate limits.
+    // Use the direct socket address only.
+    return req.socket.remoteAddress || 'unknown';
 }
 
 // ─── Relay ────────────────────────────────────────────────────────────────────
@@ -262,7 +290,9 @@ app.post('/api/signal', (req, res) => {
 
 // ─── Privacy proxy ────────────────────────────────────────────────────────────
 
-function proxyFetch(url, { timeout = 10000, headers = {} } = {}) {
+function proxyFetch(url, { timeout = 10000, headers = {}, _depth = 0 } = {}) {
+    if (_depth > 5) return Promise.reject(new Error('too many redirects'));
+    if (isPrivateUrl(url)) return Promise.reject(new Error('forbidden'));
     return new Promise((resolve, reject) => {
         const parsed = new URL(url);
         const mod = parsed.protocol === 'https:' ? httpsModule : http;
@@ -276,9 +306,10 @@ function proxyFetch(url, { timeout = 10000, headers = {} } = {}) {
         };
         const req = mod.request(opts, (resp) => {
             if ([301,302,303,307,308].includes(resp.statusCode) && resp.headers.location) {
-                proxyFetch(new URL(resp.headers.location, url).toString(), { timeout, headers })
-                    .then(resolve).catch(reject);
+                const next = new URL(resp.headers.location, url).toString();
                 resp.resume();
+                proxyFetch(next, { timeout, headers, _depth: _depth + 1 })
+                    .then(resolve).catch(reject);
                 return;
             }
             const chunks = [];
@@ -312,8 +343,7 @@ const TRACKING_PARAMS = ['utm_source','utm_medium','utm_campaign','utm_term','ut
     'ref','referrer','source','igshid','s_cid','_hsenc','_hsmi','mkt_tok'];
 
 app.get('/api/proxy', async (req, res) => {
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
-    if (!proxyRateLimit(clientIp)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!proxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const raw = req.query.url;
     if (!raw || typeof raw !== 'string') return res.status(400).json({ error: 'Missing url param' });
     let targetUrl;
@@ -334,8 +364,7 @@ app.get('/api/proxy', async (req, res) => {
 });
 
 app.get('/api/og', async (req, res) => {
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
-    if (!proxyRateLimit(clientIp)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!proxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const raw = req.query.url;
     if (!raw) return res.status(400).json({ error: 'Missing url' });
     if (isPrivateUrl(raw)) return res.status(403).json({ error: 'Forbidden' });

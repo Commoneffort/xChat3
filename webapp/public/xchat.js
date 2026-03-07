@@ -106,6 +106,7 @@ const state = {
     readMessageIds: new Set(),
     replyTo: null,            // { id, content, direction } — message being quoted
     paidRequestIds: new Set(),
+    cancelledRequestIds: new Set(),
     vaultBookmarks: new Map(),
     reactions: new Map(),
     pinnedMessages: new Map(),
@@ -503,7 +504,10 @@ async function xchatSendMessage(from, to, content, opts = {}) {
         linkPreview: opts.linkPreview || undefined,
     };
     if (state.pqIdentity) {
-        payload.sig = signContent(state.pqIdentity.signPrivKey, content, payload.timestamp, contact.stealthId || new Uint8Array(32));
+        const recipStealthId = contact.stealthId instanceof Uint8Array
+            ? contact.stealthId
+            : contact.stealthIdB58 ? b58decode(contact.stealthIdB58) : new Uint8Array(32);
+        payload.sig = signContent(state.pqIdentity.signPrivKey, content, payload.timestamp, recipStealthId);
     }
 
     const blob = encryptPayload(sharedSecret, payload);
@@ -688,10 +692,34 @@ async function processIncomingMessage(msg) {
         // Ensure contact is registered locally
         await getOrCreateContact(contactAddress);
 
+        // ── Ed25519 signature verification ─────────────────────────────────────
+        // Verify if the contact has a known signPubKey and the message has a sig.
+        // Unsigned messages (older messages, pre-identity) pass through silently.
+        // NOTE: non-fatal — log only. Messages signed with wrong recipientStealthId
+        // (a transitional bug now fixed in xchatSendMessage) still reach the user.
+        if (payload.sig) {
+            const contact = state.contacts.get(contactAddress);
+            const senderPubKey = contact?.signPubKey;
+            const recipientStealthId = state.pqIdentity.stealthId;
+            if (senderPubKey) {
+                const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, recipientStealthId);
+                if (!valid) {
+                    console.warn('[Process] Ed25519 signature mismatch for msg', msg.id, 'from', contactAddress.slice(0, 8));
+                }
+            }
+        }
+
         // ── Call signals ───────────────────────────────────────────────────────
         if (window.tryHandleCallSignal?.(content, contactAddress)) return null;
 
         // ── Special payloads ───────────────────────────────────────────────────
+        if (content.startsWith('__PAYMENT_CANCEL__:')) {
+            try {
+                const cancel = JSON.parse(content.slice(19));
+                if (cancel.requestId) state.cancelledRequestIds.add(cancel.requestId);
+            } catch (_) {}
+            // Fall through — still stored as a chat bubble
+        }
         if (content.startsWith('__REACTION__:')) {
             try {
                 const { targetId, emoji } = JSON.parse(content.slice(13));
@@ -1299,22 +1327,24 @@ function renderReplyBar() {
 // ============================================================================
 
 // Shared inline styles for payment cards — bypasses CSS caching
-const PAY_CARD_BASE = `border-radius:14px;padding:16px 18px;min-width:220px;max-width:300px;`;
-const PAY_CARD         = PAY_CARD_BASE + `background:rgba(34,197,94,0.16);border:1px solid rgba(34,197,94,0.65);`;
-const PAY_CARD_CONFIRM = PAY_CARD_BASE + `background:rgba(255,255,255,0.11);border:1px solid rgba(255,255,255,0.28);`;
+const PAY_CARD_BASE = `border-radius:0;padding:18px 20px;min-width:220px;max-width:320px;`;
+const PAY_CARD         = PAY_CARD_BASE + `background:rgba(0,255,255,0.1);border:1px solid rgba(0,255,255,0.55);`;
+const PAY_CARD_CONFIRM = PAY_CARD_BASE + `background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.3);`;
 const PAY_CARD_CANCEL  = PAY_CARD_BASE + `background:rgba(239,68,68,0.13);border:1px solid rgba(239,68,68,0.45);`;
-const PAY_HDR_REQUEST = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#4ade80;margin-bottom:10px;`;
-const PAY_HDR_SENT    = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(255,255,255,0.55);margin-bottom:10px;`;
-const PAY_HDR_RECV    = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(167,139,250,0.9);margin-bottom:10px;`;
-const PAY_HDR_CANCEL  = `font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(248,113,113,0.85);margin-bottom:10px;`;
-const PAY_AMOUNT  = `font-size:26px;font-weight:700;color:#fff;margin-bottom:4px;font-family:'SF Mono',Monaco,monospace;letter-spacing:-0.5px;`;
-const PAY_MEMO    = `font-size:13px;color:rgba(255,255,255,0.55);margin-bottom:4px;`;
-const PAY_EXPIRES = `font-size:11px;color:rgba(255,255,255,0.3);margin-bottom:14px;`;
+const PAY_HDR_REQUEST = `font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#00ffff;margin-bottom:12px;`;
+const PAY_HDR_SENT    = `font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(255,255,255,0.7);margin-bottom:12px;`;
+const PAY_HDR_RECV    = `font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:#00ffff;margin-bottom:12px;`;
+const PAY_HDR_CANCEL  = `font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:rgba(248,113,113,0.9);margin-bottom:12px;`;
+const PAY_AMOUNT  = `font-size:32px;font-weight:700;color:#ffffff;margin-bottom:6px;font-family:'SF Mono',Monaco,monospace;letter-spacing:-0.5px;`;
+const PAY_MEMO    = `font-size:16px;color:rgba(255,255,255,0.7);margin-bottom:6px;`;
+const PAY_EXPIRES = `font-size:13px;color:rgba(255,255,255,0.5);margin-bottom:16px;`;
+const PAY_TIME    = `font-size:12px;color:rgba(255,255,255,0.45);margin-top:12px;`;
 const PAY_ACTIONS = `display:flex;gap:8px;`;
-const BTN_PAY    = `padding:7px 18px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;background:rgba(34,197,94,0.13);border:1px solid rgba(34,197,94,0.55);color:#4ade80;`;
-const BTN_CANCEL = `padding:7px 18px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.45);color:#f87171;`;
+const BTN_PAY    = `padding:8px 20px;border-radius:0;font-size:14px;font-weight:700;cursor:pointer;background:#00ffff;border:none;color:#000000;`;
+const BTN_CANCEL = `padding:8px 20px;border-radius:0;font-size:14px;font-weight:600;cursor:pointer;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.45);color:#f87171;`;
 
-function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
+function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = '', cancelledIds = new Set()) {
+    const timeHtml = time ? `<div style="${PAY_TIME}">${time}</div>` : '';
     if (content.startsWith('__PAYMENT_REQUEST__:')) {
         try {
             const req = JSON.parse(content.slice(20));
@@ -1324,18 +1354,22 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
             const expired = Date.now() > req.expiresAt;
             const fulfilled = fulfilledIds.has(req.id);
+            const cancelled = cancelledIds.has(req.id);
             const memoSafe = escapeHtml(req.memo || '');
-            const recipSafe = escapeHtml(req.recipientAddress || '');
             let actionHtml = '';
             if (fulfilled) {
-                actionHtml = `<span style="font-size:12px;font-weight:600;color:#4ade80;">Paid</span>`;
+                actionHtml = `<span style="font-size:14px;font-weight:700;color:#00ffff;">Paid</span>`;
+            } else if (cancelled) {
+                actionHtml = `<span style="font-size:14px;font-weight:700;color:#f87171;">Cancelled</span>`;
             } else if (!isSent && !expired) {
                 actionHtml = `<button style="${BTN_PAY}" data-req-id="${escapeHtml(req.id)}" data-recip="${escapeHtml(req.recipientAddress||'')}" data-amount="${escapeHtml(req.amount)}" data-memo="${escapeHtml(req.memo||'')}" onclick="confirmPayment(this.dataset.reqId,this.dataset.recip,this.dataset.amount,this.dataset.memo)">Pay ${xnt}</button>`;
-            } else if (isSent && !fulfilled) {
+            } else if (isSent && !fulfilled && !cancelled) {
                 actionHtml = `<button style="${BTN_CANCEL}" data-req-id="${escapeHtml(req.id)}" onclick="cancelPayment(this.dataset.reqId)">Cancel</button>`;
             }
             const statusLine = fulfilled
-                ? `<div style="${PAY_EXPIRES}color:#4ade80;">Fulfilled</div>`
+                ? `<div style="${PAY_EXPIRES}color:#00ffff;">Fulfilled</div>`
+                : cancelled
+                ? `<div style="${PAY_EXPIRES}color:#f87171;">Cancelled</div>`
                 : `<div style="${PAY_EXPIRES}">${expired ? 'Expired' : 'Expires ' + new Date(req.expiresAt).toLocaleDateString()}</div>`;
             return `<div style="${PAY_CARD}">
         <div style="${PAY_HDR_REQUEST}">Payment Request</div>
@@ -1343,6 +1377,7 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
         <div style="${PAY_MEMO}">${memoSafe}</div>
         ${statusLine}
         <div style="${PAY_ACTIONS}">${actionHtml}</div>
+        ${timeHtml}
       </div>`;
         } catch(e) { return escapeHtml(content); }
     }
@@ -1355,8 +1390,8 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
             const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
             const txLink = conf.txSignature && conf.txSignature !== 'pending'
-                ? `<a href="${safeUrl(explorerUrl)}" target="_blank" style="color:rgba(255,255,255,0.5);font-size:11px;word-break:break-all;">View on Explorer ↗</a>`
-                : '<span style="color:rgba(255,255,255,0.3);font-size:11px;">TX pending</span>';
+                ? `<a href="${safeUrl(explorerUrl)}" target="_blank" style="color:rgba(255,255,255,0.5);font-size:13px;word-break:break-all;">View on Explorer ↗</a>`
+                : '<span style="color:rgba(255,255,255,0.4);font-size:13px;">TX pending</span>';
             const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
             const label = isSent ? 'Payment Sent' : 'Payment Received';
             return `<div style="${PAY_CARD_CONFIRM}">
@@ -1364,12 +1399,14 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set()) {
         <div style="${PAY_AMOUNT}">${xnt}</div>
         <div style="${PAY_MEMO}">Paid ${new Date(conf.paidAt).toLocaleString()}</div>
         <div style="${PAY_ACTIONS}">${txLink}</div>
+        ${timeHtml}
       </div>`;
         } catch(e) { return escapeHtml(content); }
     }
     if (content.startsWith('__PAYMENT_CANCEL__:')) {
         return `<div style="${PAY_CARD_CANCEL}">
         <div style="${PAY_HDR_CANCEL}">Payment Cancelled</div>
+        ${timeHtml}
       </div>`;
     }
     return null; // null = use default rendering
@@ -1385,6 +1422,10 @@ function renderMessages() {
             return;
         }
 
+        // Save scroll position when user is selecting messages so the view doesn't jump
+        const isSelecting = state.selectedMessages.size > 0;
+        const savedScrollTop = isSelecting ? container.scrollTop : null;
+
         const messages = (state.messages.get(state.activeChat) || [])
             .slice()
             .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
@@ -1394,11 +1435,21 @@ function renderMessages() {
 
         // Collect fulfilled request IDs: any PAYMENT_CONFIRM message marks its requestId as paid
         const fulfilledIds = new Set(state.paidRequestIds);
+        const cancelledIds = new Set();
         for (const msg of messages) {
             if (msg.content?.startsWith('__PAYMENT_CONFIRM__:')) {
                 try {
                     const conf = JSON.parse(msg.content.slice(20));
                     if (conf.requestId) fulfilledIds.add(conf.requestId);
+                } catch (_) {}
+            }
+            if (msg.content?.startsWith('__PAYMENT_CANCEL__:')) {
+                try {
+                    const cancel = JSON.parse(msg.content.slice(19));
+                    if (cancel.requestId) {
+                        cancelledIds.add(cancel.requestId);
+                        state.cancelledRequestIds.add(cancel.requestId); // keep state in sync
+                    }
                 } catch (_) {}
             }
         }
@@ -1496,7 +1547,7 @@ function renderMessages() {
                     </div>`;
                 continue;
             }
-            const paymentHtml = textContent ? renderMessageContent(textContent, direction === 'sent', fulfilledIds) : null;
+            const paymentHtml = textContent ? renderMessageContent(textContent, direction === 'sent', fulfilledIds, time, cancelledIds) : null;
             const isPaymentMsg = paymentHtml !== null;
             if (isPaymentMsg) {
                 textHtml = paymentHtml;
@@ -1576,11 +1627,11 @@ function renderMessages() {
                         ${fileHtml}
                         ${textHtml ? `<div class="message-content">${textHtml}${streamingDots}</div>` : ''}
                         ${linkPreviewHtml}
-                        <div class="message-meta">
+                        ${isPaymentMsg ? '' : `<div class="message-meta">
                             ${msg.edited ? `<span style="font-size:10px;color:var(--text-muted);opacity:0.7">edited</span>` : ''}
                             <span class="message-time">${time}</span>
                             ${statusHtml}
-                        </div>
+                        </div>`}
                         ${reactionsHtml}
                     </div>
                 </div>
@@ -1601,9 +1652,13 @@ function renderMessages() {
             }
         }
 
-        // Use requestAnimationFrame to ensure DOM is updated before scrolling
+        // Restore scroll position when selecting; otherwise scroll to bottom
         requestAnimationFrame(() => {
-            container.scrollTop = container.scrollHeight;
+            if (savedScrollTop !== null) {
+                container.scrollTop = savedScrollTop;
+            } else {
+                container.scrollTop = container.scrollHeight;
+            }
         });
     } catch (e) {
         console.error('[renderMessages] Error:', e);
@@ -2626,9 +2681,8 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         transaction.feePayer = fromPubkey;
 
         showToast('Approve in your wallet...', 'info');
-        // skipPreflight avoids double simulation on slow testnets
         const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
-            transaction, { skipPreflight: true, preflightCommitment: 'confirmed' }
+            transaction, { preflightCommitment: 'confirmed' }
         );
 
         showToast('Confirming...', 'info');
@@ -2682,6 +2736,12 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             return;
         }
 
+        // Guard against paying a cancelled request
+        if (state.cancelledRequestIds.has(requestId)) {
+            showToast('This payment request has been cancelled', 'info');
+            renderMessages();
+            return;
+        }
         // Guard against double-payment (user clicks Pay button twice)
         if (state.paidRequestIds.has(requestId)) {
             showToast('This request has already been paid', 'info');
@@ -2699,7 +2759,13 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
         const toPubkey = new PublicKey(recipientAddress);
-        const lamports = Number(BigInt(amountStr));
+        const lamportsBig = BigInt(amountStr);
+        if (lamportsBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+            showToast('Payment amount too large', 'error');
+            state.paidRequestIds.delete(requestId);
+            return;
+        }
+        const lamports = Number(lamportsBig);
 
         // Pre-flight balance check — wallet simulation will fail if insufficient
         const balance = await connection.getBalance(fromPubkey);
@@ -2724,7 +2790,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
 
         showToast('Approve in your wallet...', 'info');
         const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
-            transaction, { skipPreflight: true, preflightCommitment: 'confirmed' }
+            transaction, { preflightCommitment: 'confirmed' }
         );
 
         showToast('Confirming...', 'info');
@@ -2771,6 +2837,8 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
 };
 
 window.cancelPayment = async function(requestId) {
+    state.cancelledRequestIds.add(requestId); // immediately block payment on sender side
+    renderMessages();
     const cancel = {
         requestId,
         reason: 'Cancelled by sender',
@@ -3034,9 +3102,9 @@ function renderIpfsFileAttachment(attachment, msgId) {
                 <div class="ipfs-file-meta">
                     <div class="ipfs-file-name">${escapeHtml(name)}</div>
                     <div class="ipfs-file-detail">${formatFileSize(size)}</div>
-                    <span class="ipfs-cid" data-tooltip="IPFS CID (click to copy):\n${escapeHtml(cid)}" onclick="navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</span>
                 </div>
             </div>
+            <span class="ipfs-cid" data-tooltip="IPFS CID (click to copy):\n${escapeHtml(cid)}" onclick="navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</span>
             <button class="ipfs-download-btn" onclick="xchatDownloadIpfsFile('${safeId}')">
                 ${isImage ? '🖼 Decrypt &amp; View' : '⬇ Decrypt &amp; Download'}
             </button>
@@ -3066,8 +3134,8 @@ window.xchatDownloadIpfsFile = async function(msgId) {
             const container = btn?.closest('.ipfs-file-card');
             if (container) {
                 const el = mime.startsWith('image/')
-                    ? `<img src="${url}" style="max-width:100%;border-radius:6px;margin-top:6px;" onclick="window.open('${url}')">`
-                    : `<video src="${url}" controls style="max-width:100%;border-radius:6px;margin-top:6px;"></video>`;
+                    ? `<img src="${url}" style="display:block;width:100%;height:auto;border-radius:0;margin-top:10px;cursor:pointer;" onclick="window.open('${url}')">`
+                    : `<video src="${url}" controls style="display:block;width:100%;max-width:100%;border-radius:0;margin-top:10px;"></video>`;
                 container.insertAdjacentHTML('beforeend', el);
                 btn.remove();
             }

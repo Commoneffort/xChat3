@@ -21,9 +21,9 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 | `xchat-pq-crypto.js` | ML-KEM-768, Ed25519, AES-GCM, stealth ID derivation |
 | `xchat-pq-chain.js` | On-chain identity anchor, PDA derivation, Solana tx building |
 | `xchat-payments.js` | SOL/XNT payment UI (X1 testnet) |
-| `xchat-calls.js` | WebRTC call signaling |
+| `xchat-calls.js` | WebRTC call signaling; `injectCallButtons()` creates voice/video header buttons |
 | `ipfs-upload.js` | E2E file encrypt/upload/decrypt via vault.x1.xyz IPFS |
-| `styles-additions.css` | Extra CSS (imported by index.html via link tag) |
+| `styles-additions.css` | Extra CSS — must be linked AFTER `</style>` in index.html to win cascade |
 
 ### Backend
 | File | Purpose |
@@ -93,14 +93,57 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 - Stores: stealthId + key_hash = SHA-256(ml_kem_pubkey || sign_pubkey)
 - Memo instruction IS included on identity anchor tx (not payment tx)
 
-## UI Conventions
-- .pq-badge: purple pill (rgba(139,92,246)) for PQ tech indicators in chat header
-- data-tooltip: JS floating tooltip reads this — NOT CSS title or ::after
-- #xchatTooltip .xchat-tooltip-popup: position:fixed JS tooltip (overflow:hidden blocks CSS tooltips)
-- #walletStealthText .wallet-badge-stealth: stealth ID shown under wallet address, truncated to 10 chars + click-to-copy
-- .ipfs-file-card: purple-themed card for in-chat IPFS file attachments
-- CSS must be kept in sync between index.html and xchat.html
-- Sidebar preview uses `getMessagePreview(content)` — decodes JSON payloads, file cards, payment markers
+## UI / Theme Conventions
+
+### Holo-Depth Cyberpunk Theme
+- Palette: void black `#000000`, cyan `#00ffff`, white `#ffffff`
+- Font: Alumni Sans (weights 400/600/700/900); Alumni Sans Pinstripe for decorative logo only
+- All CSS variables `--green`, `--blue`, `--purple`, `--accent` remapped to `#00ffff`
+- `--text-primary/secondary/muted` all → `#ffffff`
+- Global: `border-radius: 0`, `font-weight: 600` (message content: 400)
+
+### CSS Architecture
+- `index.html` inline `<style>` sets base layout and :root variables
+- `styles-additions.css` linked AFTER `</style>` — wins cascade without needing higher specificity
+- All theme overrides in styles-additions.css use `!important`
+- Responsive `@media` blocks are at the BOTTOM of styles-additions.css — they override `!important`
+  rules from earlier in the same file (later source order wins among equal-specificity `!important`)
+
+### Chat Area Center Line
+- Implemented as `.chat-view::before` (NOT `.messages-container::before`)
+- `.chat-view` must have `position: relative`
+- 2px wide, cyan, glow via `box-shadow`
+- Hidden on mobile screens
+
+### Message Bubbles
+- Sent: `align-self: flex-start; margin-left: 50%` — left edge at center line
+- Received: `align-self: flex-end; margin-right: 50%` — right edge at center line
+- Sent: `border-left: none`; Received: `border-right: none` (merges with line)
+- Payment bubbles: `border: none` (card has its own styled border)
+- Scroll animation: IntersectionObserver removes class on scroll-out → replays on every entry
+
+### Payment Cards (xchat.js)
+- `renderMessageContent(content, isSent, fulfilledIds, time, cancelledIds)` — 5 params; timestamp rendered inside card
+- External `.message-meta` suppressed for payment messages
+- Theme: cyan borders, solid cyan pay button, border-radius 0
+- `state.cancelledRequestIds: Set` — tracks cancelled request IDs; checked in `confirmPayment()` (logic guard) and in render (UI guard)
+
+### IPFS File Card (xchat.js)
+- `.ipfs-cid` must be a direct child of `.ipfs-file-card` (not inside .ipfs-file-meta)
+  to achieve same width as `.ipfs-download-btn` via `width: 100%`
+
+### Sidebar Structure
+- `#disconnectBtn` (Logout) is positioned BELOW `.wallet-badge` in HTML, not in sidebar-header-top
+- Wallet badge and disconnect-btn use `width: calc(100%+32px); margin: 0 -16px` to span full sidebar
+- Vault/Starred icons: 40×40px to match contact avatars
+- Mobile (≤768px): sidebar collapses to 56px, only `.logo-x1` visible (`.logo-sub` hidden)
+
+### Other Conventions
+- `data-tooltip`: JS floating tooltip reads this — NOT CSS `title` or `::after`
+- `#xchatTooltip .xchat-tooltip-popup`: position:fixed JS tooltip
+- `#walletStealthText`: stealth ID shown under wallet address, truncated + click-to-copy
+- Sidebar preview: `getMessagePreview(content)` decodes JSON payloads, file cards, payment markers
+- Voice/video call buttons: injected dynamically by `injectCallButtons()` in xchat-calls.js
 
 ## Contact Persistence
 - Key: xchat-contact-{walletAddress} in localStorage
@@ -111,7 +154,7 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260306j
+Current version: ?v=20260307k
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)
@@ -121,6 +164,30 @@ Current version: ?v=20260306j
 - Relay server: sees encrypted blobs + wallet addresses in WS routing (TODO: migrate to stealthId routing)
 - IPFS (vault.x1.xyz): sees random-looking ciphertext only — not traceable
 - On-chain: stealthId + key_hash only (no wallet link, no messages, no files) — not traceable
+
+## Security
+
+See `SECURITY-AUDIT.md` for the full audit report (2026-03-07). All findings are fixed.
+
+### Server hardening (server.js)
+- IP from `req.socket.remoteAddress` only — never `X-Forwarded-For` (forgeable)
+- `proxyFetch` re-validates `isPrivateUrl` on every redirect hop; max depth 5
+- Security headers middleware: X-Frame-Options DENY, X-Content-Type-Options nosniff, Referrer-Policy no-referrer, HSTS (HTTPS only)
+- `/api/identity` validates key lengths: mlKemPubKey 1400–1700 chars, signPubKey 40–50 chars
+- File store: 30min TTL, 500MB cap, rate-limited upload
+
+### Client hardening (xchat.js)
+- Payment BigInt guard: reject if amount > Number.MAX_SAFE_INTEGER before Number() cast
+- `skipPreflight` removed from payment transactions — default RPC preflight enabled
+- Ed25519 signing: `contact.stealthIdB58` decoded via `b58decode` for correct recipient binding
+- Ed25519 verification: non-fatal (console warn) during transition; will be enforced after identity regeneration
+
+### Remaining known metadata leak
+Relay WebSocket connections are keyed by wallet address — relay can see wallet↔wallet communication pairs.
+Mitigation: StealthId routing (planned, see section below).
+
+### No CSP yet
+A Content-Security-Policy header is not yet set. Planned for a future hardening pass.
 
 ## Next: StealthId Routing
 Route relay WebSocket connections and messages by stealthId instead of wallet address.

@@ -1,7 +1,897 @@
-/* Streaming message animation (ellipsis) */
-.message.streaming .message-content {
-    position: relative;
+/* ============================================================
+   HOLO-DEPTH THEME — supplementary overrides
+   Core rules live in index.html <style> block.
+   These override specific component colors.
+   ============================================================ */
+
+/* -----------------------------------------------------------
+   TEXT — pure white or cyan everywhere, no grey
+   ----------------------------------------------------------- */
+
+/* Anything that could still resolve to grey */
+* { color: #ffffff; }
+
+.sidebar-header .status,
+.sidebar-header .status span,
+.status span { color: rgba(255,255,255,0.75) !important; font-size: 14px !important; }
+
+.status-dot          { background: rgba(255,255,255,0.35) !important; }
+.status-dot.online   { background: #00ffff !important; box-shadow: 0 0 8px rgba(0,255,255,0.9) !important; }
+
+.typing-status { color: #00ffff !important; }
+
+/* -----------------------------------------------------------
+   SIDEBAR
+   ----------------------------------------------------------- */
+.sidebar {
+    background: #000000 !important;
+    border-right: 1px solid rgba(0,255,255,0.38) !important;
 }
+
+.sidebar-header {
+    background: #000000 !important;
+    border-bottom: 1px solid rgba(0,255,255,0.28) !important;
+}
+
+.search-box { border-bottom: 1px solid rgba(0,255,255,0.22) !important; }
+
+.search-box input {
+    background: rgba(0,255,255,0.04) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    color: #ffffff !important;
+    font-size: 16px !important;
+    font-weight: 300 !important;
+}
+
+.search-box input:focus { border-color: rgba(0,255,255,0.6) !important; }
+.search-box input::placeholder { color: rgba(255,255,255,0.38) !important; }
+
+/* -----------------------------------------------------------
+   WALLET BADGE
+   ----------------------------------------------------------- */
+.wallet-badge {
+    background: rgba(0,255,255,0.14) !important;
+    border: none !important;
+    border-top: 1px solid rgba(0,255,255,0.38) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.38) !important;
+    border-radius: 0 !important;
+    width: calc(100% + 32px) !important;
+    margin-left: -16px !important;
+    margin-right: -16px !important;
+}
+
+.wallet-badge:hover {
+    background: rgba(0,255,255,0.22) !important;
+}
+
+.wallet-badge-avatar {
+    background: rgba(0,0,0,0.35) !important;
+    color: #00ffff !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+}
+
+.wallet-badge-label   { color: rgba(255,255,255,0.65) !important; font-size: 11px !important; text-transform: uppercase !important; letter-spacing: 0.08em !important; }
+.wallet-badge-address { color: #00ffff !important; font-size: 14px !important; }
+.wallet-badge-stealth { color: #ffffff !important; font-size: 11px !important; }
+.wallet-badge-copy    { color: rgba(255,255,255,0.55) !important; }
+
+/* -----------------------------------------------------------
+   DISCONNECT
+   ----------------------------------------------------------- */
+.disconnect-btn {
+    display: block !important;
+    width: calc(100% + 32px) !important;
+    margin-left: -16px !important;
+    margin-right: -16px !important;
+    border: none !important;
+    border-top: 1px solid rgba(255,68,102,0.25) !important;
+    border-bottom: 1px solid rgba(255,68,102,0.25) !important;
+    border-radius: 0 !important;
+    padding: 10px 16px !important;
+    height: auto !important;
+    color: rgba(255,68,102,0.75) !important;
+    background: transparent !important;
+    font-size: 14px !important;
+    text-align: left !important;
+    justify-content: flex-start !important;
+}
+
+.disconnect-btn:hover {
+    background: rgba(255,68,102,0.08) !important;
+    border-color: rgba(255,68,102,0.5) !important;
+    color: #ff4466 !important;
+}
+
+/* -----------------------------------------------------------
+   CONTACTS
+   ----------------------------------------------------------- */
+.contact-item {
+    border-bottom: 1px solid rgba(0,255,255,0.12) !important;
+    border-left: 2px solid transparent !important;
+}
+
+.contact-item:hover  { background: rgba(0,255,255,0.05) !important; }
+.contact-item.active { background: rgba(0,255,255,0.09) !important; border-left-color: #00ffff !important; }
+
+.contact-avatar {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.35) !important;
+    color: #00ffff !important;
+    font-size: 13px !important;
+}
+
+.contact-name    { color: #ffffff !important; font-size: 17px !important; }
+.contact-preview { color: rgba(255,255,255,0.65) !important; font-size: 14px !important; }
+.contact-time    { color: rgba(255,255,255,0.55) !important; font-size: 13px !important; }
+
+.contact-unread {
+    background: rgba(0,255,255,0.15) !important;
+    color: #00ffff !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+    box-shadow: 0 0 6px rgba(0,255,255,0.28) !important;
+}
+
+/* -----------------------------------------------------------
+   SIDEBAR LABELS (vault, starred)
+   ----------------------------------------------------------- */
+.vault-sidebar-icon    { background: rgba(0,255,255,0.1) !important; color: #00ffff !important; width: 40px !important; height: 40px !important; border-radius: 4px !important; }
+.vault-sidebar-icon svg { width: 18px !important; height: 18px !important; }
+.vault-sidebar-label   { color: #00ffff !important; font-size: 16px !important; text-transform: uppercase !important; letter-spacing: 0.1em !important; }
+.vault-sidebar-tag     { color: rgba(0,255,255,0.8) !important; font-size: 14px !important; font-weight: 600 !important; letter-spacing: 0.06em !important; }
+
+.starred-sidebar-icon  { background: rgba(0,255,255,0.1) !important; color: #00ffff !important; width: 40px !important; height: 40px !important; border-radius: 4px !important; }
+.starred-sidebar-icon svg { width: 18px !important; height: 18px !important; }
+.starred-sidebar-label { color: #00ffff !important; font-size: 16px !important; text-transform: uppercase !important; letter-spacing: 0.1em !important; }
+.starred-sidebar-count {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.38) !important;
+    color: #00ffff !important;
+}
+
+/* -----------------------------------------------------------
+   CHAT AREA
+   ----------------------------------------------------------- */
+.chat-area {
+    background: #000000 !important;
+    background-image:
+        linear-gradient(rgba(0,255,255,0.022) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0,255,255,0.022) 1px, transparent 1px) !important;
+    background-size: 48px 48px !important;
+}
+
+/* Ensure chat header, messages and input area always paint above the center line glow */
+.chat-header,
+.messages-container,
+.input-area,
+.file-preview-bar,
+.upload-progress,
+#selectionBar {
+    position: relative !important;
+    z-index: 1 !important;
+}
+
+/* -----------------------------------------------------------
+   CHAT HEADER
+   ----------------------------------------------------------- */
+.chat-header {
+    background: rgba(0,0,0,0.94) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.32) !important;
+    backdrop-filter: blur(24px) !important;
+}
+
+.chat-header .avatar {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.38) !important;
+    color: #00ffff !important;
+}
+
+.chat-header-name   { color: #ffffff !important; font-size: 19px !important; text-transform: uppercase !important; letter-spacing: 0.07em !important; }
+.chat-header-status { color: rgba(255,255,255,0.65) !important; font-size: 13px !important; }
+
+.pq-badge {
+    background: rgba(0,255,255,0.08) !important;
+    border: 1px solid rgba(0,255,255,0.38) !important;
+    color: #00ffff !important;
+    font-size: 12px !important;
+}
+
+.pq-badge:hover { background: rgba(0,255,255,0.15) !important; border-color: rgba(0,255,255,0.6) !important; }
+
+.chat-header-actions button,
+.call-btn {
+    width: 40px !important;
+    height: 40px !important;
+    background: transparent !important;
+    border: 1px solid rgba(0,255,255,0.45) !important;
+    color: rgba(255,255,255,0.85) !important;
+}
+
+.chat-header-actions button svg,
+.call-btn svg {
+    width: 20px !important;
+    height: 20px !important;
+}
+
+.chat-header-actions button:hover,
+.call-btn:hover {
+    background: rgba(0,255,255,0.1) !important;
+    border-color: #00ffff !important;
+    color: #00ffff !important;
+    box-shadow: 0 0 10px rgba(0,255,255,0.15) !important;
+}
+
+/* -----------------------------------------------------------
+   NO CHAT PLACEHOLDER
+   ----------------------------------------------------------- */
+.no-chat { background: transparent !important; }
+.no-chat p   { color: rgba(255,255,255,0.35) !important; font-size: 16px !important; letter-spacing: 0.1em !important; text-transform: uppercase !important; }
+.no-chat svg { color: rgba(0,255,255,0.15) !important; opacity: 1 !important; }
+
+/* -----------------------------------------------------------
+   PINNED BANNER
+   ----------------------------------------------------------- */
+#pinnedBanner {
+    background: rgba(0,0,0,0.95) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.2) !important;
+    position: relative !important;
+    z-index: 2 !important;
+}
+
+.pinned-label  { color: #00ffff !important; font-size: 13px !important; }
+.pinned-icon   { color: rgba(0,255,255,0.7) !important; }
+.pinned-text   { color: rgba(255,255,255,0.75) !important; font-size: 14px !important; }
+#pinnedClose   { color: rgba(255,255,255,0.5) !important; }
+.pinned-counter { color: rgba(255,255,255,0.55) !important; }
+
+/* -----------------------------------------------------------
+   MESSAGES
+   ----------------------------------------------------------- */
+/* Bubbles attached to center line: sent left-edge at 50%, received right-edge at 50% */
+/* Remove the border that touches the center line so bubbles appear merged with it */
+.message.sent {
+    align-self: flex-start !important;
+    margin-left: 50% !important;
+    margin-right: 4px !important;
+    max-width: 46% !important;
+    background: rgba(0,120,180,0.16) !important;
+    border: 1px solid rgba(0,200,255,0.35) !important;
+    border-left: none !important;
+    color: #ffffff !important;
+    transform-origin: left center !important;
+}
+
+/* flex-end + margin-right: 50% guarantees right edge exactly at 50% regardless of content width */
+.message.received {
+    align-self: flex-end !important;
+    margin-right: 50% !important;
+    margin-left: 4px !important;
+    max-width: 46% !important;
+    background: rgba(255,255,255,0.06) !important;
+    border: 1px solid rgba(255,255,255,0.15) !important;
+    border-right: none !important;
+    color: #ffffff !important;
+    transform-origin: right center !important;
+}
+
+/* Payment message bubbles: no border on the wrapper — card has its own border */
+.message.payment-msg,
+.message.sent.payment-msg,
+.message.received.payment-msg {
+    border: none !important;
+    box-shadow: none !important;
+}
+
+/* Payment card: remove the border on the side that merges with the center line */
+.message.sent.payment-msg     .message-content > div { border-left: none !important; }
+.message.received.payment-msg .message-content > div { border-right: none !important; }
+
+.message-content { color: #ffffff !important; font-size: 17px !important; line-height: 1.5 !important; font-weight: 400 !important; }
+
+/* Timestamps — white, readable */
+.message-time,
+.message.sent .message-time,
+.message.received .message-time { color: rgba(255,255,255,0.62) !important; font-size: 13px !important; }
+
+.message-status.sent svg { color: rgba(255,255,255,0.55) !important; }
+.message-status.read svg { color: #00ffff !important; }
+
+.reply-quote {
+    border-left-color: rgba(0,255,255,0.6) !important;
+    background: rgba(0,255,255,0.06) !important;
+    color: rgba(255,255,255,0.7) !important;
+    font-size: 14px !important;
+}
+
+/* date dividers are not .message so always visible */
+.message-date-divider { opacity: 1 !important; transform: none !important; z-index: 1; position: relative; }
+
+.message-date-divider span {
+    background: rgba(0,255,255,0.05) !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    color: rgba(255,255,255,0.65) !important;
+    font-size: 13px !important;
+    letter-spacing: 0.1em !important;
+    text-transform: uppercase !important;
+}
+
+.reaction-badge {
+    background: rgba(0,255,255,0.05) !important;
+    border: 1px solid rgba(0,255,255,0.28) !important;
+    color: rgba(255,255,255,0.85) !important;
+}
+
+.reaction-badge:hover { border-color: rgba(0,255,255,0.55) !important; }
+.reaction-badge.mine  { border-color: rgba(0,255,255,0.65) !important; background: rgba(0,255,255,0.12) !important; color: #00ffff !important; }
+
+.msg-pin-icon { color: rgba(0,255,255,0.6) !important; }
+
+/* -----------------------------------------------------------
+   CONTEXT MENU
+   ----------------------------------------------------------- */
+.ctx-item { font-weight: 300 !important; }
+
+/* -----------------------------------------------------------
+   INPUT AREA
+   ----------------------------------------------------------- */
+.input-area {
+    background: rgba(0,0,0,0.95) !important;
+    border-top: 1px solid rgba(0,255,255,0.5) !important;
+    backdrop-filter: blur(24px) !important;
+    box-shadow: 0 0 28px rgba(0,255,255,0.4), 0 0 60px rgba(0,255,255,0.15), inset 0 0 20px rgba(0,255,255,0.06) !important;
+}
+
+.input-area textarea {
+    background: rgba(0,255,255,0.04) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    color: #ffffff !important;
+    font-size: 18px !important;
+    font-weight: 300 !important;
+    min-height: 50px !important;
+}
+
+.input-area textarea:focus {
+    border-color: rgba(0,255,255,0.6) !important;
+    box-shadow: 0 0 12px rgba(0,255,255,0.07) !important;
+}
+
+.input-area textarea::placeholder { color: rgba(255,255,255,0.32) !important; }
+
+/* -----------------------------------------------------------
+   BUTTONS — send / attach / pay
+   ----------------------------------------------------------- */
+/* All input buttons: match textarea height */
+.attach-btn, .pay-btn, .send-btn {
+    height: 50px !important;
+    min-height: 50px !important;
+    align-self: stretch !important;
+}
+
+.send-btn {
+    background: #00ffff !important;
+    border: none !important;
+    color: #000000 !important;
+    box-shadow: 0 0 18px rgba(0,255,255,0.3) !important;
+}
+
+.send-btn svg { stroke: #000000 !important; }
+
+.send-btn:hover {
+    background: #33ffff !important;
+    box-shadow: 0 0 28px rgba(0,255,255,0.45) !important;
+}
+
+.send-btn:disabled {
+    background: rgba(255,255,255,0.05) !important;
+    border: 1px solid rgba(255,255,255,0.12) !important;
+    color: rgba(255,255,255,0.28) !important;
+    box-shadow: none !important;
+}
+
+.attach-btn {
+    background: #00ffff !important;
+    border: none !important;
+    color: #000000 !important;
+    box-shadow: 0 0 14px rgba(0,255,255,0.25) !important;
+}
+
+.attach-btn svg { stroke: #000000 !important; }
+
+.attach-btn:hover {
+    background: #33ffff !important;
+    box-shadow: 0 0 22px rgba(0,255,255,0.4) !important;
+}
+
+.pay-btn {
+    background: transparent !important;
+    border: 1px solid rgba(0,255,255,0.4) !important;
+    color: #00ffff !important;
+}
+
+.pay-btn svg {
+    stroke: #00ffff !important;
+    width: 28px !important;
+    height: 28px !important;
+    opacity: 0.85 !important;
+}
+
+.pay-btn:hover {
+    background: rgba(0,255,255,0.07) !important;
+    border-color: #00ffff !important;
+    box-shadow: 0 0 14px rgba(0,255,255,0.2) !important;
+}
+
+.pay-btn:hover svg { opacity: 1 !important; }
+
+/* -----------------------------------------------------------
+   FILE PREVIEW / UPLOAD
+   ----------------------------------------------------------- */
+.file-preview-bar {
+    background: rgba(0,0,0,0.95) !important;
+    border-top: 1px solid rgba(0,255,255,0.2) !important;
+}
+
+.file-preview-name { color: #ffffff !important; font-size: 16px !important; }
+.file-preview-size { color: rgba(255,255,255,0.6) !important; font-size: 13px !important; }
+
+.file-preview-remove {
+    background: rgba(255,68,102,0.12) !important;
+    color: #ff4466 !important;
+    border: 1px solid rgba(255,68,102,0.3) !important;
+}
+
+.upload-progress { background: rgba(0,0,0,0.95) !important; border-top: 1px solid rgba(0,255,255,0.16) !important; }
+.upload-progress-bar { background: rgba(0,255,255,0.1) !important; }
+.upload-progress-fill { background: linear-gradient(90deg, rgba(0,255,255,0.65), #00ffff) !important; }
+.upload-progress-text { color: rgba(0,255,255,0.85) !important; font-size: 13px !important; }
+
+/* -----------------------------------------------------------
+   IPFS FILE CARD
+   ----------------------------------------------------------- */
+.ipfs-file-card {
+    background: rgba(0,255,255,0.05) !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+}
+
+/* IPFS card — reduced font weight throughout */
+.ipfs-file-card * { font-weight: 300 !important; }
+
+.ipfs-file-name   { color: #ffffff !important; font-size: 20px !important; font-weight: 400 !important; }
+.ipfs-file-detail { color: rgba(255,255,255,0.6) !important; font-size: 17px !important; }
+
+/* CID and download button — same full width */
+.ipfs-file-card {
+    display: flex !important;
+    flex-direction: column !important;
+}
+
+.ipfs-cid {
+    display: block !important;
+    /* Stretch edge-to-edge past the card's 12px horizontal padding */
+    width: calc(100% + 24px) !important;
+    max-width: calc(100% + 24px) !important;
+    margin-left: -12px !important;
+    margin-right: -12px !important;
+    box-sizing: border-box !important;
+    color: #00ffff !important;
+    background: rgba(0,255,255,0.07) !important;
+    border-top: 1px solid rgba(0,255,255,0.3) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.3) !important;
+    border-left: none !important;
+    border-right: none !important;
+    font-size: 16px !important;
+    text-align: center !important;
+    font-weight: 300 !important;
+    padding: 6px 12px !important;
+}
+
+.ipfs-download-btn {
+    display: block !important;
+    /* Stretch edge-to-edge past the card's 12px horizontal padding */
+    width: calc(100% + 24px) !important;
+    margin-left: -12px !important;
+    margin-right: -12px !important;
+    margin-bottom: -10px !important;
+    box-sizing: border-box !important;
+    background: rgba(0,255,255,0.09) !important;
+    border-top: 1px solid rgba(0,255,255,0.35) !important;
+    border-bottom: none !important;
+    border-left: none !important;
+    border-right: none !important;
+    color: #00ffff !important;
+    font-size: 19px !important;
+    font-weight: 300 !important;
+}
+
+.ipfs-download-btn:hover:not(:disabled) {
+    background: rgba(0,255,255,0.16) !important;
+    box-shadow: 0 0 10px rgba(0,255,255,0.12) !important;
+}
+
+/* 2× bigger image preview — proportional, full width of bubble */
+.ipfs-file-card img {
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    border-radius: 0 !important;
+    margin-top: 10px !important;
+    cursor: pointer !important;
+}
+
+/* Expand bubble for image previews so image shows larger */
+.message:has(.ipfs-file-card img) {
+    max-width: 72% !important;
+}
+
+/* -----------------------------------------------------------
+   PAYMENT TABS
+   ----------------------------------------------------------- */
+.payment-tabs {
+    background: rgba(0,255,255,0.03) !important;
+    border: 1px solid rgba(0,255,255,0.28) !important;
+}
+
+.payment-tab {
+    font-size: 15px !important;
+    letter-spacing: 0.07em !important;
+    text-transform: uppercase !important;
+    color: rgba(255,255,255,0.6) !important;
+}
+
+.payment-tab.active { background: rgba(0,255,255,0.1) !important; color: #00ffff !important; }
+
+#paymentActionBtn.send-mode {
+    background: rgba(0,255,255,0.12) !important;
+    border: 1px solid rgba(0,255,255,0.45) !important;
+    color: #00ffff !important;
+    font-size: 16px !important;
+}
+
+#paymentActionBtn.send-mode:hover { background: rgba(0,255,255,0.2) !important; }
+
+/* -----------------------------------------------------------
+   CONNECT OVERLAY
+   ----------------------------------------------------------- */
+.connect-overlay {
+    background: rgba(0,0,0,0.97) !important;
+    background-image:
+        linear-gradient(rgba(0,255,255,0.028) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0,255,255,0.028) 1px, transparent 1px) !important;
+    background-size: 48px 48px !important;
+}
+
+.connect-card {
+    background: rgba(0,0,8,0.97) !important;
+    border: 1px solid rgba(0,255,255,0.4) !important;
+    backdrop-filter: blur(30px) !important;
+    box-shadow: 0 0 48px rgba(0,255,255,0.08), 0 20px 60px rgba(0,0,0,0.95) !important;
+}
+
+.connect-card h2 {
+    font-family: 'Alumni Sans Pinstripe', monospace !important;
+    font-size: 28px !important;
+    letter-spacing: 0.16em !important;
+    text-transform: uppercase !important;
+    color: #00ffff !important;
+    text-shadow: 0 0 10px rgba(0,255,255,0.85), 0 0 26px rgba(0,255,255,0.35) !important;
+}
+
+.connect-card p { color: rgba(255,255,255,0.7) !important; font-size: 16px !important; line-height: 1.65 !important; }
+
+.connect-btn {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+    color: #00ffff !important;
+    font-size: 17px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.12em !important;
+    text-transform: uppercase !important;
+    text-shadow: 0 0 6px rgba(0,255,255,0.4) !important;
+}
+
+.connect-btn:hover {
+    background: rgba(0,255,255,0.2) !important;
+    border-color: rgba(0,255,255,0.75) !important;
+    box-shadow: 0 0 20px rgba(0,255,255,0.2) !important;
+}
+
+.connected-wallet-badge {
+    background: rgba(0,255,255,0.07) !important;
+    border: 1px solid rgba(0,255,255,0.38) !important;
+    color: #00ffff !important;
+    font-size: 16px !important;
+}
+
+.connected-dot { background: #00ffff !important; box-shadow: 0 0 8px rgba(0,255,255,0.9) !important; }
+
+/* -----------------------------------------------------------
+   MODALS
+   ----------------------------------------------------------- */
+.modal-overlay { background: rgba(0,0,0,0.88) !important; }
+
+.modal {
+    background: rgba(0,0,8,0.98) !important;
+    border: 1px solid rgba(0,255,255,0.36) !important;
+    backdrop-filter: blur(30px) !important;
+    box-shadow: 0 0 40px rgba(0,255,255,0.07), 0 20px 60px rgba(0,0,0,0.95) !important;
+}
+
+.modal h3 {
+    font-size: 19px !important;
+    letter-spacing: 0.1em !important;
+    text-transform: uppercase !important;
+    color: #00ffff !important;
+}
+
+.modal input {
+    background: rgba(0,255,255,0.04) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    color: #ffffff !important;
+    font-size: 17px !important;
+}
+
+.modal input::placeholder { color: rgba(255,255,255,0.38) !important; }
+.modal input:focus { border-color: rgba(0,255,255,0.6) !important; }
+
+.modal-actions button {
+    font-size: 16px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.1em !important;
+    text-transform: uppercase !important;
+}
+
+.modal-actions .confirm-btn {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.45) !important;
+    color: #00ffff !important;
+}
+
+.modal-actions .confirm-btn:hover {
+    background: rgba(0,255,255,0.2) !important;
+    box-shadow: 0 0 14px rgba(0,255,255,0.14) !important;
+}
+
+.modal-actions .cancel-btn {
+    background: transparent !important;
+    border: 1px solid rgba(255,255,255,0.28) !important;
+    color: rgba(255,255,255,0.8) !important;
+}
+
+.modal-actions .cancel-btn:hover {
+    background: rgba(255,255,255,0.06) !important;
+    border-color: rgba(255,255,255,0.5) !important;
+    color: #ffffff !important;
+}
+
+.modal-actions .danger-btn {
+    background: rgba(255,68,102,0.12) !important;
+    border: 1px solid rgba(255,68,102,0.4) !important;
+    color: #ff4466 !important;
+}
+
+.modal-actions .danger-btn:hover {
+    background: rgba(255,68,102,0.22) !important;
+    box-shadow: 0 0 12px rgba(255,68,102,0.15) !important;
+}
+
+.delete-option { border: 1px solid rgba(0,255,255,0.18) !important; }
+.delete-option:hover { background: rgba(0,255,255,0.05) !important; }
+.delete-option-title { color: #ffffff !important; font-size: 16px !important; }
+.delete-option-desc  { color: rgba(255,255,255,0.65) !important; font-size: 14px !important; }
+.delete-option.danger .delete-option-title { color: #ff4466 !important; }
+.delete-option.danger:hover { background: rgba(255,68,102,0.07) !important; border-color: rgba(255,68,102,0.32) !important; }
+
+/* -----------------------------------------------------------
+   VAULT PANEL
+   ----------------------------------------------------------- */
+.vault-overlay { background: rgba(0,0,0,0.78) !important; }
+
+.vault-panel {
+    background: rgba(0,0,8,0.98) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    backdrop-filter: blur(30px) !important;
+    box-shadow: 0 0 40px rgba(0,255,255,0.07), 0 20px 60px rgba(0,0,0,0.95) !important;
+}
+
+.vault-header { border-bottom: 1px solid rgba(0,255,255,0.24) !important; }
+
+.vault-close-btn {
+    background: rgba(0,255,255,0.06) !important;
+    border: 1px solid rgba(0,255,255,0.28) !important;
+    color: rgba(255,255,255,0.75) !important;
+}
+
+.vault-close-btn:hover { background: rgba(0,255,255,0.14) !important; color: #00ffff !important; }
+
+.vault-empty { color: rgba(255,255,255,0.55) !important; font-size: 16px !important; }
+
+.vault-progress {
+    color: #00ffff !important;
+    background: rgba(0,255,255,0.06) !important;
+    border: 1px solid rgba(0,255,255,0.28) !important;
+    font-size: 14px !important;
+}
+
+.vault-file-item {
+    background: rgba(0,255,255,0.04) !important;
+    border: 1px solid rgba(0,255,255,0.2) !important;
+}
+
+.vault-file-item:hover { background: rgba(0,255,255,0.09) !important; border-color: rgba(0,255,255,0.38) !important; }
+
+.vault-file-icon { background: rgba(0,255,255,0.1) !important; color: rgba(0,255,255,0.9) !important; }
+.vault-file-name { color: #ffffff !important; font-size: 16px !important; }
+.vault-file-meta { color: rgba(255,255,255,0.6) !important; font-size: 13px !important; }
+
+.vault-action-btn {
+    background: rgba(0,255,255,0.05) !important;
+    border: 1px solid rgba(0,255,255,0.26) !important;
+    color: rgba(255,255,255,0.75) !important;
+}
+
+.vault-action-btn:hover { background: rgba(0,255,255,0.12) !important; border-color: rgba(0,255,255,0.5) !important; color: #00ffff !important; }
+.vault-delete-btn:hover { border-color: rgba(255,68,102,0.45) !important; color: #ff4466 !important; }
+
+.vault-footer { border-top: 1px solid rgba(0,255,255,0.2) !important; }
+.vault-footer-note { color: rgba(255,255,255,0.45) !important; font-size: 12px !important; }
+
+.vault-upload-btn {
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.42) !important;
+    color: #00ffff !important;
+    font-size: 16px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.07em !important;
+}
+
+.vault-upload-btn:hover { background: rgba(0,255,255,0.2) !important; box-shadow: 0 0 14px rgba(0,255,255,0.14) !important; }
+
+/* -----------------------------------------------------------
+   STARRED
+   ----------------------------------------------------------- */
+.starred-item { border-bottom: 1px solid rgba(0,255,255,0.14) !important; }
+.starred-item-contact { color: #00ffff !important; font-size: 13px !important; }
+.starred-item-content { color: rgba(255,255,255,0.9) !important; font-size: 16px !important; }
+.starred-item-time    { color: rgba(255,255,255,0.55) !important; font-size: 13px !important; }
+
+.starred-action-btn {
+    background: rgba(0,255,255,0.07) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    color: #00ffff !important;
+    font-size: 13px !important;
+    font-weight: 700 !important;
+}
+
+.starred-action-btn:hover { background: rgba(0,255,255,0.14) !important; border-color: rgba(0,255,255,0.55) !important; }
+
+.starred-unstar-btn {
+    background: transparent !important;
+    border: 1px solid rgba(255,255,255,0.2) !important;
+    color: rgba(255,255,255,0.55) !important;
+}
+
+.starred-unstar-btn:hover { background: rgba(255,68,102,0.09) !important; border-color: rgba(255,68,102,0.38) !important; color: #ff4466 !important; }
+
+/* -----------------------------------------------------------
+   CONTEXT MENU
+   ----------------------------------------------------------- */
+.ctx-menu {
+    background: rgba(0,0,8,0.99) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    backdrop-filter: blur(24px) !important;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.92) !important;
+}
+
+.ctx-emoji-row { border-bottom: 1px solid rgba(0,255,255,0.18) !important; }
+.ctx-sep       { background: rgba(0,255,255,0.14) !important; }
+
+.ctx-item { font-size: 16px !important; color: rgba(255,255,255,0.9) !important; letter-spacing: 0.04em !important; }
+.ctx-item:hover { background: rgba(0,255,255,0.08) !important; color: #ffffff !important; }
+.ctx-danger { color: rgba(255,68,102,0.9) !important; }
+.ctx-danger:hover { background: rgba(255,68,102,0.1) !important; color: #ff4466 !important; }
+
+/* -----------------------------------------------------------
+   TOAST
+   ----------------------------------------------------------- */
+.toast {
+    background: rgba(0,0,8,0.98) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    backdrop-filter: blur(20px) !important;
+    font-size: 16px !important;
+    letter-spacing: 0.04em !important;
+    color: #ffffff !important;
+}
+
+.toast.success { border-color: rgba(0,255,136,0.5) !important; background: rgba(0,255,136,0.08) !important; color: #00ff88 !important; }
+.toast.error   { border-color: rgba(255,68,102,0.5) !important; background: rgba(255,68,102,0.08) !important; color: rgba(255,140,160,0.98) !important; }
+.toast.info    { border-color: rgba(0,255,255,0.45) !important; background: rgba(0,255,255,0.07) !important; color: #00ffff !important; }
+
+/* -----------------------------------------------------------
+   TOOLTIP
+   ----------------------------------------------------------- */
+.xchat-tooltip-popup {
+    background: rgba(0,0,8,0.99) !important;
+    border: 1px solid rgba(0,255,255,0.38) !important;
+    color: #ffffff !important;
+    font-size: 14px !important;
+    letter-spacing: 0.04em !important;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.92) !important;
+    backdrop-filter: blur(20px) !important;
+}
+
+/* -----------------------------------------------------------
+   SCROLLBAR
+   ----------------------------------------------------------- */
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(0,255,255,0.22); }
+::-webkit-scrollbar-thumb:hover { background: rgba(0,255,255,0.4); }
+
+/* -----------------------------------------------------------
+   AVATARS
+   ----------------------------------------------------------- */
+.avatar-1 { background: rgba(0,255,136,0.1) !important; color: rgba(0,255,136,0.95) !important; }
+.avatar-2 { background: rgba(0,200,255,0.1) !important; color: rgba(0,200,255,0.95) !important; }
+.avatar-3 { background: rgba(0,255,255,0.1) !important; color: rgba(0,255,255,0.95) !important; }
+.avatar-4 { background: rgba(255,68,102,0.1) !important; color: rgba(255,68,102,0.95) !important; }
+.avatar-5 { background: rgba(0,180,255,0.1) !important; color: rgba(0,180,255,0.95) !important; }
+.avatar-6 { background: rgba(100,220,255,0.1) !important; color: rgba(100,220,255,0.95) !important; }
+
+/* -----------------------------------------------------------
+   SELECTION BAR
+   ----------------------------------------------------------- */
+#selectionBar {
+    background: rgba(0,0,0,0.96) !important;
+    border-top: 1px solid rgba(0,255,255,0.2) !important;
+}
+
+.selection-count { color: rgba(255,255,255,0.7) !important; font-size: 16px !important; }
+.sel-cancel-btn  { background: transparent !important; border: 1px solid rgba(0,255,255,0.26) !important; color: rgba(255,255,255,0.7) !important; font-size: 15px !important; }
+.selection-delete-btn { background: rgba(255,68,102,0.12) !important; color: #ff4466 !important; border: 1px solid rgba(255,68,102,0.32) !important; font-size: 15px !important; }
+
+/* -----------------------------------------------------------
+   CALL OVERLAYS
+   ----------------------------------------------------------- */
+.call-overlay {
+    background: rgba(0,0,0,0.97) !important;
+    background-image:
+        linear-gradient(rgba(0,255,255,0.022) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0,255,255,0.022) 1px, transparent 1px) !important;
+    background-size: 48px 48px !important;
+}
+
+.call-overlay-name   { color: #ffffff !important; font-size: 24px !important; letter-spacing: 0.1em !important; }
+.call-overlay-type   { color: rgba(255,255,255,0.6) !important; font-size: 17px !important; }
+.call-overlay-avatar { background: rgba(0,255,255,0.08) !important; border: 1px solid rgba(0,255,255,0.38) !important; color: #00ffff !important; }
+
+.call-answer-btn { background: rgba(0,255,136,0.22) !important; color: #00ff88 !important; border: 1px solid rgba(0,255,136,0.45) !important; }
+.call-reject-btn,
+.call-end-btn    { background: rgba(255,68,102,0.22) !important; color: #ff4466 !important; border: 1px solid rgba(255,68,102,0.45) !important; }
+
+#callActiveBar {
+    background: rgba(0,255,136,0.07) !important;
+    border-bottom: 1px solid rgba(0,255,136,0.26) !important;
+    backdrop-filter: blur(16px) !important;
+}
+
+#callTimer      { color: rgba(0,255,255,0.85) !important; font-size: 15px !important; }
+#callActiveName { color: #ffffff !important; font-size: 17px !important; }
+
+/* -----------------------------------------------------------
+   DECRYPT FAILED
+   ----------------------------------------------------------- */
+.decrypt-failed-placeholder { color: rgba(255,255,255,0.45) !important; }
+.decrypt-dismiss-btn {
+    background: transparent !important;
+    border: 1px solid rgba(0,255,255,0.22) !important;
+    color: rgba(255,255,255,0.6) !important;
+    font-size: 13px !important;
+}
+.decrypt-dismiss-btn:hover { background: rgba(0,255,255,0.07) !important; color: rgba(255,255,255,0.9) !important; }
+
+/* -----------------------------------------------------------
+   STREAMING ANIMATION
+   ----------------------------------------------------------- */
+.message.streaming .message-content { position: relative; }
 
 .message .streaming-dots {
     display: inline-flex;
@@ -10,29 +900,81 @@
     opacity: 0.7;
 }
 
-.message .streaming-dots span {
-    animation: streamingDot 1.2s infinite;
+.message .streaming-dots span                { animation: streamingDot 1.2s infinite; }
+.message .streaming-dots span:nth-child(2)   { animation-delay: 0.2s; }
+.message .streaming-dots span:nth-child(3)   { animation-delay: 0.4s; }
+
+.contact-preview.streaming::after { content: " ..."; animation: streamingPreview 1.2s infinite; }
+
+@keyframes streamingDot     { 0%,80%,100%{opacity:.2} 40%{opacity:1} }
+@keyframes streamingPreview { 0%,80%,100%{opacity:.2} 40%{opacity:1} }
+
+/* -----------------------------------------------------------
+   RESPONSIVE — override !important rules for smaller screens
+   ----------------------------------------------------------- */
+
+/* Tablet (769–1024px): narrow center-split, hide center line */
+@media (max-width: 1024px) and (min-width: 769px) {
+    .message.sent {
+        margin-left: 18% !important;
+        margin-right: 4px !important;
+        max-width: 78% !important;
+        border-left: 1px solid rgba(0,200,255,0.35) !important;
+    }
+    .message.received {
+        align-self: flex-start !important;
+        margin-left: 4px !important;
+        margin-right: 18% !important;
+        max-width: 78% !important;
+        border-right: 1px solid rgba(255,255,255,0.15) !important;
+    }
+    .message.payment-msg { border: none !important; }
 }
 
-.message .streaming-dots span:nth-child(2) {
-    animation-delay: 0.2s;
+/* Mobile (<768px): full standard layout, no center line */
+@media (max-width: 768px) {
+    .message.sent {
+        align-self: flex-end !important;
+        margin-left: 8% !important;
+        margin-right: 4px !important;
+        max-width: 86% !important;
+        transform-origin: right center !important;
+        border-left: 1px solid rgba(0,200,255,0.35) !important;
+    }
+    .message.received {
+        align-self: flex-start !important;
+        margin-left: 4px !important;
+        margin-right: 8% !important;
+        max-width: 86% !important;
+        transform-origin: left center !important;
+        border-right: 1px solid rgba(255,255,255,0.15) !important;
+    }
+    .message.payment-msg { border: none !important; }
+    /* Wallet badge: full width without negative margin trick on mobile */
+    .wallet-badge {
+        width: 100% !important;
+        margin-left: 0 !important;
+        margin-right: 0 !important;
+    }
+    /* Disconnect button: icon-only, centered */
+    .disconnect-btn {
+        width: 100% !important;
+        margin-left: 0 !important;
+        margin-right: 0 !important;
+        justify-content: center !important;
+        padding: 10px 0 !important;
+    }
+    /* Hide center line on mobile */
+    .chat-view::before { display: none !important; }
+    /* Input buttons smaller on mobile */
+    .attach-btn, .pay-btn, .send-btn { height: 42px !important; min-height: 42px !important; }
+    .input-area textarea { min-height: 42px !important; }
+    /* Keep + NEW CHAT button tall on mobile */
+    .new-chat-btn { padding: 25px 16px !important; }
+    /* No sidebar scrollbar on mobile */
+    .sidebar { overflow: hidden !important; }
+    .contacts-list::-webkit-scrollbar { width: 0 !important; }
 }
 
-.message .streaming-dots span:nth-child(3) {
-    animation-delay: 0.4s;
-}
-
-.contact-preview.streaming::after {
-    content: " ...";
-    animation: streamingPreview 1.2s infinite;
-}
-
-@keyframes streamingDot {
-    0%, 80%, 100% { opacity: 0.2; }
-    40% { opacity: 1; }
-}
-
-@keyframes streamingPreview {
-    0%, 80%, 100% { opacity: 0.2; }
-    40% { opacity: 1; }
-}
+/* Vault CID: lighter weight */
+.vault-file-cid { font-weight: 300 !important; }

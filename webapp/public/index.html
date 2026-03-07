@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>X1 Encrypted Chat</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
-    <link rel="stylesheet" href="styles-additions.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Alumni+Sans+Pinstripe&family=Alumni+Sans:wght@400;600;700&display=swap" rel="stylesheet">
     <script type="importmap">
     {
         "imports": {
@@ -29,22 +31,23 @@
         }
 
         :root {
-            --bg-primary: #0d0d0d;
-            --bg-secondary: #131318;
-            --bg-tertiary: #1a1a1f;
-            --bg-hover: #222228;
-            --border-color: #2a2a30;
-            --text-primary: #ffffff;
-            --text-secondary: #9ca3af;
-            --text-muted: #6b7280;
-            --green: #22c55e;
-            --green-dim: rgba(34, 197, 94, 0.15);
-            --red: #ef4444;
-            --red-dim: rgba(239, 68, 68, 0.15);
-            --blue: #3b82f6;
-            --blue-dim: rgba(59, 130, 246, 0.15);
-            --purple: #8b5cf6;
-            --purple-dim: rgba(139, 92, 246, 0.15);
+            --bg-primary:    #000000;
+            --bg-secondary:  #000000;
+            --bg-tertiary:   #060612;
+            --bg-hover:      #0a0a1e;
+            --border-color:  rgba(0,255,255,0.38);
+            --text-primary:  #ffffff;
+            --text-secondary:#ffffff;
+            --text-muted:    #ffffff;
+            --green:         #00ffff;
+            --green-dim:     rgba(0,255,255,0.12);
+            --red:           #ff4466;
+            --red-dim:       rgba(255,68,102,0.14);
+            --blue:          #00ffff;
+            --blue-dim:      rgba(0,255,255,0.12);
+            --purple:        #00ffff;
+            --purple-dim:    rgba(0,255,255,0.1);
+            --accent:        #00ffff;
         }
 
         body {
@@ -132,17 +135,18 @@
             align-items: center;
             gap: 10px;
             width: 100%;
-            padding: 8px 10px;
-            background: linear-gradient(135deg, rgba(34, 197, 94, 0.1) 0%, rgba(34, 197, 94, 0.05) 100%);
-            border: 1px solid rgba(34, 197, 94, 0.2);
-            border-radius: 8px;
+            padding: 10px 14px;
+            background: rgba(0,255,255,0.14);
+            border: none;
+            border-top: 1px solid rgba(0,255,255,0.38);
+            border-bottom: 1px solid rgba(0,255,255,0.38);
+            border-radius: 0;
             cursor: pointer;
-            transition: all 0.2s;
+            transition: background 0.2s;
         }
 
         .wallet-badge:hover {
-            background: linear-gradient(135deg, rgba(34, 197, 94, 0.15) 0%, rgba(34, 197, 94, 0.08) 100%);
-            border-color: rgba(34, 197, 94, 0.3);
+            background: rgba(0,255,255,0.2);
         }
 
         .wallet-badge.visible {
@@ -404,6 +408,25 @@
             flex-direction: column;
             min-height: 0;
             overflow: hidden;
+            position: relative;
+        }
+
+        /* Full-height glowing center line — z-index 0 so it sits behind all content */
+        .chat-view::before {
+            content: '';
+            position: absolute;
+            left: 50%;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: linear-gradient(to bottom,
+                transparent 0%,
+                rgba(0,255,255,0.7) 3%,
+                rgba(0,255,255,0.7) 97%,
+                transparent 100%);
+            box-shadow: 0 0 64px 24px rgba(0,255,255,0.35), 0 0 160px 40px rgba(0,255,255,0.13);
+            pointer-events: none;
+            z-index: 0;
         }
 
         /* No chat selected state */
@@ -547,8 +570,8 @@
         }
 
         .chat-header-actions button {
-            width: 32px;
-            height: 32px;
+            width: 40px;
+            height: 40px;
             border-radius: 4px;
             border: 1px solid var(--border-color);
             background: transparent;
@@ -637,25 +660,39 @@
         .messages-container {
             flex: 1;
             overflow-y: auto;
-            padding: 20px 24px;
+            padding: 20px 0;
             display: flex;
             flex-direction: column;
             gap: 6px;
-            max-width: 960px;
-            margin: 0 auto;
             width: 100%;
+            max-width: 100%;
+            position: relative;
         }
 
         .message {
-            max-width: 70%;
-            padding: 6px 10px 6px 10px;
+            max-width: 48%;
+            padding: 8px 14px;
             position: relative;
             word-wrap: break-word;
             border: none;
             display: flex;
             align-items: flex-end;
             gap: 6px;
+            z-index: 1;
+            /* scroll-reveal animation */
+            opacity: 0;
+            transform: scale(0.86);
+            transition: opacity 0.28s ease, transform 0.28s ease;
         }
+
+        .message.msg-visible {
+            opacity: 1 !important;
+            transform: scale(1) !important;
+        }
+
+        /* Sent: starts at center line → scale from left edge; Received: ends at center → scale from right */
+        .message.sent    { transform-origin: left center; }
+        .message.received { transform-origin: right center; }
 
         /* Inner column: stacks quote → file → text → meta vertically */
         .message-body {
@@ -796,7 +833,7 @@
 
         /* Input area */
         .input-area {
-            padding: 10px 20px 18px;
+            padding: 10px 0 10px;
             background: var(--bg-primary);
             display: flex;
             justify-content: center;
@@ -806,8 +843,9 @@
             display: flex;
             align-items: flex-end;
             gap: 8px;
-            max-width: 960px;
+            max-width: 100%;
             width: 100%;
+            padding: 0 16px;
         }
 
         .input-area textarea {
@@ -1851,21 +1889,138 @@
             margin-top: 4px;
         }
 
+        /* ── Core theme overrides ─────────────────────────── */
+
+        /* Alumni Sans Pinstripe for headings/logo (decorative),
+           Alumni Sans 600 for all readable body text          */
+        *, *::before, *::after {
+            font-family: 'Alumni Sans', 'Courier New', monospace !important;
+            font-weight: 600 !important;
+            border-radius: 0 !important;
+            color: #ffffff;
+        }
+
+        body {
+            font-size: 18px;
+            letter-spacing: 0.04em;
+            color: #ffffff !important;
+            background: #000000 !important;
+            background-image:
+                linear-gradient(rgba(0,255,255,0.032) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(0,255,255,0.032) 1px, transparent 1px) !important;
+            background-size: 48px 48px !important;
+        }
+
+        /* Logo */
+        .sidebar-header h1 {
+            display: flex !important;
+            align-items: baseline !important;
+            gap: 8px !important;
+            font-size: unset !important;
+        }
+
+        .sidebar-header h1 .logo-x1 {
+            font-family: 'Alumni Sans', monospace !important;
+            font-weight: 900 !important;
+            font-size: 32px !important;
+            letter-spacing: 0.08em !important;
+            color: #00ffff !important;
+            text-shadow: 0 0 8px rgba(0,255,255,0.9), 0 0 22px rgba(0,255,255,0.4) !important;
+            -webkit-text-stroke: 0.5px rgba(0,255,255,0.5) !important;
+            text-transform: uppercase !important;
+            line-height: 1 !important;
+        }
+
+        .sidebar-header h1 .logo-sub {
+            font-family: 'Alumni Sans', monospace !important;
+            font-weight: 700 !important;
+            font-size: 17px !important;
+            letter-spacing: 0.05em !important;
+            color: #ffffff !important;
+            text-shadow: none !important;
+            -webkit-text-stroke: 0 !important;
+        }
+
+        /* Sidebar — pure black */
+        .sidebar {
+            background: #000000 !important;
+        }
+
+        .sidebar-header {
+            background: #000000 !important;
+        }
+
+        /* Sidebar full-width buttons — span edge to edge, no side borders */
+        .new-chat-btn {
+            margin: 0 !important;
+            width: 100% !important;
+            border-top: 1px solid rgba(0,255,255,0.5) !important;
+            border-bottom: 1px solid rgba(0,255,255,0.5) !important;
+            border-left: none !important;
+            border-right: none !important;
+            background: rgba(0,255,255,0.08) !important;
+            color: #00ffff !important;
+            font-size: 16px !important;
+            font-weight: 700 !important;
+            letter-spacing: 0.1em !important;
+            text-transform: uppercase !important;
+            padding: 25px 16px !important;
+            box-shadow: 0 0 28px rgba(0,255,255,0.4), 0 0 60px rgba(0,255,255,0.15), inset 0 0 20px rgba(0,255,255,0.06) !important;
+        }
+
+        .new-chat-btn:hover {
+            background: rgba(0,255,255,0.16) !important;
+            border-color: #00ffff !important;
+            box-shadow: 0 0 42px rgba(0,255,255,0.65), 0 0 90px rgba(0,255,255,0.25), inset 0 0 28px rgba(0,255,255,0.1) !important;
+        }
+
+        .vault-sidebar-btn {
+            margin: 0 !important;
+            width: 100% !important;
+            border-top: 1px solid rgba(0,255,255,0.22) !important;
+            border-bottom: 1px solid rgba(0,255,255,0.22) !important;
+            border-left: none !important;
+            border-right: none !important;
+            background: transparent !important;
+            padding: 11px 16px !important;
+        }
+
+        .vault-sidebar-btn:hover {
+            border-color: rgba(0,255,255,0.42) !important;
+            background: rgba(0,255,255,0.06) !important;
+        }
+
+        .starred-sidebar-btn {
+            margin: 0 !important;
+            width: 100% !important;
+            border-top: 1px solid rgba(0,255,255,0.18) !important;
+            border-bottom: 1px solid rgba(0,255,255,0.18) !important;
+            border-left: none !important;
+            border-right: none !important;
+            background: transparent !important;
+            padding: 11px 16px !important;
+        }
+
+        .starred-sidebar-btn:hover {
+            border-color: rgba(0,255,255,0.38) !important;
+            background: rgba(0,255,255,0.06) !important;
+        }
+
         /* Responsive */
         /* Large desktop */
         @media (min-width: 1600px) {
             .sidebar { width: 400px; min-width: 360px; }
-            .messages-container { max-width: 1100px; padding: 24px 40px; }
-            .input-wrapper { max-width: 1100px; }
-            .input-area { padding: 10px 40px 24px; }
+            .messages-container { max-width: 100%; padding: 24px 0; }
+            .input-wrapper { max-width: 100%; }
+            .input-area { padding: 10px 0; }
         }
 
         /* Desktop */
         @media (min-width: 1200px) and (max-width: 1599px) {
             .sidebar { width: 360px; min-width: 320px; }
-            .messages-container { max-width: 960px; padding: 24px 32px; }
-            .input-wrapper { max-width: 960px; }
-            .input-area { padding: 10px 32px 22px; }
+            .messages-container { max-width: 100%; padding: 24px 0; }
+            .input-wrapper { max-width: 100%; }
+            .input-area { padding: 10px 0; }
         }
 
         /* Tablet: shrink sidebar, full-width input */
@@ -1886,32 +2041,44 @@
                 max-width: 56px !important;
                 flex-shrink: 0;
             }
-            .sidebar-header h1 span,
+            .sidebar-header h1 .logo-sub,
             .search-box,
             .contact-info,
             .contact-meta,
             .new-chat-btn span,
             .wallet-badge,
-            .status span:last-child {
+            .status span:last-child,
+            /* icon-only sidebar: hide text on these buttons */
+            .disconnect-btn span,
+            .vault-sidebar-label,
+            .vault-sidebar-tag,
+            .starred-sidebar-label,
+            .starred-sidebar-count {
                 display: none !important;
             }
-            .sidebar-header { padding: 8px; }
-            .sidebar-header-top { justify-content: center; padding-left: 10px; }
+            .sidebar { overflow: hidden !important; }
+            .contacts-list::-webkit-scrollbar { width: 0 !important; }
+            .sidebar-header { padding: 6px 4px; }
+            .sidebar-header h1 .logo-x1 { font-size: 22px !important; text-align: center; display: block !important; width: 100%; }
+            .sidebar-header h1 { justify-content: center !important; }
+            .sidebar-header-top { justify-content: center; flex-direction: column; align-items: center; gap: 4px; padding-left: 0; }
             .status { justify-content: center; }
             .contact-item { justify-content: center; padding: 10px 0; }
-            .new-chat-btn { width: 38px; height: 38px; border-radius: 8px; margin: 8px auto; padding: 0; }
+            /* icon-only sidebar buttons: centered, full width */
+            .disconnect-btn { display: flex !important; justify-content: center !important; width: 100% !important; margin: 0 !important; padding: 10px 0 !important; }
+            .vault-sidebar-btn,
+            .starred-sidebar-btn { justify-content: center !important; padding: 10px 0 !important; }
+            .new-chat-btn { justify-content: center !important; padding: 10px 0 !important; letter-spacing: 0 !important; }
             .messages-container { padding: 10px; }
             .input-wrapper { max-width: 100%; gap: 6px; }
-            .input-area { padding: 6px 10px 14px; }
+            .input-area { padding: 6px 10px 6px; }
             .attach-btn { width: 36px; height: 36px; }
             .send-btn { width: 36px; height: 36px; }
             .input-area textarea { padding: 10px 12px; font-size: 16px; /* prevent iOS zoom */ }
             .message { max-width: 85%; }
-            .message {
-                max-width: 85%;
-            }
         }
     </style>
+    <link rel="stylesheet" href="styles-additions.css">
 </head>
 <body>
     <div class="app">
@@ -1919,16 +2086,12 @@
         <div class="sidebar">
             <div class="sidebar-header">
                 <div class="sidebar-header-top">
-                    <h1>X1<span>Encrypted Chat</span></h1>
+                    <h1><span class="logo-x1">X1</span><span class="logo-sub">Encrypted Chat</span></h1>
                     <div class="header-actions">
                         <div class="status" id="connectionStatus">
                             <span class="status-dot"></span>
                             <span>Offline</span>
                         </div>
-                        <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Logout">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/></svg>
-                            Logout
-                        </button>
                     </div>
                 </div>
                 <div class="wallet-badge" id="walletBadge" onclick="copyWalletAddress()" title="Click to copy full address">
@@ -1946,6 +2109,10 @@
                         copy
                     </div>
                 </div>
+                <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Logout">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+                    <span>Logout</span>
+                </button>
             </div>
             <div class="search-box">
                 <input type="text" placeholder="Search..." id="searchInput">
@@ -2290,7 +2457,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/></svg>
             </button>
             <button id="callVideoBtn" class="call-ctrl-btn" title="Camera" onclick="window.toggleVideo()" style="display:none;">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l4.553-2.069A1 1 0 0121 8.82v6.36a1 1 0 01-1.447.894L15 14M3 8a2 2 0 00-2 2v4a2 2 0 002 2h10a2 2 0 002-2v-4a2 2 0 00-2-2H3z"/></svg>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
             </button>
             <button id="callSpeakerBtn" class="call-ctrl-btn" title="Speaker" onclick="window.toggleSpeaker()">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
@@ -2305,6 +2472,43 @@
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
-    <script type="module" src="xchat.js?v=20260306j"></script>
+    <script type="module" src="xchat.js?v=20260307k"></script>
+    <!-- Message scroll-reveal animation -->
+    <script>
+    (function() {
+        var observer = new IntersectionObserver(function(entries) {
+            entries.forEach(function(e) {
+                if (e.isIntersecting) {
+                    e.target.classList.add('msg-visible');
+                } else {
+                    // Remove so the animation replays when scrolled back into view
+                    e.target.classList.remove('msg-visible');
+                }
+            });
+        }, { threshold: 0.05 });
+
+        function observeAll() {
+            document.querySelectorAll('.message').forEach(function(m) {
+                observer.observe(m);
+            });
+        }
+
+        // Watch for new messages added to DOM
+        var container = document.getElementById('messagesContainer');
+        if (container) {
+            new MutationObserver(observeAll).observe(container, { childList: true, subtree: true });
+        }
+
+        // Also re-scan when chatView is shown
+        var chatView = document.getElementById('chatView');
+        if (chatView) {
+            new MutationObserver(function(muts) {
+                muts.forEach(function(m) { if (m.type === 'attributes') observeAll(); });
+            }).observe(chatView, { attributes: true, attributeFilter: ['class'] });
+        }
+
+        document.addEventListener('DOMContentLoaded', observeAll);
+    })();
+    </script>
 </body>
 </html>
