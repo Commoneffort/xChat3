@@ -154,7 +154,7 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260307k
+Current version: ?v=20260307p
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)

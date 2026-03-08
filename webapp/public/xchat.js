@@ -724,6 +724,7 @@ async function processIncomingMessage(msg) {
             try {
                 const { targetId, emoji } = JSON.parse(content.slice(13));
                 applyReaction(targetId, emoji, contactAddress);
+                persistReactions();
                 if (state.activeChat === contactAddress) renderMessages();
             } catch (_) {}
             return null;
@@ -1229,6 +1230,40 @@ function loadPersistedMessages(address) {
     } catch (_) { return []; }
 }
 
+function reactionsStorageKey() {
+    return `xchat-reactions-${state.wallet}`;
+}
+
+function persistReactions() {
+    if (!state.wallet) return;
+    try {
+        const obj = {};
+        for (const [msgId, emojiMap] of state.reactions) {
+            obj[msgId] = {};
+            for (const [emoji, senders] of emojiMap) {
+                obj[msgId][emoji] = [...senders];
+            }
+        }
+        localStorage.setItem(reactionsStorageKey(), JSON.stringify(obj));
+    } catch (_) {}
+}
+
+function loadPersistedReactions() {
+    if (!state.wallet) return;
+    try {
+        const raw = localStorage.getItem(reactionsStorageKey());
+        if (!raw) return;
+        const obj = JSON.parse(raw);
+        for (const [msgId, emojiMap] of Object.entries(obj)) {
+            const m = new Map();
+            for (const [emoji, senders] of Object.entries(emojiMap)) {
+                m.set(emoji, new Set(senders));
+            }
+            state.reactions.set(msgId, m);
+        }
+    } catch (_) {}
+}
+
 function addMessageToChat(address, message) {
     if (!state.messages.has(address)) {
         state.messages.set(address, loadPersistedMessages(address));
@@ -1388,17 +1423,23 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const xntWhole = (xntRaw / 1_000_000_000n).toString();
             const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
-            const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
+            const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
             const txLink = conf.txSignature && conf.txSignature !== 'pending'
                 ? `<a href="${safeUrl(explorerUrl)}" target="_blank" style="color:rgba(255,255,255,0.5);font-size:13px;word-break:break-all;">View on Explorer ↗</a>`
                 : '<span style="color:rgba(255,255,255,0.4);font-size:13px;">TX pending</span>';
             const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
             const label = isSent ? 'Payment Sent' : 'Payment Received';
+            const memoLine = conf.memo ? `<div style="${PAY_MEMO}">${escapeHtml(conf.memo)}</div>` : '';
+            const paidLine = `<div style="font-size:13px;color:rgba(255,255,255,0.55);margin-top:2px;">Paid ${new Date(conf.paidAt).toLocaleString()}</div>`;
+            const receiptBtn = isSent
+                ? `<button onclick="downloadPaymentReceipt(this)" data-conf="${btoa(JSON.stringify(conf))}" style="background:transparent;border:1px solid rgba(0,255,255,0.4);color:#00ffff;font-size:12px;padding:4px 10px;cursor:pointer;border-radius:0;margin-top:6px;">⬇ Receipt</button>`
+                : '';
             return `<div style="${PAY_CARD_CONFIRM}">
         <div style="${hdr}">${label}</div>
         <div style="${PAY_AMOUNT}">${xnt}</div>
-        <div style="${PAY_MEMO}">Paid ${new Date(conf.paidAt).toLocaleString()}</div>
-        <div style="${PAY_ACTIONS}">${txLink}</div>
+        ${memoLine}
+        ${paidLine}
+        <div style="${PAY_ACTIONS}">${txLink}${receiptBtn}</div>
         ${timeHtml}
       </div>`;
         } catch(e) { return escapeHtml(content); }
@@ -1558,8 +1599,10 @@ function renderMessages() {
             // Build quoted/reply block if this message references another
             let quoteHtml = '';
             if (msg.replyTo && msg.replyTo.content) {
-                const qPreview = escapeHtml((msg.replyTo.content || '').slice(0, 100));
-                quoteHtml = `<div style="font-size:12px;line-height:1.4;color:#e0e0e0;background:rgba(255,255,255,0.12);border-left:2px solid rgba(255,255,255,0.4);border-radius:4px;padding:4px 8px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;">${qPreview}${msg.replyTo.content.length > 100 ? '…' : ''}</div>`;
+                const rawReply = msg.replyTo.content || '';
+                const qDecoded = getMessagePreview(rawReply) || rawReply.slice(0, 100);
+                const qPreview = escapeHtml(qDecoded.slice(0, 100));
+                quoteHtml = `<div style="font-size:12px;line-height:1.4;color:#e0e0e0;background:rgba(255,255,255,0.12);border-left:2px solid rgba(255,255,255,0.4);border-radius:4px;padding:4px 8px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;" onclick="scrollToMessage('${msg.replyTo.id}')">${qPreview}${qDecoded.length > 100 ? '…' : ''}</div>`;
             }
 
             // Build link preview card
@@ -1748,6 +1791,64 @@ function hideMsgCtxMenu() {
 }
 window.hideMsgCtxMenu = hideMsgCtxMenu;
 
+// Scroll to a message by ID and flash it
+window.scrollToMessage = function(id) {
+    const el = document.querySelector(`[data-msg-id="${id}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('msg-highlight');
+    void el.offsetWidth; // force reflow to restart animation
+    el.classList.add('msg-highlight');
+    setTimeout(() => el.classList.remove('msg-highlight'), 1500);
+};
+
+// ── Emoji picker ─────────────────────────────────────────────────────────────
+const EMOJI_LIST = [
+    '😀','😂','😊','😍','🥰','😘','😎','😢','😭','😡',
+    '🤔','🤣','😅','😬','🙄','😴','😈','👻','💀','🤖',
+    '👍','👎','👌','🤞','✌️','🤙','👏','🙏','💪','🤝',
+    '❤️','🧡','💛','💚','💙','💜','🖤','💕','💯','🔥',
+    '⭐','✨','🎉','🚀','💡','💰','🎁','🌹','🍕','☕',
+    '🎮','🏆','🌍','🌙','🌈','❄️','💎','🔑','🎵','🐱',
+];
+
+window.toggleEmojiPicker = function() {
+    const picker = document.getElementById('emojiPicker');
+    if (!picker) return;
+    if (picker.style.display !== 'none') {
+        picker.style.display = 'none';
+        return;
+    }
+    if (!picker.dataset.built) {
+        picker.innerHTML = EMOJI_LIST.map(e =>
+            `<button onclick="insertEmoji('${e}')" title="${e}">${e}</button>`
+        ).join('');
+        picker.dataset.built = '1';
+    }
+    picker.style.display = 'grid';
+};
+
+window.insertEmoji = function(emoji) {
+    const textarea = document.getElementById('messageInput');
+    if (!textarea) return;
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    textarea.value = textarea.value.slice(0, start) + emoji + textarea.value.slice(end);
+    textarea.selectionStart = textarea.selectionEnd = start + emoji.length;
+    textarea.focus();
+    textarea.dispatchEvent(new Event('input'));
+};
+
+// Close emoji picker on outside click
+document.addEventListener('click', (e) => {
+    const picker = document.getElementById('emojiPicker');
+    const btn = document.getElementById('emojiBtn');
+    if (picker && btn && picker.style.display !== 'none'
+        && !picker.contains(e.target) && !btn.contains(e.target)) {
+        picker.style.display = 'none';
+    }
+});
+
 // Close on outside click / Escape
 document.addEventListener('click', (e) => {
     if (!document.getElementById('msgContextMenu')?.contains(e.target)) hideMsgCtxMenu();
@@ -1782,6 +1883,7 @@ window.toggleReaction = function(msgId, emoji) {
     } else {
         applyReaction(msgId, emoji, state.wallet);
     }
+    persistReactions();
     renderMessages();
     // Send reaction toggle message
     const payload = `__REACTION__:${JSON.stringify({ targetId: msgId, emoji })}`;
@@ -2709,8 +2811,10 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             txSignature: txSig,
             amount: BigInt(Math.round(amountXnt * 1_000_000_000)).toString(),
             memo: memo || '',
+            fromWallet: state.wallet,
+            toWallet: recipientAddress,
             paidAt: Date.now(),
-            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
+            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
         };
         const input = document.getElementById('messageInput');
         input.value = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
@@ -2813,8 +2917,11 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             requestId,
             txSignature: txSig,
             amount: amountStr,
+            memo: memo || '',
+            fromWallet: state.wallet,
+            toWallet: recipientAddress,
             paidAt: Date.now(),
-            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
+            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
         };
         const msgContent = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
         const input = document.getElementById('messageInput');
@@ -2834,6 +2941,51 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             showToast('Payment failed: ' + (e.message || e), 'error');
         }
     }
+};
+
+window.downloadPaymentReceipt = function(btn) {
+    let conf;
+    try { conf = JSON.parse(atob(btn.dataset.conf)); } catch(e) { return; }
+    const xntRaw = BigInt(conf.amount);
+    const xntWhole = (xntRaw / 1_000_000_000n).toString();
+    const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+    const xnt = xntFrac ? `${xntWhole}.${xntFrac}` : xntWhole;
+    const paidDate = new Date(conf.paidAt).toLocaleString();
+    const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
+    const memo = conf.memo || '\u2014';
+    const from = conf.fromWallet || state.wallet || '\u2014';
+    const to = conf.toWallet || '\u2014';
+    const txSig = conf.txSignature || '\u2014';
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>xChat Payment Receipt</title>
+<style>
+  body{font-family:monospace;background:#000;color:#fff;padding:40px;max-width:600px;margin:0 auto}
+  h1{color:#00ffff;border-bottom:1px solid #00ffff;padding-bottom:12px;font-size:22px}
+  .row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.1)}
+  .label{color:rgba(255,255,255,0.5);font-size:13px}
+  .value{color:#fff;font-size:13px;text-align:right;word-break:break-all;max-width:65%}
+  .amount{font-size:28px;color:#00ffff;text-align:center;padding:20px 0}
+  .explorer{color:#00ffff;font-size:12px;word-break:break-all}
+  .footer{margin-top:32px;font-size:11px;color:rgba(255,255,255,0.3);text-align:center}
+  @media print{body{background:#fff;color:#000}h1{color:#006699}a{color:#006699}.amount{color:#006699}.label{color:#555}}
+</style></head><body>
+<h1>xChat Payment Receipt</h1>
+<div class="amount">${xnt} XNT</div>
+<div class="row"><span class="label">Date</span><span class="value">${paidDate}</span></div>
+<div class="row"><span class="label">Memo</span><span class="value">${memo}</span></div>
+<div class="row"><span class="label">From</span><span class="value">${from}</span></div>
+<div class="row"><span class="label">To</span><span class="value">${to}</span></div>
+<div class="row"><span class="label">Transaction</span><span class="value"><a class="explorer" href="${explorerUrl}" target="_blank">${txSig}</a></span></div>
+<div class="footer">Generated by xChat PQ &bull; X1 Testnet &bull; ${new Date().toLocaleString()}</div>
+</body></html>`;
+    const blob = new Blob([html], { type: 'text/html' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `xchat-receipt-${txSig.slice(0, 8)}.html`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
 };
 
 window.cancelPayment = async function(requestId) {
@@ -3483,6 +3635,7 @@ window.connectWallet = async function() {
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
         loadPersistedContacts();
+        loadPersistedReactions();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -3567,6 +3720,7 @@ window.disconnectWallet = function() {
     state.historyLoaded = false;
     state.pendingContacts.clear();
     state.readMessageIds.clear();
+    state.reactions.clear();
     clearXChatPQSession();
 
     // Clear wallet address from localStorage and sig from sessionStorage
@@ -3631,6 +3785,7 @@ async function tryAutoReconnect() {
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
         loadPersistedContacts();
+        loadPersistedReactions();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);

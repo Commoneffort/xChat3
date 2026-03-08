@@ -285,6 +285,7 @@
 .message.sent.payment-msg     .message-content > div { border-left: none !important; }
 .message.received.payment-msg .message-content > div { border-right: none !important; }
 
+
 .message-content { color: #ffffff !important; font-size: 17px !important; line-height: 1.5 !important; font-weight: 400 !important; }
 
 /* Timestamps — white, readable */
@@ -315,13 +316,15 @@
 }
 
 .reaction-badge {
-    background: rgba(0,255,255,0.05) !important;
-    border: 1px solid rgba(0,255,255,0.28) !important;
+    background: transparent !important;
+    border: none !important;
     color: rgba(255,255,255,0.85) !important;
+    padding: 0 3px !important;
+    border-radius: 0 !important;
 }
 
-.reaction-badge:hover { border-color: rgba(0,255,255,0.55) !important; }
-.reaction-badge.mine  { border-color: rgba(0,255,255,0.65) !important; background: rgba(0,255,255,0.12) !important; color: #00ffff !important; }
+.reaction-badge:hover { opacity: 0.75 !important; }
+.reaction-badge.mine  { color: #00ffff !important; }
 
 .msg-pin-icon { color: rgba(0,255,255,0.6) !important; }
 
@@ -336,6 +339,7 @@
 .input-area {
     background: rgba(0,0,0,0.95) !important;
     border-top: 1px solid rgba(0,255,255,0.5) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.5) !important;
     backdrop-filter: blur(24px) !important;
     box-shadow: 0 0 28px rgba(0,255,255,0.4), 0 0 60px rgba(0,255,255,0.15), inset 0 0 20px rgba(0,255,255,0.06) !important;
 }
@@ -360,7 +364,7 @@
    BUTTONS — send / attach / pay
    ----------------------------------------------------------- */
 /* All input buttons: match textarea height */
-.attach-btn, .pay-btn, .send-btn {
+.attach-btn, .pay-btn, .send-btn, .emoji-btn {
     height: 50px !important;
     min-height: 50px !important;
     align-self: stretch !important;
@@ -929,6 +933,9 @@
         border-right: 1px solid rgba(255,255,255,0.15) !important;
     }
     .message.payment-msg { border: none !important; }
+    /* Payment card inner: restore side borders on tablet (no center line there either) */
+    .message.sent.payment-msg     .message-content > div { border-left: 1px solid rgba(0,200,255,0.45) !important; }
+    .message.received.payment-msg .message-content > div { border-right: 1px solid rgba(255,255,255,0.2) !important; }
 }
 
 /* Mobile (<768px): full standard layout, no center line */
@@ -950,6 +957,9 @@
         border-right: 1px solid rgba(255,255,255,0.15) !important;
     }
     .message.payment-msg { border: none !important; }
+    /* Payment card inner: restore side borders on mobile (no center line on mobile) */
+    .message.sent.payment-msg     .message-content > div { border-left: 1px solid rgba(0,200,255,0.45) !important; }
+    .message.received.payment-msg .message-content > div { border-right: 1px solid rgba(255,255,255,0.2) !important; }
     /* Wallet badge: full width without negative margin trick on mobile */
     .wallet-badge {
         width: 100% !important;
@@ -967,7 +977,8 @@
     /* Hide center line on mobile */
     .chat-view::before { display: none !important; }
     /* Input buttons smaller on mobile */
-    .attach-btn, .pay-btn, .send-btn { height: 42px !important; min-height: 42px !important; }
+    .attach-btn, .pay-btn, .send-btn, .emoji-btn { height: 42px !important; min-height: 42px !important; }
+    .emoji-btn { width: 36px !important; min-width: 36px !important; }
     .input-area textarea { min-height: 42px !important; }
     /* Keep + NEW CHAT button tall on mobile */
     .new-chat-btn { padding: 25px 16px !important; }
@@ -978,3 +989,96 @@
 
 /* Vault CID: lighter weight */
 .vault-file-cid { font-weight: 300 !important; }
+
+/* -----------------------------------------------------------
+   EMOJI BUTTON
+   ----------------------------------------------------------- */
+.emoji-btn {
+    width: 44px !important;
+    min-width: 44px !important;
+    background: rgba(0,255,255,0.06) !important;
+    border: 1px solid rgba(0,255,255,0.32) !important;
+    color: rgba(255,255,255,0.7) !important;
+    cursor: pointer !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    flex-shrink: 0 !important;
+    transition: background 0.15s, color 0.15s, border-color 0.15s !important;
+}
+.emoji-btn:hover {
+    background: rgba(0,255,255,0.14) !important;
+    color: #00ffff !important;
+    border-color: rgba(0,255,255,0.6) !important;
+}
+
+/* -----------------------------------------------------------
+   EMOJI PICKER PANEL
+   ----------------------------------------------------------- */
+#emojiPicker {
+    position: absolute !important;
+    bottom: calc(100% + 6px) !important;
+    right: 0 !important;
+    width: 300px !important;
+    background: #0a0a0a !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+    box-shadow: 0 0 24px rgba(0,255,255,0.18), 0 8px 32px rgba(0,0,0,0.8) !important;
+    padding: 8px !important;
+    grid-template-columns: repeat(10, 1fr) !important;
+    gap: 2px !important;
+    z-index: 200 !important;
+}
+#emojiPicker button {
+    background: none !important;
+    border: none !important;
+    cursor: pointer !important;
+    font-size: 19px !important;
+    padding: 4px 2px !important;
+    line-height: 1 !important;
+    border-radius: 3px !important;
+    transition: background 0.1s !important;
+}
+#emojiPicker button:hover {
+    background: rgba(0,255,255,0.15) !important;
+}
+
+/* -----------------------------------------------------------
+   DATE DIVIDER (TODAY / YESTERDAY)
+   ----------------------------------------------------------- */
+.message-date-divider span {
+    background: #0d0d0d !important;
+    border: 1px solid rgba(0,255,255,0.35) !important;
+    color: #00ffff !important;
+    border-radius: 0 !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.06em !important;
+}
+
+/* -----------------------------------------------------------
+   REPLY SCROLL HIGHLIGHT
+   ----------------------------------------------------------- */
+@keyframes msgHighlight {
+    0%   { box-shadow: 0 0 0 2px rgba(0,255,255,0.8), 0 0 20px rgba(0,255,255,0.4); }
+    100% { box-shadow: none; }
+}
+.msg-highlight {
+    animation: msgHighlight 1.4s ease-out !important;
+}
+
+/* -----------------------------------------------------------
+   MOBILE FINAL OVERRIDES — must stay at very bottom to win
+   ----------------------------------------------------------- */
+@media (max-width: 768px) {
+    .attach-btn, .pay-btn, .send-btn, .emoji-btn {
+        height: 42px !important;
+        min-height: 42px !important;
+        width: 42px !important;
+        min-width: 42px !important;
+        flex-shrink: 0 !important;
+    }
+    .input-area textarea {
+        min-height: 42px !important;
+        height: auto !important;
+        font-size: 16px !important;
+    }
+}
