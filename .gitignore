@@ -1,6 +1,9 @@
 node_modules/
 dist/
 data/*.db
+data/identities.json
 *.log
 .DS_Store
 webapp/data/
+certs/
+target/
