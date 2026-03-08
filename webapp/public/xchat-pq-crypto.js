@@ -15,7 +15,9 @@
  */
 
 import { ml_kem768 }    from '@noble/post-quantum/ml-kem.js';
-import { ed25519 }      from '@noble/curves/ed25519';
+import { ed25519, x25519,
+         edwardsToMontgomeryPriv,
+         edwardsToMontgomeryPub }  from '@noble/curves/ed25519';
 import { hkdf }         from '@noble/hashes/hkdf';
 import { sha256 }       from '@noble/hashes/sha256';
 import { hmac }         from '@noble/hashes/hmac';
@@ -215,6 +217,114 @@ function buildSignDigest(content, timestamp, recipientStealthId) {
     buf.set(ts, cb.length);
     buf.set(recipientStealthId, cb.length + 8);
     return sha256(buf);
+}
+
+// ── Payment Receipt Encryption ────────────────────────────────────────────────
+
+export const RECEIPT_INFO = 'xchat-payment-receipt-v1';
+
+/**
+ * Derive a deterministic per-payment AES-256 key.
+ * HKDF-SHA256(ikm=signPrivKey, salt=utf8(txSig), info=RECEIPT_INFO)
+ * Unique per (identity × transaction). Re-derivable any time the wallet is connected.
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @param {string}     txSig      - Solana transaction signature string
+ * @returns {Uint8Array} 32-byte AES-256 key
+ */
+export function derivePaymentKey(signPrivKey, txSig) {
+    return hkdf(sha256, signPrivKey, enc(txSig), enc(RECEIPT_INFO), 32);
+}
+
+/**
+ * Encrypt a payment receipt object with AES-256-GCM.
+ * Field order in receiptObj must be deterministic (caller controls this).
+ *
+ * @param {Uint8Array} paymentKey - 32 bytes from derivePaymentKey()
+ * @param {object}     receiptObj - plain JS object
+ * @returns {{ iv: Uint8Array(12), ct: Uint8Array }}
+ */
+export function encryptReceipt(paymentKey, receiptObj) {
+    const iv = randomBytes(12);
+    const pt = enc(JSON.stringify(receiptObj));
+    const ct = gcm(paymentKey, iv).encrypt(pt);
+    return { iv, ct };
+}
+
+/**
+ * Decrypt a payment receipt blob.
+ *
+ * @param {Uint8Array} paymentKey
+ * @param {Uint8Array} iv  - 12 bytes
+ * @param {Uint8Array} ct  - ciphertext
+ * @returns {object}
+ */
+export function decryptReceipt(paymentKey, iv, ct) {
+    const pt = gcm(paymentKey, iv).decrypt(ct);
+    return JSON.parse(dec(pt));
+}
+
+/**
+ * Sign a receipt object with Ed25519.
+ * Signed data: SHA-256(utf8(JSON.stringify(receiptObj)))
+ * Field order must match exactly between sign and verify.
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @param {object}     receiptObj
+ * @returns {Uint8Array} 64-byte signature
+ */
+export function signReceipt(signPrivKey, receiptObj) {
+    const digest = sha256(enc(JSON.stringify(receiptObj)));
+    return ed25519.sign(digest, signPrivKey);
+}
+
+// ── Stealth Address Payments ──────────────────────────────────────────────────
+
+export const STEALTH_INFO = 'xchat-stealth-v1';
+
+/**
+ * Sender: derive a one-time stealth payment address for the recipient.
+ * Only the recipient (with their signPrivKey) can claim funds sent here.
+ * The recipient's real wallet address never appears in the sender's transaction.
+ *
+ * @param {Uint8Array} recipientSignPubKey - recipient's 32-byte Ed25519 signing public key
+ * @returns {{ stealthPubKey: Uint8Array(32), ephX25519Pub: Uint8Array(32) }}
+ *   stealthPubKey — send SOL to b58encode(stealthPubKey)
+ *   ephX25519Pub  — include in the encrypted message so recipient can derive stealthSeed
+ */
+export function deriveStealthAddress(recipientSignPubKey) {
+    // Generate fresh ephemeral X25519 keypair for this payment
+    const ephPriv = randomBytes(32);
+    const ephPub  = x25519.getPublicKey(ephPriv);
+
+    // ECDH: sender ephemeral × recipient's X25519 pub key (converted from Ed25519)
+    const recipX25519Pub = edwardsToMontgomeryPub(recipientSignPubKey);
+    const ss = x25519.getSharedSecret(ephPriv, recipX25519Pub);
+
+    // Derive 32-byte stealth seed — domain-separated, ephPub as HKDF salt
+    const stealthSeed   = hkdf(sha256, ss, ephPub, enc(STEALTH_INFO), 32);
+    // Ed25519 public key from seed = valid Solana address
+    const stealthPubKey = ed25519.getPublicKey(stealthSeed);
+
+    return { stealthPubKey, ephX25519Pub: ephPub };
+}
+
+/**
+ * Recipient: recover the stealth seed to claim funds from a stealth address.
+ * The stealthSeed is the 32-byte seed for a Solana Keypair.fromSeed().
+ *
+ * @param {Uint8Array} ownSignPrivKey - recipient's 32-byte Ed25519 signing key seed
+ * @param {Uint8Array} ephX25519Pub  - 32-byte ephemeral X25519 public key from sender
+ * @returns {{ stealthPubKey: Uint8Array(32), stealthSeed: Uint8Array(32) }}
+ *   stealthPubKey — the address where funds were sent (verify on-chain)
+ *   stealthSeed   — seed for Keypair.fromSeed() to sign the claim transaction
+ */
+export function claimStealthAddress(ownSignPrivKey, ephX25519Pub) {
+    const ownX25519Priv = edwardsToMontgomeryPriv(ownSignPrivKey);
+    const ss            = x25519.getSharedSecret(ownX25519Priv, ephX25519Pub);
+    const stealthSeed   = hkdf(sha256, ss, ephX25519Pub, enc(STEALTH_INFO), 32);
+    const stealthPubKey = ed25519.getPublicKey(stealthSeed);
+    return { stealthPubKey, stealthSeed };
 }
 
 // ── Stealth ID Utilities ──────────────────────────────────────────────────────

@@ -7,6 +7,8 @@ import {
     encryptPayload, decryptPayload,
     saveIdentityToSession, loadIdentityFromSession, clearXChatPQSession,
     signContent, verifyContent,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt,
+    deriveStealthAddress, claimStealthAddress,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
 } from './xchat-pq-crypto.js';
@@ -109,6 +111,8 @@ const state = {
     cancelledRequestIds: new Set(),
     vaultBookmarks: new Map(),
     reactions: new Map(),
+    claimedStealthTxs: new Set(),
+    claimSigs: new Map(),          // originalTxSig → claimTxSig (for recipient receipts)
     pinnedMessages: new Map(),
     pinnedIndex: new Map(),
     selectedMessages: new Set(),
@@ -1234,6 +1238,35 @@ function reactionsStorageKey() {
     return `xchat-reactions-${state.wallet}`;
 }
 
+/**
+ * Attach an encrypted receipt blob to a payment conf object (mutates conf).
+ * Receipt fields are in deterministic order for stable JSON signing.
+ * No-op if pqIdentity is unavailable.
+ */
+function attachPaymentReceipt(conf) {
+    if (!state.pqIdentity || !conf.txSignature || conf.txSignature === 'pending') return;
+    try {
+        const receiptObj = {
+            txSignature: conf.txSignature,
+            amount:      conf.amount,
+            memo:        conf.memo || '',
+            fromWallet:  conf.fromWallet || '',
+            toWallet:    conf.toWallet || '',
+            paidAt:      conf.paidAt,
+            explorerUrl: conf.explorerUrl,
+        };
+        const paymentKey = derivePaymentKey(state.pqIdentity.signPrivKey, conf.txSignature);
+        const { iv, ct } = encryptReceipt(paymentKey, receiptObj);
+        const sig = signReceipt(state.pqIdentity.signPrivKey, receiptObj);
+        conf.receiptIv  = b64encode(iv);
+        conf.receiptCt  = b64encode(ct);
+        conf.receiptSig = b64encode(sig);
+        conf.receiptPub = b64encode(state.pqIdentity.signPubKey);
+    } catch (e) {
+        console.warn('[Receipt] Failed to attach encrypted receipt:', e);
+    }
+}
+
 function persistReactions() {
     if (!state.wallet) return;
     try {
@@ -1260,6 +1293,41 @@ function loadPersistedReactions() {
                 m.set(emoji, new Set(senders));
             }
             state.reactions.set(msgId, m);
+        }
+    } catch (_) {}
+}
+
+function persistClaimedStealth() {
+    if (!state.wallet) return;
+    try {
+        localStorage.setItem(`xchat-stealth-claimed-${state.wallet}`, JSON.stringify([...state.claimedStealthTxs]));
+    } catch (_) {}
+}
+
+function loadClaimedStealth() {
+    if (!state.wallet) return;
+    try {
+        const raw = localStorage.getItem(`xchat-stealth-claimed-${state.wallet}`);
+        if (raw) JSON.parse(raw).forEach(id => state.claimedStealthTxs.add(id));
+    } catch (_) {}
+}
+
+function persistClaimSigs() {
+    if (!state.wallet) return;
+    try {
+        const obj = {};
+        for (const [k, v] of state.claimSigs) obj[k] = v;
+        localStorage.setItem(`xchat-claim-sigs-${state.wallet}`, JSON.stringify(obj));
+    } catch (_) {}
+}
+
+function loadClaimSigs() {
+    if (!state.wallet) return;
+    try {
+        const raw = localStorage.getItem(`xchat-claim-sigs-${state.wallet}`);
+        if (raw) {
+            const obj = JSON.parse(raw);
+            for (const [k, v] of Object.entries(obj)) state.claimSigs.set(k, v);
         }
     } catch (_) {}
 }
@@ -1431,15 +1499,28 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const label = isSent ? 'Payment Sent' : 'Payment Received';
             const memoLine = conf.memo ? `<div style="${PAY_MEMO}">${escapeHtml(conf.memo)}</div>` : '';
             const paidLine = `<div style="font-size:13px;color:rgba(255,255,255,0.55);margin-top:2px;">Paid ${new Date(conf.paidAt).toLocaleString()}</div>`;
-            const receiptBtn = isSent
-                ? `<button onclick="downloadPaymentReceipt(this)" data-conf="${btoa(JSON.stringify(conf))}" style="background:transparent;border:1px solid rgba(0,255,255,0.4);color:#00ffff;font-size:12px;padding:4px 10px;cursor:pointer;border-radius:0;margin-top:6px;">⬇ Receipt</button>`
-                : '';
+            const RBTN = 'background:transparent;border:1px solid rgba(0,255,255,0.4);color:#00ffff;font-size:11px;padding:3px 8px;cursor:pointer;border-radius:0;margin-top:5px;margin-right:4px;';
+            const confB64 = btoa(JSON.stringify(conf));
+            // Sent: always show Proof of Payment + Full Disclosure
+            const receiptBtns = isSent ? `
+                <button onclick="downloadPaymentReceipt('payment','${confB64}')" style="${RBTN}">⬇ Proof of Payment</button>
+                <button onclick="downloadPaymentReceipt('full','${confB64}')" style="${RBTN}">⬇ Full Disclosure</button>` : '';
+            // Received: show Proof of Receipt + Full Disclosure only after claim (claimSig available)
+            const receivedClaimSig = !isSent && state.claimSigs.get(conf.txSignature);
+            const receivedReceiptBtns = (!isSent && receivedClaimSig) ? `
+                <button onclick="downloadPaymentReceipt('receipt','${confB64}')" style="${RBTN}">⬇ Proof of Receipt</button>
+                <button onclick="downloadPaymentReceipt('full','${confB64}')" style="${RBTN}">⬇ Full Disclosure</button>` : '';
+            const claimBtn = (!isSent && conf.stealthEphPub && !state.claimedStealthTxs.has(conf.txSignature))
+                ? `<button onclick="claimStealthPayment(this)" data-conf="${confB64}" style="background:#00ffff;border:none;color:#000;font-size:12px;padding:4px 10px;cursor:pointer;border-radius:0;margin-top:6px;font-weight:700;">⬇ Claim to Wallet</button>`
+                : (!isSent && conf.stealthEphPub && state.claimedStealthTxs.has(conf.txSignature))
+                    ? `<span style="color:rgba(0,255,255,0.6);font-size:12px;margin-top:6px;display:inline-block;">✓ Claimed</span>`
+                    : '';
             return `<div style="${PAY_CARD_CONFIRM}">
         <div style="${hdr}">${label}</div>
         <div style="${PAY_AMOUNT}">${xnt}</div>
         ${memoLine}
         ${paidLine}
-        <div style="${PAY_ACTIONS}">${txLink}${receiptBtn}</div>
+        <div style="${PAY_ACTIONS}">${txLink}${receiptBtns}${receivedReceiptBtns}${claimBtn}</div>
         ${timeHtml}
       </div>`;
         } catch(e) { return escapeHtml(content); }
@@ -2755,6 +2836,17 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             return;
         }
 
+        // Load contact early — need signPubKey to derive stealth address before tx
+        const existingContact = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
+        if (!existingContact) {
+            showToast('Recipient not found — they need to connect first', 'error');
+            return;
+        }
+
+        // Derive one-time stealth address — recipient's real wallet never appears on-chain
+        const { stealthPubKey, ephX25519Pub } = deriveStealthAddress(existingContact.signPubKey);
+        const stealthAddress = b58encode(stealthPubKey);
+
         showToast('Preparing transaction...', 'info');
 
         const { Connection, PublicKey, SystemProgram, Transaction } =
@@ -2762,7 +2854,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 
         const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
-        const toPubkey = new PublicKey(recipientAddress);
+        const toPubkey   = new PublicKey(stealthAddress);   // ← stealth, not real wallet
         const lamports = Math.round(amountXnt * 1_000_000_000);
 
         // Pre-flight balance check — wallet simulation will fail if insufficient
@@ -2797,14 +2889,6 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             return;
         }
 
-        // Use the cached contact — the same session key that works for text messages.
-        // Evicting + re-fetching can produce a different key if server state changed
-        // during the async signing window, breaking decryption on the receiver side.
-        const existingContact = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
-        if (!existingContact) {
-            showToast(`Sent ${amountXnt} XNT! (Chat notification failed — recipient key not found)`, 'info');
-            return;
-        }
         console.log(`[Pay] Sending confirm to ${recipientAddress.slice(0,8)} | activeChat=${state.activeChat?.slice(0,8)}`);
 
         const conf = {
@@ -2812,10 +2896,12 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             amount: BigInt(Math.round(amountXnt * 1_000_000_000)).toString(),
             memo: memo || '',
             fromWallet: state.wallet,
-            toWallet: recipientAddress,
+            toWallet: stealthAddress,
+            stealthEphPub: b64encode(ephX25519Pub),
             paidAt: Date.now(),
             explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
         };
+        attachPaymentReceipt(conf);
         const input = document.getElementById('messageInput');
         input.value = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
         await sendMessage();
@@ -2854,6 +2940,16 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         state.paidRequestIds.add(requestId);
         renderMessages(); // immediately disable the Pay button
 
+        // Load contact early for stealth address derivation
+        const existingKey = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
+        if (!existingKey) {
+            showToast('Recipient key not found', 'error');
+            state.paidRequestIds.delete(requestId);
+            return;
+        }
+        const { stealthPubKey: sPub, ephX25519Pub: sEph } = deriveStealthAddress(existingKey.signPubKey);
+        const stealthAddress = b58encode(sPub);
+
         showToast('Preparing transaction...', 'info');
 
         // Build the transfer transaction using @solana/web3.js
@@ -2862,7 +2958,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
 
         const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
-        const toPubkey = new PublicKey(recipientAddress);
+        const toPubkey   = new PublicKey(stealthAddress);
         const lamportsBig = BigInt(amountStr);
         if (lamportsBig > BigInt(Number.MAX_SAFE_INTEGER)) {
             showToast('Payment amount too large', 'error');
@@ -2905,13 +3001,6 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             return;
         }
 
-        // Use cached contact — same session key as text messages (eviction can cause mismatch)
-        const existingKey = state.contacts.get(recipientAddress) || await getOrCreateContact(recipientAddress);
-        if (!existingKey) {
-            showToast(`Paid! TX: ${txSig.slice(0, 8)}... (Chat notification failed — recipient key not found)`, 'info');
-            return;
-        }
-
         // Send confirmation message with real tx signature
         const conf = {
             requestId,
@@ -2919,10 +3008,12 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             amount: amountStr,
             memo: memo || '',
             fromWallet: state.wallet,
-            toWallet: recipientAddress,
+            toWallet: stealthAddress,
+            stealthEphPub: b64encode(sEph),
             paidAt: Date.now(),
             explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
         };
+        attachPaymentReceipt(conf);
         const msgContent = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
         const input = document.getElementById('messageInput');
         input.value = msgContent;
@@ -2943,49 +3034,259 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
     }
 };
 
-window.downloadPaymentReceipt = function(btn) {
+window.downloadPaymentReceipt = function(mode, confB64) {
     let conf;
-    try { conf = JSON.parse(atob(btn.dataset.conf)); } catch(e) { return; }
-    const xntRaw = BigInt(conf.amount);
+    try { conf = JSON.parse(atob(confB64)); } catch(e) { return; }
+
+    // ── Determine direction first (needed to pick the right verification path) ─
+    // We need fromWallet before receiptObj is available, so read conf directly.
+    const isSenderView = !!(conf.fromWallet && conf.fromWallet === state.wallet);
+    const tx2Sig = state.claimSigs?.get(conf.txSignature) || null;
+    const tx2Url = tx2Sig ? `https://explorer.testnet.x1.xyz/tx/${tx2Sig}` : null;
+
+    // ── Verification section ──────────────────────────────────────────────────
+    // Sender: decrypt own receipt blob (keyed to their signPrivKey × Tx1).
+    // Recipient: create a fresh signed attestation keyed to their signPrivKey × Tx2.
+    let receiptObj = null;
+    let verificationSection = '';
+
+    if (isSenderView && conf.receiptCt && conf.receiptIv && state.pqIdentity) {
+        // Sender can decrypt their own receipt blob
+        try {
+            const paymentKey = derivePaymentKey(state.pqIdentity.signPrivKey, conf.txSignature);
+            const iv = b64decode(conf.receiptIv);
+            const ct = b64decode(conf.receiptCt);
+            receiptObj = decryptReceipt(paymentKey, iv, ct);
+            const keyHex = Array.from(paymentKey).map(b => b.toString(16).padStart(2,'0')).join('');
+            const ivHex  = Array.from(iv).map(b => b.toString(16).padStart(2,'0')).join('');
+            verificationSection = `
+<h2 class="section-hdr">Independent Verification (Sender Attestation)</h2>
+<p class="note">Signed by the sender's identity key. Decrypt the blob and verify the Ed25519 signature to confirm the sender created this receipt.</p>
+<div class="row"><span class="label">AES-256-GCM Key</span><span class="value mono">${keyHex}</span></div>
+<div class="row"><span class="label">IV</span><span class="value mono">${ivHex}</span></div>
+<div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${conf.receiptCt}</span></div>
+<div class="row"><span class="label">Ed25519 Signature</span><span class="value mono">${conf.receiptSig || '\u2014'}</span></div>
+<div class="row"><span class="label">Signing Public Key</span><span class="value mono">${conf.receiptPub || '\u2014'}</span></div>
+<p class="note" style="margin-top:12px;">Decrypt: AES-256-GCM(key, iv, ciphertext) &rarr; receipt JSON &bull; Verify: Ed25519(sha256(json), sig, pubkey)</p>`;
+        } catch(e) { console.warn('[Receipt] Sender decryption failed:', e); }
+    } else if (!isSenderView && state.pqIdentity && tx2Sig) {
+        // Recipient: generate own signed attestation keyed to Tx2 (claim transaction)
+        try {
+            const recReceiptObj = {
+                role: 'recipient',
+                txSignature:      conf.txSignature,
+                claimTxSignature: tx2Sig,
+                amount:           conf.amount,
+                memo:             conf.memo || '',
+                fromWallet:       conf.fromWallet || '',
+                toWallet:         state.wallet,
+                paidAt:           conf.paidAt,
+            };
+            const claimKey = derivePaymentKey(state.pqIdentity.signPrivKey, tx2Sig);
+            const { iv, ct } = encryptReceipt(claimKey, recReceiptObj);
+            const sig = signReceipt(state.pqIdentity.signPrivKey, recReceiptObj);
+            const keyHex = Array.from(claimKey).map(b => b.toString(16).padStart(2,'0')).join('');
+            const ivHex  = Array.from(iv).map(b => b.toString(16).padStart(2,'0')).join('');
+            const ctB64  = b64encode(ct);
+            const sigB64 = b64encode(sig);
+            const pubB64 = b64encode(state.pqIdentity.signPubKey);
+            verificationSection = `
+<h2 class="section-hdr">Independent Verification (Recipient Attestation)</h2>
+<p class="note">Signed by the recipient's identity key, keyed to the claim transaction (Tx 2). Decrypt the blob and verify the Ed25519 signature to confirm the recipient attests to receiving these funds.</p>
+<div class="row"><span class="label">AES-256-GCM Key</span><span class="value mono">${keyHex}</span></div>
+<div class="row"><span class="label">IV</span><span class="value mono">${ivHex}</span></div>
+<div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${ctB64}</span></div>
+<div class="row"><span class="label">Ed25519 Signature</span><span class="value mono">${sigB64}</span></div>
+<div class="row"><span class="label">Signing Public Key</span><span class="value mono">${pubB64}</span></div>
+<p class="note" style="margin-top:12px;">Key derived from: HKDF-SHA256(recipientSignPrivKey, claimTxSig, "xchat-payment-receipt-v1") &bull; Verify: Ed25519(sha256(json), sig, pubkey)</p>`;
+        } catch(e) { console.warn('[Receipt] Recipient attestation failed:', e); }
+    }
+
+    // ── Shared fields ────────────────────────────────────────────────────────
+    const r = receiptObj || conf;
+    const xntRaw = BigInt(r.amount || conf.amount || '0');
     const xntWhole = (xntRaw / 1_000_000_000n).toString();
-    const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
-    const xnt = xntFrac ? `${xntWhole}.${xntFrac}` : xntWhole;
-    const paidDate = new Date(conf.paidAt).toLocaleString();
-    const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
-    const memo = conf.memo || '\u2014';
-    const from = conf.fromWallet || state.wallet || '\u2014';
-    const to = conf.toWallet || '\u2014';
-    const txSig = conf.txSignature || '\u2014';
-    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>xChat Payment Receipt</title>
-<style>
-  body{font-family:monospace;background:#000;color:#fff;padding:40px;max-width:600px;margin:0 auto}
-  h1{color:#00ffff;border-bottom:1px solid #00ffff;padding-bottom:12px;font-size:22px}
-  .row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.1)}
-  .label{color:rgba(255,255,255,0.5);font-size:13px}
-  .value{color:#fff;font-size:13px;text-align:right;word-break:break-all;max-width:65%}
-  .amount{font-size:28px;color:#00ffff;text-align:center;padding:20px 0}
-  .explorer{color:#00ffff;font-size:12px;word-break:break-all}
-  .footer{margin-top:32px;font-size:11px;color:rgba(255,255,255,0.3);text-align:center}
-  @media print{body{background:#fff;color:#000}h1{color:#006699}a{color:#006699}.amount{color:#006699}.label{color:#555}}
-</style></head><body>
-<h1>xChat Payment Receipt</h1>
-<div class="amount">${xnt} XNT</div>
+    const xntFrac  = (xntRaw % 1_000_000_000n).toString().padStart(9,'0').replace(/0+$/,'');
+    const xnt      = xntFrac ? `${xntWhole}.${xntFrac}` : xntWhole;
+    const paidDate = new Date(r.paidAt || conf.paidAt).toLocaleString();
+    const memo     = escapeHtml(r.memo || conf.memo || '\u2014');
+    const tx1Sig   = conf.txSignature || '\u2014';
+    const tx1Url   = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${tx1Sig}`;
+    const senderWallet    = r.fromWallet || conf.fromWallet || state.wallet || '\u2014';
+    // Recipient's real wallet is only known from recipient's device (state.wallet = recipient).
+    // Sender only knows the stealth address — recipient real wallet never in conf by design.
+    const recipientWallet = isSenderView ? null : (state.wallet || '\u2014');
+
+    // ── Mode-specific content ─────────────────────────────────────────────────
+    let title, badge, privacyNote, bodyRows;
+
+    if (mode === 'payment') {
+        // Sender's view — proves they paid; hides recipient identity
+        title = 'Proof of Payment';
+        badge = receiptObj ? '<span class="badge">&#x2713; Cryptographically verified</span>' : '';
+        privacyNote = '<p class="privacy-note">Recipient identity withheld. The on-chain transaction shows the payment amount sent to a stealth address — the recipient\'s wallet is not disclosed in this receipt.</p>';
+        bodyRows = `
 <div class="row"><span class="label">Date</span><span class="value">${paidDate}</span></div>
-<div class="row"><span class="label">Memo</span><span class="value">${memo}</span></div>
-<div class="row"><span class="label">From</span><span class="value">${from}</span></div>
-<div class="row"><span class="label">To</span><span class="value">${to}</span></div>
-<div class="row"><span class="label">Transaction</span><span class="value"><a class="explorer" href="${explorerUrl}" target="_blank">${txSig}</a></span></div>
-<div class="footer">Generated by xChat PQ &bull; X1 Testnet &bull; ${new Date().toLocaleString()}</div>
+<div class="row"><span class="label">Amount</span><span class="value cyan">${xnt} XNT</span></div>
+<div class="row"><span class="label">Memo / Purpose</span><span class="value">${memo}</span></div>
+<div class="row"><span class="label">Payer Wallet</span><span class="value mono">${escapeHtml(senderWallet)}</span></div>
+<div class="row"><span class="label">Recipient</span><span class="value muted">[withheld]</span></div>
+<div class="row explorer"><span class="label">Payment TX</span><span class="value"><a href="${tx1Url}" target="_blank">${tx1Sig}</a></span></div>`;
+    } else if (mode === 'receipt') {
+        // Recipient's view — proves they received; hides sender identity
+        title = 'Proof of Receipt';
+        badge = tx2Sig ? '<span class="badge">&#x2713; Claim transaction confirmed</span>' : '';
+        privacyNote = '<p class="privacy-note">Sender identity withheld. The on-chain claim transaction confirms receipt of funds into the recipient\'s wallet.</p>';
+        bodyRows = `
+<div class="row"><span class="label">Date</span><span class="value">${paidDate}</span></div>
+<div class="row"><span class="label">Amount</span><span class="value cyan">${xnt} XNT</span></div>
+<div class="row"><span class="label">Memo / Purpose</span><span class="value">${memo}</span></div>
+<div class="row"><span class="label">Sender</span><span class="value muted">[withheld]</span></div>
+<div class="row"><span class="label">Recipient Wallet</span><span class="value mono">${escapeHtml(recipientWallet || state.wallet || '\u2014')}</span></div>
+${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX</span><span class="value"><a href="${tx2Url}" target="_blank">${tx2Sig}</a></span></div>` : ''}`;
+    } else {
+        // Full disclosure — both parties, both transactions
+        title = 'Full Payment Receipt';
+        badge = receiptObj ? '<span class="badge warn">&#x26A0; Full Disclosure — contains identifying information</span>' : '<span class="badge warn">&#x26A0; Full Disclosure — contains identifying information</span>';
+        privacyNote = '<p class="privacy-note warn">This receipt discloses the identities of both parties and links both on-chain transactions. Share only with trusted parties (auditors, legal counsel, counterparties).</p>';
+        bodyRows = `
+<div class="row"><span class="label">Date</span><span class="value">${paidDate}</span></div>
+<div class="row"><span class="label">Amount</span><span class="value cyan">${xnt} XNT</span></div>
+<div class="row"><span class="label">Memo / Purpose</span><span class="value">${memo}</span></div>
+<div class="row"><span class="label">Sender Wallet</span><span class="value mono">${escapeHtml(senderWallet)}</span></div>
+<div class="row"><span class="label">Recipient Wallet</span><span class="value">${recipientWallet ? `<span class="mono">${escapeHtml(recipientWallet)}</span>` : '<span class="muted">[not available from sender\'s device — generate Full Disclosure on recipient\'s device for complete receipt]</span>'}</span></div>
+<div class="row explorer"><span class="label">Payment TX (Tx 1)</span><span class="value"><a href="${tx1Url}" target="_blank">${tx1Sig}</a></span></div>
+${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX (Tx 2)</span><span class="value"><a href="${tx2Url}" target="_blank">${tx2Sig}</a></span></div>` : '<div class="row"><span class="label">Claim TX (Tx 2)</span><span class="value muted">[not available — generate Full Disclosure on recipient\'s device after claiming]</span></div>'}`;
+    }
+
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>xChat — ${title}</title>
+<style>
+  body{font-family:monospace;background:#000;color:#fff;padding:40px;max-width:680px;margin:0 auto}
+  h1{color:#00ffff;border-bottom:2px solid #00ffff;padding-bottom:12px;font-size:22px;margin-bottom:6px}
+  .subtitle{color:rgba(255,255,255,0.4);font-size:12px;margin-bottom:24px}
+  .section-hdr{color:#00ffff;margin-top:40px;font-size:15px;border-bottom:1px solid rgba(0,255,255,0.3);padding-bottom:8px}
+  .row{display:flex;justify-content:space-between;align-items:flex-start;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.08);gap:16px}
+  .label{color:rgba(255,255,255,0.45);font-size:13px;white-space:nowrap;flex-shrink:0}
+  .value{color:#fff;font-size:13px;text-align:right;word-break:break-all}
+  .cyan{color:#00ffff}
+  .muted{color:rgba(255,255,255,0.3);font-style:italic}
+  .mono{font-size:11px;color:rgba(0,255,255,0.8)}
+  .explorer a{color:#00ffff;font-size:12px;word-break:break-all}
+  .badge{display:inline-block;background:rgba(0,255,255,0.12);color:#00ffff;font-size:11px;padding:3px 10px;margin-bottom:16px}
+  .badge.warn{background:rgba(255,160,0,0.12);color:#ffa000}
+  .privacy-note{font-size:12px;color:rgba(0,255,255,0.55);border-left:2px solid rgba(0,255,255,0.3);padding-left:12px;margin:16px 0}
+  .privacy-note.warn{color:rgba(255,160,0,0.7);border-color:rgba(255,160,0,0.4)}
+  .note{font-size:11px;color:rgba(255,255,255,0.35)}
+  .footer{margin-top:40px;font-size:11px;color:rgba(255,255,255,0.2);text-align:center;border-top:1px solid rgba(255,255,255,0.08);padding-top:16px}
+  @media print{
+    body{background:#fff;color:#000}
+    h1{color:#006699;border-color:#006699}
+    .section-hdr{color:#006699;border-color:#aac}
+    .cyan{color:#006699} .muted{color:#999}
+    .mono{color:#336699} .badge{background:#e0f0ff;color:#336699}
+    .badge.warn{background:#fff4e0;color:#996600}
+    .privacy-note{color:#336699;border-color:#aac}
+    .privacy-note.warn{color:#996600;border-color:#ffc}
+    .explorer a{color:#336699} .note{color:#999}
+  }
+</style></head><body>
+<h1>xChat — ${title}</h1>
+<div class="subtitle">xChat PQ &bull; X1 Testnet &bull; Post-Quantum Encrypted Payments</div>
+${badge}
+${privacyNote}
+${bodyRows}
+${verificationSection}
+<div class="footer">Generated ${new Date().toLocaleString()} &bull; This receipt was generated privately on your device. No third party was contacted.</div>
 </body></html>`;
+
     const blob = new Blob([html], { type: 'text/html' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
     a.href = url;
-    a.download = `xchat-receipt-${txSig.slice(0, 8)}.html`;
+    a.download = `xchat-${mode}-receipt-${tx1Sig.slice(0,8)}.html`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 10000);
+};
+
+window.claimStealthPayment = async function(btn) {
+    btn.disabled = true;
+    btn.textContent = 'Claiming…';
+    let conf;
+    try { conf = JSON.parse(atob(btn.dataset.conf)); } catch(e) { btn.disabled = false; btn.textContent = '⬇ Claim to Wallet'; return; }
+
+    try {
+        if (!state.pqIdentity || !state.wallet) {
+            showToast('Wallet not connected', 'error');
+            btn.disabled = false; btn.textContent = '⬇ Claim to Wallet';
+            return;
+        }
+
+        const ephX25519Pub = b64decode(conf.stealthEphPub);
+        if (ephX25519Pub.length !== 32) throw new Error('Invalid stealth ephemeral key length');
+        const { stealthPubKey, stealthSeed } = claimStealthAddress(state.pqIdentity.signPrivKey, ephX25519Pub);
+
+        const { Connection, PublicKey, Keypair, SystemProgram, Transaction } =
+            await import('https://esm.sh/@solana/web3.js@1.95.3');
+
+        const connection     = new Connection(X1_TESTNET_RPC, 'confirmed');
+        const stealthKeypair = Keypair.fromSeed(stealthSeed);
+
+        const balance = await connection.getBalance(stealthKeypair.publicKey);
+        if (balance === 0) {
+            showToast('Nothing to claim — already swept or zero balance', 'info');
+            btn.disabled = false; btn.textContent = '⬇ Claim to Wallet';
+            return;
+        }
+
+        // Build tx with placeholder amount to measure the actual fee
+        const destPubKey = new PublicKey(state.wallet);
+        const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+        const probeTx = new Transaction().add(
+            SystemProgram.transfer({ fromPubkey: stealthKeypair.publicKey, toPubkey: destPubKey, lamports: 1 })
+        );
+        probeTx.recentBlockhash = blockhash;
+        probeTx.feePayer = stealthKeypair.publicKey;
+        const feeResult = await connection.getFeeForMessage(probeTx.compileMessage(), 'confirmed');
+        const actualFee = feeResult?.value ?? 5000;
+
+        if (balance <= actualFee) {
+            showToast('Nothing to claim — already swept or zero balance', 'info');
+            btn.disabled = false; btn.textContent = '⬇ Claim to Wallet';
+            return;
+        }
+
+        const tx = new Transaction().add(
+            SystemProgram.transfer({
+                fromPubkey: stealthKeypair.publicKey,
+                toPubkey:   destPubKey,
+                lamports:   balance - actualFee,  // exact sweep — stealth account ends at 0
+            })
+        );
+        tx.recentBlockhash = blockhash;
+        tx.lastValidBlockHeight = lastValidBlockHeight;
+        tx.feePayer = stealthKeypair.publicKey;
+        tx.sign(stealthKeypair);   // signed directly — no wallet popup
+
+        showToast('Claiming payment...', 'info');
+        const claimSig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+        await confirmWithPolling(connection, claimSig);
+
+        state.claimedStealthTxs.add(conf.txSignature);
+        persistClaimedStealth();
+        state.claimSigs.set(conf.txSignature, claimSig);
+        persistClaimSigs();
+        showToast('Payment claimed!', 'success');
+        renderMessages();
+
+    } catch (e) {
+        console.error('[Stealth] Claim failed:', e);
+        showToast('Claim failed: ' + (e.message || e), 'error');
+        btn.disabled = false;
+        btn.textContent = '⬇ Claim to Wallet';
+    }
 };
 
 window.cancelPayment = async function(requestId) {
@@ -3636,6 +3937,8 @@ window.connectWallet = async function() {
         updateWalletDisplay();
         loadPersistedContacts();
         loadPersistedReactions();
+        loadClaimedStealth();
+        loadClaimSigs();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -3721,6 +4024,8 @@ window.disconnectWallet = function() {
     state.pendingContacts.clear();
     state.readMessageIds.clear();
     state.reactions.clear();
+    state.claimedStealthTxs.clear();
+    state.claimSigs.clear();
     clearXChatPQSession();
 
     // Clear wallet address from localStorage and sig from sessionStorage
@@ -3786,6 +4091,8 @@ async function tryAutoReconnect() {
         updateWalletDisplay();
         loadPersistedContacts();
         loadPersistedReactions();
+        loadClaimedStealth();
+        loadClaimSigs();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
