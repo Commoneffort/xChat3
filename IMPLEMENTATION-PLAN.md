@@ -1,210 +1,456 @@
 # xChat PQ — Implementation Plan
-**Date:** 2026-03-09
-**Features:** StealthId Relay Routing + IPFS Message History
-**Order:** Feature 1 first (stops active leak), Feature 2 second (persistence)
+**Date:** 2026-03-09 (revised)
+**Features:** Feature 0 (contactId) → Feature 1 (contactId routing) → Feature 2 (IPFS history)
+**Order is mandatory:** Feature 0 is a prerequisite for Features 1 and 2.
 
 ---
 
-## FEATURE 1: StealthId Relay Routing
+## WHY contactId — Summary
+
+`stealthId = SHA-256(ml_kem_pubkey)` is derived from a public key that the relay serves to anyone
+who asks. Once someone has your mlKemPubKey, they can compute your stealthId and find your
+on-chain registration fee-payer. That links your wallet to your identity.
+
+`contactId = HKDF(signPrivKey, ∅, 'xchat-contact-id-v1', 32)` requires your wallet's **private
+key** to derive. No external observer can compute contactId from your wallet address or any of
+your public keys. The on-chain link (fee-payer → PDA containing contactId) still exists, but
+contactId is opaque — no one can go backwards from contactId to wallet without your private key.
+
+**What changes:**
+- contactId replaces stealthId as the public, shareable, routable identifier
+- stealthId is kept **internally only** as the recipient binding in message signatures
+  (changing message signing would break all existing messages — not worth it)
+- On-chain PDA changes from `["xchat-id", stealthId]` to `["xchat-id", contactId]`
+- Users share contactId (not wallet, not stealthId) — wallet stays private
+
+**Nothing breaks:**
+- ML-KEM key exchange: unchanged
+- Ed25519 signing/verification: unchanged (still uses stealthId as recipient binding internally)
+- Stealth address payments: unchanged (uses signPubKey for ECDH, independent of contactId)
+- Payment receipts: unchanged
+- AES-GCM encryption: unchanged
+
+---
+
+## FEATURE 0: contactId Identity Overhaul
 
 ### Goal
-Route WebSocket connections and messages by stealthId instead of wallet address. The relay currently logs which wallet addresses communicate with each other (social graph leak). After this change, the relay only sees stealthId pseudonyms — not linkable to wallet addresses without the private key.
+Introduce `contactId` as the wallet-unlinkable public identity. Replace stealthId everywhere it
+is exposed externally (relay routing, sharing, on-chain PDA, IPFS paths). Keep stealthId as an
+internal message-signing binding only.
 
-### Background
-`stealthId = SHA-256(ml_kem_pubkey)` base58. Already derived and stored in `state.pqIdentity.stealthIdB58`. Already on-chain in identity PDA. Need to use it for relay routing instead of wallet address.
+### Shareable identity bundle (the "xchat ID card")
+```json
+{
+  "contactId":   "a3f9...",
+  "signPubKey":  "b58encoded...",
+  "mlKemPubKey": "b58encoded..."
+}
+```
+No wallet. No stealthId. QR-codeable, linkable, NFC-tappable. Self-sovereign.
 
 ---
 
-### Step 1 — Add secondary index + reverse lookup endpoint (server.js)
+### Step F0-1 — On-chain program update (programs/xchat_pq/src/lib.rs)
 
-**File:** `webapp/server.js`
+**This is the only step that cannot be undone easily. Do it first.**
 
-**1.1** Add secondary index at the in-memory state block (near line 54):
+**F0-1.1** Rename `stealth_id` → `contact_id` throughout the file:
+- `pub struct XChatIdentity { pub contact_id: [u8; 32], pub key_hash: [u8; 32], ... }`
+- `pub fn anchor_identity(ctx, contact_id: [u8; 32], key_hash: [u8; 32])`
+- `#[instruction(contact_id: [u8; 32])]`
+- PDA seeds: `seeds = [b"xchat-id", contact_id.as_ref()]`
+- Event: `XChatIdentityAnchored { contact_id, key_hash, ... }`
+
+**F0-1.2** Update the doc comment at the top:
 ```
-const stealthIdToWallet = new Map();   // stealthIdB58 → walletAddress
+contactId = HKDF(signPrivKey, ∅, 'xchat-contact-id-v1', 32)  — 32 bytes, PDA seed
+key_hash  = SHA-256(ml_kem_pubkey || sign_pubkey)             — 32 bytes, on-chain
+Full keys = relay (GET /api/identity/contact/:contactId)
 ```
 
-**1.2** Populate it at startup in `loadIdentities()` (around line 60) by iterating `identityMap`:
+**F0-1.3** Redeploy to X1 testnet:
+```bash
+anchor build
+anchor deploy --provider.cluster testnet
 ```
-for (const [wallet, identity] of identityMap) {
-    if (identity.stealthId) stealthIdToWallet.set(identity.stealthId, wallet);
+Update `XCHAT_PQ_PROGRAM_ID` in `xchat-pq-chain.js` with the new program ID if it changes.
+(Anchor upgrade authority can do in-place upgrade; if using `anchor upgrade`, program ID stays.)
+
+**F0-1.4** Update `IX_ANCHOR_IDENTITY` discriminator in `xchat-pq-chain.js` if instruction name
+changes. The discriminator is `SHA256("global:anchor_identity")[0:8]` — same instruction name,
+same discriminator. Only changes if the instruction is renamed.
+
+---
+
+### Step F0-2 — deriveContactId (xchat-pq-crypto.js)
+
+**F0-2.1** Add constant after existing `RECEIPT_INFO` / `STEALTH_INFO`:
+```js
+export const CONTACT_ID_INFO = 'xchat-contact-id-v1';
+```
+
+**F0-2.2** Add new exported function after `deriveIdentity()`:
+```js
+export function deriveContactId(signPrivKey) {
+    const id    = hkdf(sha256, signPrivKey, new Uint8Array(0), enc(CONTACT_ID_INFO), 32);
+    const idB58 = b58encode(id);
+    return { contactId: id, contactIdB58: idB58 };
 }
 ```
 
-**1.3** Maintain it in `POST /api/identity` handler: after writing to `identityMap`, also set:
-```
-stealthIdToWallet.set(stealthId, wallet);
+**F0-2.3** Update `deriveIdentity()` to also derive contactId:
+```js
+const { contactId, contactIdB58 } = deriveContactId(signSeed);
+return { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey,
+         stealthId, stealthIdB58,           // kept — used for message signing binding only
+         contactId, contactIdB58 };         // new — used for routing, sharing, on-chain PDA
 ```
 
-**1.4** Add new endpoint after the existing `GET /api/identity/:wallet` route (~line 173):
+**F0-2.4** Update `saveIdentityToSession()` — add two fields:
+```js
+contactId:    b64encode(identity.contactId),
+contactIdB58: identity.contactIdB58,
 ```
-GET /api/identity/stealth/:stealthId
+
+**F0-2.5** Update `loadIdentityFromSession()` — add two fields:
+```js
+contactId:    b64decode(d.contactId),
+contactIdB58: d.contactIdB58,
 ```
-- Apply same rate limit: `apiRateLimit(getClientIp(req), 10)`
-- Validate format: `/^[1-9A-HJ-NP-Za-km-z]{32,44}$/`
-- Look up: `const wallet = stealthIdToWallet.get(req.params.stealthId)`
-- If found: return `{ wallet, ...identityMap.get(wallet) }`
-- If not found: return `{}` (same pattern as wallet lookup — do not leak existence)
+Guard: if `!d.contactId`, return null (forces re-derive on old sessions — safe).
 
 ---
 
-### Step 2 — Add stealthId-keyed maps (server.js)
+### Step F0-3 — xchat-pq-chain.js
 
-**File:** `webapp/server.js`, in-memory state block (lines 54–77)
+**F0-3.1** Update `deriveIdentityPDA()` parameter name and comment:
+```js
+export function deriveIdentityPDA(contactId, web3) {   // was stealthId
+    // seeds: ["xchat-id", contactId (32 bytes)]
+    const [pda] = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-id'), contactId],
+        new PublicKey(XCHAT_PQ_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+```
+
+**F0-3.2** Update `anchorIdentity()` — parameter rename + send contactId:
+```js
+export async function anchorIdentity(params) {
+    const { rpcUrl, wallet, walletAddress, contactId, keyHash, web3 } = params;
+    ...
+    const pdaAddress = deriveIdentityPDA(contactId, web3);
+    ...
+    data.set(contactId, 8);    // was stealthId
+    data.set(keyHash,   40);
+```
+
+**F0-3.3** Update `lookupIdentityAnchor(contactIdB58, rpcUrl, web3)` parameter and comment.
+Update the return object: `contact_id` field instead of `stealthId`:
+```js
+return {
+    contactId:  raw.slice(8, 40),
+    keyHash:    raw.slice(40, 72),
+    anchoredAt: Number(readI64LE(raw, 72)),
+};
+```
+
+---
+
+### Step F0-4 — server.js
+
+**F0-4.1** Add secondary index alongside `identityMap`:
+```js
+const contactIdToWallet = new Map();   // contactIdB58 → walletAddress
+```
+
+**F0-4.2** Populate at startup in `loadIdentities()` loop:
+```js
+for (const [wallet, identity] of identityMap) {
+    if (identity.contactId) contactIdToWallet.set(identity.contactId, wallet);
+}
+```
+
+**F0-4.3** Update `POST /api/identity` handler:
+- Change accepted field from `stealthId` to `contactId`
+- Format validation regex stays the same (base58, 32–44 chars)
+- Poisoning prevention: check `existing.contactId !== contactId` (was stealthId check)
+- Store: `identityMap.set(wallet, { contactId, mlKemPubKey, signPubKey })`
+- Maintain index: `contactIdToWallet.set(contactId, wallet)`
+- Log: `${wallet.slice(0,8)}... → contactId ${contactId.slice(0,8)}...`
+
+**F0-4.4** Add reverse lookup endpoint after existing `GET /api/identity/:wallet`:
+```js
+app.get('/api/identity/contact/:contactId', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(req.params.contactId)) {
+        return res.status(400).json({ error: 'Invalid contactId format' });
+    }
+    const wallet = contactIdToWallet.get(req.params.contactId);
+    if (!wallet) return res.json({});
+    const entry = identityMap.get(wallet);
+    if (!entry) return res.json({});
+    // Return keys but NOT wallet — preserve sender privacy
+    res.json({ contactId: entry.contactId, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey });
+});
+```
+Note: do NOT return the wallet in this endpoint. The whole point is contactId → keys without
+exposing wallet. Wallet is only needed server-side for `GET /api/identity/:wallet` (legacy path).
+
+**F0-4.5** Data migration of identities.json:
+Existing records have `{ stealthId, mlKemPubKey, signPubKey }` — no contactId. Two options:
+- **Option A (recommended):** On next client login, `relayAnnounceIdentity` posts the new contactId.
+  Server accepts it and updates the record. No server-side migration needed. Old-format records
+  coexist harmlessly until users re-login (contactId field will just be absent).
+- **Option B:** Write a one-time migration script — but server cannot compute contactId
+  (requires signPrivKey, which only the client has). Option A is the only viable approach.
+
+---
+
+### Step F0-5 — xchat.js
+
+**F0-5.1** Update `state` object comment:
+```js
+pqIdentity: null,  // { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey,
+                   //   stealthId, stealthIdB58,    <- internal only (message signing)
+                   //   contactId, contactIdB58 }   <- public identity
+contacts: new Map(),  // address -> { mlKemPubKey, signPubKey, stealthIdB58, contactIdB58, ... }
+```
+
+**F0-5.2** Update `relayAnnounceIdentity()`:
+```js
+async function relayAnnounceIdentity(wallet, contactId, identity) {
+    const body = { wallet, contactId,
+                   mlKemPubKey: b64encode(identity.mlKemPubKey),
+                   signPubKey:  b64encode(identity.signPubKey) };
+    ...
+}
+```
+Callers: `relayAnnounceIdentity(walletAddress, identity.contactIdB58, identity)` in both
+`connectWallet()` and `tryAutoReconnect()`.
+
+**F0-5.3** Update `xchatAnchorIdentity()`:
+```js
+await anchorIdentity({
+    ...
+    contactId: identity.contactId,    // was identity.stealthId
+    keyHash,
+    ...
+});
+```
+And the pre-check: `const existing = await lookupIdentityAnchor(identity.contactIdB58, ...)`.
+Check `existing.contactId` matches `identity.contactId` (was stealthId check).
+
+**F0-5.4** Update `getOrCreateContact()` — the relay identity lookup:
+```js
+// After fetching GET /api/identity/:wallet:
+if (!data.contactId) { console.log('[Lookup] No contactId for', address.slice(0,8)); return null; }
+// When mlKemPubKey present:
+const contact = {
+    mlKemPubKey:  keys.mlKemPubKey,
+    signPubKey:   keys.signPubKey,
+    stealthIdB58: keys.stealthIdB58,   // keep for legacy verification
+    contactIdB58: data.contactId,
+    ...
+};
+```
+Also update the "no key" log message: reference contactId instead of stealthId.
+
+**F0-5.5** Message signing — NO CHANGE.
+`signContent(signPrivKey, content, timestamp, recipStealthId)` and its recipient binding
+remain stealthId-based. stealthId is still derived inside `deriveIdentity()` and is available
+in `state.pqIdentity.stealthId`. stealthId just stops being public/shared.
+
+**F0-5.6** Contact persistence — update `persistContact()` / `loadPersistedContacts()`:
+Add `contactIdB58` to the persisted contact object alongside `stealthIdB58`. Both are simple
+strings — no encoding issues.
+
+**F0-5.7** Update UI tooltip (around line 2537):
+```js
+const tip = contact?.contactIdB58
+    ? `xchat ID (share this to be contacted):\n${contact.contactIdB58}`
+    : '';
+```
+Also update the stealthId display at `state.pqIdentity?.stealthIdB58` usage (~line 2658) to show
+`contactIdB58` instead — the `#walletStealthText` element should show contactId, not stealthId.
+Label: "xchat ID" (not "Stealth ID").
+
+**F0-5.8** Add "Copy xchat ID" / "Share xchat ID" button near the wallet badge:
+Show the identity bundle as copyable JSON:
+```js
+const bundle = JSON.stringify({
+    contactId:   state.pqIdentity.contactIdB58,
+    signPubKey:  b64encode(state.pqIdentity.signPubKey),
+    mlKemPubKey: b64encode(state.pqIdentity.mlKemPubKey),
+}, null, 2);
+navigator.clipboard.writeText(bundle);
+```
+This is the user's "identity card" — what they share instead of a wallet address.
+
+---
+
+### Step F0-6 — Deployment
+
+- Redeploy on-chain program first (Step F0-1)
+- Bump version: `xchat.js?v=20260309a` in index.html and xchat.html
+- `pm2 restart qchat-server`
+- Verify: login → check `state.pqIdentity.contactIdB58` is set in browser console
+- Verify: `POST /api/identity` body now contains `contactId` not `stealthId`
+- Verify: `GET /api/identity/contact/:contactId` returns keys
+
+---
+
+## FEATURE 1: contactId Relay Routing
+
+### Goal
+Route WebSocket connections and messages by contactId instead of wallet address. The relay
+currently logs wallet↔wallet communication pairs. After this change, the relay only sees
+contactId pseudonyms — not linkable to wallet addresses.
+
+**This is the renamed "StealthId routing" from the original plan. All steps are identical
+except every occurrence of `stealthId` / `wsClientsByStealth` / `msgQueueByStealth` is
+replaced with `contactId` / `wsClientsByContact` / `msgQueueByContact`.**
+
+---
+
+### Step F1-1 — Add contactId-keyed maps (server.js)
 
 Add alongside existing `wsClients` and `msgQueue`:
-```
-const wsClientsByStealth = new Map();   // stealthId → WebSocket
-const msgQueueByStealth  = new Map();   // stealthId → [{ ...payload, queuedAt }]
+```js
+const wsClientsByContact = new Map();   // contactId → WebSocket
+const msgQueueByContact  = new Map();   // contactId → [{ ...payload, queuedAt }]
 ```
 
-Extend the hourly TTL eviction loop to also evict from `msgQueueByStealth` using identical TTL/max logic as `msgQueue`.
+Extend the hourly TTL eviction loop to also evict from `msgQueueByContact` using identical
+TTL/max logic as `msgQueue`.
 
 ---
 
-### Step 3 — Update WebSocket connection handler (server.js)
+### Step F1-2 — Update WebSocket connection handler (server.js)
 
-**File:** `webapp/server.js`, `attachWss()` function (~lines 414–447)
-
-**3.1** In `wss.on('connection')`, extract both params:
-```
+In `wss.on('connection')`, extract both params:
+```js
 const wallet    = params.get('wallet');
-const stealthId = params.get('stealthId');
+const contactId = params.get('contactId');
 ```
 
-**3.2** Routing logic:
-- If valid `stealthId` present (base58, 32–44 chars) → stealthId-mode
-- Else if valid `wallet` present → legacy wallet-mode
-- Neither → close socket with `1008, 'Missing stealthId or wallet'`
+Routing logic:
+- Valid `contactId` (base58, 32–44 chars) → contactId-mode
+- Else valid `wallet` → legacy wallet-mode (keep working during transition)
+- Neither → close `1008, 'Missing contactId or wallet'`
 
-**3.3** stealthId-mode:
-- Register: `wsClientsByStealth.set(stealthId, ws)`
-- **Also** register in legacy `wsClients` keyed by wallet (looked up via `stealthIdToWallet.get(stealthId)`) during transition period — allows old-client senders to still reach new-client receivers
-- Flush `msgQueueByStealth.get(stealthId)` on connect (same pattern as existing queue flush)
-- On close: `if (wsClientsByStealth.get(stealthId) === ws) wsClientsByStealth.delete(stealthId)`
+**contactId-mode:**
+- Register: `wsClientsByContact.set(contactId, ws)`
+- Cross-register in legacy `wsClients` keyed by wallet (looked up via `contactIdToWallet.get(contactId)`)
+  during transition — allows old-client senders to reach new-client receivers
+- Flush `msgQueueByContact.get(contactId)` on connect
+- On close: `if (wsClientsByContact.get(contactId) === ws) wsClientsByContact.delete(contactId)`
 
-**3.4** Legacy wallet-mode: existing logic unchanged. Keep `wsClients` registrations working.
+**Legacy wallet-mode:** existing logic unchanged.
 
 ---
 
-### Step 4 — Update POST /api/relay routing (server.js)
+### Step F1-3 — Update POST /api/relay (server.js)
 
-**File:** `webapp/server.js`, `POST /api/relay` (~lines 246–271)
-
-**4.1** The `to` field will be either a stealthId or wallet address. Try stealthId first:
-```
-const ws = wsClientsByStealth.get(to) || wsClients.get(to);
-```
-
-**4.2** For offline queuing: if `stealthIdToWallet.has(to)`, enqueue to `msgQueueByStealth`; otherwise enqueue to legacy `msgQueue`. Apply same TTL/max caps.
-
----
-
-### Step 5 — Update POST /api/signal (server.js)
-
-**File:** `webapp/server.js`, `POST /api/signal` (~lines 275–289)
-
-Apply same dual-lookup: `wsClientsByStealth.get(to) || wsClients.get(to)`
-
----
-
-### Step 6 — Update connectRelay() (xchat.js)
-
-**File:** `webapp/public/xchat.js`, `connectRelay()` (~line 770)
-
-Change WebSocket URL at ~line 775 from:
+The `to` field will be either a contactId or wallet. Try contactId first:
 ```js
-const url = `${proto}//${location.host}/ws?wallet=${encodeURIComponent(state.wallet)}`;
+const ws = wsClientsByContact.get(to) || wsClients.get(to);
 ```
-to:
+
+For offline queuing: if `contactIdToWallet.has(to)`, enqueue to `msgQueueByContact`;
+otherwise enqueue to legacy `msgQueue`. Same TTL/max caps.
+
+---
+
+### Step F1-4 — Update POST /api/signal (server.js)
+
+Apply dual-lookup: `wsClientsByContact.get(to) || wsClients.get(to)`
+
+---
+
+### Step F1-5 — Update connectRelay() (xchat.js)
+
 ```js
-const stealthId = state.pqIdentity?.stealthIdB58;
-const url = stealthId
-    ? `${proto}//${location.host}/ws?stealthId=${encodeURIComponent(stealthId)}`
+const contactId = state.pqIdentity?.contactIdB58;
+const url = contactId
+    ? `${proto}//${location.host}/ws?contactId=${encodeURIComponent(contactId)}`
     : `${proto}//${location.host}/ws?wallet=${encodeURIComponent(state.wallet)}`;
 ```
-Fallback ensures no silent failure if called before identity is ready.
 
 ---
 
-### Step 7 — Update xchatSendMessage() (xchat.js)
+### Step F1-6 — Update xchatSendMessage() (xchat.js)
 
-**File:** `webapp/public/xchat.js`, `xchatSendMessage()` (~lines 495–544)
-
-**7.1** `to` field in relay POST body: prefer contact's stealthId:
+`to` field: prefer contact's contactId:
 ```js
-const toAddress = contact.stealthIdB58 || to;
-```
-`contact.stealthIdB58` is already stored on every contact (populated in `getOrCreateContact()`).
-
-**7.2** `from` field in relay POST body: change to stealthId:
-```js
-from: state.pqIdentity?.stealthIdB58 || state.wallet
+const toAddress = contact.contactIdB58 || to;
 ```
 
-**7.3** Apply same stealthId preference to `to` field everywhere in xchat.js that posts to `/api/relay` with a wallet address: typing indicators, read receipts. Pattern: `contact.stealthIdB58 || walletAddress`.
+`from` field:
+```js
+from: state.pqIdentity?.contactIdB58 || state.wallet
+```
+
+Apply same contactId preference to typing indicators, read receipts: `contact.contactIdB58 || walletAddress`.
 
 ---
 
-### Step 8 — Add resolveStealthToWallet() + update processIncomingMessage() (xchat.js)
+### Step F1-7 — Add resolveContactIdToWallet() + update processIncomingMessage() (xchat.js)
 
-**File:** `webapp/public/xchat.js`
+**New function `resolveContactIdToWallet(fromField)`:**
+- Iterate `state.contacts`: if any contact has `.contactIdB58 === fromField`, return that
+  contact's wallet key
+- If not found locally: fetch `GET /api/identity/contact/${fromField}`
+- If response has wallet... wait — the endpoint does NOT return wallet (by design, F0-4.4).
+  Instead: the response has `{ contactId, mlKemPubKey, signPubKey }`. Use mlKemPubKey to find
+  the matching contact in state.contacts. If still not found, the message is from an unknown
+  sender — show a "New contact" prompt and store the contactId.
+- Fallback: return `fromField` as-is (unknown sender edge case, treated as address)
 
-**8.1** New function `resolveStealthToWallet(fromField)`:
-- Iterate `state.contacts`: if any contact has `.stealthIdB58 === fromField`, return that contact's wallet key
-- If not found locally: fetch `GET /api/identity/stealth/${fromField}` on the relay
-- If response has `.wallet`, return it
-- Fallback: return `fromField` as-is (unknown sender edge case)
-
-**8.2** In `processIncomingMessage()` (~line 666), change:
+**In `processIncomingMessage()`, change:**
 ```js
-const contactAddress = msg.from;
+const contactAddress = await resolveContactIdToWallet(msg.from);
 ```
-to:
-```js
-const contactAddress = await resolveStealthToWallet(msg.from);
-```
-
-The rest of `processIncomingMessage()` uses `contactAddress` for contact keying — no other changes needed there.
 
 ---
 
-### Step 9 — Update xchat-calls.js (low priority, after main routing is stable)
-
-**File:** `webapp/public/xchat-calls.js`
+### Step F1-8 — Update xchat-calls.js
 
 In signal payloads:
-- `from`: `state.pqIdentity?.stealthIdB58 || state.wallet`
-- `to`: `contact.stealthIdB58 || contactAddress`
+- `from`: `state.pqIdentity?.contactIdB58 || state.wallet`
+- `to`: `contact.contactIdB58 || contactAddress`
 
 ---
 
-### Step 10 — Migration strategy
+### Step F1-9 — Migration strategy
 
-**10.1** Server changes (Steps 1–5) are additive and backward-compatible. Old `?wallet=` clients still work.
-
-**10.2** The cross-registration in Step 3.3 (new clients also register in `wsClients` by wallet) allows old senders to reach new receivers. Remove this after all clients update.
-
-**10.3** `POST /api/relay` dual-lookup handles mixed old/new clients transparently.
-
-**10.4** Remove legacy wallet-mode WebSocket support in a future cleanup pass once all clients have updated.
+- Server changes (F1-1 to F1-4) are additive and backward-compatible
+- Cross-registration in F1-2 lets old senders reach new receivers
+- Dual-lookup in `/api/relay` handles mixed old/new clients
+- Remove legacy wallet-mode after all clients have updated
 
 ---
 
-### Step 11 — Deployment
+### Step F1-10 — Deployment
 
-- Bump version: `xchat.js?v=20260309a` in `index.html` and `xchat.html`
+- Bump version: `xchat.js?v=20260309b`
 - `pm2 restart qchat-server`
-- Update `CLAUDE.md`: move StealthId routing from "Next" to implemented
-- Update `SECURITY-AUDIT` notes: relay metadata leak is now fixed
-- Log both connection modes in server startup output
+- Update CLAUDE.md: relay routes by contactId, wallet never seen by relay
+- Verify: WS connection URL uses `?contactId=` in browser Network tab
+- Verify: `/api/relay` POST body `to` field is contactId (not wallet)
 
 ---
 
 ## FEATURE 2: IPFS Message History (Persistent Cross-Device)
 
 ### Goal
-Persist all chat messages to IPFS. On any device: connect wallet → re-derive same keys → recover full history. No seed phrase, no export/import, no manual backup.
+Persist all chat messages to IPFS. On any device: connect wallet → re-derive same keys →
+recover full history. No seed phrase, no export/import, no manual backup.
+
+**Compared to original plan: only change is `/xchat/{contactIdB58}` replaces
+`/xchat/{stealthIdB58}` as the MFS root path. Everything else unchanged.**
 
 ### Key design decisions
 
@@ -215,15 +461,15 @@ signPrivKey  (from wallet login — already available)
     ▼  HKDF(signPrivKey, salt=∅, info='xchat-history-v1', len=32)
 masterHistoryKey  (no contact needed — bootstrappable from wallet alone)
     │
-    ├─▶ encrypts root file at /xchat/{stealthIdB58} on IPFS MFS
+    ├─▶ encrypts root file at /xchat/{contactIdB58} on IPFS MFS
     │
-    └─▶ HKDF(masterHistoryKey, salt=∅, info=contactWallet+'-'+period, 'xchat-conv-chunk-v1')
+    └─▶ HKDF(masterHistoryKey, salt=∅, info=contactWallet+'-'+period+'-xchat-conv-chunk-v1')
             └─▶ per-chunk AES-256-GCM key (one per contact per 30-day window)
 ```
 
 **Storage layout:**
-- ONE IPFS MFS path per user: `/xchat/{stealthIdB58}` — single encrypted root file
-- All conversation chunks: content-addressed only (no MFS paths) — uploaded via `/api/v0/add`
+- ONE IPFS MFS path per user: `/xchat/{contactIdB58}` — single encrypted root file
+- All conversation chunks: content-addressed only (anonymous CIDs via `/api/v0/add`)
 - Root padded to 4KB blocks before encryption — hides contact count from IPFS operator
 
 **Root file (plaintext, before encryption + padding):**
@@ -236,453 +482,114 @@ masterHistoryKey  (no contact needed — bootstrappable from wallet alone)
       "id": "base64(sha256(masterHistoryKey || utf8(contactWallet)))",
       "chunks": [
         { "period": "2026-01", "cid": "QmAbc..." },
-        { "period": "2026-02", "cid": "QmDef..." },
         { "period": "2026-03", "cid": "QmGhi..." }
       ]
     }
   ]
 }
 ```
-- `id` = opaque hash — operator sees nothing, you can re-derive from known contacts
-- `seq` = logical sequence number, incremented on every write (no wall-clock dependency)
-- No wallet addresses in plaintext anywhere in root file
-
-**Chunk file (plaintext, before encryption — NOT padded):**
-```json
-{
-  "contactWallet": "4p3nEE...",
-  "period": "2026-03",
-  "messages": [ ...message objects... ]
-}
-```
+- `id` = opaque hash — operator sees nothing; you re-derive from known contacts
+- `seq` = logical sequence number, monotonically incrementing (no wall-clock dependency)
+- No wallet addresses, no contactIds in plaintext root
 
 **Sync triggers:**
-- Debounced: 15 seconds after last new message (resets on each new message)
-- Periodic: every 5 minutes (setInterval)
-- On logout: final flush before session clear (5-second timeout)
+- Debounced: 15 seconds after last new message
+- Periodic: every 5 minutes
+- On logout: final flush (5-second timeout)
 
 **Load triggers:**
-- On login: fetch root → load most recent chunk per conversation → merge with localStorage
+- On login: fetch root → load most recent chunk per known conversation
 - On conversation open: load current chunk if not cached
-- On scroll to top of loaded messages: lazy-load previous 30-day chunk
+- On scroll to top: lazy-load previous 30-day chunk
 
 **Conflict resolution (multi-device):**
 - Read-before-write on every root update
-- Merge = union of all conversation IDs + union of all chunks by period
-- Same (id, period) conflict: prefer local (just written) — add remote's unique chunks
+- Merge = union conversation IDs + union chunks by period
 - `seq = max(local, remote) + 1`
-- Retry on write failure (reschedule after 30 seconds)
+- Retry on write failure after 30 seconds
 
-**Deletion (MVP):** local-only — document "deletion may reappear on other devices until all sync"
-
-**Padding spec (agreed with Theo):**
-- Pad plaintext to `ceil(len / 4096) * 4096` bytes with zero bytes BEFORE encryption
-- Strip trailing zero bytes AFTER decryption
-- Minimum size: 4096 bytes (one block even if content is tiny)
-
-**Cold start on new device:**
-- Root decrypts → conversation `id` fields are opaque hashes
-- For each known contact in localStorage: re-derive `id` → match → load chunks
-- For unknown contacts: chunk content reveals `contactWallet` once decrypted → add to contacts
-- Contacts fully rebuild as chunks are opened / messages received
-
-**Privacy threat model:**
-- Fully hidden: message content, contact wallet addresses, conversation structure
-- Partially hidden: contact count (within 4KB block boundary — rough range only)
-- Residual leaks: upload timing, chunk sizes (message volume), CID fetch correlation
-- Acceptable: at parity with or better than Signal's server-side metadata
+**Padding spec:**
+- Pad to `ceil(len / 4096) * 4096` bytes with zeros before encryption
+- Strip trailing zeros after decryption
+- Minimum 4096 bytes
 
 ---
 
-### Step 1 — Add crypto primitives (xchat-pq-crypto.js)
+### Step F2-1 — Add crypto primitives (xchat-pq-crypto.js)
 
-**File:** `webapp/public/xchat-pq-crypto.js`
-
-Add three new exported functions following the exact style of existing HKDF-based functions in the file:
-
-**1.1** `export function deriveHistoryKey(signPrivKey)`
-```
+**F2-1.1** `export function deriveHistoryKey(signPrivKey)`
+```js
 return hkdf(sha256, signPrivKey, new Uint8Array(0), enc(HISTORY_INFO), 32);
 ```
 
-**1.2** `export function deriveChunkKey(masterHistoryKey, contactWallet, period)`
+**F2-1.2** `export function deriveChunkKey(masterHistoryKey, contactWallet, period)`
+```js
+return hkdf(sha256, masterHistoryKey, new Uint8Array(0),
+            enc(contactWallet + '-' + period + '-' + CHUNK_INFO), 32);
 ```
-return hkdf(sha256, masterHistoryKey, new Uint8Array(0), enc(contactWallet + '-' + period + '-' + CHUNK_INFO), 32);
-```
-Note: pack contactWallet + period + domain separator into the info field since HKDF salt is unused here.
 
-**1.3** `export function deriveConversationId(masterHistoryKey, contactWallet)`
-```
+**F2-1.3** `export function deriveConversationId(masterHistoryKey, contactWallet)`
+```js
 const combined = new Uint8Array(masterHistoryKey.length + enc(contactWallet).length);
 combined.set(masterHistoryKey);
 combined.set(enc(contactWallet), masterHistoryKey.length);
 return b64encode(sha256(combined));
 ```
-Returns a base64 string — used as the opaque `id` in the root file.
 
-**1.4** Add constants near the existing `RECEIPT_INFO` and `STEALTH_INFO`:
-```
+**F2-1.4** Add constants:
+```js
 export const HISTORY_INFO = 'xchat-history-v1';
 export const CHUNK_INFO   = 'xchat-conv-chunk-v1';
 ```
 
 ---
 
-### Step 2 — Create xchat-history.js
+### Step F2-2 — Create xchat-history.js
 
-**File:** `webapp/public/xchat-history.js` (new file)
-
-#### 2.1 Imports
-```js
-import { deriveHistoryKey, deriveChunkKey, deriveConversationId } from './xchat-pq-crypto.js';
-import { gcm } from 'https://esm.sh/@noble/ciphers@0.6.0/aes.js';
-import { randomBytes } from 'https://esm.sh/@noble/ciphers@0.6.0/webcrypto.js';
-import { sha256 } from 'https://esm.sh/@noble/hashes@1.4.0/sha256.js';
-```
-Use same version pinning as xchat-pq-crypto.js.
-
-#### 2.2 Constants
-```js
-const IPFS_API        = 'https://vault.x1.xyz/ipfs';
-const MFS_ROOT        = '/xchat/';
-const ROOT_BLOCK_SIZE = 4096;
-const SYNC_DEBOUNCE   = 15_000;   // ms
-const SYNC_INTERVAL   = 5 * 60 * 1000;
-const FLUSH_TIMEOUT   = 5_000;    // ms — max wait on logout
-```
-
-#### 2.3 Module-level state
-```js
-let _masterKey       = null;   // Uint8Array(32)
-let _stealthId       = null;   // string (base58)
-let _root            = null;   // { v, seq, conversations }
-let _chunkCache      = new Map();   // 'wallet:period' → chunkObj
-let _loadedPeriods   = new Map();   // wallet → Set<period>
-let _dirty           = new Set();   // contactWallets with unsynced messages
-let _debounceTimer   = null;
-let _periodicTimer   = null;
-let _initialized     = false;
-let _historyCallbacks = {};     // { getContacts, getMessages, getOrCreateContact }
-```
-
-#### 2.4 IPFS low-level functions
-
-**`async function ipfsAdd(bytes)`**
-- `POST ${IPFS_API}/api/v0/add?pin=true` with FormData containing a Blob
-- Returns CID string from `response.json().Hash`
-
-**`async function ipfsCat(cid)`**
-- `POST ${IPFS_API}/api/v0/cat?arg=${encodeURIComponent(cid)}`
-- Returns `new Uint8Array(await res.arrayBuffer())`
-
-**`async function mfsWrite(path, bytes)`**
-- `POST ${IPFS_API}/api/v0/files/write?arg=${encodeURIComponent(path)}&create=true&truncate=true`
-- Body: bytes directly
-- If vault.x1.xyz returns 405/501 (MFS unsupported): fall back to storing CID in localStorage as `xchat-history-root-${_stealthId}`
-
-**`async function mfsRead(path)`**
-- `POST ${IPFS_API}/api/v0/files/read?arg=${encodeURIComponent(path)}`
-- Returns `new Uint8Array(await res.arrayBuffer())`
-- Throws `class HistoryNotFoundError extends Error {}` on 404/500
-
-#### 2.5 Padding helpers
-
-**`function padToBlock(plaintext)`**
-```js
-const target = Math.max(ROOT_BLOCK_SIZE, Math.ceil(plaintext.length / ROOT_BLOCK_SIZE) * ROOT_BLOCK_SIZE);
-const out = new Uint8Array(target);
-out.set(plaintext);
-return out;
-```
-
-**`function unpad(bytes)`**
-```js
-let end = bytes.length;
-while (end > 0 && bytes[end - 1] === 0) end--;
-return bytes.slice(0, end);
-```
-
-#### 2.6 Encrypt/decrypt helpers
-
-**`function encryptBlob(key, plaintextBytes)`**
-```js
-const iv  = randomBytes(12);
-const ct  = gcm(key, iv).encrypt(plaintextBytes);
-const out = new Uint8Array(12 + ct.length);
-out.set(iv); out.set(ct, 12);
-return out;
-```
-
-**`function decryptBlob(key, blob)`**
-```js
-const iv = blob.slice(0, 12);
-const ct = blob.slice(12);
-return gcm(key, iv).decrypt(ct);   // throws on auth tag failure
-```
-
-**`function encryptRoot(rootObj)`** — uses `_masterKey`, pads before encrypt
-```js
-const plain = new TextEncoder().encode(JSON.stringify(rootObj));
-const padded = padToBlock(plain);
-return encryptBlob(_masterKey, padded);
-```
-
-**`function decryptRoot(blob)`** — decrypts + unpads + parses
-```js
-const padded = decryptBlob(_masterKey, blob);
-const plain  = unpad(padded);
-return JSON.parse(new TextDecoder().decode(plain));
-```
-
-**`function encryptChunk(contactWallet, period, chunkObj)`**
-```js
-const key   = deriveChunkKey(_masterKey, contactWallet, period);
-const plain = new TextEncoder().encode(JSON.stringify(chunkObj));
-return encryptBlob(key, plain);
-```
-
-**`function decryptChunk(contactWallet, period, blob)`**
-```js
-const key   = deriveChunkKey(_masterKey, contactWallet, period);
-const plain = decryptBlob(key, blob);
-return JSON.parse(new TextDecoder().decode(plain));
-```
-
-#### 2.7 `export function setHistoryCallbacks(callbacks)`
-```js
-_historyCallbacks = callbacks;
-// { getContacts: () => Map, getMessages: () => Map, getOrCreateContact: async fn }
-```
-
-#### 2.8 `export async function initHistory(signPrivKey, stealthIdB58)`
-1. `_masterKey  = deriveHistoryKey(signPrivKey)`
-2. `_stealthId  = stealthIdB58`
-3. `_initialized = true`
-4. `_periodicTimer = setInterval(flushAll, SYNC_INTERVAL)`
-
-Does NOT load history — caller calls `loadAllHistory()` separately.
-
-#### 2.9 `export async function loadAllHistory()`
-1. Fetch root from MFS:
-   ```js
-   try {
-       const blob = await mfsRead(MFS_ROOT + _stealthId);
-       _root = decryptRoot(blob);
-   } catch (e) {
-       if (e instanceof HistoryNotFoundError) {
-           _root = { v: 1, seq: 0, conversations: [] };
-           return;  // no history yet
-       }
-       console.warn('[History] Root decrypt failed:', e.message);
-       _root = { v: 1, seq: 0, conversations: [] };
-       return;
-   }
-   ```
-
-2. Resolve known contacts:
-   ```js
-   const contacts = _historyCallbacks.getContacts();
-   for (const [wallet] of contacts) {
-       const convId = deriveConversationId(_masterKey, wallet);
-       const entry  = _root.conversations.find(c => c.id === convId);
-       if (!entry || entry.chunks.length === 0) continue;
-       const latest = [...entry.chunks].sort((a,b) => b.period.localeCompare(a.period))[0];
-       await _loadAndMergeChunk(wallet, latest.period);
-   }
-   ```
-
-3. Cold-start discovery — for any conversation entry in root whose id is NOT matched by known contacts:
-   - Skip for now; will be resolved when `loadConversation()` is called or a message arrives
-   - (Chunk content reveals `contactWallet` once decrypted — happens lazily)
-
-#### 2.10 `export async function loadConversation(contactWallet)`
-1. `const period = _currentPeriod()`
-2. If `_chunkCache.has(contactWallet + ':' + period)` — return cached messages
-3. `await _loadAndMergeChunk(contactWallet, period)`
-
-#### 2.11 `export async function loadOlderChunk(contactWallet)`
-1. Find conversation entry in `_root.conversations`
-2. Get loaded periods for this contact: `_loadedPeriods.get(contactWallet) || new Set()`
-3. Find the most recent period NOT yet loaded (sorted descending)
-4. If none: return `[]` (all history loaded)
-5. `return await _loadAndMergeChunk(contactWallet, olderPeriod)`
-
-#### 2.12 `export function syncConversation(contactWallet)` (debounce trigger)
-```js
-_dirty.add(contactWallet);
-clearTimeout(_debounceTimer);
-_debounceTimer = setTimeout(_flushDirty, SYNC_DEBOUNCE);
-```
-
-#### 2.13 `async function _flushDirty()` (internal)
-```js
-for (const wallet of _dirty) {
-    await _writeChunk(wallet, _currentPeriod()).catch(e => console.warn('[History] Chunk write failed:', e.message));
-}
-_dirty.clear();
-await _writeRoot().catch(e => console.warn('[History] Root write failed:', e.message));
-```
-
-#### 2.14 `export async function flushAll()`
-```js
-const contacts = _historyCallbacks.getContacts();
-for (const [wallet] of contacts) {
-    await _writeChunk(wallet, _currentPeriod()).catch(e => console.warn('[History] Chunk write failed:', e.message));
-}
-await _writeRoot().catch(e => console.warn('[History] Root write failed:', e.message));
-```
-
-#### 2.15 `async function _writeChunk(contactWallet, period)` (internal)
-1. Get messages: `const allMsgs = _historyCallbacks.getMessages().get(contactWallet) || []`
-2. Filter to period: `msgs = allMsgs.filter(m => _msgPeriod(m) === period)` where `_msgPeriod(m) = new Date(m.timestamp).toISOString().slice(0,7)`
-3. If `msgs.length === 0`: return (skip empty chunks)
-4. `const chunkObj = { contactWallet, period, messages: msgs }`
-5. `const blob = encryptChunk(contactWallet, period, chunkObj)`
-6. `const cid  = await ipfsAdd(blob)`
-7. Update `_chunkCache.set(contactWallet + ':' + period, chunkObj)`
-8. Update `_root`: find/create conversation entry by `deriveConversationId(_masterKey, contactWallet)`, upsert `{ period, cid }` in `entry.chunks` (replace existing same-period entry if present)
-
-#### 2.16 `async function _writeRoot()` (internal — read-merge-write)
-1. `_root.seq++`
-2. Try to read live root from MFS:
-   ```js
-   let liveRoot = null;
-   try {
-       const liveBlob = await mfsRead(MFS_ROOT + _stealthId);
-       liveRoot = decryptRoot(liveBlob);
-   } catch (_) {}
-   ```
-3. If `liveRoot && liveRoot.seq >= _root.seq - 1`:
-   - Merge: for each conversation in `liveRoot.conversations`, if its `id` is not in `_root.conversations`, add it
-   - For same-id entries: union chunks by period; keep local CID for periods we just wrote, add remote CIDs for periods we don't have
-   - `_root.seq = Math.max(_root.seq, liveRoot.seq) + 1`
-4. Encrypt + pad + write:
-   ```js
-   const blob = encryptRoot(_root);
-   await mfsWrite(MFS_ROOT + _stealthId, blob);
-   ```
-5. On failure: `setTimeout(_writeRoot, 30_000)` — retry in 30 seconds
-
-#### 2.17 `async function _loadAndMergeChunk(contactWallet, period)` (internal)
-1. Cache key: `const key = contactWallet + ':' + period`
-2. If cached: skip load, just merge
-3. Find CID: `const entry = _root.conversations.find(c => c.id === deriveConversationId(_masterKey, contactWallet))`; find chunk with matching period
-4. If no CID: `chunkObj = { contactWallet, period, messages: [] }`; skip IPFS fetch
-5. Else: `const blob = await ipfsCat(cid)`; `chunkObj = decryptChunk(contactWallet, period, blob)`
-6. Cache it: `_chunkCache.set(key, chunkObj)`
-7. Track loaded: `_loadedPeriods.get(contactWallet)?.add(period) ?? _loadedPeriods.set(contactWallet, new Set([period]))`
-8. Merge into state.messages:
-   ```js
-   const msgs     = _historyCallbacks.getMessages();
-   const existing = msgs.get(contactWallet) || [];
-   const existIds = new Set(existing.map(m => m.id));
-   const toAdd    = chunkObj.messages.filter(m => !existIds.has(m.id));
-   if (toAdd.length > 0) {
-       const merged = [...existing, ...toAdd].sort((a,b) => a.timestamp - b.timestamp);
-       msgs.set(contactWallet, merged);
-   }
-   ```
-9. Return `chunkObj.messages`
-
-#### 2.18 Helpers
-```js
-function _currentPeriod() { return new Date().toISOString().slice(0, 7); }
-function _msgPeriod(msg)   { return new Date(msg.timestamp || Date.now()).toISOString().slice(0, 7); }
-```
+New file `webapp/public/xchat-history.js`. Full module spec — see original plan above
+(Steps 2.1–2.18 from the previous version). The ONLY change from the original:
+- `MFS_ROOT = '/xchat/'` — root path built as `MFS_ROOT + _contactId`
+- Module-level state: `let _contactId = null;` (was `_stealthId`)
+- `initHistory(signPrivKey, contactIdB58)`: sets `_contactId = contactIdB58`
+- All MFS read/write paths use `_contactId`
 
 ---
 
-### Step 3 — Integrate into xchat.js
+### Step F2-3 — Integrate into xchat.js
 
-**File:** `webapp/public/xchat.js`
+**F2-3.1** Import xchat-history.js module
 
-**3.1** Add import at top of file (after existing imports):
+**F2-3.2** In `connectWallet()`, after `saveIdentityToSession()`:
 ```js
-import {
-    initHistory, loadAllHistory, loadConversation,
-    loadOlderChunk, syncConversation, flushAll as flushHistory,
-    setHistoryCallbacks,
-} from './xchat-history.js';
-```
-
-**3.2** Add `_historyInitialized = false` to module-level state.
-
-**3.3** In `connectWallet()`, after `saveIdentityToSession(identity)` (~line 3916):
-```js
-setHistoryCallbacks({
-    getContacts:        () => state.contacts,
-    getMessages:        () => state.messages,
-    getOrCreateContact,
-});
-await initHistory(identity.signPrivKey, identity.stealthIdB58);
+setHistoryCallbacks({ getContacts: () => state.contacts, getMessages: () => state.messages, getOrCreateContact });
+await initHistory(identity.signPrivKey, identity.contactIdB58);   // was stealthIdB58
 _historyInitialized = true;
 ```
 
-**3.4** In `connectWallet()`, after `loadPersistedContacts()` (~line 3938):
+**F2-3.3** Load history after `loadPersistedContacts()`:
 ```js
 try { await loadAllHistory(); }
-catch (e) { console.warn('[History] Load failed, using localStorage only:', e.message); }
+catch (e) { console.warn('[History] Load failed:', e.message); }
 ```
 
-**3.5** Repeat 3.3 and 3.4 in `tryAutoReconnect()` at equivalent positions.
+**F2-3.4** Repeat in `tryAutoReconnect()`.
 
-**3.6** In `addMessageToChat()` (~line 1335), after `persistMessages(address)`:
+**F2-3.5** In `addMessageToChat()`, after `persistMessages()`:
 ```js
 if (_historyInitialized) syncConversation(address);
 ```
 
-**3.7** Wherever `state.activeChat` is set on conversation open, add after:
-```js
-if (_historyInitialized) {
-    loadConversation(contactWallet)
-        .then(() => { if (state.activeChat === contactWallet) renderMessages(); })
-        .catch(e => console.warn('[History] loadConversation failed:', e.message));
-}
-```
+**F2-3.6** On conversation open: trigger `loadConversation(contactWallet)`.
 
-**3.8** Add scroll listener on `#messagesContainer` (or extend existing scroll handler):
-```js
-container.addEventListener('scroll', () => {
-    if (container.scrollTop < 50 && !_historyLoadingOlder && _historyInitialized && state.activeChat) {
-        _historyLoadingOlder = true;
-        document.getElementById('historyLoadingBar')?.classList.remove('hidden');
-        loadOlderChunk(state.activeChat)
-            .then(msgs => {
-                if (msgs?.length && state.activeChat) {
-                    const savedHeight = container.scrollHeight;
-                    renderMessages();
-                    container.scrollTop += container.scrollHeight - savedHeight;
-                }
-            })
-            .catch(e => console.warn('[History] loadOlderChunk failed:', e.message))
-            .finally(() => {
-                _historyLoadingOlder = false;
-                document.getElementById('historyLoadingBar')?.classList.add('hidden');
-            });
-    }
-});
-```
+**F2-3.7** Scroll-to-top listener: trigger `loadOlderChunk(state.activeChat)`.
 
-Add `let _historyLoadingOlder = false;` to module-level state.
-
-**3.9** In `disconnectWallet()`, make it `async`, at very beginning:
-```js
-try { await Promise.race([flushHistory(), new Promise(r => setTimeout(r, FLUSH_TIMEOUT))]); } catch (_) {}
-```
-
-**3.10** In disconnect cleanup, reset:
-```js
-_historyInitialized = false;
-_historyLoadingOlder = false;
-```
+**F2-3.8** In `disconnectWallet()` (make async): flush before clearing session.
 
 ---
 
-### Step 4 — index.html changes
+### Step F2-4 — index.html
 
-**File:** `webapp/public/index.html`
-
-**4.1** Add history loading bar element, just above `#messagesContainer`:
+Add history loading bar above `#messagesContainer`:
 ```html
 <div id="historyLoadingBar" class="hidden"
      style="text-align:center;padding:6px;color:rgba(0,255,255,0.5);font-size:12px;letter-spacing:1px;">
@@ -690,118 +597,100 @@ _historyLoadingOlder = false;
 </div>
 ```
 
-**4.2** No new `<script>` tag needed — xchat.js imports xchat-history.js as an ES module.
-
 ---
 
-### Step 5 — styles-additions.css (optional polish)
+### Step F2-5 — Fallback if IPFS MFS unavailable
 
-Add to `styles-additions.css`:
-```css
-#historyLoadingBar {
-    border-bottom: 1px solid rgba(0,255,255,0.15);
-    background: rgba(0,255,255,0.04);
-}
-```
-
----
-
-### Step 6 — Fallback if IPFS MFS is unavailable
-
-If vault.x1.xyz does not support `/api/v0/files/write` or `/api/v0/files/read`:
-
-- `mfsWrite(path, bytes)`: upload bytes via `ipfsAdd(bytes)` → store resulting CID in `localStorage` as `xchat-history-root-${_stealthId}`
+If `vault.x1.xyz` does not support `/api/v0/files/write` or `/api/v0/files/read`:
+- `mfsWrite(path, bytes)`: upload via `ipfsAdd(bytes)` → store CID in localStorage as
+  `xchat-history-root-${_contactId}`
 - `mfsRead(path)`: read CID from localStorage, fetch via `ipfsCat(cid)`
 
-This fallback means history is not cross-device (CID is in localStorage, not on IPFS MFS), but it provides persistence within the same browser. Document clearly: "Cross-device sync requires vault.x1.xyz MFS support."
-
-Verify MFS support early in development by making a test write/read call in `initHistory()`. If it fails, set a `_mfsFallback = true` flag and use localStorage CID storage.
+**Verify MFS support first** (curl test against vault.x1.xyz) before implementing the main path.
 
 ---
 
-### Step 7 — Error handling summary
+### Step F2-6 — Deployment
 
-| Failure point | Behaviour |
-|---|---|
-| `mfsRead` on first login | `HistoryNotFoundError` → empty root, log info |
-| `decryptRoot` fails | Log warn, use empty root — never crash login |
-| `ipfsCat` fails | Log warn, chunk returns empty — localStorage messages still show |
-| `ipfsAdd` fails | Log warn, dirty flag stays set, retried on next periodic sync |
-| `_writeRoot` fails | Log warn, retry after 30s |
-| IPFS fully offline | All operations degrade silently, localStorage-only mode |
-| Logout flush timeout (>5s) | Abort, proceed with logout — next login will re-sync pending messages |
+- Bump version: `xchat.js?v=20260309c` (or next letter after F1)
+- No server restart needed (pure frontend)
+- Test on two devices: login same wallet → verify message history recovers
+- Update CLAUDE.md with xchat-history.js in key files table
 
 ---
 
-### Step 8 — Privacy threat model (document in xchat-history.js header)
+## Open Questions to Verify Before Coding
 
-```
-PRIVACY MODEL — IPFS Message History
-======================================
-Fully protected:
-  - Message content (AES-256-GCM, keys never leave device)
-  - Contact wallet addresses (only inside encrypted chunks, never in plaintext root)
-  - Conversation structure (root padded to 4KB blocks — contact count hidden within block range)
+1. **Does vault.x1.xyz support IPFS MFS endpoints?**
+   (`/api/v0/files/write`, `/api/v0/files/read`) — Test with curl before implementing F2.
 
-Partially protected:
-  - Contact count: hidden within a 4KB block boundary. Fine-grained count visible
-    once you cross a block boundary (~50-100 contacts per block at typical entry size).
+2. **On-chain program upgrade vs redeploy?**
+   If upgrade authority is set and the binary is upgradeable, `anchor upgrade` keeps the program ID.
+   Otherwise a new deploy gives a new ID → must update `XCHAT_PQ_PROGRAM_ID` in xchat-pq-chain.js.
 
-Residual leaks (acceptable — documented, not fixable without mix networks):
-  - Upload timing: sync events reveal when you are active
-  - Chunk sizes: approximate message volume per 30-day window per contact
-  - CID fetch correlation: if IPFS node logs IPs fetching CIDs, two parties fetching
-    the same CID from different IPs could be correlated (they shared a conversation)
-  - Root update frequency: frequent rewriters are visibly active users
+3. **What is the `msg.id` field?**
+   Used in merge deduplication in F2. Verify every message object has a unique `.id`.
+   If not, use `timestamp + contactWallet` as composite deduplication key.
 
-Comparison: at parity with or better than Signal's server-side metadata exposure.
-The storage operator (vault.x1.xyz) is not a single point of trust — content is
-content-addressed and can be fetched from any IPFS gateway.
-```
+4. **`disconnectWallet()` async safety:**
+   Making it async for the logout flush. Verify no callers depend on synchronous return.
 
----
-
-### Step 9 — Deployment
-
-- Bump version: `xchat.js?v=20260309b` (or next letter after Feature 1)
-- `xchat-history.js` served automatically from `webapp/public/` via existing `express.static`
-- No server restart needed for pure frontend additions
-- Test MFS support on vault.x1.xyz as first thing in implementation
-- Update `CLAUDE.md`: add xchat-history.js to key files table, document key hierarchy
+5. **resolveContactIdToWallet without wallet in response:**
+   F1-7 describes this — the `/api/identity/contact/:contactId` endpoint intentionally does not
+   return the wallet. The resolution uses mlKemPubKey matching. Verify this is sufficient to
+   uniquely identify a contact in state.contacts (it is — mlKemPubKey is 1184 bytes, collision
+   probability is negligible).
 
 ---
 
 ## Sequencing Summary
 
 ```
-Feature 1 (StealthId routing)     ~150 lines changed
-  server.js: Steps 1–5
-  xchat.js:  Steps 6–8
-  xchat-calls.js: Step 9 (low priority)
-  Deploy → verify social graph leak is gone
+Feature 0 (contactId)              ~120 lines changed across 5 files + Rust redeploy
+  programs/xchat_pq/src/lib.rs: F0-1  (Rust rename + redeploy)
+  xchat-pq-crypto.js:           F0-2  (deriveContactId, deriveIdentity update)
+  xchat-pq-chain.js:            F0-3  (PDA now uses contactId)
+  server.js:                    F0-4  (contactId endpoint, contactIdToWallet index)
+  xchat.js:                     F0-5  (identity flow, sharing, UI)
+  Deploy → verify contactId flows end-to-end, sharing bundle works
 
-Feature 2 (IPFS message history)  ~400 lines new
-  xchat-pq-crypto.js: Step 1 (3 new functions)
-  xchat-history.js:   Step 2 (new module, ~250 lines)
-  xchat.js:           Step 3 (integration hooks)
-  index.html:         Step 4 (loading bar)
-  Deploy → test on two devices → verify cross-device recovery
+Feature 1 (contactId routing)      ~120 lines changed
+  server.js: F1-1 to F1-4
+  xchat.js:  F1-5 to F1-7
+  xchat-calls.js: F1-8
+  Deploy → verify relay never sees wallet addresses, WS uses ?contactId=
+
+Feature 2 (IPFS message history)   ~400 lines new
+  xchat-pq-crypto.js: F2-1 (3 new functions)
+  xchat-history.js:   F2-2 (new module, ~250 lines)
+  xchat.js:           F2-3 (integration hooks)
+  index.html:         F2-4 (loading bar)
+  Deploy → test cross-device recovery
 ```
 
 ---
 
-## Open Questions to Verify Before Coding
+## What Cannot Break
 
-1. **Does vault.x1.xyz support IPFS MFS endpoints?** (`/api/v0/files/write`, `/api/v0/files/read`)
-   — Test with a curl call. If not supported, use the localStorage CID fallback from Step 6.
+| Component | Why safe |
+|---|---|
+| ML-KEM key exchange | mlKemPubKey/mlKemSecretKey unchanged |
+| Ed25519 message signing | signPrivKey/signPubKey unchanged; stealthId binding unchanged |
+| Message decryption | sharedSecret derivation unchanged |
+| Stealth address payments | Uses signPubKey for ECDH — no stealthId/contactId involved |
+| Payment receipts | Keyed to txSig × signPrivKey — unchanged |
+| File encryption | Uses X25519 from Ed25519 keys — unchanged |
 
-2. **What is the `msg.id` field?** Used in merge deduplication in `_loadAndMergeChunk`. Verify every message object has a unique `.id` field (or use `.timestamp + contactWallet` as composite key if not).
+## What Needs a Transition Period
 
-3. **Does `disconnectWallet()` need to be async?** Currently synchronous. Making it async for the flush timeout is a safe change but needs verification that no callers depend on synchronous behaviour.
-
-4. **stealthIdB58 field name:** Verify `state.pqIdentity.stealthIdB58` is the correct field name (vs `stealthId`). Check `loadIdentityFromSession()` and `saveIdentityToSession()` in xchat-pq-crypto.js.
-```
+| Item | Risk | Mitigation |
+|---|---|---|
+| Existing relay registrations | Old records have stealthId, not contactId | Client re-registers on next login (automatic) |
+| Contacts stored in localStorage | No contactIdB58 field | `getOrCreateContact()` re-fetches and updates on next send |
+| On-chain PDAs with stealthId | Old PDA cannot be migrated | Old users lose on-chain anchor; they re-register with new program → new PDA with contactId |
+| Message verification (stealthId binding) | Old messages: still verified with old stealthId binding | Keep stealthId in identity — backward compatible |
 
 ---
 
-*Plan written 2026-03-09. Implements two features: StealthId relay routing (stops active social graph leak) followed by IPFS message history (cross-device persistence). Both features are independent and can be deployed separately.*
+*Plan revised 2026-03-09. Feature 0 (contactId) is a new prerequisite — implement before routing
+or IPFS. On-chain program redeployment is the only irreversible step; do it first in isolation.*
