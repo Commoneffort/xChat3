@@ -2196,6 +2196,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xchat_pq_v2"
+version = "0.2.0"
+dependencies = [
+ "anchor-lang",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"

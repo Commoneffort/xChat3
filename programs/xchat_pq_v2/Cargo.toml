@@ -1,0 +1,20 @@
+[package]
+name = "xchat_pq_v2"
+version = "0.2.0"
+description = "xChat PQ v2 — contactId-based identity anchor (wallet-unlinkable)"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "xchat_pq_v2"
+
+[features]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+cpi = ["no-entrypoint"]
+default = []
+idl-build = ["anchor-lang/idl-build"]
+
+[dependencies]
+anchor-lang = { version = "0.31.0", features = ["init-if-needed"] }

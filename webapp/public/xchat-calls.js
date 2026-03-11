@@ -105,8 +105,10 @@ function playCallTone(freq = 880, duration = 0.15) {
 async function sendSignal(toAddress, payload) {
     if (!window.state?.wallet) return;
 
+    const myId = window.state?.pqIdentity?.contactIdB58 || window.state?.wallet;
+
     // Build wire payload — prefix identifies this as a call signal
-    const wireText = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: window.state.wallet });
+    const wireText = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: myId });
 
     // Call signals are WebRTC SDP/ICE — not sensitive content.
     // Media itself is DTLS-encrypted end-to-end by the WebRTC stack.
@@ -114,7 +116,7 @@ async function sendSignal(toAddress, payload) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-            from:   window.state.wallet,
+            from:   myId,
             to:     toAddress,
             signal: { type: payload.type, callId: payload.callId, text: wireText },
         }),
@@ -170,7 +172,7 @@ window.startCall = async function(isVideo = false) {
         callId: callState.callId,
         isVideo,
         sdp: offer.sdp,
-        from: window.state.wallet,
+        from: window.state?.pqIdentity?.contactIdB58 || window.state.wallet,
         fromName: window.shortenAddress?.(window.state.wallet) || window.state.wallet.slice(0,8),
     });
 

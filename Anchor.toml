@@ -7,9 +7,11 @@ skip-lint = false
 
 [programs.localnet]
 xchat_pq = "EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc"
+xchat_pq_v2 = "BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw"
 
 [programs.testnet]
 xchat_pq = "EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc"
+xchat_pq_v2 = "BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw"
 
 [registry]
 url = "https://api.apr.dev"

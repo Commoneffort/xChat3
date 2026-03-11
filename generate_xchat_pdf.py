@@ -2,6 +2,8 @@
 """
 xChat PQ — Technical White Paper PDF Generator
 Uses ReportLab to produce a polished, multi-section PDF.
+Version 2.0 — updated 2026-03-11 to reflect contactId system, IPFS archive,
+stealth payments, full privacy stack, sovereign identity, and challenges.
 """
 
 from reportlab.lib.pagesizes import A4
@@ -23,11 +25,11 @@ PURPLE_LIGHT = HexColor('#a78bfa')
 PURPLE_DIM   = HexColor('#2d1b69')
 BG_DARK      = HexColor('#0d0d0d')
 BG_MID       = HexColor('#131318')
-GREY_LIGHT   = HexColor('#1f2937')   # dark — body text on white page
-GREY_MID     = HexColor('#374151')   # darker grey — captions, secondary text
-GREY_DARK    = HexColor('#9ca3af')   # medium — table grid lines
-TBL_LIGHT    = HexColor('#e5e7eb')   # light — text inside dark table cells
-TBL_MID      = HexColor('#9ca3af')   # medium — muted text inside dark table cells
+GREY_LIGHT   = HexColor('#1f2937')
+GREY_MID     = HexColor('#374151')
+GREY_DARK    = HexColor('#9ca3af')
+TBL_LIGHT    = HexColor('#e5e7eb')
+TBL_MID      = HexColor('#9ca3af')
 GREEN        = HexColor('#22c55e')
 RED          = HexColor('#ef4444')
 AMBER        = HexColor('#f59e0b')
@@ -52,7 +54,6 @@ def build_styles():
         return ParagraphStyle(name, parent=base[parent], **kw)
 
     return {
-        # ── Cover ──
         'cover_title': S('cover_title',
             fontSize=36, leading=44, textColor=WHITE,
             fontName='Helvetica-Bold', alignment=TA_CENTER, spaceAfter=6),
@@ -65,16 +66,12 @@ def build_styles():
         'cover_meta': S('cover_meta',
             fontSize=9, leading=13, textColor=GREY_MID,
             fontName='Helvetica', alignment=TA_CENTER),
-
-        # ── Section headings ──
         'h1': S('h1', fontSize=22, leading=28, textColor=PURPLE,
                 fontName='Helvetica-Bold', spaceBefore=20, spaceAfter=8),
         'h2': S('h2', fontSize=15, leading=20, textColor=PURPLE_LIGHT,
                 fontName='Helvetica-Bold', spaceBefore=14, spaceAfter=6),
         'h3': S('h3', fontSize=12, leading=17, textColor=HexColor('#111827'),
                 fontName='Helvetica-Bold', spaceBefore=10, spaceAfter=4),
-
-        # ── Body ──
         'body': S('body', fontSize=10, leading=15, textColor=GREY_LIGHT,
                   fontName='Helvetica', alignment=TA_JUSTIFY,
                   spaceBefore=4, spaceAfter=4),
@@ -83,14 +80,10 @@ def build_styles():
                     spaceAfter=2, bulletIndent=4),
         'caption': S('caption', fontSize=8, leading=11, textColor=GREY_MID,
                      fontName='Helvetica', alignment=TA_CENTER, spaceAfter=6),
-
-        # ── Code ──
         'code': S('code', fontSize=8, leading=12, textColor=CODE_FG,
                   fontName='Courier', backColor=CODE_BG,
                   leftIndent=10, rightIndent=10, spaceBefore=6,
                   spaceAfter=6, borderPadding=(6, 8, 6, 8)),
-
-        # ── Callout ──
         'callout': S('callout', fontSize=10, leading=15, textColor=WHITE,
                      fontName='Helvetica-Bold', alignment=TA_CENTER),
     }
@@ -99,162 +92,136 @@ def build_styles():
 # ── Custom Flowables ──────────────────────────────────────────────────────────
 
 class ColorRect(Flowable):
-    """A solid-colour rectangle (used for section headers and dividers)."""
     def __init__(self, w, h, color, radius=4):
         Flowable.__init__(self)
-        self.w = w
-        self.h = h
-        self.color = color
-        self.radius = radius
-
+        self.w = w; self.h = h; self.color = color; self.radius = radius
     def draw(self):
         self.canv.setFillColor(self.color)
         self.canv.roundRect(0, 0, self.w, self.h, self.radius, fill=1, stroke=0)
 
 
 class SectionBanner(Flowable):
-    """Purple banner with section number and title."""
     def __init__(self, number, title, width, styles):
         Flowable.__init__(self)
-        self.number  = number
-        self.title   = title
-        self.width   = width
-        self.styles  = styles
-        self.height  = 36
-
+        self.number = number; self.title = title
+        self.width = width; self.styles = styles; self.height = 36
     def wrap(self, availW, availH):
         return self.width, self.height
-
     def draw(self):
         c = self.canv
         c.setFillColor(PURPLE_DIM)
         c.roundRect(0, 0, self.width, self.height, 6, fill=1, stroke=0)
-        c.setStrokeColor(PURPLE)
-        c.setLineWidth(1.2)
+        c.setStrokeColor(PURPLE); c.setLineWidth(1.2)
         c.roundRect(0, 0, self.width, self.height, 6, fill=0, stroke=1)
-        # Number pill
         pill_w = 28
         c.setFillColor(PURPLE)
         c.roundRect(10, 6, pill_w, 24, 4, fill=1, stroke=0)
-        c.setFillColor(WHITE)
-        c.setFont('Helvetica-Bold', 11)
+        c.setFillColor(WHITE); c.setFont('Helvetica-Bold', 11)
         c.drawCentredString(10 + pill_w/2, 14, self.number)
-        # Title
-        c.setFillColor(WHITE)
-        c.setFont('Helvetica-Bold', 14)
+        c.setFillColor(WHITE); c.setFont('Helvetica-Bold', 14)
         c.drawString(48, 13, self.title)
 
 
 class InfoBox(Flowable):
-    """Coloured info / warning box with a label."""
-    def __init__(self, label, text, width, color=GREEN, label_color=None):
+    def __init__(self, label, text, width, color=GREEN):
         Flowable.__init__(self)
-        self.label       = label
-        self.text        = text
-        self.width       = width
-        self.box_color   = HexColor(int(color.hexval()[1:], 16) & 0x1a1a1a | 0x0d0d0d) if False else color
-        self.label_color = label_color or color
-        self.color       = color
-
+        self.label = label; self.text = text
+        self.width = width; self.color = color
     def wrap(self, availW, availH):
         return self.width, 36
-
     def draw(self):
         c = self.canv
-        # Background stripe
-        c.setFillColor(HexColor('#1a2a1a') if self.color == GREEN else
-                       HexColor('#2a1a1a') if self.color == RED else
-                       HexColor('#2a2a1a'))
+        bg = (HexColor('#1a2a1a') if self.color == GREEN else
+              HexColor('#2a1a1a') if self.color == RED else
+              HexColor('#2a2a1a'))
+        c.setFillColor(bg)
         c.roundRect(0, 0, self.width, 36, 5, fill=1, stroke=0)
-        c.setStrokeColor(self.color)
-        c.setLineWidth(1)
+        c.setStrokeColor(self.color); c.setLineWidth(1)
         c.roundRect(0, 0, self.width, 36, 5, fill=0, stroke=1)
-        # Left accent bar
-        c.setFillColor(self.color)
-        c.rect(0, 0, 4, 36, fill=1, stroke=0)
-        c.setFillColor(self.color)
-        c.setFont('Helvetica-Bold', 9)
+        c.setFillColor(self.color); c.rect(0, 0, 4, 36, fill=1, stroke=0)
+        c.setFillColor(self.color); c.setFont('Helvetica-Bold', 9)
         c.drawString(12, 22, self.label)
-        c.setFillColor(GREY_LIGHT)
-        c.setFont('Helvetica', 9)
+        c.setFillColor(GREY_LIGHT); c.setFont('Helvetica', 9)
         c.drawString(12, 10, self.text[:110])
-
-
-class KeyValueTable(Flowable):
-    """Simple two-column label/value table."""
-    def __init__(self, rows, width):
-        Flowable.__init__(self)
-        self.rows  = rows
-        self.width = width
-
-    def wrap(self, a, b):
-        return self.width, len(self.rows) * 20 + 8
-
-    def draw(self):
-        c   = self.canv
-        col = self.width * 0.35
-        y   = len(self.rows) * 20
-        for i, (label, val) in enumerate(self.rows):
-            bg = HexColor('#1a1a1f') if i % 2 == 0 else HexColor('#131318')
-            c.setFillColor(bg)
-            c.rect(0, y - 20, self.width, 20, fill=1, stroke=0)
-            c.setFillColor(PURPLE_LIGHT)
-            c.setFont('Helvetica-Bold', 8)
-            c.drawString(8, y - 14, label)
-            c.setFillColor(GREY_LIGHT)
-            c.setFont('Courier', 8)
-            c.drawString(col + 8, y - 14, str(val))
-            y -= 20
 
 
 # ── Helper ────────────────────────────────────────────────────────────────────
 
-def P(text, style):
-    return Paragraph(text, style)
-
-def B(text, style):
-    """Bullet paragraph with a unicode bullet prefix."""
-    return Paragraph(f'<bullet>•</bullet> {text}', style)
-
+def P(text, style):   return Paragraph(text, style)
+def B(text, style):   return Paragraph('<bullet>*</bullet> ' + text, style)
 def HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6):
     return HRFlowable(width='100%', thickness=thickness, color=color,
                       spaceBefore=spaceB, spaceAfter=spaceA)
-
-def SP(n=6):
-    return Spacer(1, n)
-
+def SP(n=6):          return Spacer(1, n)
 def banner(num, title, styles, doc_w):
     return SectionBanner(num, title, doc_w, styles)
-
 def code_block(text, styles):
     lines = text.strip()
-    return P(f'<font face="Courier" size="8"><pre>{lines}</pre></font>', styles['code'])
+    return P('<font face="Courier" size="8"><pre>' + lines + '</pre></font>', styles['code'])
 
+def make_tbl(data, widths, extra_cmds=None):
+    cmds = [
+        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
+        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
+        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE',      (0, 0), (-1, 0), 8),
+        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
+        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
+        ('FONTNAME',      (0, 1), (-1, -1), 'Helvetica'),
+        ('FONTSIZE',      (0, 1), (-1, -1), 8),
+        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
+        ('TOPPADDING',    (0, 0), (-1, -1), 4),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
+    ]
+    if extra_cmds:
+        cmds.extend(extra_cmds)
+    tbl = Table(data, colWidths=widths)
+    tbl.setStyle(TableStyle(cmds))
+    return tbl
+
+def step_tbl(num, title, desc, color=PURPLE):
+    data = [[' ' + num + ' ', title + '\n' + desc]]
+    t = Table(data, colWidths=[0.8*cm, DOC_W - 0.8*cm])
+    t.setStyle(TableStyle([
+        ('BACKGROUND',    (0, 0), (0, 0), color),
+        ('BACKGROUND',    (1, 0), (1, 0), HexColor('#1a1a1f')),
+        ('TEXTCOLOR',     (0, 0), (0, 0), WHITE),
+        ('TEXTCOLOR',     (1, 0), (1, 0), TBL_LIGHT),
+        ('FONTNAME',      (0, 0), (0, 0), 'Helvetica-Bold'),
+        ('FONTNAME',      (1, 0), (1, 0), 'Courier'),
+        ('FONTSIZE',      (0, 0), (-1, -1), 8),
+        ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
+        ('TOPPADDING',    (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+        ('LEFTPADDING',   (0, 0), (0, 0), 4),
+        ('LEFTPADDING',   (1, 0), (1, 0), 8),
+        ('GRID',          (0, 0), (-1, -1), 0.3, GREY_DARK),
+    ]))
+    return t
 
 # ── Page templates ────────────────────────────────────────────────────────────
 
 def make_header_footer(canvas, doc):
     canvas.saveState()
-    # Header bar
     canvas.setFillColor(BG_MID)
     canvas.rect(0, PAGE_H - 1.4*cm, PAGE_W, 1.4*cm, fill=1, stroke=0)
     canvas.setFillColor(PURPLE)
     canvas.rect(0, PAGE_H - 1.4*cm, PAGE_W, 2, fill=1, stroke=0)
-    canvas.setFillColor(GREY_MID)
-    canvas.setFont('Helvetica', 8)
-    canvas.drawString(MARGIN, PAGE_H - 1.0*cm, 'xChat PQ — Post-Quantum Encrypted Chat on X1 Blockchain')
+    canvas.setFillColor(GREY_MID); canvas.setFont('Helvetica', 8)
+    canvas.drawString(MARGIN, PAGE_H - 1.0*cm,
+        'xChat PQ  Post-Quantum Encrypted Chat on X1 Blockchain')
     canvas.setFillColor(PURPLE_LIGHT)
-    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER')
-    # Footer
+    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v2.0')
     canvas.setFillColor(BG_MID)
     canvas.rect(0, 0, PAGE_W, 1.2*cm, fill=1, stroke=0)
     canvas.setFillColor(PURPLE)
     canvas.rect(0, 1.2*cm, PAGE_W, 1.5, fill=1, stroke=0)
-    canvas.setFillColor(GREY_MID)
-    canvas.setFont('Helvetica', 8)
-    canvas.drawString(MARGIN, 0.45*cm, '© 2026 xChat PQ Project · X1 Blockchain · All cryptographic primitives are NIST-standardised or IETF-specified')
+    canvas.setFillColor(GREY_MID); canvas.setFont('Helvetica', 8)
+    canvas.drawString(MARGIN, 0.45*cm,
+        '2026 xChat PQ Project  X1 Blockchain  All cryptographic primitives are NIST-standardised or IETF-specified')
     canvas.setFillColor(PURPLE_LIGHT)
-    canvas.drawRightString(PAGE_W - MARGIN, 0.45*cm, f'Page {doc.page}')
+    canvas.drawRightString(PAGE_W - MARGIN, 0.45*cm, 'Page ' + str(doc.page))
     canvas.restoreState()
 
 
@@ -272,63 +239,43 @@ def build_story(styles, doc_w):
     S = styles
 
     # ════════════════════════════════════════════════════════════════════════
-    # COVER PAGE
+    # COVER
     # ════════════════════════════════════════════════════════════════════════
 
-    # Dark cover background via a large rect
-    story.append(ColorRect(doc_w, 6*cm, BG_DARK))
-    story.append(SP(20))
-    story.append(P('xChat PQ', S['cover_title']))
-    story.append(P('Post-Quantum Encrypted Chat on X1 Blockchain', S['cover_sub']))
-    story.append(SP(8))
-    story.append(HR(color=PURPLE, thickness=2, spaceB=10, spaceA=10))
-    story.append(P(
-        'ML-KEM-768 · Ed25519 · AES-256-GCM · HKDF-SHA256 · WebRTC DTLS-SRTP · IPFS E2E',
-        S['cover_tagline']))
-    story.append(SP(30))
-    story.append(P('TECHNICAL WHITE PAPER', S['cover_meta']))
-    story.append(P(f'Version 1.0 · {datetime.date.today().strftime("%B %Y")}', S['cover_meta']))
-    story.append(SP(10))
-    story.append(HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6))
+    story += [
+        ColorRect(doc_w, 6*cm, BG_DARK), SP(20),
+        P('xChat PQ', S['cover_title']),
+        P('Post-Quantum Encrypted Chat on X1 Blockchain', S['cover_sub']),
+        SP(8),
+        HR(color=PURPLE, thickness=2, spaceB=10, spaceA=10),
+        P('ML-KEM-768  Ed25519  AES-256-GCM  HKDF-SHA256  Stealth Payments  IPFS Archive  Sovereign Identity',
+          S['cover_tagline']),
+        SP(30),
+        P('TECHNICAL WHITE PAPER', S['cover_meta']),
+        P('Version 2.0  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
+        SP(10),
+        HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6),
+    ]
 
-    # Quick-glance spec table on cover
     cover_data = [
         ['Component', 'Technology', 'Standard'],
-        ['Key Exchange',     'ML-KEM-768 (Kyber)',   'NIST FIPS 203'],
-        ['Signing',          'Ed25519',               'RFC 8032'],
-        ['Symmetric Enc.',   'AES-256-GCM',           'NIST SP 800-38D'],
-        ['Key Derivation',   'HKDF-SHA256',           'RFC 5869'],
-        ['File Transfer',    'X25519 ECDH + IPFS',    'RFC 7748'],
-        ['Voice/Video',      'WebRTC DTLS-SRTP',      'RFC 5764'],
-        ['Blockchain',       'Solana / X1 Testnet',   'Anchor Framework'],
+        ['Key Exchange',      'ML-KEM-768 (Kyber)',     'NIST FIPS 203'],
+        ['Signing',           'Ed25519',                'RFC 8032'],
+        ['Symmetric Enc.',    'AES-256-GCM',            'NIST SP 800-38D'],
+        ['Key Derivation',    'HKDF-SHA256',            'RFC 5869'],
+        ['Stealth Payments',  'X25519 ECDH + HKDF',    'RFC 7748'],
+        ['File Transfer',     'X25519 ECDH + IPFS',    'RFC 7748'],
+        ['Message Archive',   'IPFS Linked-List + CID','IPFS / Solana Anchor'],
+        ['Sovereign Identity','contactId via HKDF',    'Wallet-unlinkable'],
+        ['Voice/Video',       'WebRTC DTLS-SRTP',      'RFC 5764'],
+        ['Blockchain',        'Solana / X1 Testnet',   'Anchor Framework'],
     ]
-    cover_tbl = Table(cover_data, colWidths=[doc_w*0.28, doc_w*0.38, doc_w*0.34])
-    cover_tbl.setStyle(TableStyle([
-        ('BACKGROUND',   (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',    (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',     (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',     (0, 0), (-1, 0), 9),
-        ('BACKGROUND',   (0, 1), (-1, -1), BG_MID),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',    (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',    (0, 1), (0, -1), PURPLE_LIGHT),
-        ('FONTNAME',     (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTNAME',     (1, 1), (-1, -1), 'Courier'),
-        ('FONTSIZE',     (0, 1), (-1, -1), 8),
-        ('GRID',         (0, 0), (-1, -1), 0.5, GREY_DARK),
-        ('TOPPADDING',   (0, 0), (-1, -1), 5),
-        ('BOTTOMPADDING',(0, 0), (-1, -1), 5),
-        ('LEFTPADDING',  (0, 0), (-1, -1), 8),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-        ('ROUNDEDCORNERS', [4]),
-    ]))
-    story.append(cover_tbl)
-    story.append(SP(16))
-    story.append(P(
-        'Live at <font color="#a78bfa">https://193.34.212.186:9443</font> · '
-        'X1 Testnet · Open Source',
-        S['cover_meta']))
-    story.append(PageBreak())
+    story.append(make_tbl(cover_data, [doc_w*0.28, doc_w*0.38, doc_w*0.34]))
+    story += [
+        SP(16),
+        P('Live at https://193.34.212.186:9443  X1 Testnet  Open Source', S['cover_meta']),
+        PageBreak(),
+    ]
 
     # ════════════════════════════════════════════════════════════════════════
     # TABLE OF CONTENTS
@@ -338,922 +285,723 @@ def build_story(styles, doc_w):
     story.append(HR(color=PURPLE, thickness=1.5, spaceB=8, spaceA=8))
 
     toc = [
-        ('1', 'Introduction & Mission',                        '3'),
-        ('2', 'The Problem with Current Messaging Platforms',  '4'),
-        ('3', 'Architecture Overview',                         '5'),
-        ('4', 'Cryptographic Protocol in Depth',               '6'),
-        ('5', 'On-Chain Identity — Zero Wallet Linkage',       '8'),
-        ('6', 'Message Flow — Step by Step',                   '9'),
-        ('7', 'File Transfer: E2E Encrypted IPFS',             '10'),
-        ('8', 'Payments: Native Crypto Transfers in Chat',     '11'),
-        ('9', 'Voice & Video Calls — WebRTC DTLS-SRTP',        '12'),
-        ('10','Server Architecture — The Thin Relay',          '13'),
-        ('11','Comparison with Other Messaging Platforms',     '14'),
-        ('12','Privacy Model — What Leaks and What Doesn\'t',  '16'),
-        ('13','Quantum Threat Landscape & Why It Matters Now', '17'),
-        ('14','Technical Significance & Innovation',           '18'),
-        ('15','Roadmap & Future Development',                  '19'),
-        ('16','Conclusion',                                    '20'),
+        ('1',  'Introduction and Mission',                          '3'),
+        ('2',  'The Problem with Current Messaging Platforms',      '4'),
+        ('3',  'Architecture Overview',                             '5'),
+        ('4',  'Cryptographic Protocol in Depth',                   '6'),
+        ('5',  'Sovereign Identity: Zero Wallet Linkage',           '8'),
+        ('6',  'Message Flow: Step by Step',                        '10'),
+        ('7',  'IPFS Message Archive: Permanent Encrypted History', '11'),
+        ('8',  'File Transfer: E2E Encrypted IPFS',                 '12'),
+        ('9',  'Stealth Payments: Two-Transaction Unlinkability',   '13'),
+        ('10', 'Per-Payment Encrypted Receipts',                    '14'),
+        ('11', 'Voice and Video Calls: WebRTC DTLS-SRTP',           '15'),
+        ('12', 'Server Architecture: The Thin Relay',               '16'),
+        ('13', 'Privacy Model: What Leaks and What Does Not',       '17'),
+        ('14', 'Challenges in Building a Sovereign Privacy Stack',  '18'),
+        ('15', 'Comparison with Other Messaging Platforms',         '20'),
+        ('16', 'Quantum Threat Landscape',                          '21'),
+        ('17', 'Sovereign Identity and Implications for Blockchain','22'),
+        ('18', 'Technical Significance and Innovation',             '23'),
+        ('19', 'Roadmap and Next Steps',                            '24'),
+        ('20', 'Conclusion',                                        '25'),
     ]
     for num, title, pg in toc:
-        dots = '·' * max(1, 72 - len(num) - len(title) - len(pg))
+        dots = '.' * max(1, 68 - len(num) - len(title) - len(pg))
         story.append(P(
-            f'<font color="#7c3aed"><b>{num}.</b></font> '
-            f'<font color="#e5e7eb">{title}</font> '
-            f'<font color="#4b5563">{dots}</font> '
-            f'<font color="#a78bfa">{pg}</font>',
+            '<font color="#7c3aed"><b>' + num + '.</b></font>  '
+            '<font color="#e5e7eb">' + title + '</font>  '
+            '<font color="#4b5563">' + dots + '</font>  '
+            '<font color="#a78bfa">' + pg + '</font>',
             S['body']))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §1 INTRODUCTION
+    # S1 INTRODUCTION
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('1', 'Introduction & Mission', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
+    story.append(banner('1', 'Introduction and Mission', S, doc_w))
+    story += [SP(8), P(
         'xChat PQ is a post-quantum encrypted, blockchain-anchored instant messaging '
-        'platform built on the X1 blockchain. It combines three cutting-edge technology '
-        'domains that have historically never appeared together in a single consumer product: '
-        '<b>post-quantum cryptography</b>, <b>decentralised identity</b>, and '
-        '<b>zero-knowledge server architecture</b>.',
-        S['body']))
-    story.append(SP(6))
-    story.append(P(
+        'platform built on the X1 blockchain. It combines four technology domains that '
+        'have historically never appeared together in a single consumer product: '
+        '<b>post-quantum cryptography</b>, <b>sovereign decentralised identity</b>, '
+        '<b>zero-knowledge server architecture</b>, and <b>privacy-preserving payments</b>.',
+        S['body']), SP(6), P(
         'The project was built in response to a convergence of threats that existing messaging '
         'platforms have failed to address. Centralised servers accumulate message histories, '
-        'identity graphs, and encryption keys — a single breach exposes everything. Meanwhile, '
-        'quantum computers are advancing toward the capability to break the elliptic-curve '
-        'and RSA cryptography that underpins virtually every secure messaging system in use '
-        'today, including Signal, WhatsApp, Telegram, and iMessage.',
-        S['body']))
-    story.append(SP(6))
-    story.append(P('<b>Core Mission:</b>', S['h3']))
+        'identity graphs, and encryption keys. Quantum computers are advancing toward breaking '
+        'the elliptic-curve and RSA cryptography that underpins virtually every secure messaging '
+        'system in use today. And the practice of using a wallet address as a user identity '
+        'creates an immutable, permanent on-chain privacy leak for every Web3 user.',
+        S['body']), SP(6),
+        P('<b>Core Mission:</b>', S['h3']),
+    ]
     for item in [
         'Deliver provably private, forward-secret messaging that survives both classical and quantum adversaries.',
-        'Eliminate the server as a point of trust — the relay stores nothing, knows nothing.',
+        'Eliminate the server as a point of trust: the relay stores nothing, knows nothing.',
         'Anchor identity on-chain without linking it to a wallet address or any real-world identity.',
-        'Make advanced cryptography transparent: users should not need to understand KEM or HKDF to benefit from it.',
-        'Integrate payments natively — every conversation is also a payment channel.',
+        'Integrate payments natively: every conversation is also a payment channel, with full privacy.',
+        'Ensure permanent message history through encrypted IPFS archives, not held hostage by any server.',
     ]:
         story.append(B(item, S['bullet']))
-    story.append(SP(8))
-    story.append(InfoBox('NOTE', 'xChat PQ is deployed on X1 testnet. The cryptographic protocol is production-grade.', doc_w, GREEN))
-    story.append(PageBreak())
+    story += [SP(8),
+        InfoBox('NOTE', 'xChat PQ is deployed on X1 testnet. The cryptographic protocol is production-grade.', doc_w, GREEN),
+        PageBreak()]
 
     # ════════════════════════════════════════════════════════════════════════
-    # §2 PROBLEM STATEMENT
+    # S2 PROBLEM STATEMENT
     # ════════════════════════════════════════════════════════════════════════
 
     story.append(banner('2', 'The Problem with Current Messaging Platforms', S, doc_w))
-    story.append(SP(8))
-
-    story.append(P('2.1  Centralised Trust is a Single Point of Failure', S['h2']))
-    story.append(P(
-        'Signal, Telegram, WhatsApp, and iMessage all rely on centralised infrastructure. '
-        'Even when end-to-end encryption is used, the servers retain metadata: who talked to '
-        'whom, when, how frequently, and for how long. This traffic analysis is often more '
-        'revealing than the message content itself. A court order, a rogue employee, or a '
-        'data breach can expose the full social graph of every user.',
-        S['body']))
-
-    story.append(P('2.2  Quantum Computers Will Break Today\'s Crypto', S['h2']))
-    story.append(P(
-        'The elliptic-curve Diffie-Hellman (ECDH) and RSA key exchanges that protect most '
-        'messaging platforms today are vulnerable to Shor\'s algorithm, which runs efficiently '
-        'on a sufficiently large quantum computer. NIST has been running the Post-Quantum '
-        'Cryptography Standardisation process since 2016 precisely because this threat is '
-        'considered credible within the 10–15 year horizon. "Harvest now, decrypt later" attacks '
-        'are already happening: adversaries record encrypted traffic today to decrypt it once '
-        'quantum hardware matures. Messages sent in 2024 could be decrypted in 2034.',
-        S['body']))
-
-    story.append(P('2.3  Identity is Tied to Phone Numbers or Email', S['h2']))
-    story.append(P(
-        'Every major messaging platform requires a phone number or email address. This '
-        'immediately links digital identity to real-world identity, making true anonymity '
-        'impossible. Web3 wallets provide a superior primitive: a cryptographic keypair '
-        'that the user generates themselves, with no registration authority.',
-        S['body']))
-
-    story.append(P('2.4  Payments Require Leaving the App', S['h2']))
-    story.append(P(
-        'In crypto-native communities, every conversation eventually involves a payment. '
-        'Existing platforms offer no way to send cryptocurrency inside a chat. Users must '
-        'leave the conversation, open a separate wallet, copy-paste addresses, and hope '
-        'the recipient is watching. This workflow is friction-heavy and error-prone.',
-        S['body']))
-
-    story.append(SP(8))
-    # Comparison mini-table
-    story.append(P('<b>Feature gap — mainstream vs. xChat PQ</b>', S['h3']))
+    story += [SP(8),
+        P('2.1  Centralised Trust is a Single Point of Failure', S['h2']),
+        P('Signal, Telegram, WhatsApp, and iMessage all rely on centralised infrastructure. '
+          'Even when end-to-end encryption is used, the servers retain metadata: who talked to '
+          'whom, when, how frequently, and for how long. A court order, a rogue employee, or a '
+          'data breach can expose the full social graph of every user.', S['body']),
+        P('2.2  Quantum Computers Will Break Today\'s Crypto', S['h2']),
+        P('The elliptic-curve Diffie-Hellman and RSA key exchanges that protect most messaging '
+          'platforms today are vulnerable to Shor\'s algorithm. NIST finalised the first '
+          'post-quantum standards in August 2024 (FIPS 203, 204, 205) because this threat is '
+          'considered credible within the 10-15 year horizon. "Harvest now, decrypt later" attacks '
+          'are already underway: adversaries record encrypted traffic today to decrypt once '
+          'quantum hardware matures.', S['body']),
+        P('2.3  Wallet Address as Identity is a Privacy Catastrophe', S['h2']),
+        P('In Web3, most dApps use the wallet address directly as the user identity. This creates '
+          'a permanent, irreversible on-chain fingerprint. Every transaction, every contract '
+          'interaction, every message is linked to that address forever. xChat breaks this link '
+          'with a derived contactId that is cryptographically unlinkable to the wallet address.', S['body']),
+        P('2.4  Payments Leak Identity On-Chain', S['h2']),
+        P('Standard on-chain payments link sender and recipient wallet addresses permanently and '
+          'publicly. xChat\'s stealth payment system routes every payment through a one-time '
+          'stealth address, breaking the on-chain link between the two parties.', S['body']),
+        P('2.5  Message History Held Hostage by Servers', S['h2']),
+        P('When a server goes down, your message history disappears. xChat\'s IPFS archive ensures '
+          'encrypted conversation history is stored permanently in a content-addressed network, '
+          'anchored on-chain so it is always discoverable by the parties involved.', S['body']),
+        SP(8),
+    ]
     gap_data = [
         ['Feature',              'Signal', 'Telegram', 'WhatsApp', 'xChat PQ'],
-        ['E2E encryption',       '✓',      'Opt-in',   '✓',        '✓'],
-        ['Post-quantum crypto',  '✗',      '✗',        '✗',        '✓ ML-KEM-768'],
-        ['No phone/email reg.',  '✗',      '✗',        '✗',        '✓ wallet only'],
-        ['No server key/history','✗',      '✗',        '✗',        '✓ relay only'],
-        ['On-chain identity',    '✗',      '✗',        '✗',        '✓ PDA'],
-        ['Integrated payments',  '✗',      '✗',        '✗',        '✓ XNT/SOL'],
-        ['E2E file transfer',    '✓',      '✗',        '✓',        '✓ IPFS E2E'],
-        ['Forward secrecy',      '✓',      'Opt-in',   '✓',        '✓ per-message'],
-        ['Open source',          '✓',      'Partial',  '✗',        '✓'],
+        ['E2E encryption',       'YES',    'Opt-in',   'YES',      'YES'],
+        ['Post-quantum crypto',  'NO',     'NO',       'NO',       'YES ML-KEM-768'],
+        ['No phone/email reg.',  'NO',     'NO',       'NO',       'YES wallet only'],
+        ['Wallet-unlinkable ID', 'NO',     'NO',       'NO',       'YES contactId'],
+        ['No server key/history','NO',     'NO',       'NO',       'YES relay only'],
+        ['Stealth payments',     'NO',     'NO',       'NO',       'YES 2-tx unlinked'],
+        ['Encrypted IPFS archive','NO',    'NO',       'NO',       'YES permanent'],
+        ['Per-message fwd secrecy','YES',  'Opt-in',   'YES',      'YES per-message'],
     ]
-    gap_tbl = Table(gap_data, colWidths=[doc_w*0.32, doc_w*0.14, doc_w*0.14, doc_w*0.14, doc_w*0.26])
-    gap_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (1, 1), (3, -1), TBL_MID),
-        ('FONTNAME',      (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTNAME',      (1, 1), (-1, -1), 'Helvetica'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 8),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('ALIGN',         (1, 0), (-1, -1), 'CENTER'),
-        ('TOPPADDING',    (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-        # Highlight xChat column
-        ('BACKGROUND',    (4, 1), (4, -1), PURPLE_DIM),
-        ('TEXTCOLOR',     (4, 1), (4, -1), PURPLE_LIGHT),
-        ('FONTNAME',      (4, 1), (4, -1), 'Helvetica-Bold'),
-    ]))
-    story.append(gap_tbl)
+    story.append(make_tbl(gap_data,
+        [doc_w*0.33, doc_w*0.13, doc_w*0.13, doc_w*0.13, doc_w*0.28],
+        [('BACKGROUND',(4,1),(4,-1),PURPLE_DIM),
+         ('TEXTCOLOR', (4,1),(4,-1),PURPLE_LIGHT),
+         ('FONTNAME',  (4,1),(4,-1),'Helvetica-Bold'),
+         ('ALIGN',     (1,0),(-1,-1),'CENTER')]))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §3 ARCHITECTURE OVERVIEW
+    # S3 ARCHITECTURE
     # ════════════════════════════════════════════════════════════════════════
 
     story.append(banner('3', 'Architecture Overview', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
+    story += [SP(8), P(
         'xChat PQ follows a strict separation of concerns. The browser is the only place '
         'where plaintext and private keys ever exist. The relay server is a thin pipe that '
         'routes opaque ciphertext blobs. The blockchain provides tamper-evident identity '
-        'commitment. IPFS stores encrypted file bytes. Each layer independently upholds '
-        'the privacy model — no single layer can compromise it alone.',
-        S['body']))
-    story.append(SP(8))
+        'commitment. IPFS stores encrypted file bytes and conversation archives. Each layer '
+        'independently upholds the privacy model.', S['body']), SP(8)]
 
-    # Architecture diagram via table
     arch_data = [
         ['Layer', 'Component', 'Role', 'Knows Plaintext?'],
-        ['Client\n(Browser)', 'xchat-pq-crypto.js\nxchat.js', 'Derive keys, encrypt/decrypt\nall messages and files', 'YES — only layer'],
-        ['Relay\n(Server)', 'server.js\nWebSocket /ws', 'Route ciphertext by wallet addr\nStore nothing permanently', 'NO — opaque blobs only'],
-        ['Blockchain\n(X1 / Solana)', 'Anchor program\nPDA per stealthId', 'Commit identity key_hash\nVerify anchoring', 'NO — hash only'],
-        ['IPFS\n(vault.x1.xyz)', 'Kubo RPC API\npin=true', 'Store encrypted file bytes\nContent-addressed retrieval', 'NO — ciphertext only'],
-        ['WebRTC\n(P2P)', 'DTLS-SRTP\nSTUN negotiation', 'Direct peer media stream\nNo server in media path', 'Peers only — E2E'],
+        ['Client (Browser)', 'xchat-pq-crypto.js\nxchat.js',
+         'Derive keys, encrypt/decrypt\nall messages and files', 'YES only layer'],
+        ['Relay (Server)', 'server.js WebSocket /ws',
+         'Route ciphertext by contactId\nQueue offline messages', 'NO opaque blobs only'],
+        ['Blockchain (X1)', 'xchat_pq_v2 program\nPDA per contactId',
+         'Commit identity key_hash\nAnchor IPFS CIDs on-chain', 'NO hashes only'],
+        ['IPFS (vault.x1.xyz)', 'Kubo RPC API pin=true',
+         'Store encrypted message batches\nE2E file ciphertext', 'NO ciphertext only'],
+        ['WebRTC (P2P)', 'DTLS-SRTP STUN',
+         'Direct peer media stream\nNo server in media path', 'Peers only E2E'],
     ]
-    arch_tbl = Table(arch_data, colWidths=[doc_w*0.15, doc_w*0.22, doc_w*0.37, doc_w*0.26])
-    arch_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (0, 1), (0, -1), PURPLE_LIGHT),
-        ('TEXTCOLOR',     (-1, 1), (-1, 1), GREEN),
-        ('TEXTCOLOR',     (-1, 2), (-1, -1), RED),
-        ('FONTNAME',      (0, 1), (-1, -1), 'Helvetica'),
-        ('FONTNAME',      (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 8),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('VALIGN',        (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING',    (0, 0), (-1, -1), 6),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-    ]))
-    story.append(arch_tbl)
-
-    story.append(SP(10))
-    story.append(P('Key Design Principles', S['h2']))
+    story.append(make_tbl(arch_data,
+        [doc_w*0.15, doc_w*0.22, doc_w*0.37, doc_w*0.26],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),
+         ('TEXTCOLOR',(-1,1),(-1,1),GREEN),
+         ('TEXTCOLOR',(-1,2),(-1,-1),RED),
+         ('FONTNAME', (0,1),(0,-1),'Helvetica-Bold'),
+         ('VALIGN',   (0,0),(-1,-1),'MIDDLE'),
+         ('TOPPADDING',(0,0),(-1,-1),6),
+         ('BOTTOMPADDING',(0,0),(-1,-1),6)]))
+    story += [SP(10), P('Key Design Principles', S['h2'])]
     for item in [
-        '<b>Server-Zero:</b> The relay routes messages without ever reading them. No message history is persisted — a relay restart clears all state.',
-        '<b>Client-Sovereign Keys:</b> All private keys are derived in the browser from a single wallet signature. The server never receives a key of any kind.',
-        '<b>Per-Message Forward Secrecy:</b> Every message uses a fresh ML-KEM encapsulation. Compromising any message\'s ciphertext reveals nothing about past or future messages.',
-        '<b>Stealth Identity:</b> The on-chain identity anchor is a SHA-256 hash of the ML-KEM public key — unlinkable to the wallet address without the key material.',
-        '<b>Defence in Depth:</b> Encryption (AES-GCM), authentication (Ed25519), and routing confidentiality (stealth IDs) are independent layers. Breaking one does not break others.',
+        '<b>Server-Zero:</b> The relay routes messages without reading them. No message history is persisted.',
+        '<b>Client-Sovereign Keys:</b> All private keys are derived in the browser. The server never receives a key.',
+        '<b>Sovereign Identity:</b> Your contactId is HKDF-derived from your signing key, unlinkable to your wallet.',
+        '<b>Per-Message Forward Secrecy:</b> Every message uses a fresh ML-KEM encapsulation.',
+        '<b>Permanent Archive:</b> Conversation history encrypted on IPFS, CID anchored on-chain forever.',
+        '<b>Defence in Depth:</b> Encryption, authentication, routing privacy, and payment unlinkability are independent layers.',
     ]:
         story.append(B(item, S['bullet']))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §4 CRYPTOGRAPHIC PROTOCOL
+    # S4 CRYPTOGRAPHIC PROTOCOL
     # ════════════════════════════════════════════════════════════════════════
 
     story.append(banner('4', 'Cryptographic Protocol in Depth', S, doc_w))
-    story.append(SP(8))
-
-    story.append(P('4.1  Identity Derivation', S['h2']))
-    story.append(P(
-        'When a user connects their Solana-compatible wallet, xChat requests a single '
-        'deterministic signature of the string <font face="Courier" size="9">'
-        '"xChat PQ v1 — identity"</font>. This 64-byte Ed25519 signature becomes the '
-        'root entropy for all subsequent key derivation. The wallet is never touched again '
-        'for messaging — only for on-chain fee payment.',
-        S['body']))
-
-    story.append(code_block(
-        '// ML-KEM-768 keypair — 64 bytes of entropy from wallet sig\n'
-        'mlKemSeed    = HKDF-SHA256(walletSig, info="xchat-pq-v1-mlkem768", len=64)\n'
-        '{mlKemPub, mlKemSec} = ML_KEM_768.keygen(mlKemSeed)\n\n'
-        '// Ed25519 signing keypair — 32 bytes\n'
-        'signSeed     = HKDF-SHA256(walletSig, info="xchat-pq-v1-signing", len=32)\n'
-        'signPrivKey  = signSeed\n'
-        'signPubKey   = Ed25519.getPublicKey(signSeed)\n\n'
-        '// Stealth ID — the only on-chain footprint\n'
-        'stealthId    = SHA-256(mlKemPubKey)    // 32 bytes\n'
-        'stealthIdB58 = base58(stealthId)       // Solana-compatible encoding',
-        S))
-
-    story.append(P(
-        'The derived keys live in <font face="Courier" size="9">sessionStorage</font> — '
-        'they are wiped when the browser tab closes. Contacts are stored in '
-        '<font face="Courier" size="9">localStorage</font> with public keys base64-encoded '
-        '(raw Uint8Array cannot survive JSON serialisation).',
-        S['body']))
-
-    story.append(P('4.2  ML-KEM-768 Key Encapsulation', S['h2']))
-    story.append(P(
-        'ML-KEM-768 (Module Lattice-based Key Encapsulation Mechanism, security level 3) '
-        'is the NIST FIPS 203 standard for post-quantum key exchange. It replaces '
-        'Diffie-Hellman and ECDH for the key establishment step. Key properties:',
-        S['body']))
-
+    story += [SP(8), P('4.1  Identity Derivation', S['h2']),
+        P('When a user connects their wallet, xChat requests a single deterministic signature of '
+          'the string "XChat Post-Quantum Identity". This 64-byte Ed25519 signature becomes the '
+          'root entropy for all key derivation. The wallet is never touched again for messaging.', S['body']),
+        code_block(
+            '// ML-KEM-768 keypair\n'
+            'mlKemSeed    = HKDF-SHA256(walletSig, info="xchat-pq-v1-mlkem768", len=64)\n'
+            '{mlKemPub, mlKemSec} = ML_KEM_768.keygen(mlKemSeed)\n\n'
+            '// Ed25519 signing keypair\n'
+            'signSeed     = HKDF-SHA256(walletSig, info="xchat-pq-v1-signing", len=32)\n'
+            'signPrivKey  = signSeed\n'
+            'signPubKey   = Ed25519.getPublicKey(signSeed)\n\n'
+            '// stealthId: on-chain PDA seed (one-way hash of ML-KEM pub)\n'
+            'stealthId    = SHA-256(mlKemPubKey)           // 32 bytes\n\n'
+            '// contactId: public messaging identity (wallet-unlinkable)\n'
+            'contactId    = HKDF-SHA256(signPrivKey, info="xchat-contact-id-v1", len=32)\n'
+            'contactIdB58 = base58(contactId)',
+        S),
+        P('4.2  ML-KEM-768 Key Encapsulation', S['h2']),
+        P('ML-KEM-768 (NIST FIPS 203) replaces Diffie-Hellman for key establishment. '
+          'A fresh encapsulation is performed for every message, providing per-message '
+          'forward secrecy. Ciphertext is 1088 bytes vs 64 bytes for ECDH-P256.', S['body']),
+    ]
     kem_data = [
-        ['Parameter',        'ML-KEM-768 Value',   'ECDH-P256 Equivalent'],
-        ['Public key size',  '1 184 bytes',         '64 bytes'],
-        ['Secret key size',  '2 400 bytes',         '32 bytes'],
-        ['Ciphertext size',  '1 088 bytes',         '64 bytes'],
-        ['Shared secret',    '32 bytes',            '32 bytes'],
-        ['Security level',   'NIST Level 3 (≥AES-192)', 'NIST Level 1 (~AES-128)'],
-        ['Quantum-safe',     'YES (lattice-hard)',   'NO (Shor\'s algorithm)'],
-        ['Forward secrecy',  'Per-message (fresh encap)', 'Session-level (DH)'],
+        ['Parameter',         'ML-KEM-768',               'ECDH-P256 (classic)'],
+        ['Public key size',   '1 184 bytes',              '64 bytes'],
+        ['Ciphertext size',   '1 088 bytes',              '64 bytes'],
+        ['Shared secret',     '32 bytes',                 '32 bytes'],
+        ['Security level',    'NIST Level 3 (AES-192+)',  'NIST Level 1 (~AES-128)'],
+        ['Quantum-safe',      'YES (lattice, Module-LWE)','NO (Shor breaks ECDH)'],
+        ['Forward secrecy',   'Per-message (fresh encap)','Session-level only'],
     ]
-    kem_tbl = Table(kem_data, colWidths=[doc_w*0.30, doc_w*0.35, doc_w*0.35])
-    kem_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (0, 1), (0, -1), PURPLE_LIGHT),
-        ('FONTNAME',      (0, 1), (-1, -1), 'Courier'),
-        ('FONTNAME',      (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 8),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('TOPPADDING',    (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-        ('BACKGROUND',    (1, 1), (1, -1), PURPLE_DIM),
-        ('TEXTCOLOR',     (1, 1), (1, -1), PURPLE_LIGHT),
-    ]))
-    story.append(kem_tbl)
-    story.append(SP(8))
-
-    story.append(P('4.3  AES-256-GCM Payload Encryption', S['h2']))
-    story.append(P(
-        'The 32-byte shared secret from ML-KEM is domain-separated into a message key '
-        'via HKDF before use in AES-256-GCM. This ensures the same shared secret can '
-        'safely produce distinct keys for messages and file attachments without reuse.',
-        S['body']))
-    story.append(code_block(
-        '// Domain-separate the KEM output before using as AES key\n'
-        'msgKey = HKDF-SHA256(sharedSecret, info="xchat-pq-v1-msg", len=32)\n\n'
-        '// Encrypt with fresh 12-byte IV each time\n'
-        'iv         = randomBytes(12)\n'
-        'ciphertext = AES-256-GCM.encrypt(msgKey, iv, JSON.stringify(payload))\n'
-        'blob       = iv || ciphertext      // sent to relay as opaque bytes',
-        S))
-
-    story.append(P('4.4  Ed25519 Message Authentication', S['h2']))
-    story.append(P(
-        'Each message payload carries an Ed25519 signature embedded inside the AES ciphertext. '
-        'The signed data includes the content, a millisecond timestamp, and the recipient\'s '
-        'stealth ID — preventing replay attacks and cross-user forgeries. The signature '
-        'is invisible to the relay server.',
-        S['body']))
-    story.append(code_block(
-        '// What gets signed (SHA-256 of the concatenation)\n'
-        'digest = SHA-256(content_bytes || timestamp_u64_be || recipientStealthId)\n'
-        'sig    = Ed25519.sign(digest, signPrivKey)\n\n'
-        '// Verification by recipient after decryption\n'
-        'Ed25519.verify(sig, digest, contact.signPubKey)  // throws if forged',
-        S))
-
-    story.append(P('4.5  Match Tag — Efficient Recipient Scanning', S['h2']))
-    story.append(P(
-        'Rather than the relay routing by plaintext address, each message carries an '
-        '8-byte HMAC-SHA256 match tag derived from the shared secret. This gives a '
-        '1-in-2⁶⁴ false positive rate — effectively zero — while allowing recipients '
-        'to scan for messages intended for them without decrypting irrelevant ones.',
-        S['body']))
-    story.append(code_block(
-        'matchTag = HMAC-SHA256(sharedSecret, "xchat-pq-v1-tag")[0:8]',
-        S))
-    story.append(PageBreak())
+    story.append(make_tbl(kem_data, [doc_w*0.30, doc_w*0.35, doc_w*0.35],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),
+         ('FONTNAME', (0,1),(0,-1),'Helvetica-Bold'),
+         ('FONTNAME', (1,1),(-1,-1),'Courier'),
+         ('BACKGROUND',(1,1),(1,-1),PURPLE_DIM),
+         ('TEXTCOLOR', (1,1),(1,-1),PURPLE_LIGHT)]))
+    story += [SP(8),
+        P('4.3  AES-256-GCM Payload Encryption', S['h2']),
+        code_block(
+            'msgKey     = HKDF-SHA256(sharedSecret, info="xchat-pq-v1-msg", len=32)\n'
+            'iv         = randomBytes(12)\n'
+            'ciphertext = AES-256-GCM.encrypt(msgKey, iv, JSON.stringify(payload))\n'
+            'blob       = iv || ciphertext  // opaque to relay', S),
+        P('4.4  Ed25519 Message Authentication', S['h2']),
+        P('Each payload carries an Ed25519 signature bound to content, timestamp, and recipient '
+          'stealthId. Messages without a valid signature are dropped (fatal since 2026-03-11). '
+          'The signature lives inside the AES-GCM ciphertext, invisible to the relay.', S['body']),
+        code_block(
+            'digest = SHA-256(content_bytes || timestamp_u64_be || recipientStealthId)\n'
+            'sig    = Ed25519.sign(digest, signPrivKey)\n'
+            '// Recipient drops message if sig missing or invalid', S),
+        PageBreak()]
 
     # ════════════════════════════════════════════════════════════════════════
-    # §5 ON-CHAIN IDENTITY
+    # S5 SOVEREIGN IDENTITY
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('5', 'On-Chain Identity — Zero Wallet Linkage', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
+    story.append(banner('5', 'Sovereign Identity: Zero Wallet Linkage', S, doc_w))
+    story += [SP(8), P(
         'xChat\'s identity model solves a fundamental problem: how to publish a cryptographic '
-        'identity that is verifiable and tamper-evident, without linking it to the wallet '
-        'address that paid for it.',
-        S['body']))
-
-    story.append(P('The Stealth ID', S['h2']))
-    story.append(P(
-        'The stealth ID is SHA-256 of the ML-KEM public key, encoded as a base58 string. '
-        'This is the only value stored on-chain. An observer who knows the stealth ID '
-        'cannot derive the wallet address, and an observer who knows the wallet address '
-        'cannot derive the stealth ID — unless they have the ML-KEM public key, which '
-        'is only distributed peer-to-peer via the relay\'s public identity API.',
-        S['body']))
-
-    story.append(P('The Identity Anchor Program', S['h2']))
-    story.append(P(
-        'A Solana/X1 Anchor program stores a Program Derived Account (PDA) for each '
-        'registered identity. The PDA seeds are deterministic from the stealth ID itself, '
-        'so any party can verify the account address independently.',
-        S['body']))
-    story.append(code_block(
-        '// PDA derivation — seeds: ["xchat-id", stealthId (32 bytes)]\n'
-        'PDA = findProgramAddress(["xchat-id", stealthId], PROGRAM_ID)\n\n'
-        '// Account data layout (81 bytes)\n'
-        '[8 disc][32 stealthId][32 keyHash][8 anchoredAt_unix_ms][1 bump]\n\n'
-        '// keyHash = SHA-256(ml_kem_pubkey || sign_pubkey)\n'
-        '// This commits to BOTH keys in a single 32-byte hash',
-        S))
-
-    story.append(P('Why the Wallet Address is Not in the Seeds', S['h2']))
-    story.append(P(
-        'Standard Solana programs use the wallet address in PDA seeds, directly associating '
-        'a program account with a wallet. xChat uses only the stealth ID — a hash of a '
-        'key that itself is derived from the wallet signature, but not from the wallet address. '
-        'The chain of derivation is:',
-        S['body']))
-    story.append(code_block(
-        'walletSig → (HKDF) → mlKemSeed → (ML-KEM keygen) → mlKemPubKey\n'
-        '                                                          ↓\n'
-        '                                              stealthId = SHA-256(mlKemPubKey)\n'
-        '                                                          ↓\n'
-        '                                              PDA seeds = ["xchat-id", stealthId]',
-        S))
-    story.append(P(
-        'An adversary who observes the on-chain transaction sees only that some wallet paid '
-        'a transaction fee to create a PDA whose seeds involve a 32-byte hash. The hash '
-        'is computationally irreversible. Without the ML-KEM public key, the wallet address '
-        'is unknowable from the on-chain data.',
-        S['body']))
-    story.append(PageBreak())
+        'identity that is verifiable and tamper-evident, without linking it to the wallet address '
+        'that paid for it, and without linking it across different communication partners.',
+        S['body']),
+        P('The Three-Layer Identity Stack', S['h2']),
+    ]
+    id_data = [
+        ['Layer',     'Identifier', 'Derived From',          'On-Chain',   'Wallet Linkable?'],
+        ['Payment',   'Wallet addr','Key generation',        'YES always', 'IS the wallet'],
+        ['Anchoring', 'stealthId',  'SHA-256(mlKemPub)',     'YES (hash)', 'NO: 1-way hash'],
+        ['Messaging', 'contactId',  'HKDF(signPrivKey)',     'NO',         'NO: 2-hop derive'],
+    ]
+    story.append(make_tbl(id_data, [doc_w*0.12, doc_w*0.16, doc_w*0.22, doc_w*0.20, doc_w*0.30],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),
+         ('FONTNAME', (0,1),(0,-1),'Helvetica-Bold'),
+         ('TEXTCOLOR',(-1,2),(-1,3),GREEN),
+         ('TEXTCOLOR',(-1,1),(-1,1),AMBER)]))
+    story += [SP(8),
+        P('The stealthId: On-Chain Anchor', S['h2']),
+        P('The stealthId is SHA-256 of the ML-KEM public key, used as the PDA seed for the '
+          'on-chain identity anchor. An observer who knows the wallet address cannot derive '
+          'the stealthId without the ML-KEM public key.', S['body']),
+        code_block(
+            'walletSig --> HKDF --> mlKemSeed --> ML-KEM keygen --> mlKemPubKey\n'
+            '                                                             |\n'
+            '                                           stealthId = SHA-256(mlKemPubKey)\n'
+            '                                                             |\n'
+            '                      PDA = findProgramAddress(["xchat-id-v2", contactId],\n'
+            '                                               BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw)', S),
+        P('The contactId: Messaging Identity', S['h2']),
+        P('The contactId goes one step further. It is derived from the Ed25519 signing key '
+          'via HKDF with a distinct label. What users share with each other is only: '
+          '{ contactId, mlKemPubKey, signPubKey }. The wallet address is never in this bundle.',
+          S['body']),
+        code_block(
+            '// Two-hop derivation: wallet address is never in the path\n'
+            'walletSig   --> HKDF(info="xchat-pq-v1-signing")    --> signPrivKey\n'
+            'signPrivKey --> HKDF(info="xchat-contact-id-v1")    --> contactId\n\n'
+            '// Public identity bundle shared with contacts:\n'
+            '{ contactId: base58(contactId), mlKemPubKey: base64, signPubKey: base64 }\n'
+            '// No wallet address. No stealthId. No on-chain link.', S),
+        P('The relay\'s GET /api/identity/contact/:contactId endpoint returns keys without '
+          'the wallet address. Even a compromised relay database reveals only contactId to '
+          'keys, not wallet to keys.', S['body']),
+        PageBreak()]
 
     # ════════════════════════════════════════════════════════════════════════
-    # §6 MESSAGE FLOW
+    # S6 MESSAGE FLOW
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('6', 'Message Flow — Step by Step', S, doc_w))
-    story.append(SP(8))
-
-    story.append(P('Sending a Message', S['h2']))
-    steps_send = [
-        ('1', 'Key Exchange',   'Sender calls ML_KEM_768.encapsulate(recipientMlKemPubKey)\n→ produces (kemCt: 1088 bytes, sharedSecret: 32 bytes). Fresh per message.'),
-        ('2', 'Match Tag',      'matchTag = HMAC-SHA256(sharedSecret, "xchat-pq-v1-tag")[0:8]\n→ 8-byte routing hint, useless without the shared secret.'),
-        ('3', 'Sign Content',   'digest = SHA-256(content || timestamp_u64_be || recipientStealthId)\nsig = Ed25519.sign(digest, signPrivKey)'),
-        ('4', 'Encrypt',        'msgKey = HKDF-SHA256(sharedSecret, "xchat-pq-v1-msg", 32)\niv = randomBytes(12)\nblob = iv || AES-256-GCM.encrypt(msgKey, iv, payload_json)'),
-        ('5', 'Relay',          'POST /api/relay { to: recipientWallet, type: "pq_message",\n  kemCt: base64(kemCt), matchTag: hex(matchTag), blob: base64(blob) }'),
-        ('6', 'Delivery',       'Server forwards entire body to recipient\'s WebSocket.\nServer never reads kemCt, matchTag, or blob content.'),
-    ]
-    for num, title, desc in steps_send:
-        step_data = [[f'  {num}  ', f'<b>{title}</b>\n{desc}']]
-        step_tbl = Table(step_data, colWidths=[0.8*cm, doc_w - 0.8*cm])
-        step_tbl.setStyle(TableStyle([
-            ('BACKGROUND',    (0, 0), (0, 0), PURPLE),
-            ('BACKGROUND',    (1, 0), (1, 0), HexColor('#1a1a1f')),
-            ('TEXTCOLOR',     (0, 0), (0, 0), WHITE),
-            ('TEXTCOLOR',     (1, 0), (1, 0), TBL_LIGHT),
-            ('FONTNAME',      (0, 0), (0, 0), 'Helvetica-Bold'),
-            ('FONTNAME',      (1, 0), (1, 0), 'Courier'),
-            ('FONTSIZE',      (0, 0), (-1, -1), 8),
-            ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
-            ('TOPPADDING',    (0, 0), (-1, -1), 5),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
-            ('LEFTPADDING',   (0, 0), (0, 0), 4),
-            ('LEFTPADDING',   (1, 0), (1, 0), 8),
-            ('GRID',          (0, 0), (-1, -1), 0.3, GREY_DARK),
-        ]))
-        story.append(step_tbl)
-        story.append(SP(2))
-
-    story.append(SP(6))
-    story.append(P('Receiving a Message', S['h2']))
-    steps_recv = [
-        ('1', 'Identify',       'matchTag checked against HMAC-SHA256(tryDecap(kemCt), tag_info)[0:8]\nIf tags match → message is for us. 1-in-2⁶⁴ chance of false positive.'),
-        ('2', 'Decapsulate',    'sharedSecret = ML_KEM_768.decapsulate(kemCt, mlKemSecretKey)\n→ same 32 bytes the sender derived.'),
-        ('3', 'Decrypt',        'msgKey = HKDF-SHA256(sharedSecret, "xchat-pq-v1-msg", 32)\npayload = AES-256-GCM.decrypt(msgKey, blob[0:12], blob[12:])'),
-        ('4', 'Verify',         'digest = SHA-256(content || timestamp_u64_be || myStealthId)\nEd25519.verify(payload.sig, digest, contact.signPubKey)'),
-        ('5', 'Display',        'Message rendered in UI. Read receipt sent back via relay.\nSeenMessageIds deduplicated to prevent double-display.'),
-    ]
-    for num, title, desc in steps_recv:
-        step_data = [[f'  {num}  ', f'<b>{title}</b>\n{desc}']]
-        step_tbl = Table(step_data, colWidths=[0.8*cm, doc_w - 0.8*cm])
-        step_tbl.setStyle(TableStyle([
-            ('BACKGROUND',    (0, 0), (0, 0), GREEN),
-            ('BACKGROUND',    (1, 0), (1, 0), HexColor('#1a1f1a')),
-            ('TEXTCOLOR',     (0, 0), (0, 0), WHITE),
-            ('TEXTCOLOR',     (1, 0), (1, 0), TBL_LIGHT),
-            ('FONTNAME',      (0, 0), (0, 0), 'Helvetica-Bold'),
-            ('FONTNAME',      (1, 0), (1, 0), 'Courier'),
-            ('FONTSIZE',      (0, 0), (-1, -1), 8),
-            ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
-            ('TOPPADDING',    (0, 0), (-1, -1), 5),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
-            ('LEFTPADDING',   (0, 0), (0, 0), 4),
-            ('LEFTPADDING',   (1, 0), (1, 0), 8),
-            ('GRID',          (0, 0), (-1, -1), 0.3, GREY_DARK),
-        ]))
-        story.append(step_tbl)
+    story.append(banner('6', 'Message Flow: Step by Step', S, doc_w))
+    story += [SP(8), P('Sending a Message', S['h2'])]
+    for num, title, desc in [
+        ('1', 'Key Exchange',
+         'ML_KEM_768.encapsulate(recipientMlKemPubKey) --> (kemCt: 1088 bytes, sharedSecret: 32 bytes). Fresh per message.'),
+        ('2', 'Match Tag',
+         'matchTag = HMAC-SHA256(sharedSecret, "xchat-pq-v1-tag")[0:8] --> 8-byte routing hint.'),
+        ('3', 'Sign Content',
+         'digest = SHA-256(content || timestamp_u64_be || recipientStealthId)\nsig = Ed25519.sign(digest, signPrivKey)'),
+        ('4', 'Encrypt',
+         'msgKey = HKDF-SHA256(sharedSecret, "xchat-pq-v1-msg", 32)\niv = randomBytes(12)\nblob = iv || AES-256-GCM.encrypt(msgKey, iv, payload_json)'),
+        ('5', 'Relay',
+         'POST /api/relay { to: contactId, type: "pq_message", kemCt, matchTag, blob }'),
+        ('6', 'Delivery',
+         'Server resolves contactId --> walletAddress --> WebSocket.\nServer never reads kemCt, matchTag, or blob.'),
+    ]:
+        story.append(step_tbl(num, title, desc))
         story.append(SP(2))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §7 IPFS FILE TRANSFER
+    # S7 IPFS ARCHIVE
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('7', 'File Transfer: E2E Encrypted IPFS', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'xChat integrates with the IPFS node at vault.x1.xyz to provide end-to-end '
-        'encrypted file sharing. The design ensures the IPFS node stores only '
-        'indistinguishable ciphertext — no key, no filename (beyond the encrypted blob), '
-        'and no metadata that identifies the content or the parties.',
-        S['body']))
-
-    story.append(P('In-Chat File Transfer', S['h2']))
-    story.append(P(
-        'Files shared in a conversation use the X25519 ECDH shared secret derived from '
-        'the participants\' Ed25519 signing keys (converted to Montgomery form via '
-        'edwardsToMontgomery). This means both parties can independently derive the same '
-        'decryption key without any additional key exchange round-trip.',
-        S['body']))
-    story.append(code_block(
-        '// Key derivation — mirrors the message key but with a different label\n'
-        'senderX25519Priv   = edwardsToMontgomeryPriv(signPrivKey)\n'
-        'recipientX25519Pub = edwardsToMontgomeryPub(contact.signPubKey)\n'
-        'sharedSecret       = X25519.getSharedSecret(senderX25519Priv, recipientX25519Pub)\n'
-        'fileKey            = HKDF-SHA256(sharedSecret, "x1-msg-v1-x1-file-v1", 32)\n\n'
-        '// Encryption\n'
-        'iv         = randomBytes(12)\n'
-        'ciphertext = AES-256-GCM.encrypt(fileKey, iv, fileBytes)\n\n'
-        '// Upload to IPFS — server receives only ciphertext\n'
-        'cid = POST vault.x1.xyz/ipfs/api/v0/add?pin=true { multipart: ciphertext }\n\n'
-        '// Attachment payload embedded in encrypted chat message\n'
-        '{ type:"xchat-file-v1", cid, name, mime, size, iv: base64(iv) }',
-        S))
-
-    story.append(P('Private Vault', S['h2']))
-    story.append(P(
-        'Users have a personal encrypted vault for files they want to store for '
-        'themselves. Vault files use a self-derived key — no recipient needed. '
-        'The key is derived from the user\'s own private key with a dedicated label:',
-        S['body']))
-    story.append(code_block(
-        '// Self-encryption — only the key owner can decrypt\n'
-        'vaultKey = HKDF-SHA256(ourPrivateKey, "x1-bookmark-v1", 32)\n'
-        'cid = uploadToIPFS(AES-256-GCM.encrypt(vaultKey, iv, fileBytes))',
-        S))
-
-    for item in [
-        'Files are content-addressed by CID — the same plaintext always produces the same IPFS address, but the ciphertext is randomised by the IV.',
-        'The IPFS node vault.x1.xyz sees: (a) random-looking bytes, (b) no key, (c) no identity of uploader.',
-        'Files persist on IPFS permanently after pinning. Chat UI shows them only for the session — the relay is ephemeral.',
-        'Maximum file size: 50 MB per transfer.',
-    ]:
-        story.append(B(item, S['bullet']))
-    story.append(PageBreak())
-
-    # ════════════════════════════════════════════════════════════════════════
-    # §8 PAYMENTS
-    # ════════════════════════════════════════════════════════════════════════
-
-    story.append(banner('8', 'Payments: Native Crypto Transfers in Chat', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'xChat integrates XNT (and SOL) payments directly into the messaging flow. '
-        'A user types <font face="Courier" size="9">/pay 1.5 for the invoice</font> '
-        'and the recipient receives a beautifully rendered payment card inside the '
-        'encrypted conversation — with a direct link to the X1 block explorer.',
-        S['body']))
-
-    story.append(P('Payment Flow', S['h2']))
-    pay_steps = [
-        'User types /pay <amount> [optional memo] in the message box.',
-        'xchat-payments.js parses the command and shows a confirmation modal with amount, recipient address, and memo.',
-        'On confirmation, the wallet provider is called to sign and send a native SystemProgram.transfer transaction on X1.',
-        'The transaction signature is polled until confirmed (every 4 seconds, 120-second timeout).',
-        'A xchat-pay-v1 payload is built: { type, amount, memo, txSignature, fromWallet, toWallet, timestamp }.',
-        'This payload is serialised as JSON and sent as a normal encrypted xChat message.',
-        'The recipient decrypts the message and the UI renders a payment bubble with amount, memo, and explorer link.',
+    story.append(banner('7', 'IPFS Message Archive: Permanent Encrypted History', S, doc_w))
+    story += [SP(8), P(
+        'xChat stores conversation history in a cryptographically linked list of AES-256-GCM '
+        'encrypted batches on IPFS. The latest CID is anchored on the X1 blockchain. '
+        'Both parties derive the same encryption key independently from their Ed25519 keys, '
+        'so no key material is ever stored in the archive.', S['body']),
+        P('Archive Encryption', S['h2']),
+        code_block(
+            '// Both parties independently derive the same conversation key\n'
+            'myX25519    = edwardsToMontgomeryPriv(signPrivKey)\n'
+            'theirX25519 = edwardsToMontgomeryPub(contact.signPubKey)\n'
+            'ecdhSecret  = X25519.getSharedSecret(myX25519, theirX25519)\n'
+            'convKey     = HKDF-SHA256(ecdhSecret, info="xchat-conv-v1", len=32)\n\n'
+            '// Each batch (JSON with prev_cid pointer) is AES-256-GCM encrypted\n'
+            'batch = { v:1, from, contact, seq, prev_cid, archived_at, msgs:[...] }\n'
+            'encrypted = AES-256-GCM.encrypt(convKey, iv, JSON.stringify(batch))', S),
+        P('Archive Lifecycle', S['h2']),
     ]
-    for i, step in enumerate(pay_steps, 1):
-        story.append(B(f'<b>Step {i}:</b> {step}', S['bullet']))
+    arch_data2 = [
+        ['Trigger',                  'IPFS Upload','On-Chain Anchor','Notes'],
+        ['Every 10 minutes',         'YES',        'NO',             'No wallet popup: silent background'],
+        ['After 50 new messages',    'YES',        'NO',             'BATCH_MSG_THRESHOLD guard'],
+        ['On clean logout',          'YES',        'YES',            'anchorAllPending(true): one wallet popup'],
+        ['On login (catch-up)',       'NO',        'YES if needed',  'anchorPendingCids(): handles force-quit'],
+    ]
+    story.append(make_tbl(arch_data2, [doc_w*0.30, doc_w*0.14, doc_w*0.18, doc_w*0.38],
+        [('TEXTCOLOR',(1,1),(1,1),GREEN),
+         ('TEXTCOLOR',(2,1),(2,2),RED),
+         ('TEXTCOLOR',(2,3),(2,4),GREEN)]))
+    story += [SP(6),
+        InfoBox('KEY PROPERTY', 'IPFS sees only ciphertext. No keys, no plaintext, no identity of uploader.', doc_w, GREEN),
+        PageBreak()]
 
-    story.append(SP(8))
-    story.append(P('Privacy in Payments', S['h2']))
+    # ════════════════════════════════════════════════════════════════════════
+    # S8 FILE TRANSFER
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('8', 'File Transfer: E2E Encrypted IPFS', S, doc_w))
+    story += [SP(8), P(
+        'In-chat files use the X25519 ECDH shared secret derived from participants\' Ed25519 '
+        'signing keys. Both parties independently derive the same decryption key.', S['body']),
+        code_block(
+            'fileKey = HKDF-SHA256(ecdhSecret, info="x1-msg-v1-x1-file-v1", len=32)\n'
+            'ct  = AES-256-GCM.encrypt(fileKey, iv, fileBytes)\n'
+            'cid = POST vault.x1.xyz/ipfs/api/v0/add?pin=true\n\n'
+            '// Attachment in encrypted chat message:\n'
+            '{ type:"xchat-file-v1", cid, name, mime, size, iv: base64(iv) }', S),
+        P('Privacy Proxy for Link Previews', S['h2']),
+        P('URLs in messages are fetched server-side via /api/og, preventing client IP leakage '
+          'to third-party websites. OG images are proxied via /api/proxy. YouTube uses the '
+          'oEmbed API (clean JSON) rather than HTML scraping. The proxy strips all tracking '
+          'parameters (UTM, fbclid, gclid) before fetching.', S['body']),
+        PageBreak()]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S9 STEALTH PAYMENTS
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('9', 'Stealth Payments: Two-Transaction Unlinkability', S, doc_w))
+    story += [SP(8), P(
+        'All payments route through a one-time stealth address. On-chain: '
+        'Sender --> StealthAddress (Tx1), then StealthAddress --> RecipientWallet (Tx2). '
+        'A blockchain observer sees two unrelated transactions. The recipient\'s real wallet '
+        'never appears in Tx1.', S['body']),
+        P('Sender Flow', S['h2']),
+        code_block(
+            'ephPriv      = randomBytes(32)  // ephemeral X25519\n'
+            'ephX25519Pub = X25519.getPublicKey(ephPriv)\n'
+            'recipX25519  = edwardsToMontgomeryPub(recipSignPubKey)\n'
+            'ecdhSecret   = X25519.getSharedSecret(ephPriv, recipX25519)\n'
+            'stealthSeed  = HKDF-SHA256(ecdhSecret, salt=ephX25519Pub, info="xchat-stealth-v1")\n'
+            'stealthPubKey = Ed25519.getPublicKey(stealthSeed)  // one-time Solana address\n\n'
+            '// Tx1: Sender --> stealthPubKey (recipient never in Tx1)\n'
+            '// conf.stealthEphPub = base64(ephX25519Pub) in encrypted message', S),
+        P('Recipient Claim (No Wallet Popup)', S['h2']),
+        code_block(
+            'ephX25519Pub = b64decode(conf.stealthEphPub)  // 32 bytes\n'
+            'ownX25519    = edwardsToMontgomeryPriv(signPrivKey)\n'
+            'ecdhSecret   = X25519.getSharedSecret(ownX25519, ephX25519Pub)\n'
+            'stealthSeed  = HKDF-SHA256(ecdhSecret, salt=ephX25519Pub, info="xchat-stealth-v1")\n'
+            'stealthKey   = Keypair.fromSeed(stealthSeed)  // function scope only\n\n'
+            '// Tx2: StealthAddress --> recipientRealWallet, signed by stealthKey\n'
+            '// amount = balance - actualFee: stealth account closed at exactly 0', S),
+        PageBreak()]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S10 PAYMENT RECEIPTS
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('10', 'Per-Payment Encrypted Receipts', S, doc_w))
+    story += [SP(8), P(
+        'Each payment generates a cryptographic receipt with selective disclosure. '
+        'The receipt key is deterministic and re-derivable at any time from the wallet signature.', S['body']),
+        code_block(
+            'receiptKey = HKDF-SHA256(signPrivKey, salt=utf8(txSig),\n'
+            '                         info="xchat-payment-receipt-v1", len=32)\n'
+            'receiptCt  = AES-256-GCM.encrypt(receiptKey, iv, JSON.stringify(receiptObj))\n'
+            'receiptSig = Ed25519.sign(SHA-256(receiptObj), signPrivKey)', S),
+    ]
+    receipt_data = [
+        ['Mode',    'Generated by',  'Shows',                        'Hides'],
+        ['Payment', 'Sender',        'Payer wallet + Tx1',           'Recipient identity'],
+        ['Receipt', 'Recipient',     'Recipient wallet + Tx2',       'Sender identity'],
+        ['Full',    'Either party',  'All known fields',             'Recipient wallet (sender view)'],
+    ]
+    story.append(make_tbl(receipt_data, [doc_w*0.13, doc_w*0.17, doc_w*0.38, doc_w*0.32],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),('FONTNAME',(0,1),(0,-1),'Helvetica-Bold')]))
+    story += [SP(8),
+        P('isSenderView uses conf.fromContactId (not conf.fromWallet): '
+          'the wallet address never crosses the party boundary in a payment confirmation.', S['body']),
+        PageBreak()]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S11 VOICE AND VIDEO
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('11', 'Voice and Video Calls: WebRTC DTLS-SRTP', S, doc_w))
+    story += [SP(8), P(
+        'Real-time voice and video calls use WebRTC. The media path is peer-to-peer: '
+        'the relay is involved only in SDP/ICE signaling, never in the media stream.', S['body'])]
     for item in [
-        '<b>No memo instruction on-chain:</b> The transaction is a bare SystemProgram.transfer — no data is written to the ledger beyond sender, receiver, and amount.',
-        '<b>Payment details only in encrypted message:</b> The memo, timestamp, and intent are in the AES-GCM ciphertext — invisible to chain observers.',
-        '<b>Recipient confirmation is private:</b> The read receipt and any reply travel through the same encrypted channel.',
-        '<b>Explorer link is public:</b> The txSignature is posted to X1 Explorer, but the amount is on-chain anyway — the privacy win is the memo and the identity link.',
+        '<b>DTLS for key exchange:</b> Peers negotiate a session key directly. No server involvement in media.',
+        '<b>SRTP for media:</b> All audio/video encrypted by WebRTC natively.',
+        '<b>STUN/ICE:</b> ~85% of connections succeed without TURN. Symmetric NAT (~15%) fails in v1.',
+        '<b>Signaling privacy:</b> SDP/ICE forwarded by relay (plaintext) but contains no message content.',
+        '<b>Call controls:</b> Mute, video toggle, mute speaker, 60-second unanswered timeout.',
     ]:
         story.append(B(item, S['bullet']))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §9 VOICE AND VIDEO
+    # S12 SERVER ARCHITECTURE
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('9', 'Voice & Video Calls — WebRTC DTLS-SRTP', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'xChat supports real-time encrypted voice and video calls using WebRTC. '
-        'The media path is peer-to-peer — the relay server is only involved in '
-        'signaling (SDP and ICE exchange), not in the media stream itself.',
-        S['body']))
-
-    story.append(P('Signaling Channel', S['h2']))
-    story.append(P(
-        'Call signals (offer, answer, ICE candidates) are sent via the existing '
-        '/api/signal endpoint. Signal payloads are prefixed with XCHAT_CALL: and '
-        'routed by wallet address. The relay delivers and forgets — no call state '
-        'is retained.',
-        S['body']))
-
-    story.append(P('Media Encryption', S['h2']))
-    story.append(P(
-        'WebRTC mandates DTLS for the key exchange and SRTP for media encryption — '
-        'both are built into every modern browser. DTLS negotiates a session key '
-        'directly between the two peers (via STUN/ICE hole-punching). The relay '
-        'never receives any media packet.',
-        S['body']))
-
-    story.append(P('ICE / NAT Traversal', S['h2']))
-    for item in [
-        'STUN servers (Google public STUN): used for NAT discovery. ~85% of consumer connections succeed without TURN.',
-        'No TURN server in v1: this means ~15% of connections behind symmetric NAT will fail. TURN is planned for a future release.',
-        'ICE restart: if the connection drops, WebRTC automatically attempts ICE restart before reporting failure.',
-        '60-second call timeout: if the callee does not answer within 60 seconds, the call is automatically cancelled.',
-    ]:
-        story.append(B(item, S['bullet']))
-
-    story.append(P('Call Controls', S['h2']))
-    story.append(P(
-        'In-call controls: mute/unmute audio, enable/disable video, mute speaker. '
-        'Call duration is displayed live. The UI overlays incoming/outgoing call '
-        'screens over the chat, with Web Audio API ringtones (no external audio files).',
-        S['body']))
-    story.append(PageBreak())
-
-    # ════════════════════════════════════════════════════════════════════════
-    # §10 SERVER ARCHITECTURE
-    # ════════════════════════════════════════════════════════════════════════
-
-    story.append(banner('10', 'Server Architecture — The Thin Relay', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'The xChat server (server.js) is intentionally minimal. Its only job is to '
-        'move opaque byte sequences from one WebSocket connection to another. It is '
-        'implemented as a single Node.js file (~360 lines) using Express and the ws library.',
-        S['body']))
-
-    story.append(P('What the Server Stores', S['h2']))
+    story.append(banner('12', 'Server Architecture: The Thin Relay', S, doc_w))
+    story += [SP(8), P(
+        'server.js is intentionally minimal: a single Node.js file using Express and ws. '
+        'Its only job is to route opaque byte sequences. It holds no message history, '
+        'no private keys, and no plaintext of any kind.', S['body'])]
     store_data = [
-        ['Data Type',           'Where',          'Duration',        'Notes'],
-        ['Public identity keys','identities.json','Persistent',      'Wallet → {stealthId, mlKemPub, signPub}'],
-        ['Active WebSockets',   'In-memory Map',  'Until disconnect', 'Wallet address → WS handle'],
-        ['Encrypted blobs',     'NOT stored',     'N/A',             'Forwarded immediately, never stored'],
-        ['Message history',     'NOT stored',     'N/A',             'Relay has no database'],
-        ['Private keys',        'NOT stored',     'N/A',             'Never sent to server'],
-        ['Call signals',        'NOT stored',     'N/A',             'Forwarded immediately'],
+        ['Data Type',             'Stored?', 'Duration',        'Notes'],
+        ['Public identity keys',  'YES',     'Persistent',      'contactId to keys. No wallet in lookup response.'],
+        ['Active WebSockets',     'In-memory','Until disconnect','Wallet addr to WS handle. Cleared on disconnect.'],
+        ['Encrypted message blobs','NO',     'N/A',             'Forwarded or queued immediately, never persisted.'],
+        ['Offline queue',         'In-memory','7 days, 200 max','pq_message only. Other types dropped offline.'],
+        ['Message history',       'NO',      'N/A',             'No database. Relay restart clears transient state.'],
+        ['Private keys',          'NO',      'N/A',             'Never sent to server by design.'],
     ]
-    store_tbl = Table(store_data, colWidths=[doc_w*0.24, doc_w*0.18, doc_w*0.16, doc_w*0.42])
-    store_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (2, 2), (2, -1), RED),
-        ('TEXTCOLOR',     (2, 1), (2, 1), AMBER),
-        ('TEXTCOLOR',     (0, 1), (0, -1), PURPLE_LIGHT),
-        ('FONTNAME',      (0, 1), (-1, -1), 'Helvetica'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 8),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('TOPPADDING',    (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-    ]))
-    story.append(store_tbl)
-
-    story.append(SP(8))
-    story.append(P('Privacy Proxy', S['h2']))
-    story.append(P(
-        'The server includes a /api/proxy and /api/og endpoint that fetch external URLs '
-        'on behalf of the client. This prevents the client from leaking its IP address '
-        'to third-party websites when generating link previews. The proxy strips all '
-        'known tracking parameters (UTM, fbclid, gclid, msclkid, etc.) before fetching.',
-        S['body']))
-
-    story.append(P('Server Endpoints', S['h2']))
-    ep_data = [
-        ['Endpoint',                  'Method',   'Purpose'],
-        ['/ws?wallet=<addr>',         'WS',       'Real-time relay connection (one per wallet)'],
-        ['/api/relay',                'POST',     'Forward encrypted blob to recipient'],
-        ['/api/identity',             'POST/GET', 'Register and look up stealthId by wallet'],
-        ['/api/signal',               'POST',     'Forward call signaling (SDP/ICE)'],
-        ['/api/og?url=…',             'GET',      'Privacy-proxied Open Graph metadata'],
-        ['/api/proxy?url=…',          'GET',      'Privacy proxy for client URL fetches'],
-        ['/ (static)',                'GET',      'Serve index.html + JS/CSS/SVG assets'],
-    ]
-    ep_tbl = Table(ep_data, colWidths=[doc_w*0.32, doc_w*0.12, doc_w*0.56])
-    ep_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (0, 1), (0, -1), CODE_FG),
-        ('FONTNAME',      (0, 1), (0, -1), 'Courier'),
-        ('FONTNAME',      (1, 1), (-1, -1), 'Helvetica'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 8),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('TOPPADDING',    (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-    ]))
-    story.append(ep_tbl)
-    story.append(PageBreak())
-
-    # ════════════════════════════════════════════════════════════════════════
-    # §11 COMPARISON
-    # ════════════════════════════════════════════════════════════════════════
-
-    story.append(banner('11', 'Comparison with Other Messaging Platforms', S, doc_w))
-    story.append(SP(8))
-
-    story.append(P('vs. Signal', S['h2']))
-    story.append(P(
-        'Signal is the gold standard for consumer end-to-end encrypted messaging. It uses '
-        'the Double Ratchet Algorithm with X3DH for key exchange and AES-256-CBC/GCM for '
-        'encryption. However, Signal requires a phone number for registration, stores '
-        'sealed sender metadata, requires trust in Signal\'s centralised servers, and '
-        'does not use post-quantum cryptography. Signal has announced plans for PQC '
-        '(PQXDH using CRYSTALS-Kyber) but implementation is partial and not yet covering '
-        'all message paths. Signal has no blockchain integration and no payments.',
-        S['body']))
-
-    story.append(P('vs. Telegram', S['h2']))
-    story.append(P(
-        'Telegram\'s default conversations are not end-to-end encrypted — they are '
-        'server-encrypted, meaning Telegram holds the keys. Secret Chats are E2E '
-        'using MTProto 2.0 (Diffie-Hellman + AES-256-IGE), but they are not '
-        'forward-secret in the per-message sense, require a phone number, store '
-        'extensive metadata on Telegram\'s servers, and have no quantum resistance. '
-        'Telegram\'s business model involves selling premium features and has no '
-        'blockchain or crypto-native integration.',
-        S['body']))
-
-    story.append(P('vs. WhatsApp', S['h2']))
-    story.append(P(
-        'WhatsApp uses the Signal Protocol for E2E encryption of messages. However, '
-        'Meta (its owner) has access to extensive metadata including the social graph, '
-        'timestamps, frequency, location data, and device identifiers. WhatsApp requires '
-        'a phone number and is a closed-source, centralised system with no quantum '
-        'resistance and no crypto payments.',
-        S['body']))
-
-    story.append(P('vs. Matrix / Element', S['h2']))
-    story.append(P(
-        'Matrix is an open federated protocol with E2E encryption via the Megolm ratchet. '
-        'It is closer in spirit to xChat in its decentralisation goals, but federation '
-        'means metadata (who talks to whom, room membership, timestamps) leaks across '
-        'homeservers. Matrix requires an account on a homeserver (email or similar). '
-        'There is no post-quantum support, no blockchain identity, and no payments.',
-        S['body']))
-
-    story.append(P('vs. Warpcast / Farcaster', S['h2']))
-    story.append(P(
-        'Farcaster is a decentralised social protocol with wallet-native identity. '
-        'Direct messages (DMs) are a relatively recent addition and use NIP-44 '
-        '(secp256k1 ECDH + ChaCha20). They lack post-quantum security, per-message '
-        'forward secrecy, and integrated payments. Social posts are public by design. '
-        'xChat is purpose-built for private 1:1 communication where Farcaster is '
-        'primarily a public social network.',
-        S['body']))
-
-    story.append(SP(8))
-    story.append(P('<b>Extended Feature Comparison Matrix</b>', S['h3']))
-    ext_data = [
-        ['Feature',                   'Signal', 'Telegram', 'WhatsApp', 'Matrix', 'Farcaster DM', 'xChat PQ'],
-        ['E2E encryption default',    '✓',      '✗',        '✓',        '✓',      '✓',            '✓'],
-        ['Post-quantum crypto',       'Partial','✗',        '✗',        '✗',      '✗',            '✓ Full'],
-        ['Per-message fwd secrecy',   '✓',      '✗',        '✓',        '✓',      '✗',            '✓'],
-        ['No phone/email required',   '✗',      '✗',        '✗',        '✗',      '✓',            '✓'],
-        ['Wallet-native identity',    '✗',      '✗',        '✗',        '✗',      '✓',            '✓'],
-        ['On-chain identity anchor',  '✗',      '✗',        '✗',        '✗',      '✓',            '✓ PDA'],
-        ['No server key storage',     '✗',      '✗',        '✗',        '✗',      '✗',            '✓'],
-        ['No metadata at server',     '~',      '✗',        '✗',        '~',      '~',            '✓'],
-        ['Integrated payments',       '✗',      '✗',        '✗',        '✗',      '✗',            '✓'],
-        ['E2E file transfer',         '✓',      '✗',        '✓',        '~',      '✗',            '✓ IPFS'],
-        ['Voice/video calls',         '✓',      '✓',        '✓',        '✓',      '✗',            '✓ WebRTC'],
-        ['Private vault',             '✗',      '✗',        '✗',        '✗',      '✗',            '✓'],
-        ['Open source',               '✓',      'Partial',  '✗',        '✓',      '✓',            '✓'],
-        ['Tracking param removal',    '✗',      '✗',        '✗',        '✗',      '✗',            '✓'],
-    ]
-    ext_tbl = Table(ext_data, colWidths=[doc_w*0.26, doc_w*0.09, doc_w*0.10, doc_w*0.11, doc_w*0.09, doc_w*0.13, doc_w*0.22])
-    ext_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 7),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_MID),
-        ('FONTNAME',      (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 7),
-        ('GRID',          (0, 0), (-1, -1), 0.3, GREY_DARK),
-        ('ALIGN',         (1, 0), (-1, -1), 'CENTER'),
-        ('TOPPADDING',    (0, 0), (-1, -1), 3),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 4),
-        # xChat column highlighted
-        ('BACKGROUND',    (6, 1), (6, -1), PURPLE_DIM),
-        ('TEXTCOLOR',     (6, 1), (6, -1), PURPLE_LIGHT),
-        ('FONTNAME',      (6, 1), (6, -1), 'Helvetica-Bold'),
-        ('FONTSIZE',      (6, 0), (6, -1), 7),
-    ]))
-    story.append(ext_tbl)
-    story.append(PageBreak())
-
-    # ════════════════════════════════════════════════════════════════════════
-    # §12 PRIVACY MODEL
-    # ════════════════════════════════════════════════════════════════════════
-
-    story.append(banner('12', 'Privacy Model — What Leaks and What Doesn\'t', S, doc_w))
-    story.append(SP(8))
-
-    priv_data = [
-        ['Observer',        'Can See',                                              'Cannot See'],
-        ['Relay Server',    'Wallet addresses (for routing)\nEncrypted blobs\nTimestamp of relay\nRecipient online/offline status',
-                            'Message content\nFile content\nSender identity (only encrypted stealthId)\nPayment details\nCall content'],
-        ['X1 Blockchain',   'Transaction: wallet paid fee\nStealthId (32-byte hash)\nkey_hash (32-byte hash)\nAnchoring timestamp',
-                            'Wallet↔StealthId link\nML-KEM public key\nSign public key\nAny message or file'],
-        ['IPFS (vault.x1.xyz)', 'Ciphertext (random-looking bytes)\nCID (content hash)\nUpload timestamp',
-                            'File content\nFile name\nUploader identity\nDecryption key'],
-        ['Network Observer\n(passive)',
-                            'Sender/recipient IP (if not VPN)\nMessage size (approximate)\nTiming (frequency, when)',
-                            'Content\nFile content\nIdentity beyond IP'],
-        ['Contact / Peer',  'Your wallet address\nYour stealthId (you shared it)\nYour ML-KEM public key\nYour Ed25519 public key\nMessage content (you decrypted for them)',
-                            'Your private keys\nYour other conversations\nYour vault files\nPayments to others'],
-    ]
-    priv_tbl = Table(priv_data, colWidths=[doc_w*0.20, doc_w*0.40, doc_w*0.40])
-    priv_tbl.setStyle(TableStyle([
-        ('BACKGROUND',    (0, 0), (-1, 0), PURPLE),
-        ('TEXTCOLOR',     (0, 0), (-1, 0), WHITE),
-        ('FONTNAME',      (0, 0), (-1, 0), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 0), (-1, 0), 8),
-        ('ROWBACKGROUNDS',(0, 1), (-1, -1), [HexColor('#131318'), HexColor('#1a1a1f')]),
-        ('TEXTCOLOR',     (0, 1), (-1, -1), TBL_LIGHT),
-        ('TEXTCOLOR',     (0, 1), (0, -1), PURPLE_LIGHT),
-        ('TEXTCOLOR',     (1, 1), (1, -1), AMBER),
-        ('TEXTCOLOR',     (2, 1), (2, -1), GREEN),
-        ('FONTNAME',      (0, 1), (-1, -1), 'Helvetica'),
-        ('FONTNAME',      (0, 1), (0, -1), 'Helvetica-Bold'),
-        ('FONTSIZE',      (0, 1), (-1, -1), 7.5),
-        ('GRID',          (0, 0), (-1, -1), 0.4, GREY_DARK),
-        ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
-        ('TOPPADDING',    (0, 0), (-1, -1), 5),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
-        ('LEFTPADDING',   (0, 0), (-1, -1), 6),
-    ]))
-    story.append(priv_tbl)
-
-    story.append(SP(8))
-    story.append(InfoBox('KNOWN LIMITATION',
-        'Wallet addresses are used for WebSocket routing — the relay knows sender and recipient wallet addresses.',
-        doc_w, AMBER))
-    story.append(SP(4))
-    story.append(InfoBox('PLANNED FIX',
-        'Route by stealthId only (v2 roadmap) — eliminates wallet address visibility at the relay level.',
-        doc_w, GREEN))
-    story.append(PageBreak())
-
-    # ════════════════════════════════════════════════════════════════════════
-    # §13 QUANTUM THREAT
-    # ════════════════════════════════════════════════════════════════════════
-
-    story.append(banner('13', 'Quantum Threat Landscape & Why It Matters Now', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'The threat of quantum computing to cryptography is not a distant concern. '
-        'In August 2024, NIST finalised the first three post-quantum cryptographic '
-        'standards: FIPS 203 (ML-KEM, based on CRYSTALS-Kyber), FIPS 204 (ML-DSA, '
-        'based on CRYSTALS-Dilithium), and FIPS 205 (SLH-DSA, based on SPHINCS+). '
-        'These standards exist because NIST, NSA, and CISA have collectively '
-        'assessed that quantum computers capable of breaking RSA-2048 and ECDH-P256 '
-        'are achievable within this decade.',
-        S['body']))
-
-    story.append(P('"Harvest Now, Decrypt Later"', S['h2']))
-    story.append(P(
-        'The most immediate threat is not a quantum computer that can break crypto '
-        'today — it is the adversary who is recording encrypted traffic today with '
-        'the intent to decrypt it when quantum hardware becomes available. Nation-state '
-        'intelligence agencies have the resources and motivation to run such collection '
-        'programmes. For long-lived secrets (diplomatic communications, medical records, '
-        'financial agreements), data encrypted with ECDH in 2024 could be broken in 2030–2035.',
-        S['body']))
-
-    story.append(P('Why Messaging Needs PQC First', S['h2']))
+    story.append(make_tbl(store_data, [doc_w*0.22, doc_w*0.10, doc_w*0.16, doc_w*0.52],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),
+         ('TEXTCOLOR',(1,1),(1,1),AMBER),('TEXTCOLOR',(1,2),(1,2),AMBER),
+         ('TEXTCOLOR',(1,3),(1,3),AMBER),('TEXTCOLOR',(1,4),(1,-1),RED)]))
+    story += [SP(8), P('Security Hardening', S['h2'])]
     for item in [
-        'Messages are often the most sensitive data a person generates. A conversation about business strategy, legal matters, or personal relationships can have consequences lasting decades.',
-        'Forward secrecy is necessary but not sufficient: Signal\'s per-session keys protect individual sessions, but a quantum attacker who recorded the KEM ciphertext can recover the session key offline.',
-        'ML-KEM-768 provides NIST Level 3 security (approximately equivalent to AES-192 post-quantum) — well beyond what is needed for the next 30 years.',
-        'The lattice problems underlying ML-KEM (Module Learning With Errors) have been studied since 2005 and have resisted both classical and quantum attacks.',
-        'Migrating after the fact is hard: if your message history exists somewhere encrypted with ECDH, it is already harvested. The time to switch is before the quantum computer arrives.',
+        '<b>CORS:</b> Restricted to explicit origin allowlist: no wildcard.',
+        '<b>CSP:</b> Content-Security-Policy with default-src none and explicit allowlists.',
+        '<b>SSRF:</b> isPrivateUrl() covers RFC-1918, 169.254.x.x (cloud metadata), IPv4-mapped IPv6, hex/decimal loopback.',
+        '<b>IP:</b> Rate limiting uses req.socket.remoteAddress only: X-Forwarded-For never trusted.',
+        '<b>Relay frame injection:</b> conversation_cleared and message_deleted frames dropped client-side.',
     ]:
         story.append(B(item, S['bullet']))
-
-    story.append(SP(8))
-    story.append(P('xChat PQ\'s Quantum Posture', S['h2']))
-    story.append(P(
-        'xChat uses ML-KEM-768 as the sole key exchange mechanism — there is no '
-        '"classical fallback" that could be exploited. The symmetric encryption '
-        '(AES-256-GCM) and hash functions (SHA-256 via HKDF and HMAC) are '
-        'quantum-resistant by design: Grover\'s algorithm halves the effective key '
-        'length, but 256-bit AES still provides 128-bit post-quantum security — '
-        'computationally infeasible for any foreseeable adversary. Ed25519 signatures '
-        'are used only for authentication within the encrypted payload; an attacker '
-        'who can forge Ed25519 signatures would still not be able to decrypt messages.',
-        S['body']))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §14 TECHNICAL SIGNIFICANCE
+    # S13 PRIVACY MODEL
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('14', 'Technical Significance & Innovation', S, doc_w))
+    story.append(banner('13', 'Privacy Model: What Leaks and What Does Not', S, doc_w))
+    story.append(SP(8))
+    priv_data = [
+        ['Observer',          'Can See',                                      'Cannot See'],
+        ['Relay Server',
+         'Wallet address (WS auth)\ncontactId (routing)\nTimestamp, online status',
+         'Message content\nFile content\nPayment details\nIdentity beyond contactId'],
+        ['X1 Blockchain',
+         'Wallet paid fee\nstealthId (hash)\nkey_hash (hash)\nIPFS CID anchor',
+         'Wallet to stealthId link\nAny message or file\nPayment parties (stealth)'],
+        ['IPFS (vault.x1.xyz)',
+         'Ciphertext (random bytes)\nCID (content hash)',
+         'File or archive content\nDecryption key\nUploader identity'],
+        ['Payment Observer\n(blockchain)',
+         'StealthAddress (Tx1 recipient)\nStealth to Recipient wallet (Tx2)',
+         'Sender real identity\nRecipient in Tx1\nPayment memo (in E2E msg)'],
+    ]
+    story.append(make_tbl(priv_data, [doc_w*0.18, doc_w*0.40, doc_w*0.42],
+        [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),('FONTNAME',(0,1),(0,-1),'Helvetica-Bold'),
+         ('TEXTCOLOR',(1,1),(1,-1),AMBER),('TEXTCOLOR',(2,1),(2,-1),GREEN),
+         ('FONTSIZE', (0,1),(-1,-1),7.5),('VALIGN',(0,0),(-1,-1),'TOP'),
+         ('TOPPADDING',(0,0),(-1,-1),5),('BOTTOMPADDING',(0,0),(-1,-1),5)]))
+    story += [SP(8),
+        InfoBox('REMAINING LEAK',
+            'Relay WebSocket connections use wallet address for auth: relay sees wallet connection pairs.', doc_w, AMBER),
+        SP(4),
+        InfoBox('PLANNED FIX',
+            'Migrate WS auth to stealthId/contactId: eliminates wallet address from relay entirely.', doc_w, GREEN),
+        PageBreak()]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S14 CHALLENGES
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('14', 'Challenges in Building a Sovereign Privacy Stack', S, doc_w))
+    story.append(SP(8))
+
+    challenges = [
+        ('Unlinking the Fee Payer from Identity',
+         'The hardest problem in the design was making the wallet address -- which must pay '
+         'on-chain fees -- invisible in the identity system. Standard Solana programs use the '
+         'wallet public key in PDA seeds, directly linking the on-chain account to the wallet. '
+         'xChat breaks this with a two-hop derivation: wallet signature --> HKDF --> ML-KEM key --> '
+         'SHA-256 --> stealthId --> PDA seeds. The wallet pays the fee, but the PDA is keyed to '
+         'a hash that is computationally irreversible without the ML-KEM public key. The contactId '
+         'layer goes further: derived from the signing key, never published on-chain, unlinkable '
+         'even to the stealthId.'),
+        ('Per-Message Forward Secrecy with a Post-Quantum KEM',
+         'ML-KEM ciphertext is 1088 bytes per message versus 64 bytes for ECDH-P256 -- a 17x '
+         'overhead. The design decision was to accept this cost in exchange for true cryptographic '
+         'independence between messages. There is no ratchet (unlike Signal\'s Double Ratchet): '
+         'each message independently encapsulates the recipient\'s static public key with a fresh '
+         'ephemeral operation. The overhead is fixed, predictable, and not a practical bottleneck.'),
+        ('Stealth Payments: The Two-Signature Problem',
+         'Making a blockchain payment without linking sender and recipient requires the recipient '
+         'to control a one-time address derivable from public information shared by the sender, '
+         'without that information being linkable to either party by a chain observer. The solution '
+         'is X25519 ECDH with an ephemeral key: the sender generates a fresh ephemeral X25519 '
+         'keypair, computes ECDH with the recipient\'s converted Ed25519 key, and embeds only the '
+         'ephemeral public key in the encrypted message. The recipient derives the stealth seed '
+         'from their own signing key and the ephemeral public. A chain observer sees two unrelated '
+         'transactions with no connection between them.'),
+        ('IPFS Archive: Force-Quit CID Orphaning',
+         'Uploading to IPFS is cheap (no wallet popup). Anchoring the CID on-chain requires a '
+         'wallet transaction, which was triggering disruptive popups every 10 minutes. The fix was '
+         'an anchorOnChain flag: periodic archives are IPFS-only. Logout triggers one wallet popup '
+         'for all pending anchors. The remaining problem: a browser crash or force-quit leaves '
+         'IPFS batches uploaded but never anchored on-chain. These would be unreachable on '
+         'next login. Solution: anchorPendingCids() at login reads local archive state, checks '
+         'on-chain seq numbers, and anchors any batches where local seq exceeds on-chain seq. '
+         'This recovers all force-quit scenarios with at most one wallet popup on next login.'),
+        ('XSS in Rich Message Rendering',
+         'Rendering messages with link previews, payment cards, and file attachments requires '
+         'generating HTML from user-controlled content. The audit found three bypasses: '
+         '(1) escapeHtml() did not escape single quotes, enabling attribute escape; '
+         '(2) safeUrl() did not encode quotes after URL parsing; '
+         '(3) Explorer button URLs were interpolated directly into onclick handlers. '
+         'Fixes were systematic: escapeHtml() now encodes single quotes; safeUrl() encodes '
+         'both quote types; all onclick handlers use data-* attributes instead of inline '
+         'URL interpolation. Lesson: every HTML generation path requires a separate security review.'),
+        ('Wallet Address in Payment Receipts',
+         'Payment receipts need to prove the payment happened, which means including on-chain '
+         'transaction signatures. But the receipt also knows both parties\' wallet addresses from '
+         'those transactions. If shared, a receipt links both parties\' wallets. Solution: '
+         'three-mode selective disclosure -- Proof of Payment shows only the sender\'s wallet '
+         'and Tx1 (stealth address); Proof of Receipt shows only the recipient\'s wallet and Tx2; '
+         'Full Disclosure is generated only voluntarily. Additionally, conf.fromWallet was '
+         'replaced with conf.fromContactId: the wallet address no longer crosses the party '
+         'boundary in the encrypted payment confirmation message.'),
+    ]
+
+    for title, desc in challenges:
+        story.append(KeepTogether([
+            P(title, S['h2']),
+            P(desc, S['body']),
+            SP(6),
+        ]))
+    story.append(PageBreak())
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S15 COMPARISON
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('15', 'Comparison with Other Messaging Platforms', S, doc_w))
+    story += [SP(8),
+        P('vs. Signal', S['h2']),
+        P('Signal is the gold standard for consumer E2E messaging. However: requires a phone number; '
+          'uses ECDH (not fully post-quantum, partial PQXDH announced); relies on centralised servers; '
+          'has no blockchain identity and no payments. Its per-session Double Ratchet is powerful '
+          'but the KEM step is still breakable by a sufficiently large quantum computer.', S['body']),
+        P('vs. Telegram', S['h2']),
+        P('Telegram\'s default conversations are server-encrypted (Telegram holds keys). Secret Chats '
+          'are E2E but require a phone number, are not per-message forward-secret, and store metadata '
+          'on Telegram servers. No PQC, no blockchain identity, no payments.', S['body']),
+        P('vs. Matrix / Element', S['h2']),
+        P('Matrix is the closest philosophical cousin: federated, open, E2E via Megolm ratchet. '
+          'But federation leaks metadata across homeservers, accounts require server registration, '
+          'and there is no PQC, no blockchain identity, no payments.', S['body']),
+        SP(6),
+    ]
+    ext_data = [
+        ['Feature',                    'Signal', 'Telegram', 'WhatsApp', 'Matrix', 'xChat PQ'],
+        ['E2E encryption default',     'YES',    'NO',       'YES',      'YES',    'YES'],
+        ['Post-quantum crypto',        'Partial','NO',       'NO',       'NO',     'YES Full'],
+        ['Per-message fwd secrecy',    'YES',    'NO',       'YES',      'YES',    'YES'],
+        ['No phone/email required',    'NO',     'NO',       'NO',       'NO',     'YES'],
+        ['Wallet-unlinkable identity', 'NO',     'NO',       'NO',       'NO',     'YES contactId'],
+        ['No server key storage',      'NO',     'NO',       'NO',       'NO',     'YES'],
+        ['Stealth payments',           'NO',     'NO',       'NO',       'NO',     'YES'],
+        ['Encrypted history archive',  'NO',     'NO',       'NO',       'NO',     'YES IPFS'],
+        ['Link preview IP privacy',    'NO',     'NO',       'NO',       'NO',     'YES proxy'],
+        ['Open source',                'YES',    'Partial',  'NO',       'YES',    'YES'],
+    ]
+    story.append(make_tbl(ext_data,
+        [doc_w*0.28, doc_w*0.09, doc_w*0.10, doc_w*0.11, doc_w*0.09, doc_w*0.33],
+        [('FONTSIZE', (0,0),(-1,-1),8),('ALIGN',(1,0),(-1,-1),'CENTER'),
+         ('BACKGROUND',(5,1),(5,-1),PURPLE_DIM),
+         ('TEXTCOLOR', (5,1),(5,-1),PURPLE_LIGHT),
+         ('FONTNAME',  (5,1),(5,-1),'Helvetica-Bold'),
+         ('TOPPADDING',(0,0),(-1,-1),3),('BOTTOMPADDING',(0,0),(-1,-1),3)]))
+    story.append(PageBreak())
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S16 QUANTUM THREAT
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('16', 'Quantum Threat Landscape', S, doc_w))
+    story += [SP(8), P(
+        'In August 2024, NIST finalised the first three post-quantum cryptographic standards: '
+        'FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), and FIPS 205 (SLH-DSA). These standards exist '
+        'because NIST, NSA, and CISA collectively assess that quantum computers capable of '
+        'breaking RSA-2048 and ECDH-P256 are achievable within this decade.', S['body']),
+        P('"Harvest Now, Decrypt Later"', S['h2']),
+        P('Nation-state adversaries are recording encrypted traffic today with intent to decrypt '
+          'once quantum hardware becomes available. Messages sent in 2024 could be decrypted in '
+          '2030-2035. For anyone with long-lived secrets, the time to switch is now.', S['body']),
+        P('xChat\'s Quantum Posture', S['h2']),
+    ]
+    for item in [
+        'ML-KEM-768 as the sole key exchange: no classical fallback that could be targeted.',
+        'AES-256-GCM: Grover halves effective key length to 128 bits, still computationally infeasible.',
+        'Ed25519 is inside AES-GCM ciphertext: an attacker must break AES-GCM first.',
+        'Full migration to ML-DSA (FIPS 204) message signing is planned for v2.0.',
+        'Module-LWE (basis of ML-KEM) has been studied since 2005 with no known quantum speedup.',
+    ]:
+        story.append(B(item, S['bullet']))
+    story.append(PageBreak())
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S17 SOVEREIGN IDENTITY AND BLOCKCHAIN IMPLICATIONS
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('17', 'Sovereign Identity and Implications for Blockchain', S, doc_w))
+    story += [SP(8), P(
+        'xChat\'s identity model represents a new pattern for blockchain-based identity that '
+        'has implications well beyond messaging. The core insight: a wallet address is a payment '
+        'credential, not an identity. Conflating the two creates permanent, irreversible privacy '
+        'loss. Separating them creates a new design space.', S['body']),
+        P('What Sovereign Identity Means', S['h2']),
+    ]
+    for item in [
+        '<b>Self-sovereign:</b> Your identity is derived from your own key material, not assigned by a registrar.',
+        '<b>Unlinkable:</b> Your communication identity (contactId) cannot be linked to your payment identity (wallet) without your private key.',
+        '<b>Deterministic:</b> Your identity is reproducible from a single wallet signature. No backup phrase, no key export, no account recovery service.',
+        '<b>Composable:</b> The same key material produces different identities for different contexts. Each is independent and non-correlatable.',
+        '<b>Verifiable:</b> Anyone can verify your identity is anchored on-chain without learning your wallet address.',
+    ]:
+        story.append(B(item, S['bullet']))
+    story += [
+        P('Implications for X1 and the Broader Blockchain Ecosystem', S['h2']),
+        P('xChat\'s identity model is a template for how any dApp should handle user identity. '
+          'The current state of Web3 -- where every app asks to "connect wallet" and immediately '
+          'links your wallet address to your action -- is a privacy catastrophe. Every interaction '
+          'is permanently, immutably on-chain: your DeFi history, your DAO votes, your messages, '
+          'all linked to a single unchangeable address.', S['body']),
+        SP(4),
+        P('The patterns xChat demonstrates -- HKDF-derived sub-identities, stealth addresses, '
+          'hash-only on-chain footprints -- are applicable to any Web3 application that values '
+          'user privacy. For X1 specifically, xChat provides a reference implementation of '
+          'privacy-preserving dApp design on Solana-compatible infrastructure.', S['body']),
+        P('The Principle of Key Separation', S['h2']),
+        P('The most important lesson from building xChat: use one key to pay, a different key '
+          'to communicate, a different key to anchor identity. The wallet signature is the root '
+          'of trust, but it never appears directly in any downstream system. This mirrors how '
+          'TLS PKI works: the root CA never signs end-entity certificates directly.', S['body']),
+        SP(4),
+        P('Applied to blockchain: the era of "your wallet address is your username" must end '
+          'if Web3 is to earn the trust of people who value privacy. xChat shows it is possible '
+          'to have full blockchain functionality -- verifiable identity, on-chain commitments, '
+          'native payments -- without sacrificing privacy. The cryptographic tools exist in '
+          'every modern browser. The barrier is design, not technology.', S['body']),
+        PageBreak(),
+    ]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # S18 TECHNICAL SIGNIFICANCE
+    # ════════════════════════════════════════════════════════════════════════
+
+    story.append(banner('18', 'Technical Significance and Innovation', S, doc_w))
     story.append(SP(8))
 
     innovations = [
-        ('First-of-Kind PQ + Blockchain Chat',
-         'No other production messaging system combines NIST FIPS 203 ML-KEM-768 with '
-         'blockchain-anchored identity and a zero-storage relay. Each component exists '
-         'in isolation in research, but xChat PQ delivers them as a coherent, usable product.'),
-        ('Browser-Native PQ Crypto',
-         'The entire cryptographic stack runs in the browser with no browser extensions '
-         'or native binaries. The noble cryptography libraries provide pure-JavaScript '
-         'implementations of ML-KEM-768, Ed25519, HKDF, and AES-GCM that are '
-         'auditable and dependency-minimal. This means any user with a modern browser '
-         'and a wallet extension can use post-quantum encryption with zero setup.'),
-        ('Key Derivation from Wallet Signature',
-         'Deriving ML-KEM and Ed25519 keypairs from a wallet signature via HKDF is '
-         'novel. It eliminates key registration, key backup, and key recovery problems '
-         'that plague other messaging systems. The wallet IS the key. No separate '
-         '"encryption key backup" phrase is needed.'),
-        ('Stealth Identity without ZK Proofs',
-         'xChat achieves wallet-unlinkable identity using only hash functions and HKDF — '
-         'no zero-knowledge proofs, no ring signatures, no complex on-chain logic. '
-         'The construction is elegant: SHA-256(ML-KEM pubkey) is the identity. '
-         'Its pre-image is the ML-KEM public key. Its pre-pre-image is the wallet '
-         'signature. Each step is a one-way function.'),
-        ('Per-Message Forward Secrecy with PQC',
-         'Achieving per-message forward secrecy with post-quantum algorithms is harder '
-         'than with ECDH because ML-KEM ciphertext (1088 bytes) is 17× larger than '
-         'ECDH. xChat accepts this overhead in exchange for true per-message forward '
-         'secrecy — each message derives a fresh shared secret and reveals nothing '
-         'about any other message.'),
-        ('Privacy Proxy Built Into Relay',
-         'The link-preview proxy strips tracking parameters and fetches external URLs '
-         'server-side. This prevents the client from leaking its IP address to any '
-         'third-party website through a simple message containing a URL — an attack '
-         'vector that many messaging apps leave open.'),
-        ('Integrated Payment Channel',
-         'Treating a chat conversation as a payment channel — where /pay sends '
-         'a real cryptocurrency transfer with a receipt inside the encrypted message '
-         'thread — is a primitive that has not existed in any mainstream messaging '
-         'application. It makes xChat the native communication and financial '
-         'infrastructure for crypto-native users.'),
+        ('First-of-Kind PQ + Blockchain + Stealth Payments + IPFS Archive',
+         'No other production messaging system combines NIST FIPS 203 ML-KEM-768, blockchain-anchored '
+         'identity, stealth payment routing, and an encrypted IPFS message archive. Each component '
+         'exists in research; xChat delivers them as a coherent, usable product running in a browser tab.'),
+        ('Browser-Native Post-Quantum Cryptography',
+         'The entire ML-KEM-768 stack runs in the browser with no extensions or binaries. '
+         '@noble/post-quantum provides a pure-JavaScript FIPS 203 implementation. Any user with '
+         'a modern browser and a wallet extension can use post-quantum encryption with zero setup.'),
+        ('Key Derivation from Wallet Signature Eliminates Key Management',
+         'Deriving all keys from a single wallet signature via HKDF eliminates key registration, '
+         'backup, and recovery problems that plague other systems. The wallet IS the root of trust. '
+         'Recover your wallet phrase, recover all xChat keys and history.'),
+        ('Wallet-Unlinkable contactId Without ZK Proofs',
+         'xChat achieves wallet-unlinkable identity using only hash functions and HKDF: no '
+         'zero-knowledge proofs, no ring signatures. The two-hop construction achieves full '
+         'unlinkability with primitives available in every browser.'),
+        ('Stealth Payments Without Smart Contracts',
+         'xChat\'s stealth payment system requires no on-chain program, no ZK proof, and no '
+         'special transaction type. It works with standard SystemProgram.transfer. Unlinkability '
+         'is achieved entirely off-chain through ECDH key derivation.'),
+        ('Permanent Encrypted History Without a Server',
+         'The IPFS linked-list archive with on-chain CID anchoring solves the "server holds your '
+         'history hostage" problem permanently. Your conversation history is encrypted with a key '
+         'only you and your contact hold, stored on a decentralised content-addressed network, '
+         'and anchored on-chain for verifiable discoverability. It survives server outages, '
+         'migrations, and company shutdowns.'),
     ]
     for title, desc in innovations:
         story.append(KeepTogether([
@@ -1264,114 +1012,88 @@ def build_story(styles, doc_w):
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §15 ROADMAP
+    # S19 ROADMAP
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('15', 'Roadmap & Future Development', S, doc_w))
+    story.append(banner('19', 'Roadmap and Next Steps', S, doc_w))
     story.append(SP(8))
 
     roadmap = [
-        ('v1.0 — Current (Testnet)', '#22c55e', [
+        ('v1.0 -- Current (Testnet)', '#22c55e', [
             'ML-KEM-768 + Ed25519 + AES-256-GCM end-to-end encryption',
-            'On-chain identity anchor (PDA) on X1 testnet',
-            'WebRTC voice &amp; video calls',
-            'E2E IPFS file transfer and personal vault',
-            'Integrated XNT payments with /pay command',
-            'Link previews with tracking-param stripping proxy',
-            'Message reactions, starring, pinning, reply-quoting',
-            'Read receipts and typing indicators',
+            'contactId: wallet-unlinkable messaging identity',
+            'On-chain identity anchor (PDA) via xchat_pq_v2 (BBNojDoee...)',
+            'Stealth address payments (X25519 ECDH, two-tx unlinkability)',
+            'Per-payment selective disclosure receipts (3 modes)',
+            'IPFS encrypted message archive (linked-list, on-chain CID anchor)',
+            'WebRTC voice and video calls',
+            'E2E IPFS file transfer and personal encrypted vault',
+            'Link previews via server-side privacy proxy (no IP leak)',
+            'Message reactions, starred messages (click to navigate), pinning, reply-quoting',
+            'Full security audit (2026-03-11): all 3 CRITICAL, 5 HIGH, 4 MEDIUM findings resolved',
         ]),
-        ('v1.5 — Near Term', '#f59e0b', [
-            'Route by stealthId instead of wallet address (eliminates last relay metadata leak)',
-            'TURN server integration (~15% of users behind symmetric NAT)',
+        ('v1.5 -- Near Term', '#f59e0b', [
+            'Migrate WebSocket connections to stealthId/contactId (eliminates last relay metadata leak)',
+            'TURN server integration (fix ~15% of calls failing behind symmetric NAT)',
             'Group chat with threshold ML-KEM key distribution',
             'Mobile PWA (Progressive Web App) support',
             'X1 mainnet launch',
+            'Remove unsafe-inline from CSP (requires JS bundling or nonce-based CSP)',
         ]),
-        ('v2.0 — Medium Term', '#a78bfa', [
-            'ML-DSA (FIPS 204) message signing (replace Ed25519 for full PQ signing)',
-            'Decentralised relay network — multiple operators, no single relay point of failure',
+        ('v2.0 -- Medium Term', '#a78bfa', [
+            'ML-DSA (FIPS 204) message signing: full post-quantum authentication stack',
+            'Decentralised relay network: multiple operators, no single point of failure',
             'Multi-device support with device key attestation',
             'Message search (client-side, encrypted index)',
-            'Scheduled messages and automated payment requests',
+            'contactId rotation: re-derive with new label, notify contacts',
         ]),
-        ('v3.0 — Long Term', '#9ca3af', [
-            'Decentralised relay via libp2p (no central server at all)',
+        ('v3.0 -- Long Term', '#9ca3af', [
+            'Decentralised relay via libp2p (no central server)',
             'Onion routing for IP-level anonymity',
             'DAO governance of relay infrastructure',
             'Cross-chain identity (Ethereum, Cosmos, Bitcoin via Taproot)',
             'Confidential group payments (threshold encryption)',
+            'Formal verification of cryptographic protocol',
         ]),
     ]
 
     for phase, color_hex, items in roadmap:
-        story.append(SP(4))
-        story.append(P(f'<font color="{color_hex}"><b>{phase}</b></font>', S['h2']))
+        story += [SP(4), P('<font color="' + color_hex + '"><b>' + phase + '</b></font>', S['h2'])]
         for item in items:
             story.append(B(item, S['bullet']))
     story.append(PageBreak())
 
     # ════════════════════════════════════════════════════════════════════════
-    # §16 CONCLUSION
+    # S20 CONCLUSION
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('16', 'Conclusion', S, doc_w))
-    story.append(SP(8))
-    story.append(P(
-        'xChat PQ represents a step-change in the state of the art for private digital '
-        'communication. It is the only messaging system that simultaneously achieves '
-        'post-quantum forward secrecy, blockchain-anchored identity that is unlinkable '
-        'to a wallet address, a zero-knowledge relay server, and integrated cryptocurrency '
-        'payments — all in a browser-native application that requires no registration '
-        'beyond connecting a wallet.',
-        S['body']))
-    story.append(SP(6))
-    story.append(P(
-        'The technical architecture is built on a foundation of formally standardised '
-        'cryptographic primitives (NIST FIPS 203, RFC 8032, RFC 5869, NIST SP 800-38D) '
-        'with no proprietary algorithms and no closed-source components. The entire '
-        'codebase is readable and auditable.',
-        S['body']))
-    story.append(SP(6))
-    story.append(P(
-        'The significance of this project extends beyond its immediate user base. It '
-        'demonstrates that post-quantum cryptography is deployable today at the consumer '
-        'layer, without requiring hardware changes, browser extensions, or expert users. '
-        'The noble cryptography library ecosystem, combined with modern browser APIs, '
-        'makes the full NIST PQC suite accessible in pure JavaScript with sub-second '
-        'performance. This proof-of-concept should inspire wider adoption of PQC across '
-        'the Web3 and broader internet ecosystem.',
-        S['body']))
-    story.append(SP(6))
-    story.append(P(
-        'The convergence of quantum computing, blockchain identity, and privacy-preserving '
-        'communication creates an urgent need for exactly what xChat PQ provides. The '
-        'window in which "harvest now, decrypt later" attacks can be mitigated by '
-        'adopting PQC is open now. xChat PQ is designed to be that mitigation — '
-        'available today, running in a browser tab, requiring nothing but a wallet.',
-        S['body']))
-    story.append(SP(12))
-    story.append(HR(color=PURPLE, thickness=2))
-    story.append(SP(8))
+    story.append(banner('20', 'Conclusion', S, doc_w))
+    story += [SP(8), P(
+        'xChat PQ is the only messaging system that simultaneously achieves post-quantum '
+        'forward secrecy, blockchain-anchored wallet-unlinkable identity, a zero-knowledge '
+        'relay server, stealth payment routing, permanent encrypted IPFS message archives, '
+        'and a privacy-preserving link preview proxy -- all in a browser-native application '
+        'that requires no registration beyond connecting a wallet.', S['body']), SP(6), P(
+        'Three security audits spanning March 2026 found and resolved 11 findings across '
+        'the full codebase, leaving the system with no known open vulnerabilities. The '
+        'cryptographic core (ML-KEM-768, AES-256-GCM, stealth ECDH, IPFS archive encryption) '
+        'passed all audits without findings.', S['body']), SP(6), P(
+        'The sovereign identity model xChat demonstrates is a template for how any blockchain '
+        'application should handle user identity. The era of "wallet address as username" is a '
+        'privacy catastrophe that Web3 cannot afford. xChat shows the alternative is buildable, '
+        'auditable, and deployable today in a browser tab.', S['body']), SP(6), P(
+        'The window to migrate to post-quantum cryptography before "harvest now, decrypt later" '
+        'attacks become retroactively effective is open now. xChat PQ is designed to be that '
+        'migration -- available today, requiring nothing but a wallet.', S['body']),
+        SP(12), HR(color=PURPLE, thickness=2), SP(8),
+    ]
 
-    # Final info boxes
     final_data = [
-        [
-            'Live Application',
-            'https://193.34.212.186:9443\nX1 Testnet · Browser-native · No registration',
-        ],
-        [
-            'Cryptographic Stack',
-            'ML-KEM-768 (FIPS 203) · Ed25519 (RFC 8032)\nAES-256-GCM · HKDF-SHA256 (RFC 5869)',
-        ],
-        [
-            'On-Chain Program',
-            'EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc\nX1 Testnet · Anchor Framework',
-        ],
-        [
-            'Libraries',
-            '@noble/post-quantum · @noble/curves · @noble/hashes\n@noble/ciphers · @solana/web3.js',
-        ],
+        ['Live Application',    'https://193.34.212.186:9443\nX1 Testnet  Browser-native  No registration'],
+        ['Cryptographic Stack', 'ML-KEM-768 (FIPS 203)  Ed25519 (RFC 8032)  AES-256-GCM  HKDF-SHA256  X25519'],
+        ['Active Program',      'BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw\nX1 Testnet  Anchor Framework'],
+        ['Libraries',           '@noble/post-quantum  @noble/curves  @noble/hashes\n@noble/ciphers  @solana/web3.js'],
+        ['Security Audits',     '2026-03-07  2026-03-08  2026-03-11  All findings resolved'],
     ]
     final_tbl = Table(final_data, colWidths=[doc_w*0.22, doc_w*0.78])
     final_tbl.setStyle(TableStyle([
@@ -1405,21 +1127,15 @@ def main():
         rightMargin=MARGIN,
         topMargin=1.8*cm,
         bottomMargin=1.6*cm,
-        title='xChat PQ — Technical White Paper',
+        title='xChat PQ  Technical White Paper v2.0',
         author='xChat PQ Project',
-        subject='Post-Quantum Encrypted Chat on X1 Blockchain',
+        subject='Post-Quantum Encrypted Chat on X1 Blockchain: Sovereign Identity, Stealth Payments, IPFS Archive',
         creator='ReportLab / xChat PQ',
     )
 
     story = build_story(styles, DOC_W)
-
-    # First page uses the cover footer; subsequent pages use header+footer
-    doc.build(
-        story,
-        onFirstPage=make_cover_footer,
-        onLaterPages=make_header_footer,
-    )
-    print(f'PDF written to: {OUTPUT}')
+    doc.build(story, onFirstPage=make_cover_footer, onLaterPages=make_header_footer)
+    print('PDF written to: ' + OUTPUT)
 
 
 if __name__ == '__main__':

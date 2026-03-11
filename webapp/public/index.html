@@ -2094,19 +2094,29 @@
                         </div>
                     </div>
                 </div>
-                <div class="wallet-badge" id="walletBadge" onclick="copyWalletAddress()" title="Click to copy full address">
+                <div class="wallet-badge" id="walletBadge" onclick="copyXchatId()" title="Click to copy xchat ID">
                     <div class="wallet-badge-avatar" id="walletAvatar">??</div>
                     <div class="wallet-badge-info">
                         <div class="wallet-badge-label">Connected Wallet</div>
                         <div class="wallet-badge-address" id="walletAddressText">...</div>
                         <div class="wallet-badge-stealth" id="walletStealthText"></div>
                     </div>
-                    <div class="wallet-badge-copy">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                            <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
-                        </svg>
-                        copy
+                    <div class="wallet-badge-actions">
+                        <div class="wallet-badge-copy" title="Copy xchat ID">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                                <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                            </svg>
+                            copy
+                        </div>
+                        <div class="wallet-badge-qr" onclick="event.stopPropagation(); toggleQrPanel()" title="Show QR code">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                                <rect x="3" y="14" width="7" height="7"/>
+                                <path d="M14 14h.01M14 17h.01M17 14h.01M17 17h.01M20 14h.01M20 17h.01M20 20h.01"/>
+                            </svg>
+                            QR
+                        </div>
                     </div>
                 </div>
                 <button class="disconnect-btn hidden" id="disconnectBtn" onclick="disconnectWallet()" title="Logout">
@@ -2199,6 +2209,7 @@
                 <!-- Selection mode bar -->
                 <div id="selectionBar">
                     <span class="selection-count" id="selectionCount">0 selected</span>
+                    <button class="sel-forward-btn" onclick="forwardSelectedMessages()">Forward</button>
                     <button class="selection-delete-btn" onclick="deleteSelectedMessages()">Delete</button>
                     <button class="sel-cancel-btn" onclick="clearSelection()">Cancel</button>
                 </div>
@@ -2325,7 +2336,10 @@
     <div class="modal-overlay hidden" id="newChatModal">
         <div class="modal">
             <h3>Start New Chat</h3>
-            <input type="text" id="newChatAddress" placeholder="Enter wallet address...">
+            <input type="text" id="newChatAddress" placeholder="Paste xchat ID or identity bundle...">
+            <div style="font-size:11px;color:rgba(255,255,255,0.45);margin-top:6px;">
+                Paste the other person's xchat ID (⬡ under their avatar) or full identity bundle JSON.
+            </div>
             <div class="modal-actions">
                 <button class="cancel-btn" onclick="closeNewChatModal()">Cancel</button>
                 <button class="confirm-btn" onclick="startNewChat()">Start Chat</button>
@@ -2477,47 +2491,28 @@
         </div>
     </div>
 
+
     <script src="xchat-calls.js"></script>
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
-    <script type="module" src="xchat.js?v=20260308e"></script>
+    <!-- QR overlay — centered on page -->
+    <div id="walletQrPanel" onclick="if(event.target===this)toggleQrPanel()">
+        <div class="qr-card">
+            <div class="qr-heading">Your xchat ID</div>
+            <canvas id="qrCanvas" width="260" height="260"></canvas>
+            <div id="qrLabel" class="qr-id-text" title="Click to copy" onclick="copyXchatId()"></div>
+            <div class="qr-note">Scan or share · includes key verification · MITM-proof</div>
+            <div class="qr-actions">
+                <button class="qr-btn" onclick="copyXchatId()">Copy ID</button>
+                <button class="qr-btn qr-btn-close" onclick="toggleQrPanel()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="xchat.js?v=20260311t"></script>
+    <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
-    <script>
-    (function() {
-        var observer = new IntersectionObserver(function(entries) {
-            entries.forEach(function(e) {
-                if (e.isIntersecting) {
-                    e.target.classList.add('msg-visible');
-                } else {
-                    // Remove so the animation replays when scrolled back into view
-                    e.target.classList.remove('msg-visible');
-                }
-            });
-        }, { threshold: 0.05 });
-
-        function observeAll() {
-            document.querySelectorAll('.message').forEach(function(m) {
-                observer.observe(m);
-            });
-        }
-
-        // Watch for new messages added to DOM
-        var container = document.getElementById('messagesContainer');
-        if (container) {
-            new MutationObserver(observeAll).observe(container, { childList: true, subtree: true });
-        }
-
-        // Also re-scan when chatView is shown
-        var chatView = document.getElementById('chatView');
-        if (chatView) {
-            new MutationObserver(function(muts) {
-                muts.forEach(function(m) { if (m.type === 'attributes') observeAll(); });
-            }).observe(chatView, { attributes: true, attributeFilter: ['class'] });
-        }
-
-        document.addEventListener('DOMContentLoaded', observeAll);
-    })();
-    </script>
+    <script src="msg-animation.js"></script>
 </body>
 </html>

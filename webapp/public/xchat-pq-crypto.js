@@ -57,11 +57,105 @@ export function deriveIdentity(walletSig) {
     const signPrivKey = signSeed;
     const signPubKey  = ed25519.getPublicKey(signSeed);
 
-    // stealthId = SHA-256(ml_kem_pubkey) — the only on-chain identity, not linked to wallet
+    // stealthId = SHA-256(ml_kem_pubkey) — kept for message signing recipient binding only
+    // Never shared externally; not used for routing or identity display.
     const stealthId    = sha256(mlKemPubKey);
     const stealthIdB58 = b58encode(stealthId);
 
-    return { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 };
+    // contactId = HKDF(signPrivKey, ∅, CONTACT_ID_INFO) — the public, shareable identity.
+    // Wallet-unlinkable: requires wallet private key to derive. Safe to share publicly.
+    const { contactId, contactIdB58 } = deriveContactId(signSeed);
+
+    // pdaSeed = HKDF(signPrivKey, ∅, PDA_SEED_INFO) — private PDA seed for on-chain anchor.
+    // Never shared. Breaks the contactId → PDA → fee-payer on-chain lookup attack.
+    // External observers cannot compute pdaSeed from contactId — different HKDF derivation.
+    const { pdaSeed, pdaSeedB58 } = derivePdaSeed(signSeed);
+
+    return { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey,
+             stealthId, stealthIdB58,
+             contactId, contactIdB58,
+             pdaSeed, pdaSeedB58 };
+}
+
+/**
+ * Derive the wallet-unlinkable contactId from the signing key seed.
+ * contactId = HKDF-SHA256(ikm=signPrivKey, salt=∅, info='xchat-contact-id-v1', len=32)
+ *
+ * Properties:
+ * - Deterministic: same wallet → same contactId, always recoverable
+ * - Wallet-unlinkable: requires wallet private key — external observers cannot derive it
+ * - Safe to share: no financial history is recoverable from contactId alone
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed (from deriveIdentity)
+ * @returns {{ contactId: Uint8Array(32), contactIdB58: string }}
+ */
+export function deriveContactId(signPrivKey) {
+    const contactId    = hkdf(sha256, signPrivKey, new Uint8Array(0), enc(CONTACT_ID_INFO), 32);
+    const contactIdB58 = b58encode(contactId);
+    return { contactId, contactIdB58 };
+}
+
+/**
+ * Derive the private PDA seed used as the on-chain identity anchor seed.
+ * Never shared externally — breaks the contactId → PDA → fee-payer chain-analysis attack.
+ * Unlike contactId (which is public), pdaSeed is only known to the key owner.
+ *
+ * pdaSeed = HKDF-SHA256(ikm=signPrivKey, salt=∅, info='xchat-pda-seed-v1', len=32)
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @returns {{ pdaSeed: Uint8Array(32), pdaSeedB58: string }}
+ */
+export function derivePdaSeed(signPrivKey) {
+    const pdaSeed    = hkdf(sha256, signPrivKey, new Uint8Array(0), enc(PDA_SEED_INFO), 32);
+    const pdaSeedB58 = b58encode(pdaSeed);
+    return { pdaSeed, pdaSeedB58 };
+}
+
+/**
+ * Derive AES-256 key for encrypting localStorage data at rest.
+ * Derived from signPrivKey so only the key owner can read their own stored data.
+ * storageKey = HKDF-SHA256(ikm=signPrivKey, salt=∅, info='xchat-storage-v1', len=32)
+ */
+export function deriveStorageKey(signPrivKey) {
+    return hkdf(sha256, signPrivKey, new Uint8Array(0), enc(STORAGE_INFO), 32);
+}
+
+/**
+ * Encrypt a string value for localStorage storage.
+ * Returns base64(iv || ciphertext).
+ */
+export function encryptForStorage(storageKey, plaintext) {
+    const iv  = randomBytes(12);
+    const ct  = gcm(storageKey, iv).encrypt(enc(plaintext));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv, 0);
+    out.set(ct, 12);
+    return b64encode(out);
+}
+
+/**
+ * Decrypt a value previously encrypted by encryptForStorage.
+ * Returns plaintext string or null on failure.
+ */
+export function decryptFromStorage(storageKey, ciphertext) {
+    try {
+        const raw = b64decode(ciphertext);
+        if (raw.length < 28) return null;
+        const plain = gcm(storageKey, raw.slice(0, 12)).decrypt(raw.slice(12));
+        return dec(plain);
+    } catch { return null; }
+}
+
+/**
+ * Compute SHA-256(mlKemPubKey || signPubKey) — a tamper-evident commitment to both keys.
+ * Included in the shared identity bundle so contacts can verify relay-served keys
+ * and detect any relay MITM key substitution attack.
+ */
+export function computeKeyHash(mlKemPubKey, signPubKey) {
+    const combined = new Uint8Array(mlKemPubKey.length + signPubKey.length);
+    combined.set(mlKemPubKey, 0);
+    combined.set(signPubKey, mlKemPubKey.length);
+    return sha256(combined);
 }
 
 // ── ML-KEM Key Exchange ───────────────────────────────────────────────────────
@@ -221,7 +315,11 @@ function buildSignDigest(content, timestamp, recipientStealthId) {
 
 // ── Payment Receipt Encryption ────────────────────────────────────────────────
 
-export const RECEIPT_INFO = 'xchat-payment-receipt-v1';
+export const RECEIPT_INFO    = 'xchat-payment-receipt-v1';
+export const CONTACT_ID_INFO = 'xchat-contact-id-v1';
+export const PDA_SEED_INFO   = 'xchat-pda-seed-v1';
+export const STORAGE_INFO    = 'xchat-storage-v1';
+export const CONV_KEY_INFO   = 'xchat-conv-v1';
 
 /**
  * Derive a deterministic per-payment AES-256 key.
@@ -276,6 +374,65 @@ export function decryptReceipt(paymentKey, iv, ct) {
 export function signReceipt(signPrivKey, receiptObj) {
     const digest = sha256(enc(JSON.stringify(receiptObj)));
     return ed25519.sign(digest, signPrivKey);
+}
+
+// ── Conversation Key (IPFS archive encryption) ────────────────────────────────
+
+/**
+ * Derive the shared conversation key for IPFS message archive encryption.
+ * Both parties independently derive the same key — no key exchange needed.
+ *
+ * convKey = HKDF-SHA256(
+ *   ikm  = X25519-ECDH(mySignPrivKey→Montgomery, theirSignPubKey→Montgomery),
+ *   salt = ∅,
+ *   info = 'xchat-conv-v1',
+ *   len  = 32
+ * )
+ *
+ * Properties:
+ * - Symmetric: A.convKey(B) === B.convKey(A) — both parties get the same key
+ * - Private: requires both parties' private keys to derive independently
+ * - Deterministic: same parties → same key always (archive is recoverable)
+ *
+ * @param {Uint8Array} mySignPrivKey    - 32-byte Ed25519 seed (local party)
+ * @param {Uint8Array} theirSignPubKey  - 32-byte Ed25519 public key (remote party)
+ * @returns {Uint8Array} 32-byte AES-256 key
+ */
+export function deriveConvKey(mySignPrivKey, theirSignPubKey) {
+    const myX25519Priv    = edwardsToMontgomeryPriv(mySignPrivKey);
+    const theirX25519Pub  = edwardsToMontgomeryPub(theirSignPubKey);
+    const sharedSecret    = x25519.getSharedSecret(myX25519Priv, theirX25519Pub);
+    return hkdf(sha256, sharedSecret, new Uint8Array(0), enc(CONV_KEY_INFO), 32);
+}
+
+/**
+ * Encrypt a message batch object for IPFS storage.
+ * Returns a binary blob: iv(12) || AES-256-GCM-ciphertext.
+ *
+ * @param {Uint8Array} convKey   - 32-byte key from deriveConvKey()
+ * @param {object}     batchObj  - { v, from, contact, seq, prev_cid, archived_at, msgs }
+ * @returns {Uint8Array}
+ */
+export function encryptBatch(convKey, batchObj) {
+    const iv  = randomBytes(12);
+    const ct  = gcm(convKey, iv).encrypt(enc(JSON.stringify(batchObj)));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv, 0); out.set(ct, 12);
+    return out;
+}
+
+/**
+ * Decrypt a message batch fetched from IPFS.
+ *
+ * @param {Uint8Array} convKey        - 32-byte key from deriveConvKey()
+ * @param {Uint8Array} encryptedBlob  - iv(12) || ciphertext
+ * @returns {object} parsed batch
+ * @throws on AES-GCM auth failure (wrong key or tampered data)
+ */
+export function decryptBatch(convKey, encryptedBlob) {
+    if (encryptedBlob.length < 28) throw new Error('batch blob too short');
+    const plain = gcm(convKey, encryptedBlob.slice(0, 12)).decrypt(encryptedBlob.slice(12));
+    return JSON.parse(dec(plain));
 }
 
 // ── Stealth Address Payments ──────────────────────────────────────────────────
@@ -353,6 +510,10 @@ export function saveIdentityToSession(identity) {
         signPubKey:     b64encode(identity.signPubKey),
         stealthId:      b64encode(identity.stealthId),
         stealthIdB58:   identity.stealthIdB58,
+        contactId:      b64encode(identity.contactId),
+        contactIdB58:   identity.contactIdB58,
+        pdaSeed:        b64encode(identity.pdaSeed),
+        pdaSeedB58:     identity.pdaSeedB58,
     }));
 }
 
@@ -362,13 +523,28 @@ export function loadIdentityFromSession() {
     if (!raw) return null;
     try {
         const d = JSON.parse(raw);
+        // contactId required — old sessions without it force re-derive
+        if (!d.contactId) return null;
+        // Re-derive pdaSeed if missing from old session (seamless upgrade)
+        const signPrivKey = b64decode(d.signPrivKey);
+        let pdaSeed    = d.pdaSeed    ? b64decode(d.pdaSeed) : null;
+        let pdaSeedB58 = d.pdaSeedB58 || null;
+        if (!pdaSeed) {
+            const derived = derivePdaSeed(signPrivKey);
+            pdaSeed    = derived.pdaSeed;
+            pdaSeedB58 = derived.pdaSeedB58;
+        }
         return {
             mlKemPubKey:    b64decode(d.mlKemPubKey),
             mlKemSecretKey: b64decode(d.mlKemSecretKey),
-            signPrivKey:    b64decode(d.signPrivKey),
+            signPrivKey,
             signPubKey:     b64decode(d.signPubKey),
             stealthId:      b64decode(d.stealthId),
             stealthIdB58:   d.stealthIdB58,
+            contactId:      b64decode(d.contactId),
+            contactIdB58:   d.contactIdB58,
+            pdaSeed,
+            pdaSeedB58,
         };
     } catch {
         return null;

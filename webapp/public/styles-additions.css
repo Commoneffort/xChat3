@@ -5,6 +5,16 @@
    ============================================================ */
 
 /* -----------------------------------------------------------
+   BREATHING GRADIENT ANIMATION
+   background-color animates; background-image (grid) stays put.
+   Cannot use !important on background-color — animation must win.
+   ----------------------------------------------------------- */
+@keyframes bg-breathe {
+    0%, 100% { background-color: #000000; }
+    50%       { background-color: #000d0d; }
+}
+
+/* -----------------------------------------------------------
    TEXT — pure white or cyan everywhere, no grey
    ----------------------------------------------------------- */
 
@@ -24,8 +34,9 @@
    SIDEBAR
    ----------------------------------------------------------- */
 .sidebar {
-    background: #000000 !important;
+    background-color: #000000;
     border-right: 1px solid rgba(0,255,255,0.38) !important;
+    animation: bg-breathe 18s ease-in-out infinite;
 }
 
 .sidebar-header {
@@ -70,10 +81,76 @@
     border: 1px solid rgba(0,255,255,0.5) !important;
 }
 
-.wallet-badge-label   { color: rgba(255,255,255,0.65) !important; font-size: 11px !important; text-transform: uppercase !important; letter-spacing: 0.08em !important; }
+.wallet-badge-label   { color: rgba(255,255,255,0.65) !important; font-size: 13px !important; text-transform: uppercase !important; letter-spacing: 0.08em !important; }
 .wallet-badge-address { color: #00ffff !important; font-size: 14px !important; }
 .wallet-badge-stealth { color: #ffffff !important; font-size: 11px !important; }
-.wallet-badge-copy    { color: rgba(255,255,255,0.55) !important; }
+.wallet-badge-actions { display: flex !important; gap: 10px !important; align-items: center !important; }
+.wallet-badge-copy,
+.wallet-badge-qr      { color: rgba(255,255,255,0.55) !important; display: flex !important; flex-direction: column !important; align-items: center !important; font-size: 11px !important; gap: 3px !important; cursor: pointer !important; }
+.wallet-badge-copy svg,
+.wallet-badge-qr svg  { width: 20px !important; height: 20px !important; }
+.wallet-badge-qr:hover,
+.wallet-badge-copy:hover { color: #00ffff !important; }
+
+/* QR overlay — centered on page, triggered from wallet badge */
+#walletQrPanel {
+    display: none;
+    position: fixed !important;
+    inset: 0 !important;
+    z-index: 9999 !important;
+    align-items: center !important;
+    justify-content: center !important;
+    background: rgba(0,0,0,0.82) !important;
+    backdrop-filter: blur(6px) !important;
+}
+#walletQrPanel.open { display: flex !important; }
+#walletQrPanel .qr-card {
+    background: #000 !important;
+    border: 1px solid #00ffff !important;
+    padding: 28px 24px !important;
+    text-align: center !important;
+    width: 320px !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    gap: 14px !important;
+}
+#walletQrPanel .qr-heading {
+    color: #00ffff !important;
+    font-size: 12px !important;
+    letter-spacing: .14em !important;
+    text-transform: uppercase !important;
+}
+#walletQrPanel canvas { display: block; border: 1px solid rgba(0,255,255,0.3); }
+#walletQrPanel .qr-id-text {
+    font-size: 11px !important;
+    color: rgba(255,255,255,0.8) !important;
+    word-break: break-all !important;
+    text-align: center !important;
+    cursor: pointer !important;
+    padding: 8px 10px !important;
+    border: 1px solid rgba(0,255,255,0.25) !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+    line-height: 1.5 !important;
+}
+#walletQrPanel .qr-id-text:hover { color: #00ffff !important; border-color: rgba(0,255,255,0.6) !important; }
+#walletQrPanel .qr-note { font-size: 11px !important; color: rgba(255,255,255,0.4) !important; }
+#walletQrPanel .qr-actions { display: flex !important; gap: 8px !important; }
+#walletQrPanel .qr-btn {
+    background: transparent !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+    color: #00ffff !important;
+    padding: 8px 18px !important;
+    cursor: pointer !important;
+    font-size: 12px !important;
+    font-family: inherit !important;
+}
+#walletQrPanel .qr-btn-close {
+    border-color: rgba(255,255,255,0.25) !important;
+    color: rgba(255,255,255,0.6) !important;
+}
+#walletQrPanel .qr-btn:hover { border-color: #00ffff !important; color: #fff !important; }
 
 /* -----------------------------------------------------------
    DISCONNECT
@@ -105,6 +182,27 @@
 /* -----------------------------------------------------------
    CONTACTS
    ----------------------------------------------------------- */
+.contacts-section-label {
+    display: flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    font-size: 13px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.18em !important;
+    text-transform: uppercase !important;
+    color: #000000 !important;
+    background: #00ffff !important;
+    padding: 7px 16px !important;
+    margin-top: 0 !important;
+    border-top: none !important;
+    border-bottom: 1px solid rgba(0,0,0,0.18) !important;
+}
+
+.contacts-label-icon { display: none !important; color: #000000 !important; stroke: #000000 !important; flex-shrink: 0 !important; }
+.contacts-label-text { display: inline !important; color: #000000 !important; }
+/* Force all children of CONTACTS bar to be dark — overrides * { color: #fff } */
+.contacts-section-label * { color: #000000 !important; stroke: #000000 !important; fill: none !important; }
+
 .contact-item {
     border-bottom: 1px solid rgba(0,255,255,0.12) !important;
     border-left: 2px solid transparent !important;
@@ -139,6 +237,9 @@
 .vault-sidebar-label   { color: #00ffff !important; font-size: 16px !important; text-transform: uppercase !important; letter-spacing: 0.1em !important; }
 .vault-sidebar-tag     { color: rgba(0,255,255,0.8) !important; font-size: 14px !important; font-weight: 600 !important; letter-spacing: 0.06em !important; }
 
+/* Attach CONTACTS bar flush to Starred button bottom */
+.starred-sidebar-btn { margin-bottom: 0 !important; }
+
 .starred-sidebar-icon  { background: rgba(0,255,255,0.1) !important; color: #00ffff !important; width: 40px !important; height: 40px !important; border-radius: 4px !important; }
 .starred-sidebar-icon svg { width: 18px !important; height: 18px !important; }
 .starred-sidebar-label { color: #00ffff !important; font-size: 16px !important; text-transform: uppercase !important; letter-spacing: 0.1em !important; }
@@ -152,11 +253,12 @@
    CHAT AREA
    ----------------------------------------------------------- */
 .chat-area {
-    background: #000000 !important;
+    background-color: #000000; /* no !important — animation overrides this */
     background-image:
         linear-gradient(rgba(0,255,255,0.022) 1px, transparent 1px),
         linear-gradient(90deg, rgba(0,255,255,0.022) 1px, transparent 1px) !important;
     background-size: 48px 48px !important;
+    animation: bg-breathe 18s ease-in-out infinite;
 }
 
 /* Ensure chat header, messages and input area always paint above the center line glow */
@@ -253,9 +355,12 @@
     margin-left: 50% !important;
     margin-right: 4px !important;
     max-width: 46% !important;
-    background: rgba(0,120,180,0.16) !important;
+    background: linear-gradient(135deg, rgba(0,120,180,0.22) 0%, rgba(0,0,20,0.55) 100%) !important;
+    backdrop-filter: blur(12px) saturate(140%) !important;
+    -webkit-backdrop-filter: blur(12px) saturate(140%) !important;
     border: 1px solid rgba(0,200,255,0.35) !important;
     border-left: none !important;
+    box-shadow: 0 2px 12px rgba(0,200,255,0.08), inset 0 1px 0 rgba(0,200,255,0.18) !important;
     color: #ffffff !important;
     transform-origin: left center !important;
 }
@@ -266,9 +371,12 @@
     margin-right: 50% !important;
     margin-left: 4px !important;
     max-width: 46% !important;
-    background: rgba(255,255,255,0.06) !important;
+    background: linear-gradient(135deg, rgba(255,255,255,0.1) 0%, rgba(0,0,0,0.45) 100%) !important;
+    backdrop-filter: blur(12px) saturate(140%) !important;
+    -webkit-backdrop-filter: blur(12px) saturate(140%) !important;
     border: 1px solid rgba(255,255,255,0.15) !important;
     border-right: none !important;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.2), inset 0 1px 0 rgba(255,255,255,0.1) !important;
     color: #ffffff !important;
     transform-origin: right center !important;
 }
@@ -452,58 +560,64 @@
    IPFS FILE CARD
    ----------------------------------------------------------- */
 .ipfs-file-card {
-    background: rgba(0,255,255,0.05) !important;
+    background: linear-gradient(135deg, rgba(0,255,255,0.08) 0%, rgba(0,10,20,0.65) 100%) !important;
+    backdrop-filter: blur(14px) saturate(150%) !important;
+    -webkit-backdrop-filter: blur(14px) saturate(150%) !important;
     border: 1px solid rgba(0,255,255,0.3) !important;
+    border-radius: 12px !important;
+    overflow: hidden !important;
+    box-shadow: 0 4px 24px rgba(0,255,255,0.08), 0 2px 8px rgba(0,0,0,0.45) !important;
+    display: flex !important;
+    flex-direction: column !important;
 }
 
 /* IPFS card — reduced font weight throughout */
 .ipfs-file-card * { font-weight: 300 !important; }
 
-.ipfs-file-name   { color: #ffffff !important; font-size: 20px !important; font-weight: 400 !important; }
-.ipfs-file-detail { color: rgba(255,255,255,0.6) !important; font-size: 17px !important; }
-
-/* CID and download button — same full width */
-.ipfs-file-card {
+/* Inline file attachment (no card — directly in bubble) */
+.ipfs-inline-file {
     display: flex !important;
     flex-direction: column !important;
+    margin: 2px 0 !important;
 }
+
+.ipfs-file-name   { color: #ffffff !important; font-size: 17px !important; font-weight: 500 !important; }
+.ipfs-file-detail { color: rgba(255,255,255,0.55) !important; font-size: 13px !important; font-weight: 300 !important; }
 
 .ipfs-cid {
     display: block !important;
-    /* Stretch edge-to-edge past the card's 12px horizontal padding */
-    width: calc(100% + 24px) !important;
-    max-width: calc(100% + 24px) !important;
-    margin-left: -12px !important;
-    margin-right: -12px !important;
+    width: calc(100% + 28px) !important;
+    max-width: calc(100% + 28px) !important;
+    margin: 6px -14px 0 !important;
     box-sizing: border-box !important;
     color: #00ffff !important;
     background: rgba(0,255,255,0.07) !important;
-    border-top: 1px solid rgba(0,255,255,0.3) !important;
-    border-bottom: 1px solid rgba(0,255,255,0.3) !important;
+    border-top: 1px solid rgba(0,255,255,0.25) !important;
+    border-bottom: none !important;
     border-left: none !important;
     border-right: none !important;
-    font-size: 16px !important;
+    border-radius: 0 !important;
+    font-size: 13px !important;
     text-align: center !important;
     font-weight: 300 !important;
-    padding: 6px 12px !important;
+    padding: 5px 14px !important;
 }
 
 .ipfs-download-btn {
     display: block !important;
-    /* Stretch edge-to-edge past the card's 12px horizontal padding */
-    width: calc(100% + 24px) !important;
-    margin-left: -12px !important;
-    margin-right: -12px !important;
-    margin-bottom: -10px !important;
+    width: calc(100% + 28px) !important;
+    margin: 0 -14px -8px !important;
     box-sizing: border-box !important;
     background: rgba(0,255,255,0.09) !important;
-    border-top: 1px solid rgba(0,255,255,0.35) !important;
+    border-top: 1px solid rgba(0,255,255,0.3) !important;
     border-bottom: none !important;
     border-left: none !important;
     border-right: none !important;
+    border-radius: 0 !important;
     color: #00ffff !important;
-    font-size: 19px !important;
+    font-size: 15px !important;
     font-weight: 300 !important;
+    padding: 8px 0 !important;
 }
 
 .ipfs-download-btn:hover:not(:disabled) {
@@ -914,6 +1028,29 @@
 @keyframes streamingPreview { 0%,80%,100%{opacity:.2} 40%{opacity:1} }
 
 /* -----------------------------------------------------------
+   LINKS IN MESSAGES
+   ----------------------------------------------------------- */
+.sel-forward-btn {
+    padding: 6px 14px; border-radius: 6px; border: none;
+    background: rgba(0,255,255,0.12); color: #00ffff;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.sel-forward-btn:hover { background: rgba(0,255,255,0.22); }
+
+a.msg-link {
+    color: #00ffff !important;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    word-break: break-all;
+}
+a.msg-link:hover {
+    opacity: 0.8;
+}
+.auto-link-preview {
+    margin-top: 4px;
+}
+
+/* -----------------------------------------------------------
    RESPONSIVE — override !important rules for smaller screens
    ----------------------------------------------------------- */
 
@@ -1081,4 +1218,12 @@
         height: auto !important;
         font-size: 16px !important;
     }
+    /* CONTACTS bar: icon only on collapsed sidebar */
+    .contacts-section-label {
+        justify-content: center !important;
+        padding: 7px 0 !important;
+        letter-spacing: 0 !important;
+    }
+    .contacts-label-text { display: none !important; }
+    .contacts-label-icon { display: block !important; }
 }
