@@ -9,7 +9,7 @@ import {
     encryptPayload, decryptPayload,
     saveIdentityToSession, loadIdentityFromSession, clearXChatPQSession,
     signContent, verifyContent,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
     deriveStealthAddress, claimStealthAddress,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
@@ -34,9 +34,14 @@ const X1_TESTNET_WSS  = 'wss://rpc.testnet.x1.xyz';
 
 // Badge row shown in the chat header to surface the PQ crypto stack
 const PQ_STATUS_HTML = `\
-<span class="pq-badge" data-tooltip="Post-quantum key encapsulation&#10;ML-KEM-768 (CRYSTALS-Kyber, NIST PQC)&#10;Each message: fresh KEM encapsulation&#10;→ ephemeral shared secret&#10;Relay never sees plaintext.">🔐 ML-KEM-768</span> \
-<span class="pq-badge" data-tooltip="Ed25519 message signatures&#10;Keys derived from wallet signature via HKDF&#10;Proves message authenticity without&#10;exposing your wallet key.">✍ Ed25519</span> \
-<span class="pq-badge" data-tooltip="AES-256-GCM payload encryption&#10;Key = KEM-derived shared secret&#10;New key per message, never reused.">🛡 AES-256-GCM</span>`;
+<span class="pq-badge pq-badge-desktop" data-tooltip="Post-quantum key encapsulation&#10;ML-KEM-768 (CRYSTALS-Kyber, NIST PQC)&#10;Each message: fresh KEM encapsulation&#10;→ ephemeral shared secret&#10;Relay never sees plaintext.">🔐 ML-KEM-768</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="Ed25519 message signatures&#10;Keys derived from wallet signature via HKDF&#10;Proves message authenticity without&#10;exposing your wallet key.">✍ Ed25519</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="AES-256-GCM payload encryption&#10;Key = KEM-derived shared secret&#10;New key per message, never reused.">🛡 AES-256-GCM</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="Key derivation via HKDF-SHA256&#10;One wallet signature → ML-KEM keypair + Ed25519 keypair&#10;contactId = HKDF(signPrivKey, 'xchat-contact-id-v1')&#10;Wallet address never derivable from public keys.">⛓ HKDF-SHA256</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="Stealth Address Payments&#10;Sender → one-time StealthAddr (Tx1) → Recipient (Tx2)&#10;Two unlinked on-chain transactions&#10;Recipient's real wallet never appears in Tx1.">👻 Stealth Payments</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="IPFS Message Archive&#10;History encrypted with X25519-ECDH + AES-256-GCM&#10;Linked-list CID chain anchored on X1 blockchain&#10;IPFS node sees only opaque ciphertext.">🗄 IPFS Archive</span> \
+<span class="pq-badge pq-badge-desktop" data-tooltip="Sovereign Identity&#10;Identity derived from wallet signature — never stored on server&#10;contactId is wallet-unlinkable: no correlation without your key&#10;You own your identity. No account. No email.">👁 Sovereign Identity</span> \
+<span class="pq-badge pq-badge-mobile-lock" data-tooltip="End-to-end encrypted&#10;&#10;🔐 ML-KEM-768 — post-quantum KEM&#10;✍ Ed25519 — message signatures&#10;🛡 AES-256-GCM — payload encryption&#10;⛓ HKDF-SHA256 — key derivation&#10;👻 Stealth Payments — on-chain unlinkability&#10;🗄 IPFS Archive — encrypted history&#10;👁 Sovereign Identity — wallet-unlinkable">🔒</span>`;
 
 // Lazy-load @solana/web3.js (needed for PDA derivation + on-chain registration)
 // Use esm.sh with pinned version — esm.run lacks required browser polyfills.
@@ -820,7 +825,7 @@ function connectRelay() {
             if (data.type === 'auth_challenge') {
                 // Server sent a 32-byte nonce — sign it with Ed25519 signPrivKey
                 const nonce = b64decode(data.nonce);
-                const sig = await ed25519.sign(nonce, state.pqIdentity.signPrivKey);
+                const sig = signRaw(state.pqIdentity.signPrivKey, nonce);
                 ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig) }));
                 return;
 

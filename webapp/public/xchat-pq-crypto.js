@@ -376,6 +376,16 @@ export function signReceipt(signPrivKey, receiptObj) {
     return ed25519.sign(digest, signPrivKey);
 }
 
+/**
+ * Sign raw bytes directly with Ed25519 — used for WS challenge-response.
+ * @param {Uint8Array} bytes
+ * @param {Uint8Array} signPrivKey
+ * @returns {Uint8Array} 64-byte signature
+ */
+export function signRaw(signPrivKey, bytes) {
+    return ed25519.sign(bytes, signPrivKey);
+}
+
 // ── Conversation Key (IPFS archive encryption) ────────────────────────────────
 
 /**
