@@ -808,7 +808,8 @@ function connectRelay() {
         console.error('[Relay] Cannot connect: contactId not ready. Identity must be derived before connecting.');
         return;
     }
-    const url = `${proto}//${location.host}/ws?contactId=${encodeURIComponent(cid)}`;
+    const basePath = location.pathname.replace(/\/[^/]*$/, ''); // '' at root, '/xchat_owl' at sub-path
+    const url = `${proto}//${location.host}${basePath}/ws?contactId=${encodeURIComponent(cid)}`;
     console.log('[Relay] Connecting to:', url);
 
     const ws = new WebSocket(url);
@@ -4408,7 +4409,7 @@ window.disconnectWallet = async function() {
     state.messages.clear();
     state.activeChat = null;
     state.seenMessageIds.clear();
-    sessionStorage.removeItem(SEEN_IDS_KEY);
+    // seenMessageIds are wallet-scoped in encrypted localStorage — no cleanup needed on logout
     state.historyLoaded = false;
     state.pendingContacts.clear();
     state.readMessageIds.clear();
