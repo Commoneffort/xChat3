@@ -1,0 +1,47 @@
+name: xchat-relay
+
+services:
+  relay:
+    build: .
+    # Or use prebuilt image when published:
+    # image: ghcr.io/commoneffort/xchat3:latest
+    restart: unless-stopped
+    ports:
+      - "9443:9443"
+      - "127.0.0.1:4000:4000"  # Internal HTTP port — localhost only; Docker bypasses ufw
+    environment:
+      # Your relay's public domain — set this to your domain or public IP
+      RELAY_DOMAIN: ${RELAY_DOMAIN:-}
+      PORT: "4000"
+      HTTPS_PORT: "9443"
+      TLS_CERT: /app/certs/cert.pem
+      TLS_KEY:  /app/certs/key.pem
+      # Bootstrap peers for initial federation
+      BOOTSTRAP_RELAYS: ${BOOTSTRAP_RELAYS:-https://staging-vero.x1.xyz}
+      # Relay mode — no chat UI, relay endpoints only
+      RELAY_MODE: "true"
+      # Optional: set to false to disable IPFS CDN caching
+      # IPFS_CACHE_MAX_BYTES: "10737418240"
+    volumes:
+      # Persist relay identity, message queues, peer list, and IPFS cache
+      - relay-data:/app/data
+      # Mount real TLS certs here (optional — self-signed used by default)
+      # - /etc/letsencrypt/live/myrelay.example:/app/certs:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "--no-check-certificate", "https://localhost:9443/api/relay/info"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    # Harden the container
+    security_opt:
+      - no-new-privileges:true
+    read_only: false
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+volumes:
+  relay-data:
+    driver: local

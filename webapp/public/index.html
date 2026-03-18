@@ -1443,6 +1443,58 @@
             background: #16a34a;
         }
 
+        .relay-setting {
+            margin-top: 18px;
+            text-align: left;
+        }
+        .relay-setting label {
+            display: block;
+            font-size: 10px;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: rgba(0,255,255,0.5);
+            margin-bottom: 5px;
+        }
+        .relay-setting input {
+            width: 100%;
+            background: rgba(0,255,255,0.04);
+            border: 1px solid rgba(0,255,255,0.2);
+            color: #fff;
+            font-size: 12px;
+            padding: 7px 10px;
+            outline: none;
+            font-family: 'SF Mono','Monaco','Consolas',monospace;
+            box-sizing: border-box;
+        }
+        .relay-setting input:focus {
+            border-color: rgba(0,255,255,0.5);
+        }
+        .relay-changed-notice {
+            font-size: 11px;
+            color: rgba(0,255,255,0.7);
+            margin-top: 5px;
+            display: none;
+        }
+        #relaySuggestions { margin-top: 8px; }
+        .relay-suggestion-btn {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            width: 100%;
+            background: rgba(0,255,255,0.04);
+            border: 1px solid rgba(0,255,255,0.12);
+            border-top: none;
+            color: rgba(255,255,255,0.7);
+            font-size: 11px;
+            padding: 5px 10px;
+            cursor: pointer;
+            text-align: left;
+            font-family: inherit;
+        }
+        .relay-suggestion-btn:first-child { border-top: 1px solid rgba(0,255,255,0.12); }
+        .relay-suggestion-btn:hover { background: rgba(0,255,255,0.09); color: #fff; }
+        .relay-suggestion-score { color: rgba(0,255,255,0.5); font-size: 10px; }
+
         /* New chat modal */
         .modal-overlay {
             position: fixed;
@@ -2141,6 +2193,10 @@
                         <input type="text" placeholder="Search..." id="searchInput">
                     </div>
                 </div>
+                <button class="x1ns-claim-btn hidden" id="x1nsClaimBtn" onclick="openX1nsModal()" title="Link an X1NS name to your xchat identity (optional)">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+                    <span id="x1nsClaimBtnLabel">Get X1NS Name</span>
+                </button>
             </div>
             <div class="contacts-list" id="contactsList">
                 <!-- Contacts will be populated here -->
@@ -2349,6 +2405,12 @@
                 </div>
             </div>
             <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
+            <div class="relay-setting">
+                <label>Relay</label>
+                <input type="text" id="relayUrlInput" placeholder="https://your-relay.x1 (leave blank for default)" autocomplete="off" spellcheck="false">
+                <div class="relay-changed-notice" id="relayChangedNotice">Relay saved — reloading…</div>
+                <div id="relaySuggestions"></div>
+            </div>
         </div>
     </div>
 
@@ -2356,9 +2418,9 @@
     <div class="modal-overlay hidden" id="newChatModal">
         <div class="modal">
             <h3>Start New Chat</h3>
-            <input type="text" id="newChatAddress" placeholder="Paste xchat ID or identity bundle...">
+            <input type="text" id="newChatAddress" placeholder="xchat ID, alice.x1, or identity bundle...">
             <div style="font-size:11px;color:rgba(255,255,255,0.45);margin-top:6px;">
-                Paste the other person's xchat ID (⬡ under their avatar) or full identity bundle JSON.
+                Paste the other person's xchat ID (⬡ under their avatar), an X1NS name (e.g. alice.x1), or a full identity bundle JSON.
             </div>
             <div class="modal-actions">
                 <button class="cancel-btn" onclick="closeNewChatModal()">Cancel</button>
@@ -2383,6 +2445,59 @@
             </div>
             <div class="modal-actions">
                 <button class="cancel-btn" onclick="closeDeleteConvModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- X1NS Name Modal -->
+    <div class="modal-overlay hidden" id="x1nsModal">
+        <div class="modal" style="max-width:480px;width:90vw;box-sizing:border-box;">
+            <h3>⬡ X1NS Name</h3>
+
+            <!-- Step 0: must own name first -->
+            <div style="background:rgba(0,255,255,0.06);border:1px solid rgba(0,255,255,0.2);border-radius:6px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.5;color:rgba(255,255,255,0.75);">
+                <strong style="color:#00ffff;">Step 1:</strong> Register your name at <strong>x1ns.xyz</strong> using a dedicated wallet.<br>
+                <strong style="color:#00ffff;">Step 2:</strong> Come back here and enter the name to link it to your xchat identity.
+            </div>
+
+            <!-- Privacy disclosure -->
+            <div id="x1nsPrivacySection" style="background:rgba(255,68,102,0.08);border:1px solid rgba(255,68,102,0.35);border-radius:6px;padding:12px;margin-bottom:12px;font-size:12px;line-height:1.55;box-sizing:border-box;">
+                <div style="color:#ff6688;font-weight:700;margin-bottom:8px;letter-spacing:0.05em;">⚠ PRIVACY DISCLOSURE — READ BEFORE CONTINUING</div>
+                <div style="color:rgba(255,255,255,0.82);word-break:break-word;overflow-wrap:anywhere;">
+                    <p style="margin-bottom:5px;">Linking a name is <strong>voluntary and irreversible</strong>. Your name → xchat identity mapping is permanently public on-chain and on this relay.</p>
+                    <p style="margin-bottom:5px;"><strong>Revealed:</strong> Your X1NS name, its owner wallet, and your xchat contactID are permanently linked. Anyone can look up your xchat ID by name.</p>
+                    <p style="margin-bottom:5px;"><strong>Private:</strong> Messages stay E2E encrypted. Your ML-KEM-768 keys are never exposed. Other contacts are not revealed. Your wallet is not stored by this relay.</p>
+                    <p><strong>Use a dedicated wallet</strong> not linked to your DeFi or financial activity.</p>
+                </div>
+                <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+                    <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;width:100%;box-sizing:border-box;">
+                        <input type="checkbox" id="x1nsConsent1" onchange="onX1nsConfirmChange()" style="margin-top:2px;flex-shrink:0;width:14px;height:14px;">
+                        <span style="flex:1;min-width:0;color:rgba(255,255,255,0.78);word-break:break-word;overflow-wrap:anywhere;">I understand this permanently and publicly links my X1NS name to my xchat identity.</span>
+                    </label>
+                    <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;width:100%;box-sizing:border-box;">
+                        <input type="checkbox" id="x1nsConsent2" onchange="onX1nsConfirmChange()" style="margin-top:2px;flex-shrink:0;width:14px;height:14px;">
+                        <span style="flex:1;min-width:0;color:rgba(255,255,255,0.78);word-break:break-word;overflow-wrap:anywhere;">I am using a dedicated wallet and accept the wallet↔identity linkability described above.</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Name input (locked until both checkboxes checked) -->
+            <div id="x1nsInputSection" style="opacity:0.35;pointer-events:none;transition:opacity 0.2s;">
+                <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:6px;">Your X1NS name (e.g. alice.x1 · alice.xnt · alice.xen)</div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <input type="text" id="x1nsNameInput" placeholder="yourname.x1" autocomplete="off" spellcheck="false"
+                        oninput="onX1nsNameInput()"
+                        style="flex:1;min-width:0;font-family:monospace;font-size:13px;text-transform:lowercase;">
+                    <div id="x1nsAvailBadge" style="font-size:11px;white-space:nowrap;color:rgba(255,255,255,0.4);min-width:60px;text-align:right;flex-shrink:0;"></div>
+                </div>
+                <div id="x1nsNameStatus" style="font-size:11px;margin-top:6px;color:rgba(255,255,255,0.5);min-height:16px;word-break:break-word;overflow-wrap:anywhere;"></div>
+            </div>
+
+            <div class="modal-actions" style="margin-top:16px;">
+                <button class="cancel-btn" onclick="closeX1nsModal()">Cancel</button>
+                <button class="confirm-btn" id="x1nsClaimConfirmBtn" onclick="doX1nsClaim()" disabled style="opacity:0.4;cursor:not-allowed;">
+                    Link Name
+                </button>
             </div>
         </div>
     </div>
@@ -2452,6 +2567,75 @@
                     <input type="file" id="vaultFileInput" style="display:none" onchange="vaultUpload(event)">
                 </label>
                 <span class="vault-footer-note">Files are encrypted with your key before upload. Max 50 MB.</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Web Launcher Panel -->
+    <div class="vault-overlay hidden" id="webLauncherOverlay" onclick="if(event.target===this)closeWebLauncherPanel()">
+        <div class="vault-panel" style="width:580px;max-width:95vw;max-height:88vh;">
+            <div class="vault-header">
+                <div style="display:flex;align-items:center;gap:10px">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00ffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/>
+                        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                    </svg>
+                    <span style="font-weight:700;font-size:15px">Web Launcher</span>
+                    <span style="font-size:11px;color:#00ffff;background:rgba(0,255,255,0.08);border:1px solid rgba(0,255,255,0.25);border-radius:4px;padding:1px 6px;">IPFS · Ed25519 signed</span>
+                </div>
+                <button class="vault-close-btn" onclick="closeWebLauncherPanel()" title="Close">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+            <div class="vault-body" style="padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+
+                <!-- Domain -->
+                <div>
+                    <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:5px;">Domain (optional — your X1NS name, e.g. alice.x1)</div>
+                    <input type="text" id="wlDomainInput" placeholder="yourname.x1" autocomplete="off" spellcheck="false"
+                        style="width:100%;font-family:monospace;font-size:13px;padding:8px 10px;background:rgba(0,255,255,0.04);border:1px solid rgba(0,255,255,0.2);border-radius:4px;color:#fff;outline:none;">
+                </div>
+
+                <!-- Drop zone -->
+                <div class="wl-drop-zone" id="wlDropZone"
+                    ondrop="wlHandleDrop(event)"
+                    ondragover="wlHandleDragOver(event)"
+                    ondragleave="wlHandleDragLeave(event)">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="rgba(0,255,255,0.5)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="margin-bottom:8px;">
+                        <polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/>
+                        <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/>
+                    </svg>
+                    <div style="font-size:13px;color:rgba(255,255,255,0.6);">Drop site folder here</div>
+                    <div style="font-size:11px;color:rgba(255,255,255,0.3);margin:4px 0 10px;">or</div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                        <label class="wl-select-btn">
+                            Select folder
+                            <input type="file" webkitdirectory multiple style="display:none" onchange="wlHandleFolderInput(event)">
+                        </label>
+                        <label class="wl-select-btn">
+                            Select files
+                            <input type="file" multiple style="display:none" onchange="wlHandleFileInput(event)">
+                        </label>
+                    </div>
+                    <div style="font-size:10px;color:rgba(255,255,255,0.25);margin-top:8px;">index.html required · manifest.json generated automatically</div>
+                </div>
+
+                <!-- File list -->
+                <div id="wlFileList"></div>
+
+                <!-- Publish log -->
+                <div id="wlLog" class="wl-log" style="display:none;"></div>
+
+                <!-- Result -->
+                <div id="wlResult"></div>
+            </div>
+            <div class="vault-footer" style="display:flex;justify-content:space-between;align-items:center;">
+                <button class="wl-clear-btn" onclick="wlClearFiles()">Clear</button>
+                <span class="vault-footer-note">Signed with your xchat Ed25519 key · publicly accessible by CID</span>
+                <button class="vault-upload-btn" id="wlPublishBtn" onclick="wlPublish()" disabled style="background:rgba(0,255,255,0.12);border-color:rgba(0,255,255,0.4);">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+                    Publish to IPFS
+                </button>
             </div>
         </div>
     </div>
@@ -2530,7 +2714,7 @@
         </div>
     </div>
 
-    <script type="module" src="xchat.js?v=20260312a"></script>
+    <script type="module" src="xchat.js?v=20260318a"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

@@ -30,7 +30,11 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 | File | Purpose |
 |---|---|
 | `webapp/server.js` | WS relay + static files + identity/bookmark/queue API |
-| `data/identities.json` | Persisted wallet→identity map (contactId, mlKemPubKey, signPubKey) |
+| `data/identities.json` | Persisted contactId→keys map `{ mlKemPubKey, signPubKey, relayDomain }` — **no wallet stored** |
+| `relay.env.example` | Template for relay operator config (copy to `relay.env`) |
+| `install.sh` | One-command relay installer (OS detect, Node 20, systemd, ufw) |
+| `tools/xchat-relay-register.js` | CLI: register relay on-chain (v2 privacy model, fee-payer unlinkable) |
+| `Dockerfile` + `docker-compose.yml` | Containerised relay deployment |
 
 ## Architecture
 
@@ -72,10 +76,11 @@ Existing connection displaced only **after** new one authenticates — prevents 
 ### contactId — the public identity
 - Users share `{ contactId, mlKemPubKey, signPubKey }` — **wallet address never shared**
 - `startNewChat` accepts bare contactId OR JSON bundle
-- Server: `contactIdToWallet` Map; `POST /api/identity` stores contactId
-- `GET /api/identity/contact/:contactId` returns keys (NOT wallet address)
-- Old stealthId-only entries in identities.json are upgraded on re-register
-- 409 guard: `if (existing && existing.contactId && existing.contactId !== contactId)` prevents overwrite
+- Server: `identityMap` keyed by contactId — **no wallet stored at relay**
+- `POST /api/identity` requires Ed25519 sig over `"${contactId}:${mlKemPubKey}:${signPubKey}"` — prevents key poisoning without wallet ownership proof
+- `GET /api/identity/contact/:contactId` returns `{ mlKemPubKey, signPubKey }` (no wallet)
+- `GET /api/identity/:wallet` endpoint **removed** — relay no longer indexes by wallet
+- Key-update guard: if existing `signPubKey` differs from submitted, reject (same-identity-only update)
 - Wallet badge click: `copyXchatId()` copies full JSON bundle (not wallet address)
 
 ### Messaging
@@ -87,11 +92,11 @@ Existing connection displaced only **after** new one authenticates — prevents 
 6. **Unsigned messages are dropped** — `if (!payload.sig) return null;` (fatal since 2026-03-11)
 
 ### Offline Message Queue (server.js)
-- `pq_message` type queued when recipient offline (7-day TTL, max 200/wallet)
+- `pq_message` type queued when recipient offline (7-day TTL, max 200/contactId)
 - Queue flushed immediately on WebSocket connect
 - Other types (typing, read receipts, call signals) dropped if offline
 - Relay response: `{ ok, delivered, queued }` — client shows error only if both false
-- Primary queue keyed by contactId; legacy fallback by wallet
+- Queue keyed by contactId only — wallet-keyed fallback removed
 
 ### IPFS Message Archive (xchat-archive.js)
 Conversation history is encrypted and stored in a linked-list of IPFS batches.
@@ -132,12 +137,14 @@ Both parties independently derive the same convKey — no key sharing needed.
 - Payment cards never get auto-preview (detected by payment marker check)
 
 ### Server API
-- WS `/ws?contactId=<cid>` — relay WebSocket (primary, Ed25519 challenge-response auth required)
-- WS `/ws?wallet=<addr>` — legacy relay WebSocket (no auth, phased out)
+- WS `/ws?contactId=<cid>` — relay WebSocket (Ed25519 challenge-response auth required)
 - POST `/api/relay` — receive + route/queue encrypted blob; `to` field is contactId
-- POST `/api/identity` — register wallet→contactId+keys (persisted to disk)
-- GET `/api/identity/:wallet` — look up identity by wallet
+- POST `/api/identity` — register contactId+keys+Ed25519sig (no wallet; persisted to disk)
 - GET `/api/identity/contact/:contactId` — look up keys by contactId (no wallet returned)
+- GET `/api/relay/info` — public relay metadata: `{ uptimeSeconds, connectedClients, queueDepth, cdn: true }`
+- GET `/api/relay/challenge` — federation: issue nonce for relay-to-relay auth
+- POST `/api/relay/inbound` — federation: receive forwarded message from another relay
+- GET `/api/content/:cid/*` — relay CDN: serve IPFS content from LRU disk cache (SHA-256 verified)
 - POST/GET/DELETE `/api/bookmarks` — vault bookmark metadata
 - GET `/api/og?url=` — OG metadata proxy (Googlebot UA, YouTube oEmbed, 1-hour cache)
 - GET `/api/proxy?url=` — image/resource proxy (prevents client IP leak)
@@ -283,22 +290,23 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260311t
+Current version: ?v=20260318a
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)
 - Program: xchat_pq, files: xchat-pq-*.js
 
 ## Privacy Model
-- Relay server: routes by contactId (wallet no longer in message routing); still sees wallet address on WS connect
+- Relay server: `identityMap` keyed by contactId only — **no wallet stored anywhere on relay**; relay never learns wallet↔contactId association
+- Registration auth: Ed25519 sig instead of wallet ownership — relay verifies identity without seeing wallet
 - IPFS (vault.x1.xyz): sees random-looking ciphertext only — not traceable
-- On-chain: stealthId + key_hash only (no wallet link, no messages, no files) — not traceable
+- On-chain: contactId + key_hash only (wallet is fee payer in tx history but not stored in PDA data); deriving wallet↔contactId requires knowing protocol AND performing getSignaturesForAddress — not done by any analytics platform passively
 - Link previews: server-proxied — client never directly contacts third-party URL servers
 - Payment receipts: use `fromContactId` (not `fromWallet`) — wallet never crosses party boundary
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md` (2026-03-08), and `SECURITY-AUDIT-2026-03-11.md` (2026-03-11) for full audit history. All findings resolved.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, and `SECURITY-AUDIT-2026-03-16.md` for full audit history. All findings resolved as of 2026-03-18.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -325,13 +333,63 @@ See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md` (2026-03-08
 - WS `onopen` does NOT activate the connection — waits for `auth_success` from server
 - `auth_challenge` handler: `ed25519.sign(nonce, signPrivKey)` → `auth_response`; `auth_success` activates relay
 
-### Remaining known metadata leak
-The relay holds a `contactId → wallet` internal mapping for delivery routing. The wallet address itself is no longer transmitted in message payloads, but the relay can still infer wallet↔contactId association from registration. WebSocket connections are now authenticated by contactId (not wallet). Full wallet unlinkability on the relay would require eliminating the internal `contactId → wallet` map and delivering exclusively to `wsClientsByContact`.
+## X1 Sovereign Stack (all phases complete as of 2026-03-14)
 
-## Next: Full contactId Delivery (eliminate contactId→wallet map on relay)
-Remove the internal `contactId → wallet` resolution on the server.
-- Server: deliver all messages to `wsClientsByContact` only; drop `wsClients` (wallet-keyed) fallback
-- Queue: `msgQueueByContact` only; remove `msgQueue` (wallet-keyed)
-- POST `/api/relay`: `to` field is contactId; no wallet resolution needed
-- POST `/api/identity`: wallet still stored for on-chain correlation if needed, but not used in routing
-- Client: no changes needed (already sends `to: contactId`)
+Four-layer decentralized internet stack anchored on X1 blockchain:
+
+| Layer | Analogue | Replaces | Status |
+|---|---|---|---|
+| xCFP federation (Phase 0+5) | SMTP | Email servers | ✅ live |
+| X1NS + on-chain programs (Phase 1+2) | DNS | Domain registrars | ✅ deployed |
+| xchat-publish CLI (Phase 3) | Web publish | Web hosts | ✅ done |
+| Chrome MV3 extension (Phase 4) | Browser DNS | OS resolver | ✅ done |
+
+**Key files:**
+- `programs/xchat-sovereign/` — Anchor program deployed: `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
+- `tools/xchat-publish.js` — CLI: scan dir → hash → Ed25519 sign → IPFS upload → on-chain anchor; prints DNS TXT records
+- `x1-bootstrap/` — HTTPS bootstrap resolver: PDA → CID → manifest verify → sandboxed iframe; service worker cache
+- `x1-extension/` — Chrome MV3: declarativeNetRequest intercept, resolver with CDN-first fetch, sandboxed renderer
+
+**Relay CDN fetch order** (x1-extension/resolver.js and x1-bootstrap/resolver.js):
+1. X1NS record's `relayDomain` (local relay, highest trust)
+2. `KNOWN_RELAYS` list (fallback relays)
+3. IPFS gateway (final fallback)
+All files SHA-256 verified client-side regardless of source.
+
+**Address format:** `contactId@relay.domain.x1`
+
+## Federation (live as of 2026-03-18)
+
+### How relay-to-relay message delivery works
+1. User registers on relay A → `POST /api/identity` stores `{ contactId, keys, relayDomain: "relayA.x1" }`
+2. User on relay B sends to that contactId → relay B fans out key lookup to all known peers
+3. Relay A responds → relay B caches `relayDomain: "relayA.x1"`
+4. Relay B calls `forwardToRemoteRelay("relayA.x1", ...)` — Ed25519-signed envelope
+5. Relay A delivers to recipient's WS or queues (7-day TTL)
+6. If forwarding fails: message queued locally; recipient recovers via IPFS archive
+
+### On-chain relay registration (v2, fee-payer unlinkable)
+- PDA seeds: `["xchat-relay-v1-pk", relay_pubkey[32]]` — pubkey IS the identity
+- `relay_signer` co-signs to prove key ownership; `fee_payer` pays rent but **not stored in PDA**
+- No `owner` field → operator wallet is never linked to relay identity on-chain
+- Program: `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8` (xchat-sovereign, same as X1NS/identity)
+- CLI: `node tools/xchat-relay-register.js --relay-identity data/relay-identity.json --fee-payer wallet.json --domain relay.x1`
+- Server checks registration on startup (5s delay); logs PDA addresses and CLI instructions if missing
+- `fetchRelayPubkey()`: on-chain v1 PDA first → TOFU fallback; mismatch = `[SECURITY]` warning logged
+
+### Federation security
+- `TRUSTED_RELAY_DOMAINS` env var: comma-separated allowlist; unrecognised relays rejected before any network call
+- Ed25519 challenge-response: every inbound `/api/relay/inbound` request requires a valid sig over nonce + blob hash + sender pubkey + recipient + hop + timestamp
+- TOFU-only mode (no TRUSTED_RELAY_DOMAINS set): relays can join freely; pubkey mismatch vs on-chain triggers security warning
+- Trust tiers: TRUSTED_RELAY_DOMAINS (explicit) > on-chain PDA (blockchain-verified) > TOFU (first-use)
+
+### `KNOWN_RELAYS` / `BOOTSTRAP_RELAYS` env var
+- Bare domain:port, no `https://` prefix — e.g. `KNOWN_RELAYS=193.34.212.186:9443`
+- Governs initial peer seed list and federation key lookup fan-out
+- Server strips `https://` defensively if accidentally included
+- After first contact, peer list grows dynamically via gossip (`/api/relay/announce`, `/api/relay/peers`)
+
+### Website pinning across relays
+- Publishing via Web Launcher or `xchat-publish` CLI → home relay POSTs `site-announce` → gossips to all peers
+- Each peer fetches and caches the full site IPFS content to local disk (10 GB cap, 7-day TTL)
+- Served at `https://relay.x1.xyz/api/content/{cid}/index.html` with correct MIME types

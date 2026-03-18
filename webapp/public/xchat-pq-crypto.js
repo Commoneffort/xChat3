@@ -46,7 +46,7 @@ export const MATCH_TAG_LEN      = 8;   // bytes — 64-bit tag, 1-in-2^64 false 
  * @returns {{ mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 }}
  */
 export function deriveIdentity(walletSig) {
-    if (walletSig.length < 32) throw new Error('wallet signature too short');
+    if (walletSig.length !== 64) throw new Error('wallet signature must be exactly 64 bytes');
 
     // ML-KEM-768 keygen requires 64 bytes of entropy
     const mlKemSeed = hkdf(sha256, walletSig, new Uint8Array(0), enc(MLKEM_SEED_INFO), 64);
@@ -573,7 +573,10 @@ function enc(s) { return TE.encode(s); }
 function dec(b) { return TD.decode(b); }
 
 export function b64encode(bytes) {
-    return btoa(String.fromCharCode(...bytes));
+    // Avoid spread operator — fails with RangeError on arrays larger than ~65k bytes
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
 }
 export function b64decode(s) {
     return new Uint8Array(atob(s).split('').map(c => c.charCodeAt(0)));

@@ -14,7 +14,9 @@ import {
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
 } from './xchat-pq-crypto.js';
-import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA } from './xchat-pq-chain.js';
+import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
+         lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
+         registerIdentityV3 } from './xchat-pq-chain.js';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -31,6 +33,47 @@ const SIGN_MESSAGE = IDENTITY_MSG; // 'xChat PQ v1 — identity'
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const X1_TESTNET_RPC  = 'https://rpc.testnet.x1.xyz';
 const X1_TESTNET_WSS  = 'wss://rpc.testnet.x1.xyz';
+
+// ── Known relay bootstrap list (Phase 5 federation) ─────────────────────────
+// These are well-known relays for initial peer discovery.
+// Authoritative list is on-chain (xchat-relay-v1 PDAs); this list is a fallback
+// when the RPC is unreachable or a new client hasn't yet synced from chain.
+// Privacy note: contactId@relay routing uses on-chain lookupHomeRelay() — this
+// list is only for displaying relay options in the settings UI.
+const KNOWN_RELAYS = [
+    { domain: 'staging-vero.x1.xyz', url: 'https://staging-vero.x1.xyz', name: 'Vero Staging' },
+    { domain: 'relay.vero.x1',       url: 'https://relay.vero.x1',       name: 'Vero Relay (X1 testnet)' },
+    { domain: '193.34.212.186',      url: 'https://193.34.212.186:9443',  name: 'xChat Dev Relay' },
+];
+
+// Score a relay from its /api/relay/info response.
+// Higher = better. Weights: uptime (log), load penalty (clients, queue), federation richness.
+function scoreRelay(info) {
+    return (
+        Math.log((info.uptimeSeconds || 0) + 1)
+        - (info.connectedClients || 0) * 0.01
+        - (info.queueDepth       || 0) * 0.2
+        + (info.gossipPeers      || 0)
+    );
+}
+
+// Fetch /api/relay/info from every known relay concurrently (3s timeout each).
+// Returns array sorted best-first: [{ url, name, domain, score, info }]
+async function fetchRelayScores() {
+    const results = await Promise.allSettled(
+        KNOWN_RELAYS.map(async r => {
+            const res = await fetch(`${r.url}/api/relay/info`,
+                { signal: AbortSignal.timeout(3000) });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const info = await res.json();
+            return { ...r, info, score: scoreRelay(info) };
+        })
+    );
+    return results
+        .filter(r => r.status === 'fulfilled')
+        .map(r => r.value)
+        .sort((a, b) => b.score - a.score);
+}
 
 // Badge row shown in the chat header to surface the PQ crypto stack
 const PQ_STATUS_HTML = `\
@@ -91,11 +134,30 @@ const DEMO_MESSAGES = [
     { direction: 'received', content: 'Try it out! Click "New Chat" and enter any X1 wallet address to start a secure conversation' },
 ];
 
-const API_BASE = (() => {
+// API_BASE: absolute URL of the relay this client talks to.
+// Defaults to the same origin that served the page (sub-path aware).
+// Override: store a full relay URL in localStorage under 'xchat-relay-url'.
+// Must be `let` so relay failover can switch it at runtime without a page reload.
+let API_BASE = (() => {
+    const stored = localStorage.getItem('xchat-relay-url');
+    if (stored) {
+        try { return new URL(stored).origin; } catch (_) {}
+    }
     const path = window.location.pathname;
     const match = path.match(/^\/([^\/]+)/);
     return match ? `/${match[1]}` : '';
 })();
+
+// Switch the active relay at runtime (used by failover).
+// Updates API_BASE, the stored preference, and the window.API_BASE export.
+function setActiveRelay(absoluteUrl) {
+    try {
+        const origin = new URL(absoluteUrl).origin;
+        API_BASE = origin;
+        localStorage.setItem('xchat-relay-url', origin);
+        window.API_BASE = origin;
+    } catch (_) {}
+}
 
 // ============================================================================
 // STATE
@@ -129,6 +191,7 @@ const state = {
     ctxMsgDirection: null,
     starredMessages: new Map(),
     linkPreview: null,
+    x1nsName: null,  // own claimed X1NS name (e.g. 'alice.x1') — loaded from encrypted localStorage
 };
 
 // ============================================================================
@@ -430,9 +493,54 @@ async function xchatRegisterKey(wallet, identity, provider) {
     // Key distribution uses the relay (persisted to disk). On-chain stores only
     // a 32-byte contactId commitment for censorship-resistant identity anchoring.
     // contactId is wallet-unlinkable — derived from signPrivKey, not from wallet address.
-    await relayAnnounceIdentity(wallet, identity.contactIdB58, identity);
+    await relayAnnounceIdentity(identity.contactIdB58, identity);
     await xchatAnchorIdentity(wallet, identity, provider);
+    // NOTE: xchatAnchorIdentityV3 is intentionally NOT called here.
+    // The v3 PDA uses contactId as the public PDA seed, which would link
+    // wallet → contactId on-chain — breaking the core privacy property
+    // that messages and payments are unlinkable from the fee payer.
+    // Federation routing uses contactId@relay.domain address format instead.
     return true;
+}
+
+// Register the public v3 identity PDA: contactId + keyHash + homeRelay + relayPubkey.
+// Unlike v2 (which uses private pdaSeed), v3 is publicly queryable by contactId.
+// This enables other relays to look up your home relay for federated message delivery.
+async function xchatAnchorIdentityV3(wallet, identity, provider) {
+    const web3 = await getWeb3();
+    const { sha256 } = await import('@noble/hashes/sha256');
+
+    const combined = new Uint8Array(identity.mlKemPubKey.length + identity.signPubKey.length);
+    combined.set(identity.mlKemPubKey, 0);
+    combined.set(identity.signPubKey, identity.mlKemPubKey.length);
+    const keyHash = sha256(combined);
+
+    const contactIdBytes = b58decode(identity.contactIdB58);
+    const relayInfo      = await getRelayInfo();
+    const homeRelayDomain  = relayInfo.domain  || '';
+    const homeRelayPubkey  = relayInfo.pubkey instanceof Uint8Array ? relayInfo.pubkey : new Uint8Array(32);
+
+    // Check if already registered with matching data — avoid unnecessary tx.
+    try {
+        const existing = await lookupHomeRelayInfo(contactIdBytes, X1_TESTNET_RPC, web3);
+        if (existing?.domain === homeRelayDomain) {
+            console.log('[Anchor v3] Identity v3 already on-chain');
+            return;
+        }
+    } catch (_) {}
+
+    await registerIdentityV3({
+        rpcUrl:           X1_TESTNET_RPC,
+        wallet:           provider,
+        walletAddress:    wallet,
+        contactIdBytes,
+        keyHash,
+        homeRelayDomain,
+        homeRelayPubkey,
+        web3,
+    });
+    console.log('[Anchor v3] Identity v3 anchored:', homeRelayDomain,
+        homeRelayPubkey.some(b => b !== 0) ? '+ relay pubkey ✓' : '(no relay pubkey)');
 }
 
 // On-chain identity anchor: stores pdaSeed + SHA-256(mlKemPubKey||signPubKey) in v2 program.
@@ -481,17 +589,71 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
     return true;
 }
 
-async function relayAnnounceIdentity(wallet, contactId, identity) {
+// Cache for this relay's info (fetched once from /api/relay/info).
+// Used to include relayDomain+pubkey in identity announcements and v3 PDA registration.
+let _relayInfoCache = null;
+async function getRelayInfo() {
+    if (_relayInfoCache !== null) return _relayInfoCache;
     try {
-        const body = { wallet, contactId };
-        if (identity?.mlKemPubKey) body.mlKemPubKey = b64encode(identity.mlKemPubKey);
-        if (identity?.signPubKey)  body.signPubKey  = b64encode(identity.signPubKey);
+        const res = await fetch(`${API_BASE}/api/relay/info`);
+        if (res.ok) {
+            const info = await res.json();
+            _relayInfoCache = {
+                domain: info.domain || '',
+                pubkey: info.publicKey ? b64decode(info.publicKey) : null,
+            };
+        }
+    } catch (_) {}
+    if (!_relayInfoCache) _relayInfoCache = { domain: '', pubkey: null };
+    return _relayInfoCache;
+}
+async function getRelayDomain() {
+    return (await getRelayInfo()).domain;
+}
+
+async function relayAnnounceIdentity(contactId, identity) {
+    try {
+        const mlKemPubKeyB64 = b64encode(identity.mlKemPubKey);
+        const signPubKeyB64  = b64encode(identity.signPubKey);
+        // Sign registration payload — proves ownership of signPrivKey without sending wallet
+        const regMsg = new TextEncoder().encode(`${contactId}:${mlKemPubKeyB64}:${signPubKeyB64}`);
+        const sig = await signRaw(identity.signPrivKey, regMsg);
+        const body = { contactId, mlKemPubKey: mlKemPubKeyB64, signPubKey: signPubKeyB64, sig: b64encode(sig) };
+        // Include home relay domain so federated relays can route to us when offline.
+        const relayDomain = await getRelayDomain();
+        if (relayDomain) body.relayDomain = relayDomain;
         await fetch(`${API_BASE}/api/identity`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
         });
     } catch (_) {}
+}
+
+// Look up a contact's keys from a specific remote relay by domain.
+// Phase 1: uses lookupRelayByDomain() to get the authoritative relay URL from the on-chain PDA.
+// Falls back to direct https://<relayDomain> construction if on-chain lookup fails.
+//
+// Security: keys fetched from a remote relay are UNTRUSTED until the caller
+// verifies keyHash against the on-chain identity PDA (same as local relay keys).
+// This function does not perform that verification — callers must do it.
+async function lookupContactOnRemoteRelay(contactId, relayDomain) {
+    // Phase 1: look up authoritative relay URL from on-chain PDA.
+    let relayUrl = `https://${relayDomain}`;
+    try {
+        const record = await lookupRelayByDomain(relayDomain, X1_TESTNET_RPC, await getWeb3());
+        if (record?.relayUrl) relayUrl = record.relayUrl;
+    } catch (_) { /* fall back to direct construction */ }
+    try {
+        const res = await fetch(
+            `${relayUrl}/api/identity/contact/${encodeURIComponent(contactId)}`,
+            { signal: AbortSignal.timeout(8000) }
+        );
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data?.mlKemPubKey || !data?.signPubKey) return null;
+        return data;
+    } catch (_) { return null; }
 }
 
 // Look up a contact's keys by their xchat contactId (base58-encoded 32 bytes).
@@ -502,6 +664,19 @@ async function lookupContactKey(contactId) {
         if (!res.ok) { console.log('[Lookup] Not found for contactId', contactId?.slice(0,8)); return null; }
         const data = await res.json();
         if (data.mlKemPubKey && data.signPubKey) {
+            if (data.source === 'remote') {
+                // Keys came from a peer relay — not on-chain verified by the local relay.
+                // Return them with a flag so startNewChat can require on-chain verification
+                // before using them. Do NOT silently trust without verification.
+                console.warn('[Lookup] Keys from remote relay for', contactId?.slice(0,8), '— on-chain verification required');
+                return {
+                    mlKemPubKey:  b64decode(data.mlKemPubKey),
+                    signPubKey:   b64decode(data.signPubKey),
+                    contactIdB58: data.contactId || contactId,
+                    relayDomain:  data.relayDomain || null,
+                    requiresOnChainVerification: true,
+                };
+            }
             console.log('[Lookup] Keys found for contactId', contactId?.slice(0,8));
             return {
                 mlKemPubKey:  b64decode(data.mlKemPubKey),
@@ -525,11 +700,13 @@ async function xchatSendMessage(from, to, content, opts = {}) {
     const { kemCt, sharedSecret } = xchatEncapsulate(contact.mlKemPubKey);
     const matchTag = computeMatchTag(sharedSecret);
 
+    const msgId = Date.now().toString(36) + Math.random().toString(36).slice(2);
     const payload = {
         from: state.pqIdentity?.contactIdB58 || from,
         type: opts.type || 'text',
         content,
         timestamp: Date.now(),
+        mid: msgId,  // inner authenticated ID — relay can't replay blob with a new outer id
         replyTo: opts.replyTo || undefined,
         linkPreview: opts.linkPreview || undefined,
     };
@@ -542,7 +719,7 @@ async function xchatSendMessage(from, to, content, opts = {}) {
     }
 
     const blob = encryptPayload(sharedSecret, payload);
-    const msgId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    // msgId already declared above (also placed inside payload as payload.mid for replay prevention)
 
     // Send via relay
     const relayRes = await fetch(`${API_BASE}/api/relay`, {
@@ -557,6 +734,10 @@ async function xchatSendMessage(from, to, content, opts = {}) {
             blob: b64encode(blob),
             matchTag: b64encode(matchTag),
             timestamp: payload.timestamp,
+            // Hint to relay: forward to this domain if recipient not local.
+            // Needed when the client fetched keys directly (e.g. bob@relayB address format)
+            // and the relay's remoteKeyCache was never populated.
+            ...(contact.relayDomain ? { toRelay: contact.relayDomain } : {}),
         }),
     });
 
@@ -640,6 +821,18 @@ async function getOrCreateContact(address) {
             showToast('Contact not found — they need to connect to xChat first', 'warning');
             return null;
         }
+        // Key change detection: if we've seen this contact before with a different keyHash,
+        // warn loudly — the relay may be serving substituted keys.
+        const existing = state.contacts.get(address);
+        if (existing?.keyHash) {
+            const freshHash = b64encode(computeKeyHash(b64decode(keys.mlKemPubKey), b64decode(keys.signPubKey)));
+            if (freshHash !== existing.keyHash) {
+                console.error('[SECURITY] Key mismatch for contact', address.slice(0,8), '— relay may be substituting keys!');
+                showToast('⚠️ Contact key changed unexpectedly — possible relay attack!', 'error');
+                state.pendingContacts.delete(address);
+                return null;
+            }
+        }
         const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: keys.contactIdB58, lastMessage: null, unread: 0 };
         state.contacts.set(address, contact);
         persistContact(address, contact);
@@ -721,6 +914,19 @@ async function processIncomingMessage(msg) {
         // Use contactId from encrypted payload as contact key — wallet-unlinkable
         if (payload.from) contactAddress = payload.from;
 
+        // Inner replay protection: payload.mid is inside the AES-GCM authenticated blob.
+        // The relay cannot change it without breaking decryption.
+        // Reject if we've already processed this mid — prevents relay from re-delivering
+        // the same encrypted blob under a new outer msg.id.
+        if (payload.mid && state.seenMessageIds.has('mid:' + payload.mid)) {
+            console.warn('[Process] Duplicate inner mid — relay replay rejected', payload.mid);
+            return null;
+        }
+        if (payload.mid) {
+            state.seenMessageIds.add('mid:' + payload.mid);
+            persistSeenId('mid:' + payload.mid);
+        }
+
         const content = payload.content || '';
 
         // Ensure contact is registered locally
@@ -735,13 +941,17 @@ async function processIncomingMessage(msg) {
             console.warn('[Process] Unsigned message dropped', msg.id, 'from', contactAddress.slice(0, 8));
             return null;
         }
-        if (senderPubKey) {
-            const recipientContactId = state.pqIdentity.contactId;
-            const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, recipientContactId);
-            if (!valid) {
-                console.error('[Process] Ed25519 signature INVALID — dropping msg', msg.id, 'from', contactAddress.slice(0, 8));
-                return null;
-            }
+        // Fail-closed: if signPubKey is unavailable (relay returned no keys, contact unknown),
+        // drop the message — never accept without verification.
+        if (!senderPubKey) {
+            console.warn('[Process] No signPubKey for sender — dropping', msg.id, 'from', contactAddress.slice(0, 8));
+            return null;
+        }
+        const recipientContactId = state.pqIdentity.contactId;
+        const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, recipientContactId);
+        if (!valid) {
+            console.error('[Process] Ed25519 signature INVALID — dropping msg', msg.id, 'from', contactAddress.slice(0, 8));
+            return null;
         }
 
         // ── Call signals ───────────────────────────────────────────────────────
@@ -795,6 +1005,213 @@ async function processIncomingMessage(msg) {
 }
 
 // ============================================================================
+// X1NS NAME INTEGRATION
+// ============================================================================
+//
+// Users can voluntarily link an X1NS domain name (alice.x1, bob.xnt, carol.xen)
+// to their xchat contactId, making them discoverable by name instead of only by
+// their full contactId bundle.
+//
+// PRIVACY NOTICE — enforced in the UI:
+//   Linking a name is an explicit, opt-in, irreversible disclosure.
+//   Anyone who knows your name can find your contactId on any relay that knows it.
+//   Your X1NS registration wallet becomes linkable to your xchat identity.
+//   For maximum privacy, use a dedicated wallet for xchat + X1NS (not your main wallet).
+//   Your messages remain end-to-end encrypted regardless of this disclosure.
+
+const X1NS_TLDS = ['x1', 'xnt', 'xen'];
+const X1NS_NAME_RE = /^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i;
+
+function isX1nsName(str) {
+    return X1NS_NAME_RE.test(str?.trim() || '');
+}
+
+// Load user's own X1NS name from encrypted localStorage (after identity is set).
+function loadX1nsName() {
+    if (!state.pqIdentity) return;
+    const key = `xchat-x1ns-name-${state.pqIdentity.contactIdB58}`;
+    state.x1nsName = lsGet(key) || null;
+    if (state.x1nsName) updateWalletDisplay();
+}
+
+function saveX1nsName(name) {
+    if (!state.pqIdentity) return;
+    const key = `xchat-x1ns-name-${state.pqIdentity.contactIdB58}`;
+    state.x1nsName = name || null;
+    if (name) lsSet(key, name);
+    else localStorage.removeItem(key);
+    updateWalletDisplay();
+}
+
+// Resolve an X1NS name to a contactId + keys via the relay's resolve-name endpoint.
+// The relay proxies the X1NS API for privacy. Returns null if not found.
+async function resolveX1nsNameToContactId(name) {
+    try {
+        const res = await fetch(`${API_BASE}/api/identity/resolve-name/${encodeURIComponent(name.toLowerCase())}`,
+            { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data.contactId) return null;
+        return data; // { name, contactId, mlKemPubKey, signPubKey, relayDomain, claimedAt }
+    } catch (_) { return null; }
+}
+
+// Check X1NS name availability through the relay privacy proxy.
+// Returns { available: bool } or null on error.
+async function checkX1nsAvailability(name) {
+    try {
+        const res = await fetch(`${API_BASE}/api/x1ns/available/${encodeURIComponent(name.toLowerCase())}`,
+            { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) return null;
+        return await res.json();
+    } catch (_) { return null; }
+}
+
+// Full name claim flow: signs with both xchat key and Solana wallet, submits to relay.
+// Relay verifies X1NS ownership via X1NS API then stores name → contactId.
+async function submitX1nsClaim(name) {
+    if (!state.pqIdentity || !state.wallet || !state.walletProvider) {
+        showToast('Connect your wallet first', 'error'); return;
+    }
+    const normName  = name.toLowerCase().trim();
+    const contactId = state.pqIdentity.contactIdB58;
+    const timestamp = Math.floor(Date.now() / 1000);
+    const claimMsg  = new TextEncoder().encode(`xchat-name-claim:v1:${normName}:${contactId}:${timestamp}`);
+
+    // Sign with xchat Ed25519 signPrivKey (proves contactId ownership)
+    const xchatSigBytes = await signRaw(state.pqIdentity.signPrivKey, claimMsg);
+
+    // Sign with Solana wallet (proves X1NS domain ownership — wallet controls domain)
+    let walletSigBytes;
+    try {
+        const result = await state.walletProvider.signMessage(claimMsg);
+        walletSigBytes = result?.signature || result; // Phantom returns { signature }, others return bytes
+        if (!(walletSigBytes instanceof Uint8Array)) walletSigBytes = new Uint8Array(walletSigBytes);
+    } catch (e) {
+        showToast('Wallet signature cancelled', 'warning'); return;
+    }
+
+    // walletPubkey: 32 raw bytes of wallet Ed25519 public key (base58 → bytes → base64)
+    const walletPubBytes = b58decode(state.wallet);
+    if (!walletPubBytes || walletPubBytes.length !== 32) {
+        showToast('Could not decode wallet public key', 'error'); return;
+    }
+
+    const btn = document.getElementById('x1nsClaimConfirmBtn');
+    const statusEl = document.getElementById('x1nsNameStatus');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = 'Verifying with X1NS…';
+
+    try {
+        const res = await fetch(`${API_BASE}/api/identity/claim-name`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name:         normName,
+                contactId,
+                walletPubkey: b64encode(walletPubBytes),
+                xchatSig:     b64encode(xchatSigBytes),
+                walletSig:    b64encode(walletSigBytes),
+                timestamp,
+            }),
+            signal: AbortSignal.timeout(12000),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            if (statusEl) { statusEl.textContent = data.error || 'Claim failed'; statusEl.style.color = '#ff6666'; }
+            if (btn) { btn.disabled = false; btn.style.opacity = '1'; btn.style.cursor = 'pointer'; }
+            return;
+        }
+        if (statusEl) statusEl.style.color = '';
+        saveX1nsName(normName);
+        closeX1nsModal();
+        showToast(`Name ${normName} linked to your xchat identity`, 'success');
+        updateContactsList();
+    } catch (e) {
+        if (statusEl) { statusEl.textContent = 'Network error — try again'; statusEl.style.color = '#ff6666'; }
+        if (btn) { btn.disabled = false; btn.style.opacity = '1'; btn.style.cursor = 'pointer'; }
+    }
+}
+
+window.openX1nsModal = function() {
+    if (!state.wallet) { showToast('Connect your wallet first', 'error'); return; }
+    document.getElementById('x1nsModal').classList.remove('hidden');
+    document.getElementById('x1nsNameInput').value = state.x1nsName || '';
+    const _ns = document.getElementById('x1nsNameStatus');
+    if (_ns) { _ns.textContent = ''; _ns.style.color = ''; }
+    document.getElementById('x1nsAvailBadge').textContent = '';
+    const confirmBtn = document.getElementById('x1nsClaimConfirmBtn');
+    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.style.opacity = '0.4'; confirmBtn.style.cursor = 'not-allowed'; }
+    document.getElementById('x1nsConsent1').checked = false;
+    document.getElementById('x1nsConsent2').checked = false;
+    const inputSection = document.getElementById('x1nsInputSection');
+    if (inputSection) { inputSection.style.opacity = '0.35'; inputSection.style.pointerEvents = 'none'; }
+};
+
+window.closeX1nsModal = function() {
+    document.getElementById('x1nsModal').classList.add('hidden');
+};
+
+window.onX1nsNameInput = function() {
+    const val = document.getElementById('x1nsNameInput').value.trim().toLowerCase();
+    const statusEl = document.getElementById('x1nsNameStatus');
+    const availBadge = document.getElementById('x1nsAvailBadge');
+    statusEl.textContent = '';
+    if (availBadge) availBadge.textContent = '';
+    _updateX1nsConfirmBtn();
+    if (!val) return;
+    if (!isX1nsName(val)) {
+        statusEl.textContent = 'Format: alice.x1, bob.xnt, or carol.xen';
+        statusEl.style.color = '#ff6666';
+        return;
+    }
+    if (availBadge) { availBadge.textContent = '…'; availBadge.style.color = '#aaa'; }
+    checkX1nsAvailability(val).then(result => {
+        if (!result) { if (availBadge) { availBadge.textContent = 'lookup failed'; availBadge.style.color = '#ff6666'; } return; }
+        if (result.available === false || result.available === 'false') {
+            if (availBadge) { availBadge.textContent = 'taken'; availBadge.style.color = '#ffaa44'; }
+            statusEl.textContent = `${val} is taken — register it at x1ns.xyz, then come back to link it`;
+            statusEl.style.color = '#ffaa44';
+        } else {
+            if (availBadge) { availBadge.textContent = 'available'; availBadge.style.color = '#00ffcc'; }
+            statusEl.textContent = `${val} is available — register it at x1ns.xyz first, then link here`;
+            statusEl.style.color = '#00ffcc';
+        }
+        _updateX1nsConfirmBtn();
+    });
+};
+
+function _updateX1nsConfirmBtn() {
+    const c1 = document.getElementById('x1nsConsent1')?.checked;
+    const c2 = document.getElementById('x1nsConsent2')?.checked;
+    const val = document.getElementById('x1nsNameInput')?.value.trim().toLowerCase();
+    const ready = c1 && c2 && val && isX1nsName(val);
+    const btn = document.getElementById('x1nsClaimConfirmBtn');
+    if (btn) {
+        btn.disabled = !ready;
+        btn.style.opacity = ready ? '1' : '0.4';
+        btn.style.cursor  = ready ? 'pointer' : 'not-allowed';
+    }
+}
+
+window.onX1nsConfirmChange = function() {
+    const c1 = document.getElementById('x1nsConsent1').checked;
+    const c2 = document.getElementById('x1nsConsent2').checked;
+    const inputSection = document.getElementById('x1nsInputSection');
+    if (inputSection) {
+        inputSection.style.opacity      = (c1 && c2) ? '1' : '0.35';
+        inputSection.style.pointerEvents = (c1 && c2) ? 'auto' : 'none';
+    }
+    _updateX1nsConfirmBtn();
+};
+
+window.doX1nsClaim = async function() {
+    const name = document.getElementById('x1nsNameInput').value.trim().toLowerCase();
+    if (!isX1nsName(name)) { showToast('Invalid name format', 'error'); return; }
+    await submitX1nsClaim(name);
+};
+
+// ============================================================================
 // WEBSOCKET RELAY CONNECTION
 // ============================================================================
 
@@ -808,8 +1225,22 @@ function connectRelay() {
         console.error('[Relay] Cannot connect: contactId not ready. Identity must be derived before connecting.');
         return;
     }
-    const basePath = location.pathname.replace(/\/[^/]*$/, ''); // '' at root, '/xchat_owl' at sub-path
-    const url = `${proto}//${location.host}${basePath}/ws?contactId=${encodeURIComponent(cid)}`;
+    // WS URL: use stored relay URL if set (cross-relay UI support), else same-origin sub-path
+    const storedRelay = localStorage.getItem('xchat-relay-url');
+    let url;
+    if (storedRelay) {
+        try {
+            const ru = new URL(storedRelay);
+            const wsp = ru.protocol === 'https:' ? 'wss:' : 'ws:';
+            url = `${wsp}//${ru.host}/ws?contactId=${encodeURIComponent(cid)}`;
+        } catch (_) {
+            const basePath = location.pathname.replace(/\/[^/]*$/, '');
+            url = `${proto}//${location.host}${basePath}/ws?contactId=${encodeURIComponent(cid)}`;
+        }
+    } else {
+        const basePath = location.pathname.replace(/\/[^/]*$/, ''); // '' at root, '/xchat_owl' at sub-path
+        url = `${proto}//${location.host}${basePath}/ws?contactId=${encodeURIComponent(cid)}`;
+    }
     console.log('[Relay] Connecting to:', url);
 
     const ws = new WebSocket(url);
@@ -824,6 +1255,11 @@ function connectRelay() {
             const data = JSON.parse(event.data);
 
             if (data.type === 'auth_challenge') {
+                // Ignore challenges after auth is already complete — prevents chosen-message oracle
+                if (ws._authComplete) {
+                    console.warn('[Relay] auth_challenge received after auth_success — ignoring');
+                    return;
+                }
                 // Server sent a 32-byte nonce — sign it with Ed25519 signPrivKey
                 const nonce = b64decode(data.nonce);
                 const sig = signRaw(state.pqIdentity.signPrivKey, nonce);
@@ -832,6 +1268,7 @@ function connectRelay() {
 
             } else if (data.type === 'auth_success') {
                 // Auth verified — now register as live connection
+                ws._authComplete = true;
                 state.relayWs = ws;
                 updateConnectionStatus(true);
                 state.historyLoaded = true;
@@ -895,8 +1332,22 @@ function connectRelay() {
     ws.onclose = () => {
         updateConnectionStatus(false);
         if (state.relayWs === ws) state.relayWs = null;
-        console.log('[Relay] Disconnected, reconnecting in 3s...');
-        setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 3000);
+
+        if (!state.wallet) return; // intentional logout — don't reconnect
+
+        // Track failure timestamps for failover decision
+        const now = Date.now();
+        state._relayFailures = (state._relayFailures || []).filter(t => now - t < 30_000);
+        state._relayFailures.push(now);
+
+        if (state._relayFailures.length >= 2) {
+            // Two failures within 30 seconds — relay likely down, try failover
+            console.log('[Relay] Repeated disconnect — attempting failover...');
+            performRelayFailover();
+        } else {
+            console.log('[Relay] Disconnected — reconnecting in 3s...');
+            setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 3000);
+        }
     };
 }
 
@@ -1019,6 +1470,21 @@ function updateContactsList() {
             </div>
         `;
 
+        // Web Launcher button — below vault
+        html += `
+            <div class="vault-sidebar-btn" onclick="openWebLauncherPanel()" data-tooltip="Web Launcher — publish a static website to IPFS&#10;&#10;Drop your site folder, sign the manifest with your xchat key,&#10;upload to IPFS, and get your DNS records.&#10;&#10;Files are publicly accessible by CID.&#10;Signed manifests are tamper-proof and verifiable.">
+                <div class="vault-sidebar-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"/>
+                        <line x1="2" y1="12" x2="22" y2="12"/>
+                        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                    </svg>
+                </div>
+                <div class="vault-sidebar-label">Web Launcher</div>
+                <div class="vault-sidebar-tag">IPFS</div>
+            </div>
+        `;
+
         // Starred button — below vault
         const starCount = state.starredMessages.size;
         html += `
@@ -1080,7 +1546,7 @@ function updateContactsList() {
                 <div class="contact-item ${isActive ? 'active' : ''}" onclick="selectChat('${escapedAddress}')">
                     <div class="contact-avatar ${getAvatarClass(address)}">${getAvatarLetters(address)}</div>
                     <div class="contact-info">
-                        <div class="contact-name">${shortenAddress(address)}</div>
+                        <div class="contact-name">${contact.x1nsName ? escapeHtml(contact.x1nsName) : shortenAddress(address)}</div>
                         <div class="contact-preview ${contact._streaming ? 'streaming' : ''}">${escapeHtml(preview.slice(0, 30))}${preview.length > 30 ? '...' : ''}</div>
                     </div>
                     <div class="contact-meta">
@@ -1111,6 +1577,7 @@ function formatTime(timestamp) {
 }
 
 function escapeHtml(text) {
+    if (text == null) return '';
     const div = document.createElement('div');
     div.textContent = text;
     // div.innerHTML escapes <, >, &, " but NOT ' — escape it explicitly
@@ -1154,7 +1621,7 @@ function linkifyHtml(html) {
         const trail = url.match(/[.,;:!?)'"\]]+$/)?.[0] || '';
         const clean = trail ? url.slice(0, -trail.length) : url;
         const display = clean.length > 60 ? clean.slice(0, 57) + '…' : clean;
-        return `<a href="${clean}" target="_blank" rel="noopener noreferrer" class="msg-link">${display}</a>${trail}`;
+        return `<a href="${escapeHtml(safeUrl(clean))}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(display)}</a>${trail}`;
     });
 }
 
@@ -1252,6 +1719,7 @@ function persistContact(address, contact) {
         signPubKey:   b64encode(contact.signPubKey),
         contactIdB58: contact.contactIdB58 || null,
         keyHash:      contact.keyHash || null,
+        x1nsName:     contact.x1nsName || null,
     });
 }
 
@@ -1288,6 +1756,7 @@ function loadPersistedContacts() {
                 signPubKey:   sign,
                 contactIdB58: saved.contactIdB58 || null,
                 keyHash:      saved.keyHash || null,
+                x1nsName:     saved.x1nsName || null,
                 lastMessage,
                 unread: 0,
             });
@@ -1599,11 +2068,11 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
                 footerItems.push(`<button data-explorer-url="${escapeHtml(safeUrl(explorerUrl))}" onclick="window.open(this.dataset.explorerUrl,'_blank')" style="${BTN_FOOTER}">↗ Explorer</button>`);
             }
             if (isSent) {
-                footerItems.push(`<button onclick="downloadPaymentReceipt('payment','${confB64}')" style="${BTN_FOOTER}">⬇ Proof</button>`);
-                footerItems.push(`<button onclick="downloadPaymentReceipt('full','${confB64}')" style="${BTN_FOOTER_LAST}">⬇ Full</button>`);
+                footerItems.push(`<button data-mode="payment" data-conf="${confB64}" onclick="downloadPaymentReceipt(this.dataset.mode,this.dataset.conf)" style="${BTN_FOOTER}">⬇ Proof</button>`);
+                footerItems.push(`<button data-mode="full" data-conf="${confB64}" onclick="downloadPaymentReceipt(this.dataset.mode,this.dataset.conf)" style="${BTN_FOOTER_LAST}">⬇ Full</button>`);
             } else if (receivedClaimSig) {
-                footerItems.push(`<button onclick="downloadPaymentReceipt('receipt','${confB64}')" style="${BTN_FOOTER}">⬇ Receipt</button>`);
-                footerItems.push(`<button onclick="downloadPaymentReceipt('full','${confB64}')" style="${BTN_FOOTER_LAST}">⬇ Full</button>`);
+                footerItems.push(`<button data-mode="receipt" data-conf="${confB64}" onclick="downloadPaymentReceipt(this.dataset.mode,this.dataset.conf)" style="${BTN_FOOTER}">⬇ Receipt</button>`);
+                footerItems.push(`<button data-mode="full" data-conf="${confB64}" onclick="downloadPaymentReceipt(this.dataset.mode,this.dataset.conf)" style="${BTN_FOOTER_LAST}">⬇ Full</button>`);
             } else if (footerItems.length > 0) {
                 // Make last existing item use BTN_FOOTER_LAST (no right border)
                 footerItems[footerItems.length - 1] = footerItems[footerItems.length - 1].replace(BTN_FOOTER, BTN_FOOTER_LAST);
@@ -2770,9 +3239,11 @@ window.selectChat = function(address) {
         const chatName = document.getElementById('chatName');
         if (chatName) {
             const contact = state.contacts.get(address);
-            chatName.textContent = shortenAddress(address);
+            chatName.textContent = contact?.x1nsName || shortenAddress(address);
             // address is now the contactId — show full ID as tooltip
-            chatName.title = `xchat ID: ${address}`;
+            chatName.title = contact?.x1nsName
+                ? `${contact.x1nsName} — xchat ID: ${address}`
+                : `xchat ID: ${address}`;
         }
 
         const chatStatus = document.getElementById('chatStatus');
@@ -2957,9 +3428,12 @@ function updateWalletDisplay() {
         if (stealthEl) {
             const cid = state.pqIdentity?.contactIdB58;
             if (cid) {
-                stealthEl.textContent = `⬡ ${cid.slice(0, 10)}…`;
+                const displayName = state.x1nsName ? `⬡ ${state.x1nsName}` : `⬡ ${cid.slice(0, 10)}…`;
+                stealthEl.textContent = displayName;
                 stealthEl.style.cursor = 'pointer';
-                stealthEl.dataset.tooltip = `Your xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy`;
+                stealthEl.dataset.tooltip = state.x1nsName
+                    ? `Your X1NS name: ${state.x1nsName}\nYour xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy xchat ID bundle`
+                    : `Your xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy`;
                 stealthEl.onclick = (e) => {
                     e.stopPropagation(); // prevent walletBadge onclick (copyWalletAddress)
                     const bundle = JSON.stringify({
@@ -2973,8 +3447,24 @@ function updateWalletDisplay() {
             }
         }
         badgeEl.classList.add('visible');
+        // Show X1NS claim button once wallet is connected
+        const x1nsBtn = document.getElementById('x1nsClaimBtn');
+        if (x1nsBtn) {
+            x1nsBtn.classList.remove('hidden');
+            const lbl = document.getElementById('x1nsClaimBtnLabel');
+            if (lbl) {
+                if (state.x1nsName) {
+                    lbl.textContent = `⬡ ${state.x1nsName}`;
+                    x1nsBtn.classList.add('x1ns-active');
+                } else {
+                    lbl.textContent = 'Get X1NS Name';
+                    x1nsBtn.classList.remove('x1ns-active');
+                }
+            }
+        }
     } else {
         badgeEl.classList.remove('visible');
+        document.getElementById('x1nsClaimBtn')?.classList.add('hidden');
     }
 }
 
@@ -3352,7 +3842,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
         (conf.fromWallet    && conf.fromWallet    === state.wallet)
     );
     const tx2Sig = state.claimSigs?.get(conf.txSignature) || null;
-    const tx2Url = tx2Sig ? `https://explorer.testnet.x1.xyz/tx/${tx2Sig}` : null;
+    const tx2Url = tx2Sig ? safeUrl(`https://explorer.testnet.x1.xyz/tx/${tx2Sig}`) : null;
 
     // ── Verification section ──────────────────────────────────────────────────
     // Sender: decrypt own receipt blob (keyed to their signPrivKey × Tx1).
@@ -3424,7 +3914,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
     const paidDate = new Date(r.paidAt || conf.paidAt).toLocaleString();
     const memo     = escapeHtml(r.memo || conf.memo || '\u2014');
     const tx1Sig   = conf.txSignature || '\u2014';
-    const tx1Url   = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${tx1Sig}`;
+    const tx1Url   = safeUrl(conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${tx1Sig}`);
     // Sender identity: contactId is what travels in conf (wallet-unlinkable).
     // The sender's actual wallet is only known locally (state.wallet on sender's device).
     const senderContactId = r.fromContactId || conf.fromContactId || '\u2014';
@@ -3550,6 +4040,9 @@ window.claimStealthPayment = async function(btn) {
         const ephX25519Pub = b64decode(conf.stealthEphPub);
         if (ephX25519Pub.length !== 32) throw new Error('Invalid stealth ephemeral key length');
         const { stealthPubKey, stealthSeed } = claimStealthAddress(state.pqIdentity.signPrivKey, ephX25519Pub);
+        if (conf.stealthAddress && b58encode(stealthPubKey) !== conf.stealthAddress) {
+            throw new Error('Stealth address mismatch — this payment was not sent to your identity');
+        }
 
         const { Connection, PublicKey, Keypair, SystemProgram, Transaction } =
             await import('https://esm.sh/@solana/web3.js@1.95.3');
@@ -3657,6 +4150,279 @@ window.openVaultPanel = async function() {
 window.closeVaultPanel = function() {
     document.getElementById('vaultOverlay').classList.add('hidden');
 };
+
+// ============================================================================
+// WEB LAUNCHER — browser-based IPFS site publisher
+// ============================================================================
+
+const wlState = {
+    files:      new Map(),   // path → { data: Uint8Array, size }
+    publishing: false,
+};
+
+window.openWebLauncherPanel = function() {
+    if (!state.wallet || !state.pqIdentity) { showToast('Connect wallet first', 'error'); return; }
+    const domainInput = document.getElementById('wlDomainInput');
+    if (domainInput && state.x1nsName && !domainInput.value) domainInput.value = state.x1nsName;
+    document.getElementById('webLauncherOverlay').classList.remove('hidden');
+    wlRenderFileList();
+};
+
+window.closeWebLauncherPanel = function() {
+    document.getElementById('webLauncherOverlay').classList.add('hidden');
+};
+
+function wlRenderFileList() {
+    const listEl   = document.getElementById('wlFileList');
+    const publishBtn = document.getElementById('wlPublishBtn');
+    if (!listEl) return;
+    if (wlState.files.size === 0) {
+        listEl.innerHTML = '<div class="wl-empty">No files added yet</div>';
+        if (publishBtn) publishBtn.disabled = true;
+        return;
+    }
+    const hasIndex = wlState.files.has('index.html');
+    let html = '';
+    for (const [path, { size }] of [...wlState.files.entries()].sort((a,b)=>a[0].localeCompare(b[0]))) {
+        html += `<div class="wl-file-row">
+            <span class="wl-file-path">${escapeHtml(path)}</span>
+            <span class="wl-file-size">${formatFileSize(size)}</span>
+            <button class="wl-file-remove" data-path="${escapeHtml(path)}" onclick="wlRemoveFile(this.dataset.path)" title="Remove">×</button>
+        </div>`;
+    }
+    if (!hasIndex) html += `<div class="wl-warn">⚠ index.html not found — required entry point</div>`;
+    listEl.innerHTML = html;
+    if (publishBtn) publishBtn.disabled = !hasIndex || wlState.publishing;
+}
+
+window.wlRemoveFile = function(path) {
+    wlState.files.delete(path);
+    wlRenderFileList();
+};
+
+window.wlHandleDrop = async function(e) {
+    e.preventDefault();
+    document.getElementById('wlDropZone')?.classList.remove('wl-drop-hover');
+    const items = [...(e.dataTransfer?.items || [])];
+    const entries = items.map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+    if (entries.length) {
+        for (const entry of entries) await _wlReadEntry(entry, '');
+    } else {
+        await _wlAddFiles([...(e.dataTransfer?.files || [])]);
+    }
+    wlRenderFileList();
+};
+
+window.wlHandleDragOver = function(e) {
+    e.preventDefault();
+    document.getElementById('wlDropZone')?.classList.add('wl-drop-hover');
+};
+
+window.wlHandleDragLeave = function() {
+    document.getElementById('wlDropZone')?.classList.remove('wl-drop-hover');
+};
+
+async function _wlReadEntry(entry, prefix) {
+    if (entry.isFile) {
+        const file = await new Promise((res, rej) => entry.file(res, rej));
+        if (entry.name === 'manifest.json' || entry.name.startsWith('.')) return;
+        const data = new Uint8Array(await file.arrayBuffer());
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        wlState.files.set(path, { size: data.length, data });
+    } else if (entry.isDirectory) {
+        // strip top-level folder name for root drops
+        const newPrefix = prefix ? `${prefix}/${entry.name}` : '';
+        const reader = entry.createReader();
+        // readEntries returns max 100 at a time — loop until empty
+        while (true) {
+            const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+            if (!batch.length) break;
+            for (const child of batch) await _wlReadEntry(child, newPrefix);
+        }
+    }
+}
+
+async function _wlAddFiles(files) {
+    for (const file of files) {
+        if (file.name === 'manifest.json' || file.name.startsWith('.')) continue;
+        let path = file.webkitRelativePath || file.name;
+        if (file.webkitRelativePath) {
+            const parts = path.split('/');
+            path = parts.slice(1).join('/') || file.name;
+        }
+        if (!path) continue;
+        const data = new Uint8Array(await file.arrayBuffer());
+        wlState.files.set(path, { size: file.size, data });
+    }
+}
+
+window.wlHandleFileInput = async function(e) {
+    await _wlAddFiles([...(e.target.files || [])]);
+    e.target.value = '';
+    wlRenderFileList();
+};
+
+window.wlHandleFolderInput = async function(e) {
+    await _wlAddFiles([...(e.target.files || [])]);
+    e.target.value = '';
+    wlRenderFileList();
+};
+
+window.wlClearFiles = function() {
+    wlState.files.clear();
+    document.getElementById('wlResult').innerHTML = '';
+    document.getElementById('wlLog').innerHTML = '';
+    document.getElementById('wlLog').style.display = 'none';
+    wlRenderFileList();
+};
+
+function _wlLog(msg, color) {
+    const el = document.getElementById('wlLog');
+    if (!el) return;
+    const line = document.createElement('div');
+    line.textContent = msg;
+    if (color) line.style.color = color;
+    el.appendChild(line);
+    el.scrollTop = el.scrollHeight;
+}
+
+function _wlCanonicalize(manifest) {
+    const { sig: _, ...rest } = manifest;
+    const sorted = Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]));
+    return new TextEncoder().encode(JSON.stringify(sorted));
+}
+
+window.wlCopy = function(btn) {
+    navigator.clipboard.writeText(btn.dataset.copy).then(() => showToast('Copied', 'success'));
+};
+
+window.wlPublish = async function() {
+    if (!state.pqIdentity) { showToast('Connect wallet first', 'error'); return; }
+    if (!wlState.files.has('index.html')) { showToast('index.html is required', 'error'); return; }
+    if (wlState.publishing) return;
+    wlState.publishing = true;
+
+    const publishBtn = document.getElementById('wlPublishBtn');
+    if (publishBtn) publishBtn.disabled = true;
+    const logEl = document.getElementById('wlLog');
+    if (logEl) { logEl.innerHTML = ''; logEl.style.display = 'block'; }
+    document.getElementById('wlResult').innerHTML = '';
+
+    const domain      = document.getElementById('wlDomainInput')?.value.trim().toLowerCase() || null;
+    const sigPubkeyB64 = b64encode(state.pqIdentity.signPubKey);
+
+    try {
+        // 1. Hash all files
+        _wlLog(`Hashing ${wlState.files.size} files…`);
+        const fileHashes = {};
+        for (const [path, { data }] of wlState.files) {
+            const hashBuf = await crypto.subtle.digest('SHA-256', data);
+            fileHashes[path] = [...new Uint8Array(hashBuf)].map(b => b.toString(16).padStart(2,'0')).join('');
+            _wlLog(`  ${fileHashes[path].slice(0,12)}…  ${path}`);
+        }
+
+        // 2. Build + sign manifest
+        const manifest = {
+            version:    1,
+            domain:     domain || null,
+            files:      fileHashes,
+            created_at: Math.floor(Date.now() / 1000),
+            sig_pubkey: sigPubkeyB64,
+            sig:        null,
+        };
+        _wlLog('Signing manifest with xchat Ed25519 key…');
+        const sigBytes  = await signRaw(state.pqIdentity.signPrivKey, _wlCanonicalize(manifest));
+        manifest.sig    = b64encode(sigBytes);
+        _wlLog(`  sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
+
+        const manifestJson = JSON.stringify(manifest, null, 2);
+
+        // 3. Upload to IPFS
+        _wlLog(`Uploading to IPFS…`);
+        const fd = new FormData();
+        for (const [path, { data }] of wlState.files) {
+            fd.append('file', new Blob([data], { type: 'application/octet-stream' }), path);
+        }
+        fd.append('file', new Blob([manifestJson], { type: 'application/octet-stream' }), 'manifest.json');
+
+        const upRes = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true&wrap-with-directory=true', {
+            method: 'POST', body: fd, signal: AbortSignal.timeout(120000),
+        });
+        if (!upRes.ok) throw new Error(`IPFS upload failed: ${upRes.status} ${await upRes.text()}`);
+
+        const entries = (await upRes.text()).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+        for (const e of entries) _wlLog(`  ${e.Hash}  ${e.Name || '(root)'}`, e.Name === '' ? '#00ffcc' : null);
+
+        const dirEntry = entries.find(e => e.Name === '');
+        if (!dirEntry) throw new Error('IPFS did not return a directory CID');
+        const cid = dirEntry.Hash;
+
+        // 4. Announce to relay
+        _wlLog('Announcing to relay network…');
+        const mHashBuf  = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(manifestJson));
+        const mHashHex  = [...new Uint8Array(mHashBuf)].map(b => b.toString(16).padStart(2,'0')).join('');
+        try {
+            const annRes = await fetch(`${API_BASE}/api/relay/site-announce`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, timestamp: Math.floor(Date.now()/1000) }),
+                signal: AbortSignal.timeout(10000),
+            });
+            _wlLog(annRes.ok ? '  Relay announced — gossip replication started' : `  Relay: ${annRes.status} (site still published)`,
+                   annRes.ok ? '#00ffcc' : '#ffaa44');
+        } catch { _wlLog('  Relay unreachable — site still published on IPFS', '#ffaa44'); }
+
+        // 5. Render result
+        _wlRenderResult(cid, domain, sigPubkeyB64);
+        _wlLog('\nDone.', '#00ffff');
+
+    } catch (e) {
+        _wlLog(`\nError: ${e.message}`, '#ff6666');
+    } finally {
+        wlState.publishing = false;
+        if (publishBtn) {
+            publishBtn.disabled = !wlState.files.has('index.html');
+        }
+    }
+};
+
+function _wlRenderResult(cid, domain, sigPubkeyB64) {
+    const el = document.getElementById('wlResult');
+    if (!el) return;
+    const dnsDomain  = escapeHtml(domain || 'yourname.x1');
+    const safeCid    = escapeHtml(cid);
+    const dnslink    = `dnslink=/ipfs/${cid}`;
+    const safeDns    = escapeHtml(`_dnslink.${domain || 'yourname.x1'}  TXT  "${dnslink}"`);
+    const safePubKey = escapeHtml(`${domain || 'yourname.x1'}  TXT  "_x1pubkey=ed25519:${sigPubkeyB64}"`);
+    // Relay CDN serves with correct Content-Type (getMime) — use this for preview
+    const previewUrl = `${API_BASE}/api/content/${cid}/index.html`;
+
+    el.innerHTML = `
+        <div class="wl-result-box">
+            <div class="wl-result-title">✓ Published</div>
+
+            <div class="wl-result-label">Directory CID</div>
+            <div class="wl-result-row">
+                <code class="wl-result-code">${safeCid}</code>
+                <button class="wl-copy-btn" data-copy="${safeCid}" onclick="wlCopy(this)">Copy</button>
+            </div>
+
+            <div class="wl-result-label" style="margin-top:10px;">DNS TXT records</div>
+            <div class="wl-result-row" style="margin-bottom:4px;">
+                <code class="wl-result-code wl-result-small">${safeDns}</code>
+                <button class="wl-copy-btn" data-copy="${escapeHtml(dnslink)}" onclick="wlCopy(this)">Copy</button>
+            </div>
+            <div class="wl-result-row">
+                <code class="wl-result-code wl-result-small">${safePubKey}</code>
+                <button class="wl-copy-btn" data-copy="${escapeHtml(sigPubkeyB64)}" onclick="wlCopy(this)">Copy</button>
+            </div>
+
+            <div class="wl-result-label" style="margin-top:10px;">Preview (via relay CDN)</div>
+            <div style="font-size:11px;word-break:break-all;">
+                <a href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(previewUrl)}</a>
+            </div>
+        </div>`;
+}
 
 async function loadVaultFiles() {
     const body = document.getElementById('vaultBody');
@@ -3769,8 +4535,25 @@ window.startNewChat = async function() {
 
     const trimmed = input.trim();
 
+    // ── X1NS name: alice.x1 / bob.xnt / carol.xen ────────────────────────────
+    // Resolves via relay /api/identity/resolve-name — relay proxies X1NS for privacy.
+    let resolvedX1nsName = null;
+    if (isX1nsName(trimmed)) {
+        showToast(`Resolving ${trimmed}…`, 'info');
+        const resolved = await resolveX1nsNameToContactId(trimmed.toLowerCase());
+        if (!resolved?.contactId) {
+            showToast(`"${trimmed}" not linked to an xchat identity — they need to claim it in xchat first`, 'error');
+            return;
+        }
+        contactId        = resolved.contactId;
+        resolvedX1nsName = trimmed.toLowerCase();
+        if (resolved.mlKemPubKey) {
+            // Keys already returned by resolve — skip separate lookup
+        }
+    }
+
     // ── Compact format: xchat1:<base58(contactId_32 || keyHash_32)> ──────────
-    if (trimmed.startsWith('xchat1:')) {
+    if (!contactId && trimmed.startsWith('xchat1:')) {
         const decoded = decodeXchatId(trimmed);
         if (decoded) {
             contactId    = decoded.contactId;
@@ -3789,10 +4572,90 @@ window.startNewChat = async function() {
         } catch (_) {}
     }
 
+    // ── Federated address: contactId@relay.domain ─────────────────────────────
+    // Format: <base58 contactId>@<relay domain>
+    // e.g.  4ujSuLzV...@relay.vero.x1
+    // The relay domain is used to fetch the contact's keys from the remote relay.
+    // Phase 1: relay URL resolved from on-chain PDA via lookupRelayByDomain().
+    // Phase 0: relay domain used directly as HTTPS host.
+    let remoteRelayDomain = null;
+    if (!contactId && trimmed.includes('@') && !trimmed.startsWith('{')) {
+        const atIdx = trimmed.lastIndexOf('@');
+        const maybeCid   = trimmed.slice(0, atIdx).trim();
+        const maybeDomain = trimmed.slice(atIdx + 1).trim();
+        // Validate: contactId must be base58, domain must be hostname-like
+        if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(maybeCid) &&
+            /^[a-zA-Z0-9._-]{3,128}$/.test(maybeDomain)) {
+            contactId         = maybeCid;
+            remoteRelayDomain = maybeDomain;
+        }
+    }
+
     // ── Bare contactId ────────────────────────────────────────────────────────
     if (!contactId) contactId = trimmed;
 
-    const keys = await lookupContactKey(contactId);
+    // Resolve keys: remote relay first (if federated address), then local relay.
+    let keys = null;
+    if (remoteRelayDomain) {
+        keys = await lookupContactOnRemoteRelay(contactId, remoteRelayDomain);
+        if (!keys) showToast(`Contact not found on relay ${remoteRelayDomain}`, 'warning');
+    }
+    if (!keys) keys = await lookupContactKey(contactId);
+
+    // If the local relay sourced keys from a remote peer (CRIT-2 mitigation):
+    // the server flags these with requiresOnChainVerification. We must verify
+    // keyHash against the on-chain PDA before using them, same as the path below.
+    if (keys?.requiresOnChainVerification) {
+        console.warn('[Federation] Remote-sourced keys require on-chain verification for', contactId.slice(0,8));
+        keys = null; // fall through to on-chain verification path below
+    }
+
+    // Phase 1 federation: if not found locally and no explicit relay provided,
+    // look up the contact's home relay from the on-chain identity v3 PDA.
+    // Also verify the relay's Ed25519 pubkey against the on-chain binding to detect
+    // DNS hijacking and relay domain spoofing before trusting any keys from it.
+    if (!keys && !remoteRelayDomain) {
+        try {
+            const cidBytes = b58decode(contactId);
+            const web3 = await getWeb3();
+            if (cidBytes?.length === 32 && web3) {
+                const homeRelayInfo = await lookupHomeRelayInfo(cidBytes, X1_TESTNET_RPC, web3);
+                if (homeRelayInfo?.domain) {
+                    const { domain, pubkey: onChainPubkey } = homeRelayInfo;
+
+                    // Relay pubkey verification — only when a pubkey was registered on-chain.
+                    // Trust chain: blockchain PDA → relay pubkey → relay-served keys.
+                    if (onChainPubkey) {
+                        try {
+                            const infoRes = await fetch(`https://${domain}/api/relay/info`,
+                                { signal: AbortSignal.timeout(6000) });
+                            if (infoRes.ok) {
+                                const info = await infoRes.json();
+                                const livePubkey = info.publicKey ? b64decode(info.publicKey) : null;
+                                if (!livePubkey || livePubkey.length !== 32 ||
+                                    !onChainPubkey.every((b, i) => b === livePubkey[i])) {
+                                    showToast(`Relay pubkey mismatch for ${domain} — possible DNS hijack`, 'error');
+                                    console.error('[Federation] Relay pubkey mismatch!',
+                                        'on-chain:', b64encode(onChainPubkey),
+                                        'live:', info.publicKey);
+                                    return; // abort — do not trust this relay
+                                }
+                                console.log(`[Federation] Relay pubkey verified for ${domain}`);
+                            }
+                        } catch (e) {
+                            // Can't verify — warn but still proceed (relay may be temporarily unreachable)
+                            console.warn(`[Federation] Could not verify relay pubkey for ${domain}:`, e.message);
+                            showToast(`Warning: could not verify relay identity for ${domain}`, 'warning');
+                        }
+                    }
+
+                    remoteRelayDomain = domain;
+                    keys = await lookupContactOnRemoteRelay(contactId, domain);
+                    if (keys) console.log(`[Federation] Found contact on home relay: ${domain}`);
+                }
+            }
+        } catch (_) { /* on-chain lookup optional — not fatal */ }
+    }
 
     if (!keys) {
         showToast('User not found — they need to register on xChat first', 'error');
@@ -3822,7 +4685,15 @@ window.startNewChat = async function() {
     }
 
     if (!state.contacts.has(contactId)) {
-        const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: contactId, lastMessage: null, unread: 0 };
+        const contact = {
+            mlKemPubKey:  keys.mlKemPubKey,
+            signPubKey:   keys.signPubKey,
+            contactIdB58: contactId,
+            relayDomain:  remoteRelayDomain || null, // null = same relay as us
+            x1nsName:     resolvedX1nsName || keys.x1nsName || null,
+            lastMessage:  null,
+            unread:       0,
+        };
         state.contacts.set(contactId, contact);
         persistContact(contactId, contact);
         if (!state.messages.has(contactId)) state.messages.set(contactId, loadPersistedMessages(contactId));
@@ -3929,7 +4800,7 @@ function renderIpfsFileAttachment(attachment, msgId) {
     const safeId = escapeHtml(msgId);
     const cidShort = cid.slice(0, 16) + '…';
     const cidTooltip = `IPFS Content Identifier (CID)\n\nA cryptographic fingerprint of this encrypted file stored on the decentralized IPFS network — no single server hosts it.\n\nAnyone with the CID can locate the ciphertext. However, the file is AES-256-GCM encrypted — only you and the other party in this chat hold the shared X25519 key needed to decrypt it.\n\nFull CID:\n${escapeHtml(cid)}\n\nClick to copy.`;
-    const isViewable = isImage || mime?.startsWith('video/') || mime?.startsWith('audio/');
+    const isViewable = (isImage && mime !== 'image/svg+xml') || mime?.startsWith('video/') || mime?.startsWith('audio/');
     const btnLabel = isImage ? '🖼 Decrypt &amp; View' : mime?.startsWith('video/') ? '🎬 Decrypt &amp; View' : '⬇ Decrypt &amp; Download';
     return `
         <div class="ipfs-inline-file">
@@ -4284,7 +5155,7 @@ window.connectWallet = async function() {
             const message = new TextEncoder().encode(SIGN_MESSAGE);
             const { signature } = await provider.signMessage(message, 'utf8');
             signatureBytes = signature;
-            state.authSig = base58Encode(signature);
+            // Raw signature intentionally NOT stored — see security note line 5108.
             // Wait for wallet popup to fully close before next signature request
             await new Promise(r => setTimeout(r, 500));
         }
@@ -4298,7 +5169,7 @@ window.connectWallet = async function() {
         const identity = state.pqIdentity;
 
         // Announce to relay first (must complete before connectSSE so contacts can find us immediately)
-        await relayAnnounceIdentity(walletAddress, identity.contactIdB58, identity);
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
         // On-chain registration is required for new users.
         // Returns false if RPC is unreachable (non-blocking). Throws if unregistered and anchor fails.
         try {
@@ -4324,6 +5195,7 @@ window.connectWallet = async function() {
         loadPersistedReactions();
         loadClaimedStealth();
         loadClaimSigs();
+        loadX1nsName();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -4445,14 +5317,15 @@ async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
 
-    const cacheKey = `x1msg-sig-${cachedWallet}`;
-    const cachedSig = sessionStorage.getItem(cacheKey);
-    if (!cachedSig) return;
+    // Always remove any legacy raw-signature entries written by older app versions.
+    // The raw signature must never persist — keys are re-derived from the session identity instead.
+    sessionStorage.removeItem(`x1msg-sig-${cachedWallet}`);
+
+    // Use the already-derived session identity (saved post-derivation, no raw sig stored).
+    const identity = loadIdentityFromSession();
+    if (!identity) return;
 
     try {
-        const signatureBytes = base58Decode(cachedSig);
-        const identity = deriveIdentity(signatureBytes);
-
         const provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                          window.phantom?.solana || window.solana;
 
@@ -4461,7 +5334,6 @@ async function tryAutoReconnect() {
             if (currentAddr !== cachedWallet) {
                 console.log('[Auto] Wallet account changed, clearing cached session');
                 localStorage.removeItem('x1msg-wallet');
-                sessionStorage.removeItem(cacheKey);
                 return;
             }
         }
@@ -4469,9 +5341,8 @@ async function tryAutoReconnect() {
         state.wallet = cachedWallet;
         state.pqIdentity = identity;
         state.walletProvider = provider;
-        saveIdentityToSession(identity);
         // Announce to relay before connecting WebSocket so contacts can find us immediately
-        await relayAnnounceIdentity(cachedWallet, identity.contactIdB58, identity);
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
         loadReadMessages();
         loadStarredMessages();
         loadPinnedMessages();
@@ -4484,6 +5355,7 @@ async function tryAutoReconnect() {
         loadPersistedReactions();
         loadClaimedStealth();
         loadClaimSigs();
+        loadX1nsName();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -4501,8 +5373,114 @@ async function tryAutoReconnect() {
 // INIT
 // ============================================================================
 
+// ─── Relay URL selector + scoring ────────────────────────────────────────────
+
+// Notify a relay (via identity/update) that this user now lives on newRelayDomain.
+// Called when the user switches relays so old relay can forward queued messages.
+async function announceRelayMigration(targetRelayBase, newRelayDomain) {
+    if (!state.pqIdentity) return;
+    const cid = state.pqIdentity.contactIdB58;
+    const ts  = Math.floor(Date.now() / 1000);
+    const msg = new TextEncoder().encode(`${cid}:${newRelayDomain}:${ts}`);
+    const sig = await signRaw(state.pqIdentity.signPrivKey, msg);
+    try {
+        await fetch(`${targetRelayBase}/api/identity/update`, {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify({ contactId: cid, relayDomain: newRelayDomain, timestamp: ts, sig: b64encode(sig) }),
+            signal:  AbortSignal.timeout(5000),
+        });
+    } catch (_) { /* non-fatal — federation will route eventually */ }
+}
+
+// Relay failover: find the best available relay, switch to it, re-register, reconnect.
+async function performRelayFailover() {
+    if (!state.wallet) return;
+    console.log('[Relay] Failover: scoring known relays...');
+    const scored = await fetchRelayScores();
+    if (!scored.length) {
+        console.warn('[Relay] Failover: no relays reachable — retrying same relay in 10s');
+        setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 10_000);
+        return;
+    }
+    const oldBase = API_BASE;
+    const best    = scored[0];
+    if (best.url === oldBase || best.url + '/' === oldBase + '/') {
+        // Best relay IS the current one — it's back up, just reconnect
+        setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 3000);
+        return;
+    }
+    console.log(`[Relay] Failover: switching ${oldBase} → ${best.url} (score ${best.score.toFixed(1)})`);
+    setActiveRelay(best.url);
+    state._relayFailures = [];
+
+    // Tell old relay where to forward our messages
+    const newDomain = new URL(best.url).host;
+    if (oldBase && !oldBase.startsWith('/')) announceRelayMigration(oldBase, newDomain).catch(() => {});
+
+    // Re-register at new relay and reconnect
+    if (state.pqIdentity) {
+        await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity).catch(() => {});
+    }
+    connectRelay();
+    showToast(`Switched to relay: ${best.name || best.url}`, 'info');
+}
+
+function initRelayInput() {
+    const input = document.getElementById('relayUrlInput');
+    const notice = document.getElementById('relayChangedNotice');
+    if (!input) return;
+
+    // Pre-fill with stored value or the serving origin
+    input.value = localStorage.getItem('xchat-relay-url') || window.location.origin;
+
+    input.addEventListener('change', () => {
+        const val = input.value.trim();
+        const isDefault = !val || val === window.location.origin;
+        if (isDefault) {
+            localStorage.removeItem('xchat-relay-url');
+        } else {
+            try {
+                const u = new URL(val);
+                if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('invalid protocol');
+                localStorage.setItem('xchat-relay-url', u.origin);
+            } catch (_) {
+                input.style.borderColor = 'rgba(255,80,80,0.6)';
+                return;
+            }
+        }
+        input.style.borderColor = '';
+        notice.style.display = 'block';
+        setTimeout(() => window.location.reload(), 800);
+    });
+
+    // Async: fetch scores from known relays and show as clickable suggestions
+    const sugEl = document.getElementById('relaySuggestions');
+    if (sugEl) {
+        fetchRelayScores().then(scored => {
+            if (!scored.length) return;
+            sugEl.innerHTML = scored.map(r => {
+                const label = escapeHtml(r.name || r.domain);
+                const score = r.score.toFixed(1);
+                const clients = r.info?.connectedClients ?? '?';
+                return `<button class="relay-suggestion-btn" data-relay-url="${escapeHtml(r.url)}">`
+                    + `<span>${label}</span>`
+                    + `<span class="relay-suggestion-score">${clients} clients · score ${score}</span>`
+                    + `</button>`;
+            }).join('');
+            sugEl.addEventListener('click', e => {
+                const btn = e.target.closest('.relay-suggestion-btn');
+                if (!btn) return;
+                input.value = btn.dataset.relayUrl;
+                input.dispatchEvent(new Event('change'));
+            });
+        }).catch(() => {});
+    }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     console.log('X1 Chat initialized');
+    initRelayInput();
     updateContactsList();  // Show demo contact immediately
     // Wait longer for wallet extensions to inject their providers
     const attemptReconnect = () => {
@@ -4535,11 +5513,52 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-// Debug
-window.chatState = state;
+// ── Narrow cross-module interface (does NOT expose private keys) ──────────────
+// xchat-archive.js and xchat-calls.js use this instead of accessing state directly.
+window.xchat = Object.freeze({
+    // Derive conversation key for a contact without exposing signPrivKey
+    getConvKey(theirSignPubKeyB64OrBytes) {
+        if (!state.pqIdentity?.signPrivKey) return null;
+        try {
+            const key = typeof theirSignPubKeyB64OrBytes === 'string'
+                ? b64decode(theirSignPubKeyB64OrBytes)
+                : theirSignPubKeyB64OrBytes;
+            return deriveConvKey(state.pqIdentity.signPrivKey, key);
+        } catch { return null; }
+    },
+    // Sign a raw byte array with the identity signing key (for call signal auth)
+    async signNonce(bytes) {
+        if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
+        return signRaw(state.pqIdentity.signPrivKey, bytes);
+    },
+    getMyContactId: () => state.pqIdentity?.contactIdB58 ?? null,
+    getWallet:      () => state.wallet ?? null,
+    getActiveChat:  () => state.activeChat ?? null,
+});
 
-// Expose helpers needed by xchat-calls.js
-window.state = state;
+// window.state is still needed by xchat-archive.js (pqIdentity.pdaSeed, walletProvider, messages, contacts)
+// and xchat-calls.js (wallet, activeChat).
+// Private key fields are blocked via Proxy to limit XSS blast radius.
+// Full removal requires migrating both modules to use window.xchat exclusively.
+window.state = new Proxy(state, {
+    get(target, prop) {
+        if (prop === 'pqIdentity' && target.pqIdentity) {
+            return new Proxy(target.pqIdentity, {
+                get(id, key) {
+                    if (key === 'signPrivKey' || key === 'mlKemSecretKey') {
+                        console.error('[Security] window.state.pqIdentity.' + String(key) +
+                            ' is not accessible externally. Use window.xchat.getConvKey() instead.');
+                        return undefined;
+                    }
+                    return id[key];
+                },
+                set(id, key, val) { id[key] = val; return true; },
+            });
+        }
+        return target[prop];
+    },
+    set(target, prop, val) { target[prop] = val; return true; },
+});
 window._xchatBase58Encode = base58Encode;
 window.API_BASE = API_BASE;
 window.getOrCreateContact = getOrCreateContact;

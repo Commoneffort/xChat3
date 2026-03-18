@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>X1 Resolver — Settings</title>
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'">
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: #000;
+            color: #fff;
+            font-family: 'Courier New', monospace;
+            font-size: 14px;
+            max-width: 640px;
+            margin: 0 auto;
+            padding: 32px 20px;
+        }
+
+        h1 {
+            font-size: 20px;
+            font-weight: 900;
+            color: #00ffff;
+            letter-spacing: 0.08em;
+            margin-bottom: 6px;
+        }
+
+        .subtitle {
+            font-size: 12px;
+            color: rgba(255,255,255,0.4);
+            margin-bottom: 32px;
+        }
+
+        .section {
+            margin-bottom: 28px;
+        }
+
+        .section-title {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.16em;
+            color: rgba(0,255,255,0.6);
+            margin-bottom: 14px;
+            border-bottom: 1px solid rgba(0,255,255,0.14);
+            padding-bottom: 6px;
+        }
+
+        .field {
+            margin-bottom: 16px;
+        }
+
+        label {
+            display: block;
+            font-size: 12px;
+            color: rgba(255,255,255,0.7);
+            margin-bottom: 5px;
+        }
+
+        .field-desc {
+            font-size: 11px;
+            color: rgba(255,255,255,0.32);
+            margin-top: 4px;
+            line-height: 1.5;
+        }
+
+        input[type="text"], input[type="url"] {
+            width: 100%;
+            background: rgba(255,255,255,0.05);
+            border: 1px solid rgba(0,255,255,0.2);
+            color: #fff;
+            padding: 8px 12px;
+            font-family: inherit;
+            font-size: 13px;
+            outline: none;
+        }
+        input:focus { border-color: rgba(0,255,255,0.55); }
+        input::placeholder { color: rgba(255,255,255,0.2); }
+
+        .btn-row {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            margin-top: 24px;
+        }
+
+        button {
+            background: transparent;
+            border: 1px solid rgba(0,255,255,0.45);
+            color: #00ffff;
+            padding: 8px 20px;
+            font-family: inherit;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        button:hover { background: rgba(0,255,255,0.1); }
+        button.primary { border-color: #00ffff; }
+
+        #save-msg {
+            font-size: 12px;
+            color: #00ff64;
+            display: none;
+        }
+        #save-msg.visible { display: inline; }
+
+        .note {
+            font-size: 11px;
+            color: rgba(255,170,0,0.8);
+            background: rgba(255,170,0,0.06);
+            border: 1px solid rgba(255,170,0,0.2);
+            padding: 10px 14px;
+            margin-top: 10px;
+            line-height: 1.6;
+        }
+    </style>
+</head>
+<body>
+
+<h1>X1:// Settings</h1>
+<div class="subtitle">Configure X1 Resolver — xCFP/1.0</div>
+
+<div class="section">
+    <div class="section-title">Network</div>
+
+    <div class="field">
+        <label for="rpc-url">X1 RPC URL</label>
+        <input type="url" id="rpc-url" placeholder="https://rpc.testnet.x1.xyz" spellcheck="false" autocomplete="off">
+        <div class="field-desc">
+            Used for X1NS on-chain lookups (Phase 1+). Set to your own validator
+            for maximum privacy — the RPC node can see which domains you resolve.
+        </div>
+    </div>
+
+    <div class="field">
+        <label for="ipfs-gateway">IPFS Gateway URL</label>
+        <input type="url" id="ipfs-gateway" placeholder="https://vault.x1.xyz" spellcheck="false" autocomplete="off">
+        <div class="field-desc">
+            Used to fetch .x1 site content. The gateway only sees random-looking
+            CIDs — not domain names. Use your own node or a Tor-accessible gateway for
+            full IP privacy.
+        </div>
+    </div>
+
+    <div class="field">
+        <label for="tor-proxy">Tor SOCKS5 Proxy (optional)</label>
+        <input type="text" id="tor-proxy" placeholder="socks5://127.0.0.1:9050" spellcheck="false" autocomplete="off">
+        <div class="field-desc">
+            Route IPFS and RPC requests through Tor. Requires a local Tor client.
+            Leave blank to use direct connections.
+        </div>
+        <div class="note">
+            ⚠ Tor proxy support requires a browser extension bridge or native messaging host.
+            This setting is saved but not yet active in Phase 0.
+            Full Tor routing is planned for Phase 5.
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">On-Chain Programs (Phase 1)</div>
+
+    <div class="field">
+        <label for="relay-program-id">Relay Registry Program ID</label>
+        <input type="text" id="relay-program-id" placeholder="(not yet deployed)" spellcheck="false" autocomplete="off">
+        <div class="field-desc">
+            Solana program ID for the xchat relay registry. Leave blank to use TOFU-style
+            discovery via /api/relay/info (Phase 0).
+        </div>
+    </div>
+
+    <div class="field">
+        <label for="x1ns-program-id">X1NS Program ID</label>
+        <input type="text" id="x1ns-program-id" placeholder="(not yet deployed)" spellcheck="false" autocomplete="off">
+        <div class="field-desc">
+            Solana program ID for the X1 Name Service. Required for .x1 domain resolution.
+            Without this, the resolver operates in test mode (?cid= override only).
+        </div>
+    </div>
+</div>
+
+<div class="btn-row">
+    <button class="primary" id="save-btn">Save Settings</button>
+    <button id="reset-btn">Reset to Defaults</button>
+    <span id="save-msg">✓ Saved</span>
+</div>
+
+<script type="module" src="options.js"></script>
+</body>
+</html>

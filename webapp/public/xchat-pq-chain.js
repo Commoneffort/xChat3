@@ -236,6 +236,496 @@ export async function lookupMessageArchive(pdaSeedBytes, contactIdBytes, rpcUrl,
     };
 }
 
+// ── Phase 1 Program IDs ───────────────────────────────────────────────────────
+// xchat_sovereign — single program for relay registry + X1NS + identity v3
+// Deployed on X1 testnet 2026-03-13.
+// PDA seeds:
+//   Relay:    ["xchat-relay-v1",  sha256(relay_domain)]
+//   X1NS:     ["x1ns-xchat-v1",   sha256(name)]
+//   Identity: ["xchat-id-v3",     contact_id[32]]
+
+export const XCHAT_SOVEREIGN_PROGRAM_ID      = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
+// Aliases — both point to the unified sovereign program
+export const XCHAT_RELAY_REGISTRY_PROGRAM_ID = XCHAT_SOVEREIGN_PROGRAM_ID;
+export const X1NS_XCHAT_PROGRAM_ID           = XCHAT_SOVEREIGN_PROGRAM_ID;
+
+// ── Federation PDA Derivation ─────────────────────────────────────────────────
+
+/**
+ * Derive the Relay PDA for a relay domain.
+ * Seeds: ["xchat-relay-v1", sha256(relay_domain_utf8)]
+ * Requires XCHAT_RELAY_REGISTRY_PROGRAM_ID (Phase 1).
+ */
+export function deriveRelayPDA(relayDomain, web3) {
+    if (!XCHAT_RELAY_REGISTRY_PROGRAM_ID)
+        throw new Error('Relay registry program not yet deployed (Phase 1)');
+    const { PublicKey } = web3;
+    const [pda] = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-relay-v1'), sha256(strToBytes(relayDomain))],
+        new PublicKey(XCHAT_RELAY_REGISTRY_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+/**
+ * Derive the X1NS xChat PDA for a domain name.
+ * Seeds: ["x1ns-xchat-v1", sha256(domain_name_utf8)]
+ * Requires X1NS_XCHAT_PROGRAM_ID (Phase 1).
+ */
+export function deriveX1NsPDA(domainName, web3) {
+    if (!X1NS_XCHAT_PROGRAM_ID)
+        throw new Error('X1NS xchat program not yet deployed (Phase 1)');
+    const { PublicKey } = web3;
+    const [pda] = PublicKey.findProgramAddressSync(
+        [strToBytes('x1ns-xchat-v1'), sha256(strToBytes(domainName))],
+        new PublicKey(X1NS_XCHAT_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+// ── Federation On-Chain Lookups ───────────────────────────────────────────────
+
+/**
+ * Look up a relay's URL and Ed25519 pubkey by domain name.
+ * Phase 0: returns null (program not deployed).
+ * Phase 1: reads on-chain Relay PDA.
+ *
+ * Account layout:
+ *   [8]    discriminator
+ *   [32]   owner_wallet
+ *   [32]   relay_ed25519_pubkey   (raw bytes)
+ *   [4+N]  relay_url              (u32-LE length + UTF-8)
+ *   [4+N]  relay_domain
+ *   [8]    registered_at          (i64 LE)
+ *   [8]    updated_at             (i64 LE)
+ *   [1]    version
+ *
+ * @returns {{ relayUrl, relayPubkey, domain, ownerWallet, registeredAt, updatedAt }} | null
+ */
+export async function lookupRelayByDomain(relayDomain, rpcUrl, web3) {
+    if (!XCHAT_RELAY_REGISTRY_PROGRAM_ID) return null;
+    let pdaAddress;
+    try { pdaAddress = deriveRelayPDA(relayDomain, web3); } catch { return null; }
+
+    const resp = await rpcCall(rpcUrl, 'getAccountInfo',
+        [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }]);
+    const raw = parseAccountData(resp);
+    if (!raw || raw.length < 8 + 32 + 32 + 4) return null;
+
+    let off = 8; // skip discriminator
+    const ownerWallet  = b58encodeSimple(raw.slice(off, off + 32)); off += 32;
+    const relayPubkey  = raw.slice(off, off + 32);                  off += 32;
+
+    const urlLen = readU32LE(raw, off); off += 4;
+    if (urlLen > 256 || off + urlLen > raw.length) return null;
+    const relayUrl = utf8(raw.slice(off, off + urlLen));             off += urlLen;
+
+    const domLen = readU32LE(raw, off); off += 4;
+    if (domLen > 128 || off + domLen > raw.length) return null;
+    const domain = utf8(raw.slice(off, off + domLen));               off += domLen;
+
+    const registeredAt = off + 8 <= raw.length ? Number(readI64LE(raw, off)) : null; off += 8;
+    const updatedAt    = off + 8 <= raw.length ? Number(readI64LE(raw, off)) : null;
+
+    return { relayUrl, relayPubkey, domain, ownerWallet, registeredAt, updatedAt };
+}
+
+/**
+ * Resolve an X1 domain name to relay routing + website content.
+ * Phase 0: returns null (program not deployed).
+ * Phase 1: reads on-chain X1NS xChat PDA.
+ *
+ * Account layout (matches X1NsRecord in lib.rs):
+ *   [8]    discriminator
+ *   [32]   owner_wallet
+ *   [4+N]  name                   (the resolved domain name string)
+ *   [4+N]  relay_domain           (xchat relay routing domain)
+ *   [4+N]  content_cid            (IPFS CIDv1 string, or "" if no website)
+ *   [32]   content_sig_pubkey     (Ed25519 pubkey that signs the website manifest)
+ *   [8]    registered_at          (i64 LE unix timestamp)
+ *   [8]    updated_at             (i64 LE unix timestamp)
+ *
+ * @returns {{ name, relayDomain, contentCid, sigPubkey, ownerWallet, registeredAt, updatedAt }} | null
+ */
+export async function resolveX1Name(domainName, rpcUrl, web3) {
+    if (!X1NS_XCHAT_PROGRAM_ID) return null;
+    let pdaAddress;
+    try { pdaAddress = deriveX1NsPDA(domainName, web3); } catch { return null; }
+
+    const resp = await rpcCall(rpcUrl, 'getAccountInfo',
+        [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }]);
+    const raw = parseAccountData(resp);
+    if (!raw || raw.length < 8 + 32 + 4) return null;
+
+    let off = 8; // skip discriminator
+    const ownerWallet = b58encodeSimple(raw.slice(off, off + 32)); off += 32;
+
+    // name field (stored in account since Phase 1)
+    const nameLen = readU32LE(raw, off); off += 4;
+    if (nameLen > 128 || off + nameLen > raw.length) return null;
+    const name = utf8(raw.slice(off, off + nameLen));                off += nameLen;
+
+    const relDomLen = readU32LE(raw, off); off += 4;
+    if (relDomLen > 128 || off + relDomLen > raw.length) return null;
+    const relayDomain = utf8(raw.slice(off, off + relDomLen));       off += relDomLen;
+
+    const cidLen = readU32LE(raw, off); off += 4;
+    if (cidLen > 128 || off + cidLen > raw.length) return null;
+    const contentCid = utf8(raw.slice(off, off + cidLen));           off += cidLen;
+
+    const sigPubkey    = off + 32 <= raw.length ? raw.slice(off, off + 32) : null; off += 32;
+    const registeredAt = off +  8 <= raw.length ? Number(readI64LE(raw, off)) : null; off += 8;
+    const updatedAt    = off +  8 <= raw.length ? Number(readI64LE(raw, off)) : null;
+
+    return { name, relayDomain, contentCid, sigPubkey, ownerWallet, registeredAt, updatedAt };
+}
+
+/**
+ * Look up the home relay domain AND Ed25519 pubkey for a contactId from the identity v3 PDA.
+ *
+ * The returned pubkey enables the full trust chain:
+ *   blockchain PDA → relayPubkey → verify relay /api/relay/info → trust contact keys from relay
+ *
+ * Clients compare the returned pubkey against the live relay's /api/relay/info pubkey to detect:
+ *   - DNS hijacking (relay domain points to wrong server)
+ *   - Relay domain spoofing (attacker impersonating a relay)
+ *
+ * PDA seeds: ["xchat-id-v3", contact_id (32 bytes)]
+ * Account layout (IdentityV3Record):
+ *   [8]    discriminator
+ *   [32]   owner_wallet
+ *   [32]   contact_id
+ *   [32]   key_hash
+ *   [4+N]  home_relay_domain
+ *   [32]   home_relay_ed25519_pubkey   (all-zeros = no pubkey binding, skip verification)
+ *   [8]    registered_at (i64 LE)
+ *   [8]    updated_at    (i64 LE)
+ *
+ * @param {Uint8Array} contactIdBytes  — raw 32-byte contact_id
+ * @param {string}     rpcUrl
+ * @param {object}     web3
+ * @returns {{ domain: string, pubkey: Uint8Array|null }|null}
+ *   null if not found / not registered.
+ *   pubkey is null if the stored pubkey is all-zeros (no binding registered).
+ */
+export async function lookupHomeRelayInfo(contactIdBytes, rpcUrl, web3) {
+    if (!XCHAT_SOVEREIGN_PROGRAM_ID) return null;
+    const { PublicKey } = web3;
+    let pdaAddress;
+    try {
+        const [pda] = PublicKey.findProgramAddressSync(
+            [strToBytes('xchat-id-v3'), contactIdBytes],
+            new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+        );
+        pdaAddress = pda.toBase58();
+    } catch { return null; }
+
+    const resp = await rpcCall(rpcUrl, 'getAccountInfo',
+        [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }]);
+    const raw = parseAccountData(resp);
+    // 8 disc + 32 owner + 32 contact_id + 32 key_hash + 4 len_min = 108
+    if (!raw || raw.length < 108) return null;
+
+    let off = 8 + 32 + 32 + 32; // skip discriminator, owner, contact_id, key_hash
+    const domLen = readU32LE(raw, off); off += 4;
+    if (domLen === 0 || domLen > 64 || off + domLen > raw.length) return null;
+    const domain = utf8(raw.slice(off, off + domLen));             off += domLen;
+    if (!domain) return null;
+
+    // Read relay pubkey — 32 bytes after the domain string
+    let pubkey = null;
+    if (off + 32 <= raw.length) {
+        const pkBytes = raw.slice(off, off + 32);
+        // All-zeros means no pubkey binding registered
+        if (pkBytes.some(b => b !== 0)) pubkey = pkBytes;
+    }
+
+    return { domain, pubkey };
+}
+
+// ── Relay Registry v2 (pubkey-as-identity) ────────────────────────────────────
+
+/**
+ * Derive the RelayRecordV2 PDA for a relay's raw Ed25519 pubkey.
+ * Seeds: ["xchat-relay-v1-pk", relay_pubkey (32 bytes)]
+ *
+ * @param {Uint8Array} relayPubkeyBytes  32-byte raw Ed25519 pubkey
+ * @param {object}     web3
+ * @returns {string} base58 PDA address
+ */
+export function deriveRelayPubkeyPDA(relayPubkeyBytes, web3) {
+    const { PublicKey } = web3;
+    const [pda] = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-relay-v1-pk'), relayPubkeyBytes],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+/**
+ * Look up a relay's v2 on-chain registration by its Ed25519 pubkey.
+ *
+ * Account layout (RelayRecordV2, 192 bytes):
+ *   [8]    discriminator
+ *   [32]   relay_pubkey
+ *   [32]   key_hash  = SHA-256(domain_utf8 || relay_pubkey)
+ *   [4+N]  relay_domain  (u32-LE length + UTF-8, max 64 bytes)
+ *   [8]    registered_at (i64 LE)
+ *   [1]    version
+ *   [1]    bump
+ *
+ * Client-side verifies key_hash = SHA-256(domain || relay_pubkey) before returning.
+ * Returns null if not found, not parseable, or key_hash fails verification.
+ *
+ * @param {Uint8Array|string} relayPubkeyBytesOrB64  32-byte pubkey or base64 string
+ * @param {string}            rpcUrl
+ * @param {object}            web3
+ * @returns {{ relayPubkey: Uint8Array, keyHash: Uint8Array, domain: string,
+ *             registeredAt: number, version: number } | null}
+ */
+export async function lookupRelayRegistrationV2(relayPubkeyBytesOrB64, rpcUrl, web3) {
+    const pubkeyBytes = typeof relayPubkeyBytesOrB64 === 'string'
+        ? b64decode(relayPubkeyBytesOrB64)
+        : relayPubkeyBytesOrB64;
+    if (!pubkeyBytes || pubkeyBytes.length !== 32) return null;
+
+    let pdaAddress;
+    try { pdaAddress = deriveRelayPubkeyPDA(pubkeyBytes, web3); } catch { return null; }
+
+    const resp = await rpcCall(rpcUrl, 'getAccountInfo',
+        [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }]);
+    const raw = parseAccountData(resp);
+    if (!raw || raw.length < 8 + 32 + 32 + 4) return null;
+
+    let off = 8;
+    const relayPubkey = raw.slice(off, off + 32); off += 32;
+    const keyHash     = raw.slice(off, off + 32); off += 32;
+
+    const domLen = readU32LE(raw, off); off += 4;
+    if (domLen === 0 || domLen > 64 || off + domLen > raw.length) return null;
+    const domain = utf8(raw.slice(off, off + domLen)); off += domLen;
+
+    const registeredAt = off + 8 <= raw.length ? Number(readI64LE(raw, off)) : null; off += 8;
+    const version      = off < raw.length ? raw[off] : 1;
+
+    // Client-side verify key_hash = SHA-256(domain_bytes || relay_pubkey)
+    // Rejects any tampered or fabricated PDA data.
+    const domBytes  = strToBytes(domain);
+    const preimage  = new Uint8Array(domBytes.length + 32);
+    preimage.set(domBytes, 0);
+    preimage.set(relayPubkey, domBytes.length);
+    const expected = sha256(preimage);
+    for (let i = 0; i < 32; i++) {
+        if (expected[i] !== keyHash[i]) {
+            console.warn('[Chain] lookupRelayRegistrationV2: key_hash mismatch — possible fabrication');
+            return null;
+        }
+    }
+
+    return { relayPubkey, keyHash, domain, registeredAt, version };
+}
+
+// Backward-compat alias — callers that only need the domain can still use this
+export async function lookupHomeRelay(contactIdBytes, rpcUrl, web3) {
+    const info = await lookupHomeRelayInfo(contactIdBytes, rpcUrl, web3);
+    return info ? info.domain : null;
+}
+
+// ── Federation Write Instructions ─────────────────────────────────────────────
+
+/**
+ * Register this relay on-chain. Stores domain, URL, Ed25519 pubkey, owner.
+ * Requires XCHAT_RELAY_REGISTRY_PROGRAM_ID (Phase 1).
+ *
+ * @param {{ rpcUrl, wallet, walletAddress, relayDomain, relayUrl, relayPubkey: Uint8Array, web3 }}
+ * @returns {string} transaction signature
+ */
+export async function registerRelayOnChain({ rpcUrl, wallet, walletAddress, relayDomain, relayUrl, relayPubkey, web3 }) {
+    const { Connection, PublicKey, TransactionInstruction, SystemProgram } = web3;
+    const connection  = new Connection(rpcUrl, 'confirmed');
+    const walletPk    = new PublicKey(walletAddress);
+    const domBytes    = strToBytes(relayDomain);
+    const domHash     = sha256(domBytes);
+    const urlBytes    = strToBytes(relayUrl);
+    const [pdaPk]     = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-relay-v1'), domHash],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    // Anchor Borsh layout: [8 disc][4+N domain][32 domain_hash][4+N relay_url][32 pubkey]
+    const data = concatU8(
+        anchorDisc('register_relay'),
+        u32LE(domBytes.length), domBytes,
+        domHash,
+        u32LE(urlBytes.length), urlBytes,
+        relayPubkey,
+    );
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID),
+        keys: [
+            { pubkey: pdaPk,                    isSigner: false, isWritable: true  },
+            { pubkey: walletPk,                 isSigner: true,  isWritable: true  },
+            { pubkey: SystemProgram.programId,  isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+}
+
+/**
+ * Register a new X1NS record (first time only — use updateX1NsRecord to change later).
+ *
+ * @param {{ rpcUrl, wallet, walletAddress, domainName, xchatRelayDomain,
+ *           contentCid: string, contentSigPubkey: Uint8Array, web3 }}
+ * @returns {string} transaction signature
+ */
+export async function registerX1NsRecord({ rpcUrl, wallet, walletAddress, domainName, xchatRelayDomain, contentCid, contentSigPubkey, web3 }) {
+    const { Connection, PublicKey, TransactionInstruction, SystemProgram } = web3;
+    const connection  = new Connection(rpcUrl, 'confirmed');
+    const walletPk    = new PublicKey(walletAddress);
+    const nameBytes   = strToBytes(domainName);
+    const nameHash    = sha256(nameBytes);
+    const relBytes    = strToBytes(xchatRelayDomain || '');
+    const cidBytes    = strToBytes(contentCid || '');
+    const [pdaPk]     = PublicKey.findProgramAddressSync(
+        [strToBytes('x1ns-xchat-v1'), nameHash],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    // Anchor Borsh layout: [8 disc][4+N name][32 name_hash][4+N relay_domain][4+N content_cid][32 sig_pubkey]
+    const data = concatU8(
+        anchorDisc('register_x1ns'),
+        u32LE(nameBytes.length), nameBytes,
+        nameHash,
+        u32LE(relBytes.length), relBytes,
+        u32LE(cidBytes.length), cidBytes,
+        contentSigPubkey,
+    );
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID),
+        keys: [
+            { pubkey: pdaPk,                    isSigner: false, isWritable: true  },
+            { pubkey: walletPk,                 isSigner: true,  isWritable: true  },
+            { pubkey: SystemProgram.programId,  isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+}
+
+/**
+ * Update an existing X1NS record — change relay domain, content CID, or sig pubkey.
+ * Only the original owner can update.
+ *
+ * @param {{ rpcUrl, wallet, walletAddress, domainName, xchatRelayDomain,
+ *           contentCid: string, contentSigPubkey: Uint8Array, web3 }}
+ * @returns {string} transaction signature
+ */
+export async function updateX1NsRecord({ rpcUrl, wallet, walletAddress, domainName, xchatRelayDomain, contentCid, contentSigPubkey, web3 }) {
+    const { Connection, PublicKey, TransactionInstruction } = web3;
+    const connection  = new Connection(rpcUrl, 'confirmed');
+    const walletPk    = new PublicKey(walletAddress);
+    const nameHash    = sha256(strToBytes(domainName));
+    const relBytes    = strToBytes(xchatRelayDomain || '');
+    const cidBytes    = strToBytes(contentCid || '');
+    const [pdaPk]     = PublicKey.findProgramAddressSync(
+        [strToBytes('x1ns-xchat-v1'), nameHash],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    // Anchor Borsh layout: [8 disc][4+N relay_domain][4+N content_cid][32 sig_pubkey]
+    const data = concatU8(
+        anchorDisc('update_x1ns'),
+        u32LE(relBytes.length), relBytes,
+        u32LE(cidBytes.length), cidBytes,
+        contentSigPubkey,
+    );
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID),
+        keys: [
+            { pubkey: pdaPk,    isSigner: false, isWritable: true },
+            { pubkey: walletPk, isSigner: true,  isWritable: false },
+        ],
+        data,
+    });
+    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+}
+
+/**
+ * Register identity v3 on-chain — stores home relay domain + relay Ed25519 pubkey.
+ *
+ * The homeRelayPubkey creates the trust chain:
+ *   blockchain PDA → relay pubkey → verify /api/relay/info → trust relay
+ *
+ * @param {{ rpcUrl, wallet, walletAddress, contactIdBytes: Uint8Array,
+ *           keyHash: Uint8Array, homeRelayDomain: string,
+ *           homeRelayPubkey: Uint8Array  (32 bytes; all-zeros = no binding), web3 }}
+ * @returns {string} transaction signature
+ */
+export async function registerIdentityV3({ rpcUrl, wallet, walletAddress, contactIdBytes, keyHash, homeRelayDomain, homeRelayPubkey, web3 }) {
+    const { Connection, PublicKey, TransactionInstruction, SystemProgram } = web3;
+    const connection  = new Connection(rpcUrl, 'confirmed');
+    const walletPk    = new PublicKey(walletAddress);
+    const relBytes    = strToBytes(homeRelayDomain || '');
+    const relPubkey   = homeRelayPubkey instanceof Uint8Array ? homeRelayPubkey : new Uint8Array(32);
+    const [pdaPk]     = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-id-v3'), contactIdBytes],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    // Anchor Borsh layout: [8 disc][32 contact_id][32 key_hash][4+N home_relay_domain][32 home_relay_ed25519_pubkey]
+    const data = concatU8(
+        anchorDisc('register_identity_v3'),
+        contactIdBytes,
+        keyHash,
+        u32LE(relBytes.length), relBytes,
+        relPubkey,
+    );
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID),
+        keys: [
+            { pubkey: pdaPk,                    isSigner: false, isWritable: true  },
+            { pubkey: walletPk,                 isSigner: true,  isWritable: true  },
+            { pubkey: SystemProgram.programId,  isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+}
+
+/**
+ * Update an identity v3 record — key rotation, home relay change, or relay pubkey update.
+ * All three fields are updated atomically. Only the original owner can update.
+ *
+ * @param {{ rpcUrl, wallet, walletAddress, contactIdBytes: Uint8Array,
+ *           keyHash: Uint8Array, homeRelayDomain: string,
+ *           homeRelayPubkey: Uint8Array  (32 bytes; all-zeros = remove binding), web3 }}
+ * @returns {string} transaction signature
+ */
+export async function updateIdentityV3({ rpcUrl, wallet, walletAddress, contactIdBytes, keyHash, homeRelayDomain, homeRelayPubkey, web3 }) {
+    const { Connection, PublicKey, TransactionInstruction } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const walletPk   = new PublicKey(walletAddress);
+    const relBytes   = strToBytes(homeRelayDomain || '');
+    const relPubkey  = homeRelayPubkey instanceof Uint8Array ? homeRelayPubkey : new Uint8Array(32);
+    const [pdaPk]    = PublicKey.findProgramAddressSync(
+        [strToBytes('xchat-id-v3'), contactIdBytes],
+        new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID)
+    );
+    // Anchor Borsh layout: [8 disc][32 key_hash][4+N home_relay_domain][32 home_relay_ed25519_pubkey]
+    const data = concatU8(
+        anchorDisc('update_identity_v3'),
+        keyHash,
+        u32LE(relBytes.length), relBytes,
+        relPubkey,
+    );
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_SOVEREIGN_PROGRAM_ID),
+        keys: [
+            { pubkey: pdaPk,    isSigner: false, isWritable: true },
+            { pubkey: walletPk, isSigner: true,  isWritable: false },
+        ],
+        data,
+    });
+    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 async function rpcCall(url, method, params) {
@@ -247,7 +737,52 @@ async function rpcCall(url, method, params) {
     return res.json();
 }
 
+// Extract and decode the data field from a getAccountInfo RPC response.
+// Returns Uint8Array or null if the account does not exist.
+function parseAccountData(resp) {
+    const data = resp?.result?.value?.data;
+    if (!data) return null;
+    return base64ToBytes(data[0]);
+}
+
+// Send a transaction and confirm it.
+async function sendAndConfirm(connection, wallet, feePayer, instructions) {
+    const { Transaction } = (await import('https://esm.run/@solana/web3.js'));
+    const tx = new Transaction();
+    for (const ix of instructions) tx.add(ix);
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    tx.recentBlockhash = blockhash;
+    tx.feePayer        = feePayer;
+    const { signature } = await wallet.signAndSendTransaction(tx);
+    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    return signature;
+}
+
 function strToBytes(s) { return new TextEncoder().encode(s); }
+
+// UTF-8 decode a Uint8Array slice.
+function utf8(bytes) { return new TextDecoder().decode(bytes); }
+
+// Read a u32 little-endian at offset.
+function readU32LE(buf, offset) {
+    return (buf[offset] | (buf[offset+1] << 8) | (buf[offset+2] << 16) | (buf[offset+3] << 24)) >>> 0;
+}
+
+// Encode a number as 4-byte little-endian Uint8Array.
+function u32LE(n) {
+    const b = new Uint8Array(4);
+    b[0] = n & 0xff; b[1] = (n >> 8) & 0xff; b[2] = (n >> 16) & 0xff; b[3] = (n >> 24) & 0xff;
+    return b;
+}
+
+// Concatenate multiple Uint8Array / Array-like values into a single Uint8Array.
+function concatU8(...parts) {
+    const total = parts.reduce((s, p) => s + p.length, 0);
+    const out   = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+}
 
 function base64ToBytes(b64) {
     return new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)));

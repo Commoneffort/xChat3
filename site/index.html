@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xChat — Post-Quantum Encrypted Chat on X1</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="wrap">
+
+  <!-- Hero -->
+  <div class="logo">X1 Blockchain · Post-Quantum</div>
+  <h1>The internet the way it<br>was <span>supposed to be.</span></h1>
+  <p class="tagline">
+    xChat is a post-quantum encrypted messaging app, website publisher, and
+    decentralized identity layer built on the X1 blockchain.
+    No tracking. No servers that know who you are. No single point of failure.
+  </p>
+  <a class="cta" href="https://193.34.212.186:9443">Open xChat</a>
+
+  <hr class="divider">
+
+  <!-- What you can do -->
+  <h2>What you can do</h2>
+  <div class="grid">
+
+    <div class="card">
+      <div class="card-icon">🔒</div>
+      <div class="card-title">Post-Quantum Chat</div>
+      <div class="card-desc">
+        Send messages encrypted with ML-KEM-768 — an algorithm designed to resist
+        attacks from quantum computers. Per-message forward secrecy: past messages
+        stay safe even if your keys are ever compromised.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-icon">💸</div>
+      <div class="card-title">Stealth Payments</div>
+      <div class="card-desc">
+        Send and receive XNT through one-time stealth addresses. Two unlinked
+        on-chain transactions mean your real wallet never appears in the sender's
+        transaction. Claim with one click — no wallet popup.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-icon">📁</div>
+      <div class="card-title">Encrypted File Transfer</div>
+      <div class="card-desc">
+        Share files end-to-end encrypted via IPFS. Both parties derive the same
+        decryption key from their identities — the server only ever sees ciphertext.
+        Images, videos, documents — all decrypted in-browser.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-icon">🌐</div>
+      <div class="card-title">Publish Websites</div>
+      <div class="card-desc">
+        Drop your site folder into the Web Launcher, sign the manifest with your
+        xchat key, and publish to IPFS. DNS TXT records are generated automatically.
+        No hosting bill. No takedown.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-icon">⬡</div>
+      <div class="card-title">X1NS Names</div>
+      <div class="card-desc">
+        Register a human-readable name like <strong>alice.x1</strong> and link it
+        to your xchat identity. Others can start a chat by typing your name instead
+        of pasting a long cryptographic ID.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-icon">🗄️</div>
+      <div class="card-title">Personal Vault</div>
+      <div class="card-desc">
+        Store files in your personal IPFS vault, encrypted with your identity key.
+        Only you can decrypt them. Accessible from any device where you connect
+        your wallet.
+      </div>
+    </div>
+
+  </div>
+
+  <hr class="divider">
+
+  <!-- The stack -->
+  <h2>What we built</h2>
+  <div class="stack">
+
+    <div class="stack-row">
+      <span class="stack-label">xCFP Federation</span>
+      <span class="stack-desc">Relay-to-relay gossip with Ed25519 peer announcements, telemetry scoring,
+        and automatic site replication across the relay network.</span>
+    </div>
+
+    <div class="stack-row">
+      <span class="stack-label">X1NS Integration</span>
+      <span class="stack-desc">On-chain name resolution via the X1 Name Service. Human-readable addresses
+        for chat and websites, verified by dual-signature ownership proof.</span>
+    </div>
+
+    <div class="stack-row">
+      <span class="stack-label">Web Launcher</span>
+      <span class="stack-desc">Browser-based IPFS publisher. SHA-256 hashes every file, builds a signed
+        manifest, uploads as a wrapped IPFS directory, and announces to the relay
+        CDN for replication.</span>
+    </div>
+
+    <div class="stack-row">
+      <span class="stack-label">Chrome Extension</span>
+      <span class="stack-desc">MV3 extension intercepts <code style="color:var(--cyan);font-size:11px;">.x1</code> domains,
+        resolves them via X1NS, verifies Ed25519 manifest signatures and per-file
+        SHA-256 hashes, and renders in a sandboxed iframe.</span>
+    </div>
+
+    <div class="stack-row">
+      <span class="stack-label">Relay CDN</span>
+      <span class="stack-desc">IPFS content cached and served from relay nodes with LRU disk cache,
+        SHA-256 verification, and predictive replication based on request scores.</span>
+    </div>
+
+    <div class="stack-row">
+      <span class="stack-label">IPFS Archive</span>
+      <span class="stack-desc">Message history encrypted in a linked-list of IPFS batches, anchored
+        on-chain. Recoverable from any device — server holds zero plaintext.</span>
+    </div>
+
+  </div>
+
+  <hr class="divider">
+
+  <!-- Privacy model -->
+  <h2>Privacy model</h2>
+  <ul class="privacy-list">
+    <li>Your wallet address is never stored on the relay or linked to your chat identity.</li>
+    <li>Your xchat identity is derived client-side from a wallet signature — the relay only sees a contactID.</li>
+    <li>The relay queues encrypted blobs only — it never sees message content, sender, or recipient identity.</li>
+    <li>File transfers go through IPFS as ciphertext — the network sees random bytes.</li>
+    <li>Link previews are proxied through the relay — third-party servers never see your IP.</li>
+    <li>Payment receipts use your contactID, not your wallet address, so they don't cross party boundaries.</li>
+    <li>X1NS name linking is opt-in and clearly disclosed — anonymous use requires no name at all.</li>
+  </ul>
+
+</div>
+
+<footer>
+  xChat · Built on X1 Blockchain Testnet · Post-Quantum ML-KEM-768 · Ed25519 · IPFS
+</footer>
+
+</body>
+</html>

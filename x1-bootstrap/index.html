@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>x1 Resolver</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --cyan: #00ffff;
+    --black: #000000;
+    --white: #ffffff;
+    --red: #ff4444;
+    --gray: rgba(255,255,255,0.15);
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--black);
+    color: var(--white);
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 14px;
+  }
+
+  /* ── Top bar ── */
+  #topbar {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    height: 44px;
+    background: rgba(0,0,0,0.92);
+    border-bottom: 1px solid rgba(0,255,255,0.2);
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+    gap: 12px;
+    z-index: 100;
+    backdrop-filter: blur(8px);
+  }
+
+  #logo {
+    color: var(--cyan);
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+  }
+
+  #domain-pill {
+    background: rgba(0,255,255,0.08);
+    border: 1px solid rgba(0,255,255,0.3);
+    color: var(--cyan);
+    padding: 3px 10px;
+    font-size: 13px;
+    font-family: inherit;
+    letter-spacing: 0.03em;
+    display: none;
+  }
+
+  #trust-badge {
+    margin-left: auto;
+    font-size: 12px;
+    padding: 3px 10px;
+    border: 1px solid transparent;
+    display: none;
+  }
+  #trust-badge.verified {
+    border-color: rgba(0,255,255,0.5);
+    color: var(--cyan);
+  }
+  #trust-badge.unsigned {
+    border-color: rgba(255,200,0,0.5);
+    color: #ffc800;
+  }
+  #trust-badge.unverified {
+    border-color: rgba(255,68,68,0.5);
+    color: var(--red);
+  }
+
+  /* ── Status panel ── */
+  #status-panel {
+    position: fixed;
+    top: 44px; left: 0; right: 0; bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    z-index: 50;
+  }
+
+  .spinner {
+    width: 36px;
+    height: 36px;
+    border: 3px solid rgba(0,255,255,0.15);
+    border-top-color: var(--cyan);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #status-text {
+    color: rgba(255,255,255,0.7);
+    font-size: 13px;
+    text-align: center;
+    max-width: 420px;
+    line-height: 1.6;
+  }
+
+  /* ── Error panel ── */
+  #error-panel {
+    position: fixed;
+    top: 44px; left: 0; right: 0; bottom: 0;
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 24px;
+    z-index: 50;
+  }
+
+  #error-title {
+    color: var(--red);
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+
+  #error-message {
+    color: rgba(255,255,255,0.65);
+    font-size: 13px;
+    text-align: center;
+    max-width: 480px;
+    line-height: 1.7;
+    border: 1px solid rgba(255,68,68,0.25);
+    background: rgba(255,68,68,0.06);
+    padding: 16px 20px;
+  }
+
+  /* ── Site iframe ── */
+  #site-frame {
+    position: fixed;
+    top: 44px; left: 0; right: 0; bottom: 0;
+    width: 100%;
+    height: calc(100% - 44px);
+    border: none;
+    display: none;
+    background: var(--white);
+  }
+
+  /* ── Unsigned warning banner ── */
+  #unsigned-banner {
+    display: none;
+    position: fixed;
+    top: 44px; left: 0; right: 0;
+    background: rgba(255,200,0,0.12);
+    border-bottom: 1px solid rgba(255,200,0,0.4);
+    color: #ffc800;
+    font-size: 12px;
+    padding: 6px 16px;
+    text-align: center;
+    z-index: 80;
+  }
+</style>
+</head>
+<body>
+
+<div id="topbar">
+  <span id="logo">X1</span>
+  <span id="domain-pill"></span>
+  <span id="trust-badge"></span>
+</div>
+
+<div id="unsigned-banner">
+  Warning: this site has no Ed25519 signature. Content authenticity cannot be verified.
+</div>
+
+<div id="status-panel">
+  <div class="spinner" id="spinner"></div>
+  <div id="status-text">Initializing resolver...</div>
+</div>
+
+<div id="error-panel">
+  <div id="error-title">Resolution Failed</div>
+  <div id="error-message"></div>
+</div>
+
+<iframe id="site-frame"
+        sandbox="allow-scripts allow-forms allow-popups"
+        referrerpolicy="no-referrer"></iframe>
+
+<script type="module">
+  // Register service worker for IPFS cache-first strategy
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./service-worker.js').catch(err => {
+      console.warn('[x1] Service worker registration failed:', err.message);
+    });
+  }
+
+  // Extract domain from path: /x1/alice.x1 → alice.x1
+  // The server serves this index.html for GET /x1/:domain
+  // resolver.js reads window.X1_DOMAIN
+  const pathParts = location.pathname.split('/').filter(Boolean);
+  // pathParts[0] === 'x1', pathParts[1] === 'alice.x1'
+  const domain = pathParts[1] || pathParts[0] || location.pathname.slice(1);
+  window.X1_DOMAIN = domain;
+
+  import('./resolver.js').catch(err => {
+    document.getElementById('status-panel').style.display = 'none';
+    const ep = document.getElementById('error-panel');
+    ep.style.display = 'flex';
+    document.getElementById('error-title').textContent = 'Resolver Load Error';
+    document.getElementById('error-message').textContent = err.message;
+  });
+</script>
+
+</body>
+</html>

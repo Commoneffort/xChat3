@@ -1,9 +1,33 @@
+# ── Runtime data (never commit) ───────────────────────────────────────────────
+data/identities.json
+data/relay-identity.json
+data/queue.json
+data/relay-peers.json
+data/relay-names.json
+data/cache/
+data/*.db
+
+# ── Live configuration (contains local paths / operator settings) ─────────────
+relay.env
+.env
+*.env.local
+
+# ── TLS certificates ──────────────────────────────────────────────────────────
+certs/
+
+# ── Node ──────────────────────────────────────────────────────────────────────
 node_modules/
 dist/
-data/*.db
-data/identities.json
 *.log
-.DS_Store
-webapp/data/
-certs/
+
+# ── Rust / Anchor build artifacts ─────────────────────────────────────────────
 target/
+.anchor/
+programs/xchat-sovereign/.anchor/
+programs/xchat-sovereign/target/
+
+# ── OS / editor ───────────────────────────────────────────────────────────────
+.DS_Store
+.vscode/
+*.swp
+webapp/data/

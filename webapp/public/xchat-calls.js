@@ -103,22 +103,34 @@ function playCallTone(freq = 880, duration = 0.15) {
 // ============================================================================
 
 async function sendSignal(toAddress, payload) {
-    if (!window.state?.wallet) return;
-
-    const myId = window.state?.pqIdentity?.contactIdB58 || window.state?.wallet;
+    const myId = window.xchat?.getMyContactId() || window.state?.pqIdentity?.contactIdB58 || window.state?.wallet;
+    if (!myId) return;
 
     // Build wire payload — prefix identifies this as a call signal
     const wireText = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: myId });
 
+    // Sign the signal with our Ed25519 identity key to prove we own 'from' contactId.
+    // The relay verifies this before forwarding — prevents spoofed call invitations and
+    // unauthenticated STUN IP extraction. Private key never leaves xchat.js (via window.xchat).
+    const timestamp = Math.floor(Date.now() / 1000);
+    let sig = null;
+    try {
+        const msgBytes = new TextEncoder().encode(`call-signal:${myId}:${toAddress}:${timestamp}`);
+        const sigBytes = await window.xchat?.signNonce(msgBytes);
+        if (sigBytes) sig = btoa(String.fromCharCode(...sigBytes));
+    } catch (e) {
+        console.warn('[Call] Could not sign signal:', e.message);
+    }
+
     // Call signals are WebRTC SDP/ICE — not sensitive content.
-    // Media itself is DTLS-encrypted end-to-end by the WebRTC stack.
+    // Media itself is DTLS-SRTP encrypted end-to-end by the WebRTC stack.
     fetch(`${window.API_BASE || ''}/api/signal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-            from:   myId,
-            to:     toAddress,
+            from: myId, to: toAddress,
             signal: { type: payload.type, callId: payload.callId, text: wireText },
+            sig, timestamp,
         }),
     }).catch(e => console.warn('[Call] Signal send failed:', e.message));
 }
@@ -176,9 +188,10 @@ window.startCall = async function(isVideo = false) {
         fromName: window.shortenAddress?.(window.state.wallet) || window.state.wallet.slice(0,8),
     });
 
-    // Timeout after 60s with no answer
+    // Timeout after 60s with no answer — capture callId at call-start to guard against racing
+    const outgoingCallId = callState.callId;
     setTimeout(() => {
-        if (callState.status === 'outgoing' && callState.callId === callState.callId) {
+        if (callState.status === 'outgoing' && callState.callId === outgoingCallId) {
             endCall('no-answer');
         }
     }, 60000);

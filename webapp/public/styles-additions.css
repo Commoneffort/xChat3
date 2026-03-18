@@ -1232,6 +1232,110 @@ a.msg-link:hover {
 }
 
 /* -----------------------------------------------------------
+   WEB LAUNCHER
+   ----------------------------------------------------------- */
+.wl-drop-zone {
+    border: 1.5px dashed rgba(0,255,255,0.3) !important;
+    border-radius: 8px !important;
+    padding: 22px 16px !important;
+    text-align: center !important;
+    cursor: pointer !important;
+    transition: border-color 0.15s, background 0.15s !important;
+    background: rgba(0,255,255,0.03) !important;
+}
+.wl-drop-zone.wl-drop-hover {
+    border-color: #00ffff !important;
+    background: rgba(0,255,255,0.07) !important;
+}
+.wl-select-btn {
+    display: inline-block !important;
+    padding: 5px 12px !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    border-radius: 4px !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    color: rgba(0,255,255,0.8) !important;
+    cursor: pointer !important;
+    transition: background 0.12s !important;
+}
+.wl-select-btn:hover { background: rgba(0,255,255,0.1) !important; }
+
+.wl-file-row {
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    padding: 4px 6px !important;
+    border-bottom: 1px solid rgba(0,255,255,0.08) !important;
+    font-size: 11px !important;
+}
+.wl-file-path { flex: 1 !important; min-width: 0 !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; font-family: monospace !important; color: rgba(255,255,255,0.75) !important; }
+.wl-file-size { flex-shrink: 0 !important; color: rgba(255,255,255,0.35) !important; font-size: 10px !important; }
+.wl-file-remove { flex-shrink: 0 !important; background: none !important; border: none !important; color: rgba(255,68,102,0.6) !important; cursor: pointer !important; font-size: 14px !important; padding: 0 2px !important; line-height: 1 !important; }
+.wl-file-remove:hover { color: #ff4466 !important; }
+.wl-empty { font-size: 12px !important; color: rgba(255,255,255,0.3) !important; text-align: center !important; padding: 10px 0 !important; }
+.wl-warn { font-size: 11px !important; color: #ffaa44 !important; padding: 6px 0 !important; }
+
+.wl-log {
+    background: rgba(0,0,0,0.4) !important;
+    border: 1px solid rgba(0,255,255,0.12) !important;
+    border-radius: 6px !important;
+    padding: 10px 12px !important;
+    font-family: monospace !important;
+    font-size: 11px !important;
+    line-height: 1.6 !important;
+    max-height: 160px !important;
+    overflow-y: auto !important;
+    color: rgba(255,255,255,0.6) !important;
+}
+
+.wl-result-box {
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    border-radius: 6px !important;
+    padding: 12px 14px !important;
+    background: rgba(0,255,255,0.04) !important;
+}
+.wl-result-title { color: #00ffff !important; font-weight: 700 !important; font-size: 13px !important; margin-bottom: 10px !important; }
+.wl-result-label { font-size: 10px !important; color: rgba(255,255,255,0.4) !important; text-transform: uppercase !important; letter-spacing: 0.06em !important; margin-bottom: 4px !important; }
+.wl-result-row { display: flex !important; align-items: center !important; gap: 8px !important; }
+.wl-result-code { flex: 1 !important; min-width: 0 !important; overflow: hidden !important; text-overflow: ellipsis !important; white-space: nowrap !important; font-family: monospace !important; font-size: 11px !important; background: rgba(0,0,0,0.3) !important; padding: 4px 8px !important; border-radius: 4px !important; color: rgba(255,255,255,0.75) !important; }
+.wl-result-small { font-size: 10px !important; }
+.wl-copy-btn { flex-shrink: 0 !important; padding: 3px 8px !important; font-size: 10px !important; background: rgba(0,255,255,0.08) !important; border: 1px solid rgba(0,255,255,0.25) !important; border-radius: 3px !important; color: rgba(0,255,255,0.8) !important; cursor: pointer !important; font-weight: 600 !important; }
+.wl-copy-btn:hover { background: rgba(0,255,255,0.15) !important; }
+.wl-clear-btn { background: none !important; border: 1px solid rgba(255,255,255,0.15) !important; border-radius: 4px !important; color: rgba(255,255,255,0.4) !important; font-size: 11px !important; padding: 5px 10px !important; cursor: pointer !important; }
+.wl-clear-btn:hover { border-color: rgba(255,68,102,0.4) !important; color: rgba(255,68,102,0.7) !important; }
+
+/* -----------------------------------------------------------
+   X1NS CLAIM BUTTON
+   ----------------------------------------------------------- */
+.x1ns-claim-btn {
+    display: flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    width: calc(100% + 32px) !important;
+    margin: 0 -16px !important;
+    padding: 7px 16px !important;
+    background: rgba(0,255,255,0.04) !important;
+    border: none !important;
+    border-top: 1px solid rgba(0,255,255,0.12) !important;
+    color: rgba(0,255,255,0.65) !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.06em !important;
+    text-transform: uppercase !important;
+    cursor: pointer !important;
+    transition: background 0.15s, color 0.15s !important;
+}
+.x1ns-claim-btn:hover {
+    background: rgba(0,255,255,0.1) !important;
+    color: #00ffff !important;
+}
+.x1ns-claim-btn.hidden { display: none !important; }
+.x1ns-claim-btn.x1ns-active {
+    color: #00ffff !important;
+    background: rgba(0,255,255,0.07) !important;
+}
+
+/* -----------------------------------------------------------
    MOBILE FINAL OVERRIDES — must stay at very bottom to win
    ----------------------------------------------------------- */
 @media (max-width: 768px) {

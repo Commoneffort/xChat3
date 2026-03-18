@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>X1 Resolver</title>
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'">
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            width: 320px;
+            min-height: 200px;
+            background: #000;
+            color: #fff;
+            font-family: 'Courier New', monospace;
+            font-size: 13px;
+        }
+
+        header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 12px 14px 10px;
+            border-bottom: 1px solid rgba(0,255,255,0.18);
+        }
+
+        .logo {
+            font-size: 18px;
+            font-weight: 900;
+            color: #00ffff;
+            letter-spacing: 0.06em;
+        }
+
+        .tagline {
+            font-size: 11px;
+            color: rgba(255,255,255,0.45);
+            margin-left: auto;
+        }
+
+        section {
+            padding: 12px 14px;
+            border-bottom: 1px solid rgba(255,255,255,0.06);
+        }
+
+        .section-title {
+            font-size: 10px;
+            text-transform: uppercase;
+            letter-spacing: 0.14em;
+            color: rgba(0,255,255,0.55);
+            margin-bottom: 8px;
+        }
+
+        .navigate-row {
+            display: flex;
+            gap: 6px;
+        }
+
+        input[type="text"] {
+            flex: 1;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(0,255,255,0.25);
+            color: #fff;
+            padding: 6px 10px;
+            font-family: inherit;
+            font-size: 13px;
+            outline: none;
+        }
+        input[type="text"]:focus {
+            border-color: rgba(0,255,255,0.6);
+        }
+        input::placeholder { color: rgba(255,255,255,0.28); }
+
+        button {
+            background: transparent;
+            border: 1px solid rgba(0,255,255,0.4);
+            color: #00ffff;
+            padding: 6px 12px;
+            font-family: inherit;
+            font-size: 12px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        button:hover { background: rgba(0,255,255,0.1); }
+
+        .status-row {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 12px;
+        }
+        .status-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .dot-ok   { background: #00ff64; }
+        .dot-warn { background: #ffaa00; }
+        .dot-off  { background: rgba(255,255,255,0.25); }
+
+        footer {
+            padding: 10px 14px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        footer a {
+            font-size: 11px;
+            color: rgba(0,255,255,0.55);
+            text-decoration: none;
+            cursor: pointer;
+        }
+        footer a:hover { color: #00ffff; }
+    </style>
+</head>
+<body>
+
+<header>
+    <span class="logo">X1://</span>
+    <span class="tagline">Sovereign Web Resolver</span>
+</header>
+
+<section>
+    <div class="section-title">Navigate to .x1 domain</div>
+    <div class="navigate-row">
+        <input type="text" id="domain-input" placeholder="vero.x1" autocomplete="off" spellcheck="false">
+        <button id="go-btn">Go</button>
+    </div>
+</section>
+
+<section>
+    <div class="section-title">Status</div>
+    <div class="status-row" id="status-rows">
+        <div class="status-item">
+            <span class="status-dot dot-off" id="dot-rpc"></span>
+            <span id="lbl-rpc">X1 RPC: checking…</span>
+        </div>
+        <div class="status-item">
+            <span class="status-dot dot-off" id="dot-ipfs"></span>
+            <span id="lbl-ipfs">IPFS Gateway: checking…</span>
+        </div>
+        <div class="status-item">
+            <span class="status-dot dot-off" id="dot-pq"></span>
+            <span id="lbl-pq">PQ Crypto: —</span>
+        </div>
+    </div>
+</section>
+
+<footer>
+    <a id="options-link">⚙ Settings</a>
+    <span style="font-size:11px;color:rgba(255,255,255,0.2)">xCFP/1.0</span>
+</footer>
+
+<script type="module" src="popup.js"></script>
+</body>
+</html>

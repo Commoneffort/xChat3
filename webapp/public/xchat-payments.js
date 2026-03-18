@@ -2,7 +2,9 @@
 // Triggered by /pay <amount> [memo] in the message box
 // Payment flow: parse command → confirm modal → wallet transfer → encrypted xchat-pay-v1 message
 
-const X1_RPC = 'https://rpc.mainnet.x1.xyz';
+// SECURITY: must match the rest of the codebase — all on X1 testnet.
+// Was incorrectly set to mainnet (would have sent real funds); corrected 2026-03-16.
+const X1_RPC = 'https://rpc.testnet.x1.xyz';
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
 // ─── Message type tag ───────────────────────────────────────────────────────

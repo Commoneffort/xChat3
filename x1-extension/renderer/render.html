@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>X1 Resolver</title>
+    <!--
+      Content Security Policy for the renderer page itself.
+      The sandboxed iframe that displays .x1 site content is isolated separately.
+      - script-src 'self': only our own render.js
+      - connect-src: IPFS gateway and RPC allowed (fetched dynamically from settings)
+      - frame-src blob:: blob URLs created from verified IPFS content
+      - No unsafe-inline, no unsafe-eval
+    -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src https: wss:; frame-src blob: 'self'; object-src 'none'">
+    <style>
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+        :root {
+            --bg:      #000000;
+            --cyan:    #00ffff;
+            --white:   #ffffff;
+            --muted:   rgba(255,255,255,0.45);
+            --err:     #ff4444;
+            --warn:    #ffaa00;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--white);
+            font-family: 'Courier New', monospace;
+            font-size: 14px;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* ── Top bar ── */
+        #topbar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 14px;
+            background: rgba(0,255,255,0.06);
+            border-bottom: 1px solid rgba(0,255,255,0.18);
+            flex-shrink: 0;
+        }
+
+        #x1-logo {
+            font-weight: 900;
+            font-size: 16px;
+            color: var(--cyan);
+            letter-spacing: 0.06em;
+            white-space: nowrap;
+        }
+
+        #domain-pill {
+            background: rgba(0,255,255,0.12);
+            border: 1px solid rgba(0,255,255,0.3);
+            border-radius: 4px;
+            padding: 2px 10px;
+            font-size: 13px;
+            color: var(--cyan);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 300px;
+        }
+
+        #trust-badge {
+            font-size: 11px;
+            padding: 2px 8px;
+            border-radius: 4px;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        #trust-badge.verified   { background: rgba(0,255,100,0.14); border: 1px solid #00ff64; color: #00ff64; }
+        #trust-badge.unsigned   { background: rgba(255,170,0,0.12);  border: 1px solid var(--warn); color: var(--warn); }
+        #trust-badge.unverified { background: rgba(255,68,68,0.12);  border: 1px solid var(--err);  color: var(--err); }
+
+        #cid-text {
+            font-size: 10px;
+            color: var(--muted);
+            margin-left: auto;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 200px;
+        }
+
+        /* ── State panels ── */
+        #state-panel {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            flex: 1;
+            gap: 16px;
+            padding: 40px 20px;
+        }
+
+        #state-panel.hidden { display: none; }
+
+        #spinner {
+            width: 36px;
+            height: 36px;
+            border: 2px solid rgba(0,255,255,0.15);
+            border-top-color: var(--cyan);
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        #status-text {
+            color: var(--muted);
+            font-size: 13px;
+            text-align: center;
+            max-width: 480px;
+            line-height: 1.6;
+        }
+
+        #error-box {
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            text-align: center;
+        }
+        #error-box.visible { display: flex; }
+
+        #error-icon { font-size: 32px; }
+        #error-title { font-size: 18px; font-weight: bold; color: var(--err); }
+        #error-msg   { font-size: 13px; color: var(--muted); max-width: 520px; white-space: pre-wrap; line-height: 1.6; }
+
+        #warn-box {
+            display: none;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 14px;
+            background: rgba(255,170,0,0.08);
+            border: 1px solid rgba(255,170,0,0.3);
+            font-size: 12px;
+            color: var(--warn);
+            flex-shrink: 0;
+        }
+        #warn-box.visible { display: flex; }
+
+        /* ── Site iframe ── */
+        #site-frame {
+            flex: 1;
+            border: none;
+            display: none;
+            width: 100%;
+        }
+        #site-frame.visible { display: block; }
+
+        /* ── Retry button ── */
+        .btn {
+            padding: 8px 20px;
+            background: transparent;
+            border: 1px solid var(--cyan);
+            color: var(--cyan);
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 13px;
+            font-family: inherit;
+            transition: background 0.15s;
+        }
+        .btn:hover { background: rgba(0,255,255,0.1); }
+    </style>
+</head>
+<body>
+
+<div id="topbar">
+    <span id="x1-logo">X1://</span>
+    <span id="domain-pill">…</span>
+    <span id="trust-badge" class="unsigned">⏳</span>
+    <span id="cid-text"></span>
+</div>
+
+<div id="warn-box">
+    <span>⚠️</span>
+    <span id="warn-text"></span>
+</div>
+
+<div id="state-panel">
+    <div id="spinner"></div>
+    <div id="status-text">Resolving…</div>
+    <div id="error-box">
+        <div id="error-icon">✕</div>
+        <div id="error-title">Resolution Failed</div>
+        <div id="error-msg"></div>
+        <button class="btn" id="retry-btn">Retry</button>
+    </div>
+</div>
+
+<!-- The sandboxed iframe renders verified .x1 site content -->
+<!-- SECURITY: allow-same-origin is intentionally ABSENT.
+     Blob URLs created by this extension page would inherit the extension origin,
+     allowing malicious .x1 site JS to access window.parent, chrome.storage, etc.
+     Without allow-same-origin the iframe is null-origin and cannot reach any
+     extension APIs, the renderer page, or chrome.* — site JS runs fully isolated.
+     allow-scripts: site needs its own JS to work.
+     allow-forms: form submissions within the .x1 site.
+     allow-popups: links that open new tabs (no sandbox propagation by default). -->
+<iframe id="site-frame"
+        sandbox="allow-scripts allow-forms allow-popups"
+        referrerpolicy="no-referrer"
+        title="X1 Site Viewer"></iframe>
+
+<script type="module" src="render.js"></script>
+</body>
+</html>

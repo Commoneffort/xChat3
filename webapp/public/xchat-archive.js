@@ -19,7 +19,9 @@
  *   stopArchive()        — called on disconnect; clears timer
  */
 
-import { deriveConvKey, encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js';
+import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js';
+// deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
+// This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 import { storeMessageCid, lookupMessageArchive } from './xchat-pq-chain.js';
 
 const IPFS_ADD_URL  = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true';
@@ -153,7 +155,8 @@ export async function archiveConversation(contactId, opts = {}) {
         ? theirSignPubKey
         : _b64DecodeKey(contact.signPubKey);
 
-    const convKey = deriveConvKey(state.pqIdentity.signPrivKey, theirKeyBytes);
+    const convKey = window.xchat.getConvKey(theirKeyBytes);
+    if (!convKey) throw new Error('Identity not ready for archive');
 
     const seq = conv.seq + 1;
     const batchObj = {
@@ -244,7 +247,8 @@ export async function tryRestoreFromIPFS(contactId) {
     if (!anchor) return [];
 
     const theirKeyBytes = _b64DecodeKey(contact.signPubKey);
-    const convKey = deriveConvKey(state.pqIdentity.signPrivKey, theirKeyBytes);
+    const convKey = window.xchat.getConvKey(theirKeyBytes);
+    if (!convKey) return [];
 
     // Follow the CID chain from latest → oldest
     const batches = [];
@@ -255,6 +259,29 @@ export async function tryRestoreFromIPFS(contactId) {
         try {
             const encrypted = await fetchFromIPFS(cid);
             const batch = decryptBatch(convKey, encrypted);
+
+            // ── Batch integrity checks (MED-7) ──────────────────────────────
+            if (batch.v !== 1) {
+                console.warn('[Archive] Unknown batch version', batch.v, '— stopping restore');
+                break;
+            }
+            if (batch.contact !== contactId) {
+                console.warn('[Archive] Batch contact mismatch — chain may be forged, stopping');
+                break;
+            }
+            // from must be one of the two conversation parties
+            const myId = window.xchat.getMyContactId();
+            if (batch.from !== contactId && batch.from !== myId) {
+                console.warn('[Archive] Batch from unknown party — stopping restore');
+                break;
+            }
+            // seq must be strictly decreasing as we walk backward (batches prepended)
+            if (batches.length > 0 && batch.seq >= batches[0].seq) {
+                console.warn('[Archive] Batch seq out of order — chain may be forked, stopping');
+                break;
+            }
+            // ── End integrity checks ──────────────────────────────────────────
+
             batches.unshift(batch); // prepend so oldest is first
             cid = batch.prev_cid || null;
         } catch (e) {
