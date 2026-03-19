@@ -4,13 +4,14 @@
 
 import express from 'express';
 import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { dirname, join, resolve as resolvePath } from 'path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, rmdirSync } from 'fs';
 import { createServer } from 'https';
 import http from 'http';
 import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
+import { promises as dns } from 'dns';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -19,15 +20,69 @@ const HTTPS_PORT = process.env.HTTPS_PORT || 8443;
 const TLS_CERT = process.env.TLS_CERT || '/tmp/xchat-cert.pem';
 const TLS_KEY  = process.env.TLS_KEY  || '/tmp/xchat-key.pem';
 
+// ─── Agent registry config ────────────────────────────────────────────────────
+const AGENT_REGISTRY_FILE  = join(__dirname, '..', 'data', 'agents.json');
+const AIRDROP_PROGRAM_ID   = process.env.AIRDROP_PROGRAM_ID  || '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
+const X1_MAINNET_RPC       = process.env.X1_MAINNET_RPC      || 'https://rpc.x1.xyz';
+const XCHAT_PQ_V2_PROGRAM_ID = 'BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw';
+const X1_TESTNET_RPC_PUB     = 'https://rpc.testnet.x1.xyz';
+const MAX_AGENTS             = parseInt(process.env.MAX_AGENTS || '10000', 10);
+// PUBLIC_URL: the canonical HTTPS URL agents and browsers use to reach this relay.
+// Set this when the relay is behind a reverse proxy (nginx, Caddy, etc.) so that
+// /.well-known/xchat-agent.json returns the right api/ws base, not the backend port.
+// Example: PUBLIC_URL=https://staging-vero.x1.xyz
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+
+// ─── IPFS CDN cache config ─────────────────────────────────────────────────────
+const IPFS_CACHE_DIR   = join(__dirname, '..', 'data', 'cache', 'ipfs');
+const MAX_CACHE_BYTES  = parseInt(process.env.IPFS_CACHE_MAX_BYTES || String(10 * 1024 * 1024 * 1024), 10);
+const IPFS_GATEWAY_CDN = process.env.IPFS_GATEWAY || 'https://vault.x1.xyz';
+
 // ─── Federation config ────────────────────────────────────────────────────────
 // RELAY_DOMAIN: human-readable domain for this relay (e.g. relay.vero.x1).
 // Used in relay-to-relay auth headers and /api/relay/info response.
 // Leave empty to disable outbound federation (relay only serves local users).
-const RELAY_DOMAIN         = process.env.RELAY_DOMAIN           || '';
+let   RELAY_DOMAIN         = process.env.RELAY_DOMAIN           || '';
 const RELAY_ID_FILE        = join(__dirname, '..', 'data', 'relay-identity.json');
 const MAX_INBOUND_HOP      = Math.min(parseInt(process.env.MAX_INBOUND_HOP       || '3',   10), 10);
 const MAX_INBOUND_BLOB_B64 = Math.floor(parseInt(process.env.MAX_INBOUND_BLOB_BYTES || '65536', 10) * 1.37); // base64 overhead
 const INBOUND_RATE_LIMIT   = parseInt(process.env.INBOUND_RATE_LIMIT  || '100', 10);
+
+// ─── Gossip / predictive replication config ───────────────────────────────────
+// PREFETCH_SCORE_THRESHOLD: min popularity score before a relay prefetches a site.
+//   1 = replicate everything announced (default, good for small relay networks).
+//   Raise to require multiple user requests or peer replication signals first.
+// GOSSIP_MAX_HOPS: max times an announce is forwarded between relays (default 1).
+// KNOWN_RELAY_DOMAINS: comma-separated relay domains this relay gossips with.
+const PREFETCH_SCORE_THRESHOLD  = parseInt(process.env.PREFETCH_SCORE_THRESHOLD  || '1',                              10);
+const GOSSIP_MAX_HOPS           = Math.min(parseInt(process.env.GOSSIP_MAX_HOPS  || '1',                              10), 3);
+const KNOWN_RELAY_DOMAINS       = (process.env.KNOWN_RELAYS || '').split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean);
+// X1NS REST API — used server-side for name ownership verification.
+// Client-facing X1NS lookups are always proxied through /api/x1ns/* to preserve client IP privacy.
+const X1NS_API = 'https://api.x1ns.xyz';
+// BOOTSTRAP_RELAYS: initial seed list for peer discovery. Falls back to KNOWN_RELAYS for backward compat.
+// Once relay-peers.json is populated, these are just seeds — the peer list grows dynamically.
+const BOOTSTRAP_RELAY_DOMAINS  = ((process.env.BOOTSTRAP_RELAYS || process.env.KNOWN_RELAYS || '')).split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean);
+// MAX_RELAY_PEERS: maximum size of the dynamic peer registry (hard cap, score-based eviction).
+const MAX_RELAY_PEERS           = Math.min(64, Math.max(8, parseInt(process.env.MAX_RELAY_PEERS || '64', 10)));
+// UI_ONLY=true: serve static files only; disable relay WebSocket + API endpoints.
+// Use this when hosting the canonical UI without operating a relay backend.
+const UI_ONLY = process.env.UI_ONLY === 'true';
+// RELAY_MODE=true (or `node server.js relay`): relay-only mode — no chat UI served.
+// All relay API, WebSocket, IPFS CDN, and federation endpoints remain active.
+// Use this to run a pure relay node without the xchat web app.
+const RELAY_MODE = process.argv.includes('relay') || process.env.RELAY_MODE === 'true';
+const MAX_ANNOUNCE_PER_MIN      = parseInt(process.env.MAX_ANNOUNCE_PER_MIN      || '10',                             10);
+const MAX_PREFETCH_FILES        = parseInt(process.env.MAX_PREFETCH_FILES        || '500',                            10);
+const MAX_PREFETCH_TOTAL_BYTES  = parseInt(process.env.MAX_PREFETCH_TOTAL_BYTES  || String(50 * 1024 * 1024),         10); // 50MB
+const MAX_PREFETCH_FILE_BYTES   = parseInt(process.env.MAX_PREFETCH_FILE_BYTES   || String(5  * 1024 * 1024),         10); // 5MB
+// Probabilistic gossip fanout: 1.0 = forward to all live peers, 0.5 = random half.
+// Reduces chatter in large relay networks while maintaining eventual propagation.
+const GOSSIP_FANOUT_FRACTION    = Math.min(1, Math.max(0, parseFloat(process.env.GOSSIP_FANOUT_FRACTION || '1')));
+// DNS gateway: set GATEWAY_HOST_SUFFIX to the TLD your gateway sits behind.
+// e.g. GATEWAY_HOST_SUFFIX=.to → requests for alice.x1.to are resolved as alice.x1
+// Leave empty to disable subdomain rewriting.
+const GATEWAY_HOST_SUFFIX = process.env.GATEWAY_HOST_SUFFIX || '';
 
 // ─── Persistent identity store ────────────────────────────────────────────────
 // Stores wallet → { contactId, mlKemPubKey, signPubKey } — public keys only, no messages.
@@ -38,7 +93,28 @@ const IDENTITY_FILE = join(__dirname, '..', 'data', 'identities.json');
 function loadIdentities() {
     try {
         if (existsSync(IDENTITY_FILE)) {
-            return new Map(Object.entries(JSON.parse(readFileSync(IDENTITY_FILE, 'utf8'))));
+            const raw = JSON.parse(readFileSync(IDENTITY_FILE, 'utf8'));
+            const map = new Map();
+            for (const [key, val] of Object.entries(raw)) {
+                if (val.contactId) {
+                    // Old wallet-keyed format — migrate to contactId-keyed, drop wallet
+                    map.set(val.contactId, {
+                        mlKemPubKey: val.mlKemPubKey || null,
+                        signPubKey:  val.signPubKey  || null,
+                        relayDomain: val.relayDomain || null,
+                    });
+                } else if (val.mlKemPubKey && val.signPubKey && !val.stealthId) {
+                    // Already contactId-keyed (post-migration format)
+                    map.set(key, {
+                        mlKemPubKey: val.mlKemPubKey,
+                        signPubKey:  val.signPubKey,
+                        relayDomain: val.relayDomain || null,
+                    });
+                }
+                // stealthId-only (no contactId): drop — cannot recover contactId, user will re-register
+            }
+            if (map.size > 0) console.log(`[Identity] Migrated/loaded ${map.size} identities (keyed by contactId)`);
+            return map;
         }
     } catch (e) {
         console.warn('[Identity] Failed to load identity file:', e.message);
@@ -61,6 +137,36 @@ function saveIdentities() {
     });
 }
 
+// ─── Agent registry ───────────────────────────────────────────────────────────
+
+function loadAgents() {
+    try {
+        if (existsSync(AGENT_REGISTRY_FILE)) {
+            const raw = JSON.parse(readFileSync(AGENT_REGISTRY_FILE, 'utf8'));
+            const map = new Map();
+            for (const [k, v] of Object.entries(raw)) map.set(k, v);
+            return map;
+        }
+    } catch (e) { console.warn('[Agents] Failed to load agents file:', e.message); }
+    return new Map();
+}
+
+let _agentSavePending = false;
+function saveAgents() {
+    if (_agentSavePending) return;
+    _agentSavePending = true;
+    setImmediate(() => {
+        _agentSavePending = false;
+        try {
+            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+            writeFileSync(AGENT_REGISTRY_FILE, JSON.stringify(Object.fromEntries(agentMap)));
+        } catch (e) { console.warn('[Agents] Failed to save agents file:', e.message); }
+    });
+}
+
+const agentMap = loadAgents();
+console.log(`[Agents] Loaded ${agentMap.size} agent declarations`);
+
 // ─── Persistent queue store ───────────────────────────────────────────────────
 
 const QUEUE_FILE = join(__dirname, '..', 'data', 'queue.json');
@@ -68,16 +174,13 @@ const QUEUE_FILE = join(__dirname, '..', 'data', 'queue.json');
 function loadQueues() {
     try {
         if (existsSync(QUEUE_FILE)) {
-            const { byContact, byWallet } = JSON.parse(readFileSync(QUEUE_FILE, 'utf8'));
-            return {
-                byContact: new Map(Object.entries(byContact || {})),
-                byWallet:  new Map(Object.entries(byWallet  || {})),
-            };
+            const { byContact } = JSON.parse(readFileSync(QUEUE_FILE, 'utf8'));
+            return { byContact: new Map(Object.entries(byContact || {})) };
         }
     } catch (e) {
         console.warn('[Queue] Failed to load queue file:', e.message);
     }
-    return { byContact: new Map(), byWallet: new Map() };
+    return { byContact: new Map() };
 }
 
 let _queueSavePending = false;
@@ -90,12 +193,87 @@ function saveQueues() {
             mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
             writeFileSync(QUEUE_FILE, JSON.stringify({
                 byContact: Object.fromEntries(msgQueueByContact),
-                byWallet:  Object.fromEntries(msgQueue),
             }));
         } catch (e) {
             console.warn('[Queue] Failed to save queue file:', e.message);
         }
     });
+}
+
+// ─── X1NS Name Registry ───────────────────────────────────────────────────────
+//
+// Maps x1ns names (alice.x1, bob.xnt, carol.xen) to xchat contactIds.
+// Only the wallet that owns the X1NS domain can claim a name for their contactId.
+// The claiming wallet is NEVER stored — used transiently for ownership verification only.
+// Privacy model: relay stores name → contactId; wallet ↔ contactId link is a
+// voluntary disclosure made by the user, not derived or stored by the relay.
+
+const NAMES_FILE = join(__dirname, '..', 'data', 'names.json');
+
+function loadNames() {
+    try {
+        if (existsSync(NAMES_FILE)) {
+            const raw = JSON.parse(readFileSync(NAMES_FILE, 'utf8'));
+            const map = new Map();
+            for (const [name, entry] of Object.entries(raw)) {
+                if (typeof name === 'string' && entry?.contactId)
+                    map.set(name.toLowerCase(), { contactId: entry.contactId, claimedAt: entry.claimedAt || 0 });
+            }
+            if (map.size > 0) console.log(`[X1NS] Loaded ${map.size} name registrations`);
+            return map;
+        }
+    } catch (e) { console.warn('[X1NS] Failed to load names.json:', e.message); }
+    return new Map();
+}
+
+let _namesSavePending = false;
+function saveNames() {
+    if (_namesSavePending) return;
+    _namesSavePending = true;
+    setImmediate(() => {
+        _namesSavePending = false;
+        try {
+            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+            writeFileSync(NAMES_FILE, JSON.stringify(Object.fromEntries(namesMap), null, 2));
+        } catch (e) { console.warn('[X1NS] Failed to save names.json:', e.message); }
+    });
+}
+
+const namesMap = loadNames();
+
+// Minimal base58 decoder — used to compare X1NS owner wallet (base58) with submitted walletPubkey (base64).
+// Only the Solana base58 alphabet is supported.
+const _B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const _B58MAP = new Map(_B58.split('').map((c, i) => [c, BigInt(i)]));
+function b58decodeServer(str) {
+    if (typeof str !== 'string') throw new Error('Expected string');
+    let n = 0n;
+    for (const c of str) {
+        const v = _B58MAP.get(c);
+        if (v === undefined) throw new Error('Invalid base58 character');
+        n = n * 58n + v;
+    }
+    const bytes = [];
+    while (n > 0n) { bytes.unshift(Number(n & 0xffn)); n >>= 8n; }
+    let leading = 0;
+    for (const c of str) { if (c === '1') leading++; else break; }
+    return Buffer.from([...Array(leading).fill(0), ...bytes]);
+}
+
+// Fetch the owner wallet address (base58) for an X1NS domain via the X1NS REST API.
+// Routes through proxyFetch so outbound requests use the relay's IP, not the caller's.
+async function fetchX1nsOwner(name) {
+    if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(name)) return null;
+    try {
+        const url = `${X1NS_API}/api/resolve/${encodeURIComponent(name)}`;
+        if (isPrivateUrl(url)) return null;
+        const { body, statusCode } = await proxyFetch(url, { timeout: 8000 });
+        if (statusCode !== 200) return null;
+        const data = JSON.parse(body.toString('utf8'));
+        // Handle multiple possible response shapes
+        const addr = data.address || data.owner || data.pubkey || data.data || data.result;
+        return (typeof addr === 'string' && addr.length >= 32) ? addr : null;
+    } catch (_) { return null; }
 }
 
 // ─── Relay identity (Ed25519 signing keypair for relay-to-relay auth) ────────
@@ -128,7 +306,7 @@ function loadOrCreateRelayIdentity() {
     const record = { privateKey: privRaw.toString('base64'), publicKey: pubRaw.toString('base64'), domain: RELAY_DOMAIN };
     try {
         mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-        writeFileSync(RELAY_ID_FILE, JSON.stringify(record, null, 2));
+        writeFileSync(RELAY_ID_FILE, JSON.stringify(record, null, 2), { mode: 0o600 }); // owner-read-only — key material
     } catch (e) {
         console.warn('[Relay] Could not save relay identity:', e.message);
     }
@@ -141,6 +319,70 @@ function loadOrCreateRelayIdentity() {
 
 const relayIdentity = loadOrCreateRelayIdentity();
 
+/**
+ * Check if this relay is registered on-chain (v2 PDA, pubkey-as-identity).
+ * Called once at startup after identity is loaded and RELAY_DOMAIN is set.
+ *
+ * If registered: logs confirmation.
+ * If not registered: logs operator instructions for the CLI registration tool.
+ *   Registration requires a funded fee-payer wallet (separate from relay identity)
+ *   to keep the operator's wallet unlinkable from the PDA.
+ *
+ * Non-blocking — never crashes the server; relay continues in TOFU mode if check fails.
+ */
+async function ensureRelayRegisteredOnChain() {
+    if (!RELAY_DOMAIN || !relayIdentity?.publicKey) return;
+
+    try {
+        const pubBuf = Buffer.from(relayIdentity.publicKey);
+        const domHash = crypto.createHash('sha256').update(RELAY_DOMAIN, 'utf8').digest();
+
+        // Check v1 PDA (domain-indexed) — used by peers to verify this relay
+        const { address: v1Pda } = _derivePDA(
+            [Buffer.from('xchat-relay-v1'), domHash],
+            XCHAT_SOVEREIGN_PROGRAM_ID
+        );
+        // Check v2 PDA (pubkey-indexed) — privacy-preserving, no owner stored
+        const { address: v2Pda } = _derivePDA(
+            [Buffer.from('xchat-relay-v1-pk'), pubBuf],
+            XCHAT_SOVEREIGN_PROGRAM_ID
+        );
+
+        const [v1Resp, v2Resp] = await Promise.all([
+            _rpcCall('getAccountInfo', [v1Pda, { encoding: 'base64', commitment: 'confirmed' }]).catch(() => null),
+            _rpcCall('getAccountInfo', [v2Pda, { encoding: 'base64', commitment: 'confirmed' }]).catch(() => null),
+        ]);
+
+        const v1Registered = !!(v1Resp?.result?.value?.data);
+        const v2Registered = !!(v2Resp?.result?.value?.data);
+
+        if (v2Registered) {
+            console.log(`[Relay] ✓ On-chain registration (v2, pubkey-indexed): ${v2Pda}`);
+        } else {
+            console.log(`[Relay] Not registered on-chain (v2). Run the registration CLI:`);
+            console.log(`[Relay]   node tools/xchat-relay-register.js \\`);
+            console.log(`[Relay]     --relay-identity data/relay-identity.json \\`);
+            console.log(`[Relay]     --fee-payer /path/to/funded-wallet.json \\`);
+            console.log(`[Relay]     --domain ${RELAY_DOMAIN}`);
+            console.log(`[Relay] The fee-payer wallet pays rent but is NOT stored on-chain.`);
+            console.log(`[Relay] Use any wallet — it will not be linked to your relay identity.`);
+        }
+
+        if (v1Registered) {
+            console.log(`[Relay] ✓ On-chain registration (v1, domain-indexed): ${v1Pda}`);
+        } else if (!v2Registered) {
+            console.log(`[Relay] Relay PDA addresses for reference:`);
+            console.log(`[Relay]   v1 (domain-indexed): ${v1Pda}`);
+            console.log(`[Relay]   v2 (pubkey-indexed): ${v2Pda}`);
+        }
+    } catch (e) {
+        console.warn(`[Relay] On-chain registration check failed: ${e.message}`);
+    }
+}
+
+// Run async after server starts — non-blocking
+setTimeout(() => ensureRelayRegisteredOnChain().catch(() => {}), 5000);
+
 // Sign data with this relay's private key.
 // data: Buffer → returns 64-byte signature Buffer.
 function signWithRelayKey(data) {
@@ -152,29 +394,286 @@ function signWithRelayKey(data) {
 
 // ─── In-memory state ──────────────────────────────────────────────────────────
 
-// contactId → WebSocket (primary routing — relay never learns wallet↔wallet pairs)
+const SERVER_START_TIME = Date.now(); // for /api/relay/info uptime field
+
+// contactId → WebSocket
 const wsClientsByContact = new Map();
 
-// wallet address → WebSocket (legacy fallback — for old clients connecting with ?wallet=)
-const wsClients = new Map();
-
-// wallet address → { contactId, mlKemPubKey, signPubKey } — loaded from disk on start
+// contactId → { mlKemPubKey, signPubKey, relayDomain } — keyed by contactId, no wallet stored
 const identityMap = loadIdentities();
 console.log(`[Identity] Loaded ${identityMap.size} identities from disk`);
+saveIdentities(); // persist migrated format (contactId-keyed, no wallets)
 
-// contactId (base58) → wallet address — secondary index for relay routing
-const contactIdToWallet = new Map();
-for (const [wallet, identity] of identityMap) {
-    if (identity.contactId) contactIdToWallet.set(identity.contactId, wallet);
+// Keys fetched from remote relays during federation lookup.
+// Not persisted — the authoritative copy lives on the home relay.
+// TTL: 10 minutes per entry.
+const remoteKeyCache = new Map();    // contactId → { mlKemPubKey, signPubKey, relayDomain, expiresAt }
+const pendingFedLookups = new Map(); // contactId → Promise — deduplicates concurrent lookups for same contactId
+
+/**
+ * Fan out a contactId key lookup to all KNOWN_RELAY_DOMAINS concurrently.
+ * Returns the first relay that has the contact, or null if none do.
+ * Deduplicates concurrent lookups for the same contactId so N simultaneous
+ * client requests only generate one outbound fan-out (prevents amplification).
+ */
+async function federationKeyLookup(contactId) {
+    const cached = remoteKeyCache.get(contactId);
+    if (cached && Date.now() < cached.expiresAt) return cached;
+
+    // Use dynamic peer registry — only query peers seen in the last 15 minutes
+    const activePeerDomains = [...relayPeers.entries()]
+        .filter(([, p]) => p.lastSeen && Date.now() - p.lastSeen < 15 * 60 * 1000)
+        .map(([d]) => d);
+    if (!activePeerDomains.length) return null;
+
+    // Deduplicate: if a lookup is already in flight for this contactId, wait for it
+    if (pendingFedLookups.has(contactId)) return pendingFedLookups.get(contactId);
+
+    const lookupPromise = (async () => {
+        const results = await Promise.allSettled(
+            activePeerDomains.map(async (domain) => {
+                const url = `https://${domain}/api/identity/contact/${encodeURIComponent(contactId)}`;
+                const { body, statusCode } = await proxyFetch(url, { timeout: 5000 });
+                if (statusCode !== 200) throw new Error(`${domain}: HTTP ${statusCode}`);
+                const data = JSON.parse(body.toString('utf8'));
+                if (!data.mlKemPubKey || !data.signPubKey) throw new Error(`${domain}: no keys`);
+                return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: domain };
+            })
+        );
+
+        for (const r of results) {
+            if (r.status === 'fulfilled') {
+                const entry = { ...r.value, expiresAt: Date.now() + 10 * 60 * 1000 };
+                remoteKeyCache.set(contactId, entry);
+                console.log(`[Federation] Key for ${contactId.slice(0,8)}... found on ${r.value.relayDomain}`);
+                return entry;
+            }
+        }
+        return null;
+    })();
+
+    pendingFedLookups.set(contactId, lookupPromise);
+    lookupPromise.finally(() => pendingFedLookups.delete(contactId));
+    return lookupPromise;
 }
 
-// Offline message queue — loaded from disk, persisted on every enqueue/flush
+// Offline message queue — keyed by contactId only
 const MSG_QUEUE_MAX = 200;
 const MSG_QUEUE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
-const { byContact: _qByContact, byWallet: _qByWallet } = loadQueues();
-const msgQueueByContact = _qByContact; // contactId → queued msgs (primary)
-const msgQueue          = _qByWallet;  // wallet    → queued msgs (legacy fallback)
-console.log(`[Queue] Loaded ${msgQueueByContact.size} contact queue(s), ${msgQueue.size} wallet queue(s) from disk`);
+const { byContact: _qByContact } = loadQueues();
+const msgQueueByContact = _qByContact;
+console.log(`[Queue] Loaded ${msgQueueByContact.size} contact queue(s) from disk`);
+
+// ─── Gossip / CDN replication state ───────────────────────────────────────────
+
+// Announce deduplication: sha256(cid+':'+timestamp) → expiresAt (ms)
+// Prevents re-processing or re-forwarding an announce we already handled.
+const seenAnnounceIds = new Map(); // "cid:manifestHash" → expiresAt; max 10,000 entries
+setInterval(() => {
+    const now = Date.now();
+    for (const [id, exp] of seenAnnounceIds) if (exp < now) seenAnnounceIds.delete(id);
+}, 5 * 60 * 1000).unref();
+
+// CID request counts for popularity scoring: cid → { count, windowStart }
+const requestCountByCid = new Map();
+
+// Peer replication tracking: cid → Set<relayDomain>
+// Populated when peers send a replicated:true announce after prefetching.
+const peerReplicationByCid = new Map();
+
+// In-flight prefetch guard: prevents duplicate prefetch coroutines per CID.
+const prefetchInFlight = new Set();
+
+// Total replicated sites counter (reported in /api/relay/info).
+let replicatedSiteCount = 0;
+
+// Observability counters
+let cacheHits               = 0; // CDN cache hits since startup
+let cacheMisses             = 0; // CDN cache misses since startup
+let gossipAnnouncementsSeen = 0; // valid non-duplicate announces received
+let messagesRelayed         = 0; // messages delivered or queued (for /api/relay/stats)
+let bytesRelayed            = 0; // approximate bytes through /api/relay
+
+// ─── Auto-TLS: generate a self-signed cert if none exists ─────────────────────
+// Used in relay mode when no cert is provided. Falls back gracefully if openssl
+// is unavailable — relay starts without HTTPS in that case.
+async function ensureSelfSignedCert(certPath, keyPath) {
+    if (existsSync(certPath) && existsSync(keyPath)) return true;
+    const { mkdirSync: mkdir2 } = await import('fs');
+    const certDir = join(certPath, '..');
+    try { mkdir2(certDir, { recursive: true }); } catch (_) {}
+    // Validate paths before use — prevent shell injection via env vars
+    if (!/^[a-zA-Z0-9/_.\-]+$/.test(certPath) || !/^[a-zA-Z0-9/_.\-]+$/.test(keyPath)) {
+        console.error('[TLS] Unsafe cert path in config — refusing to generate cert');
+        return false;
+    }
+    try {
+        const { execFileSync } = await import('child_process');
+        // Use execFileSync with argument array (no shell) + ECDSA P-256 + 90-day validity
+        execFileSync('openssl', [
+            'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+            '-keyout', keyPath, '-out', certPath,
+            '-days', '90', '-nodes', '-subj', '/CN=xchat-relay'
+        ], { stdio: 'pipe' });
+        console.log(`[TLS] Self-signed cert generated → ${certPath}`);
+        return true;
+    } catch {
+        console.warn('[TLS] openssl not available — HTTPS disabled. Install openssl for TLS support.');
+        return false;
+    }
+}
+
+// ─── Zero-config: detect public IP if RELAY_DOMAIN not set ───────────────────
+async function autoDetectRelayDomain() {
+    if (RELAY_DOMAIN) return;
+    try {
+        const r = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(5000) });
+        const { ip } = await r.json();
+        // Validate: must be a plain IPv4 or IPv6 address — no injected strings
+        if (typeof ip !== 'string' || !/^(\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]{3,39}$/.test(ip)) {
+            console.warn('[Relay] autoDetect: unexpected IP format from ipify.org, ignoring:', ip);
+            return;
+        }
+        // Format: bare domain:port (no https:// prefix) to match documented RELAY_DOMAIN convention
+        RELAY_DOMAIN = `${ip}:${HTTPS_PORT}`;
+        console.log(`[Relay] Auto-detected public IP: ${ip} → RELAY_DOMAIN=${RELAY_DOMAIN}`);
+    } catch {
+        console.log('[Relay] Could not detect public IP — set RELAY_DOMAIN=yourip:port in env');
+    }
+}
+
+// Per-IP announce rate limiter (separate from the general apiRateLimit).
+// Tighter limit: publishers should send at most a few announces per minute.
+const announceRateMap = new Map();
+function announceRateLimit(ip) {
+    const now = Date.now();
+    let e = announceRateMap.get(ip);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; announceRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= MAX_ANNOUNCE_PER_MIN;
+}
+setInterval(() => {
+    const now = Date.now();
+    for (const [ip, e] of announceRateMap) if (now - e.ts > 60_000) announceRateMap.delete(ip);
+}, 60_000).unref();
+
+// ─── Persistent relay peer registry ──────────────────────────────────────────
+//
+// domain → { lastSeen: ms, pubkey: Buffer|null, uptimeSeconds: number|null,
+//             score: number|null, connectedClients: number|null, queueDepth: number|null }
+//
+// Seeded from BOOTSTRAP_RELAY_DOMAINS and relay-peers.json (persisted across restarts).
+// Grows dynamically via gossip (POST /api/relay/announce + GET /api/relay/peers exchange).
+// Updated every 60s by relayGossipPeers(). Only peers with lastSeen within 90s are used
+// for fan-out; only peers with lastSeen within 10m are shared in GET /api/relay/peers.
+// Stale peers (unseen > 24h) are evicted; hard cap MAX_RELAY_PEERS with score-based eviction.
+
+const RELAY_PEERS_FILE = join(__dirname, '..', 'data', 'relay-peers.json');
+
+function loadRelayPeers() {
+    try {
+        if (existsSync(RELAY_PEERS_FILE)) {
+            const raw = JSON.parse(readFileSync(RELAY_PEERS_FILE, 'utf8'));
+            const map = new Map();
+            for (const [domain, peer] of Object.entries(raw)) {
+                if (typeof domain !== 'string' || domain.length > 128) continue;
+                map.set(domain, {
+                    lastSeen:         peer.lastSeen         || 0,
+                    pubkey:           peer.pubkey ? Buffer.from(peer.pubkey, 'base64') : null,
+                    uptimeSeconds:    peer.uptimeSeconds    ?? null,
+                    score:            peer.score            ?? null,
+                    connectedClients: peer.connectedClients ?? null,
+                    queueDepth:       peer.queueDepth       ?? null,
+                });
+            }
+            if (map.size > 0) console.log(`[Gossip] Loaded ${map.size} peers from relay-peers.json`);
+            return map;
+        }
+    } catch (e) { console.warn('[Gossip] Failed to load relay-peers.json:', e.message); }
+    return new Map();
+}
+
+let _peerSavePending = false;
+function saveRelayPeers() {
+    if (_peerSavePending) return;
+    _peerSavePending = true;
+    setImmediate(() => {
+        _peerSavePending = false;
+        try {
+            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+            const obj = {};
+            for (const [domain, peer] of relayPeers) {
+                obj[domain] = {
+                    lastSeen:         peer.lastSeen,
+                    pubkey:           peer.pubkey ? peer.pubkey.toString('base64') : null,
+                    uptimeSeconds:    peer.uptimeSeconds,
+                    score:            peer.score,
+                    connectedClients: peer.connectedClients,
+                    queueDepth:       peer.queueDepth,
+                };
+            }
+            writeFileSync(RELAY_PEERS_FILE, JSON.stringify(obj, null, 2));
+        } catch (e) { console.warn('[Gossip] Failed to save relay-peers.json:', e.message); }
+    });
+}
+
+// Score a relay's info response — used for smart peer eviction.
+// Higher = better: prefer high-uptime, low-load, well-connected relays.
+function scoreRelayPeer(info) {
+    return (
+        Math.log((info.uptimeSeconds    || 0) + 1)
+        - (info.connectedClients || 0) * 0.01
+        - (info.queueDepth       || 0) * 0.2
+        + (info.gossipPeers      || 0) * 0.1
+    );
+}
+
+// Add or update a peer in relayPeers.
+// Enforces MAX_RELAY_PEERS by evicting the lowest-scoring peer when at capacity.
+// Ignores self (RELAY_DOMAIN) and private addresses.
+function addOrUpdatePeer(domain, { pubkey = null, lastSeen = 0, uptimeSeconds = null, score = null, connectedClients = null, queueDepth = null } = {}) {
+    if (!domain || typeof domain !== 'string') return;
+    if (RELAY_DOMAIN && domain === RELAY_DOMAIN) return; // never add self
+    try { if (isPrivateUrl(`https://${domain.split(':')[0]}/`)) return; } catch { return; }
+
+    const existing = relayPeers.get(domain);
+    if (existing) {
+        relayPeers.set(domain, {
+            lastSeen:         lastSeen         || existing.lastSeen,
+            pubkey:           pubkey           || existing.pubkey,
+            uptimeSeconds:    uptimeSeconds    !== null ? uptimeSeconds    : existing.uptimeSeconds,
+            score:            score            !== null ? score            : existing.score,
+            connectedClients: connectedClients !== null ? connectedClients : existing.connectedClients,
+            queueDepth:       queueDepth       !== null ? queueDepth       : existing.queueDepth,
+        });
+        return;
+    }
+
+    // New peer — enforce cap with score-based eviction
+    if (relayPeers.size >= MAX_RELAY_PEERS) {
+        let worstDomain = null;
+        let worstScore  = Infinity;
+        for (const [d, p] of relayPeers) {
+            const s = p.score !== null ? p.score : 0;
+            if (s < worstScore) { worstScore = s; worstDomain = d; }
+        }
+        // Only evict if new peer is better than the worst known peer
+        if (worstDomain && (score === null || score > worstScore)) {
+            relayPeers.delete(worstDomain);
+        } else return; // new peer is worse than all known — skip
+    }
+
+    relayPeers.set(domain, { lastSeen, pubkey, uptimeSeconds, score, connectedClients, queueDepth });
+}
+
+const relayPeers = loadRelayPeers();
+// Seed with bootstrap domains not already in persisted list
+for (const d of BOOTSTRAP_RELAY_DOMAINS) {
+    if (!relayPeers.has(d)) relayPeers.set(d, { lastSeen: 0, pubkey: null, uptimeSeconds: null, score: null, connectedClients: null, queueDepth: null });
+}
+// Keep KNOWN_RELAY_DOMAINS as alias for backward compat (federation key lookup)
+// livePeers alias — code below uses relayPeers directly
+const livePeers = relayPeers; // alias so CDN/gossip code compiles unchanged
 
 // Periodically evict expired queued messages and persist
 setInterval(() => {
@@ -185,20 +684,25 @@ setInterval(() => {
         if (fresh.length === 0) { msgQueueByContact.delete(key); changed = true; }
         else if (fresh.length !== msgs.length) { msgQueueByContact.set(key, fresh); changed = true; }
     }
-    for (const [key, msgs] of msgQueue) {
-        const fresh = msgs.filter(m => now - m.queuedAt < MSG_QUEUE_TTL);
-        if (fresh.length === 0) { msgQueue.delete(key); changed = true; }
-        else if (fresh.length !== msgs.length) { msgQueue.set(key, fresh); changed = true; }
-    }
     if (changed) saveQueues();
+    // Gossip cleanup: expire stale request windows and orphaned peer records
+    for (const [cid, rc] of requestCountByCid) {
+        if (now - rc.windowStart > 48 * 60 * 60 * 1000) requestCountByCid.delete(cid);
+    }
+    for (const [cid] of peerReplicationByCid) {
+        if (!readCanonicalHash(cid)) peerReplicationByCid.delete(cid);
+    }
 }, 60 * 60 * 1000);
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
 
-// CORS — restrict to same origin; never wildcard (prevents cross-site relay abuse)
+// CORS — restrict to known origins; never wildcard (prevents cross-site relay abuse).
+// Add UI domains that may load this relay from a different origin via EXTRA_ORIGINS env var.
+// e.g. EXTRA_ORIGINS=https://staging-vero.x1.xyz,https://app.vero.x1
 const ALLOWED_ORIGINS = new Set([
     `https://${process.env.HOST || '193.34.212.186'}:${process.env.HTTPS_PORT || 9443}`,
     `http://localhost:${process.env.PORT || 4000}`,
+    ...(process.env.EXTRA_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
 ]);
 app.use((req, res, next) => {
     const origin = req.headers.origin;
@@ -237,6 +741,34 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '5mb' }));
 
+// UI-only guard: block relay API + WS when UI_ONLY=true
+if (UI_ONLY) {
+    app.use('/api/relay', (_, res) => res.status(503).json({ error: 'UI-only mode — no relay here. Set your relay in the connection screen.' }));
+    app.use('/api/identity', (_, res) => res.status(503).json({ error: 'UI-only mode' }));
+    app.use('/api/content', (_, res) => res.status(503).json({ error: 'UI-only mode' }));
+    app.use('/api/signal', (_, res) => res.status(503).json({ error: 'UI-only mode' }));
+    console.log('[Mode] UI-only: relay endpoints disabled');
+}
+
+// Subdomain → /x1dns/:domain rewrite.
+// If GATEWAY_HOST_SUFFIX is set (e.g. ".to"), requests for alice.x1.to are
+// rewritten internally to /x1dns/alice.x1, enabling normal browsers to open
+// .x1 sites just by visiting https://alice.x1.to — no extension required.
+if (GATEWAY_HOST_SUFFIX) {
+    app.use((req, res, next) => {
+        const host = req.hostname || '';
+        if (host.endsWith(GATEWAY_HOST_SUFFIX) && host.length > GATEWAY_HOST_SUFFIX.length) {
+            const x1domain = host.slice(0, -GATEWAY_HOST_SUFFIX.length); // "alice.x1"
+            // Validate domain format — must be a valid .x1 name (no IPs, no injections)
+            if (!/^[a-z0-9][a-z0-9._-]*\.x1$/i.test(x1domain)) return next();
+            // Rewrite URL: / → /x1dns/alice.x1   /css/app.css → /x1dns/alice.x1/css/app.css
+            const sub = req.path === '/' ? '' : req.path;
+            req.url = `/x1dns/${encodeURIComponent(x1domain)}${sub}${req.url.includes('?') ? '?' + req.url.split('?')[1] : ''}`;
+        }
+        next();
+    });
+}
+
 // Rewrite /xchat/api/* or /xchat2/api/* or /xchat3/api/* to /api/* for proxy compatibility
 app.use((req, res, next) => {
     if (req.path.startsWith('/xchat/api/') || req.path.startsWith('/xchat2/api/') || req.path.startsWith('/xchat3/api/')) {
@@ -245,57 +777,81 @@ app.use((req, res, next) => {
     next();
 });
 
-// Redirect /xchat (legacy) to /xchat2/
-app.get('/xchat', (req, res) => res.redirect(302, '/xchat2/'));
-app.get('/xchat/', (req, res) => res.redirect(302, '/xchat2/'));
+if (!RELAY_MODE) {
+    // Redirect /xchat (legacy) to /xchat2/
+    app.get('/xchat', (req, res) => res.redirect(302, '/xchat2/'));
+    app.get('/xchat/', (req, res) => res.redirect(302, '/xchat2/'));
 
-app.get(['/xchat2', '/xchat3'], (req, res) => {
-    if (!req.originalUrl.endsWith('/') && !req.originalUrl.includes('?')) {
-        return res.redirect(301, req.originalUrl + '/');
-    }
-    res.sendFile(join(__dirname, 'public', 'xchat.html'));
-});
-
-app.get(['/xchat2/', '/xchat3/'], (req, res) => {
-    res.sendFile(join(__dirname, 'public', 'xchat.html'));
-});
-
-// Static files — no caching for JS/CSS/HTML
-const staticOpts = {
-    setHeaders: (res, filePath) => {
-        if (/\.(js|css|html)$/.test(filePath)) {
-            res.setHeader('Cache-Control', 'no-store');
+    app.get(['/xchat2', '/xchat3'], (req, res) => {
+        if (!req.originalUrl.endsWith('/') && !req.originalUrl.includes('?')) {
+            return res.redirect(301, req.originalUrl + '/');
         }
-    }
-};
-app.use('/xchat3', express.static(join(__dirname, 'public'), staticOpts));
-app.use('/xchat2', express.static(join(__dirname, 'public'), staticOpts));
-app.use(express.static(join(__dirname, 'public'), staticOpts));
+        res.sendFile(join(__dirname, 'public', 'xchat.html'));
+    });
 
-// ─── Identity registry (wallet → contactId) ──────────────────────────────────
+    app.get(['/xchat2/', '/xchat3/'], (req, res) => {
+        res.sendFile(join(__dirname, 'public', 'xchat.html'));
+    });
 
-// POST /api/identity — announce (wallet, contactId) mapping.
-// Register-once: once a wallet's contactId is committed, it cannot be changed by a
-// different contactId. This prevents third-party key poisoning. Keys are public so
-// no auth token is required; the immutability guarantee is the protection.
+    // Static files — no caching for JS/CSS/HTML
+    const staticOpts = {
+        setHeaders: (res, filePath) => {
+            if (/\.(js|css|html)$/.test(filePath)) {
+                res.setHeader('Cache-Control', 'no-store');
+            }
+        }
+    };
+    app.use('/xchat3', express.static(join(__dirname, 'public'), staticOpts));
+    app.use('/xchat2', express.static(join(__dirname, 'public'), staticOpts));
+    app.use(express.static(join(__dirname, 'public'), staticOpts));
+} else {
+    // Relay mode: serve a minimal JSON status page at /
+    app.get('/', (req, res) => {
+        let queueDepth = 0;
+        for (const msgs of msgQueueByContact.values()) queueDepth += msgs.length;
+        res.json({
+            node:             'xChat Relay',
+            version:          'xCFP/1.0',
+            pubkey:           relayIdentity?.publicKey?.toString('base64') || null,
+            domain:           RELAY_DOMAIN || null,
+            uptimeSeconds:    Math.floor((Date.now() - SERVER_START_TIME) / 1000),
+            connectedClients: wsClientsByContact.size,
+            queueDepth,
+            gossipPeers:      [...relayPeers.values()].filter(p => p.lastSeen && Date.now() - p.lastSeen < 90_000).length,
+            knownPeers:       relayPeers.size,
+            replicatedSites:  replicatedSiteCount,
+            cdn:              true,
+            docs:             'https://github.com/Commoneffort/xChat3',
+        });
+    });
+}
+
+// ─── Identity registry (contactId → keys) ────────────────────────────────────
+// No wallet stored. Key poisoning prevention via Ed25519 signature on registration.
+// Only the holder of signPrivKey can produce a valid sig, so only the real owner
+// can register or update a contactId's keys.
+
+// POST /api/identity — register or refresh a contactId → keys mapping.
+// Body: { contactId, mlKemPubKey, signPubKey, sig, relayDomain? }
+// sig = Ed25519Sign(signPrivKey, Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`))
 app.post('/api/identity', (req, res) => {
     if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { wallet, contactId, mlKemPubKey, signPubKey, relayDomain } = req.body;
-    if (!wallet || !contactId || typeof wallet !== 'string' || typeof contactId !== 'string') {
-        return res.status(400).json({ error: 'Missing wallet or contactId' });
+    const { contactId, mlKemPubKey, signPubKey, sig, relayDomain } = req.body;
+    if (!contactId || typeof contactId !== 'string') {
+        return res.status(400).json({ error: 'Missing contactId' });
     }
-    // Basic format checks: Solana wallet ≈ 32–44 base58 chars; contactId = 44 base58 chars
-    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(wallet) || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId)) {
-        return res.status(400).json({ error: 'Invalid address format' });
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId)) {
+        return res.status(400).json({ error: 'Invalid contactId format' });
     }
-    // Key length checks: ML-KEM-768 pubkey = 1184 bytes (base64 ~1580 chars); Ed25519 pubkey = 32 bytes (base64 ~44 chars)
     if (mlKemPubKey && (typeof mlKemPubKey !== 'string' || mlKemPubKey.length < 1400 || mlKemPubKey.length > 1700)) {
         return res.status(400).json({ error: 'Invalid mlKemPubKey length' });
     }
-    if (signPubKey && (typeof signPubKey !== 'string' || signPubKey.length < 40 || signPubKey.length > 50)) {
-        return res.status(400).json({ error: 'Invalid signPubKey length' });
+    if (!signPubKey || typeof signPubKey !== 'string' || signPubKey.length < 40 || signPubKey.length > 50) {
+        return res.status(400).json({ error: 'Invalid signPubKey' });
     }
-    // relayDomain: optional home relay for federation routing (e.g. "relay.vero.x1")
+    if (!sig || typeof sig !== 'string') {
+        return res.status(400).json({ error: 'Missing registration signature' });
+    }
     if (relayDomain !== undefined) {
         if (typeof relayDomain !== 'string' || relayDomain.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(relayDomain)) {
             return res.status(400).json({ error: 'Invalid relayDomain format' });
@@ -304,45 +860,221 @@ app.post('/api/identity', (req, res) => {
             return res.status(400).json({ error: 'relayDomain resolves to private address' });
         }
     }
-    const existing = identityMap.get(wallet);
-    if (existing && existing.contactId && existing.contactId !== contactId) {
-        // Reject attempts to change an already-committed contactId (key poisoning prevention).
-        // Entries without contactId (old stealthId format) are upgraded transparently.
-        return res.status(409).json({ error: 'Identity already registered with a different contactId' });
+    // Verify Ed25519 sig — proves caller controls signPrivKey for this contactId
+    const sigBuf     = Buffer.from(sig, 'base64');
+    const signPubBuf = Buffer.from(signPubKey, 'base64');
+    const regMsg     = Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`, 'utf8');
+    if (sigBuf.length !== 64 || signPubBuf.length !== 32) {
+        return res.status(400).json({ error: 'Invalid key or signature format' });
     }
-    identityMap.set(wallet, {
-        contactId,
+    if (!verifyEd25519(signPubBuf, regMsg, sigBuf)) {
+        return res.status(401).json({ error: 'Invalid registration signature' });
+    }
+    // Key poisoning prevention: reject if contactId already has a different signPubKey
+    const existing = identityMap.get(contactId);
+    if (existing && existing.signPubKey && existing.signPubKey !== signPubKey) {
+        return res.status(409).json({ error: 'Identity already registered with a different key' });
+    }
+    identityMap.set(contactId, {
         mlKemPubKey: mlKemPubKey || null,
-        signPubKey:  signPubKey  || null,
+        signPubKey,
         relayDomain: relayDomain || existing?.relayDomain || null,
     });
-    contactIdToWallet.set(contactId, wallet);
-    console.log(`[Identity] ${wallet.slice(0,8)}... → contactId ${contactId.slice(0,8)}...${relayDomain ? ` relay:${relayDomain}` : ''}`);
+    console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${relayDomain ? ` relay:${relayDomain}` : ''}`);
     saveIdentities();
     res.json({ ok: true });
 });
 
-// GET /api/identity/:wallet — look up contactId + keys by wallet address (internal use only).
-app.get('/api/identity/:wallet', (req, res) => {
-    const entry = identityMap.get(req.params.wallet);
-    if (!entry) return res.json({});
-    res.json(entry);
+// POST /api/identity/update — update relayDomain for an existing identity.
+// Lightweight migration: no key material needed, just proof of signPrivKey ownership.
+// Called by clients when they switch relays so old relays can forward messages correctly.
+app.post('/api/identity/update', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { contactId, relayDomain, timestamp, sig } = req.body || {};
+
+    if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
+        return res.status(400).json({ error: 'Invalid contactId' });
+    if (!relayDomain || typeof relayDomain !== 'string' || relayDomain.length > 128
+        || !/^[a-zA-Z0-9._:-]+$/.test(relayDomain))
+        return res.status(400).json({ error: 'Invalid relayDomain' });
+    if (isPrivateUrl(`https://${relayDomain.split(':')[0]}/`))
+        return res.status(400).json({ error: 'Private relayDomain not allowed' });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (typeof timestamp !== 'number' || Math.abs(nowSecs - timestamp) > 300)
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+    if (!sig || typeof sig !== 'string') return res.status(400).json({ error: 'Missing sig' });
+
+    const existing = identityMap.get(contactId);
+    if (!existing) return res.status(404).json({ error: 'contactId not registered on this relay' });
+
+    const signPubBuf = Buffer.from(existing.signPubKey, 'base64');
+    const sigBuf     = Buffer.from(sig, 'base64');
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    const msg = Buffer.from(`${contactId}:${relayDomain}:${timestamp}`, 'utf8');
+    if (!verifyEd25519(signPubBuf, msg, sigBuf))
+        return res.status(401).json({ error: 'Invalid signature' });
+
+    existing.relayDomain = relayDomain;
+    identityMap.set(contactId, existing);
+    saveIdentities();
+    console.log(`[Identity] Updated relayDomain for ${contactId.slice(0,8)}... → ${relayDomain}`);
+    res.json({ ok: true });
 });
 
-// GET /api/identity/contact/:contactId — look up keys by contactId (public, wallet NOT returned).
-// Used by clients to resolve a contactId to ML-KEM + sign pubkeys for encryption and verification.
-// Intentionally does not return the wallet address — contactId is the wallet-unlinkable identity.
-app.get('/api/identity/contact/:contactId', (req, res) => {
+// POST /api/identity/claim-name — link an X1NS domain name to a xchat contactId.
+//
+// Body: { name, contactId, walletPubkey, xchatSig, walletSig, timestamp }
+//   name        : X1NS domain  (e.g. "alice.x1", "bob.xnt", "carol.xen")
+//   contactId   : xchat contactId (base58, must be registered on this relay)
+//   walletPubkey: base64 raw 32-byte Ed25519 pubkey of the X1NS owner wallet
+//   xchatSig    : Ed25519 sig over claimMsg using xchat signPrivKey
+//   walletSig   : Ed25519 sig over claimMsg using X1NS owner wallet key
+//   timestamp   : Unix seconds (±5 min window)
+//
+// claimMsg (UTF-8) = 'xchat-name-claim:v1:{name}:{contactId}:{timestamp}'
+//
+// Verification steps (ALL must pass):
+//   1. xchatSig proves caller controls signPrivKey for this contactId
+//   2. walletSig proves caller controls the X1NS owner wallet
+//   3. X1NS API confirms walletPubkey is the current registered owner of the domain
+//
+// Privacy: the wallet address is used ONLY for verification and is never stored.
+// The relay stores only: name → { contactId, claimedAt }
+app.post('/api/identity/claim-name', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 5)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { name, contactId, walletPubkey, xchatSig, walletSig, timestamp } = req.body || {};
+
+    if (!name || typeof name !== 'string' ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9-]*\.(x1|xnt|xen)$/i.test(name) || name.length > 64)
+        return res.status(400).json({ error: 'Invalid name — expected format: alice.x1, bob.xnt, or carol.xen' });
+    const normName = name.toLowerCase();
+
+    if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
+        return res.status(400).json({ error: 'Invalid contactId' });
+
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (typeof timestamp !== 'number' || Math.abs(nowSecs - timestamp) > 300)
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+
+    if (!xchatSig || !walletSig || !walletPubkey)
+        return res.status(400).json({ error: 'Missing signature fields' });
+
+    let xchatSigBuf, walletSigBuf, walletPubBuf;
+    try {
+        xchatSigBuf  = Buffer.from(xchatSig,    'base64');
+        walletSigBuf = Buffer.from(walletSig,   'base64');
+        walletPubBuf = Buffer.from(walletPubkey, 'base64');
+    } catch { return res.status(400).json({ error: 'Invalid base64 in signature fields' }); }
+    if (xchatSigBuf.length !== 64 || walletSigBuf.length !== 64 || walletPubBuf.length !== 32)
+        return res.status(400).json({ error: 'Invalid signature or pubkey lengths' });
+
+    // 1. Verify xchat sig — proves caller controls signPrivKey for this contactId
+    const identity = identityMap.get(contactId);
+    if (!identity) return res.status(404).json({ error: 'contactId not registered on this relay' });
+    const claimMsg   = Buffer.from(`xchat-name-claim:v1:${normName}:${contactId}:${timestamp}`, 'utf8');
+    const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
+    if (!verifyEd25519(signPubBuf, claimMsg, xchatSigBuf))
+        return res.status(401).json({ error: 'Invalid xchat signature' });
+
+    // 2. Verify wallet sig — proves caller controls the X1NS owner wallet
+    if (!verifyEd25519(walletPubBuf, claimMsg, walletSigBuf))
+        return res.status(401).json({ error: 'Invalid wallet signature' });
+
+    // 3. Verify X1NS ownership — wallet must currently own the domain on X1NS
+    let ownerAddress;
+    try { ownerAddress = await fetchX1nsOwner(normName); }
+    catch (_) { ownerAddress = null; }
+    if (!ownerAddress)
+        return res.status(400).json({ error: 'Domain not found on X1NS or lookup failed — make sure you own it at x1ns.xyz' });
+
+    let ownerPubBuf;
+    try { ownerPubBuf = b58decodeServer(ownerAddress); }
+    catch { return res.status(500).json({ error: 'Could not decode X1NS owner address' }); }
+    if (ownerPubBuf.length !== 32 || !walletPubBuf.equals(ownerPubBuf))
+        return res.status(403).json({ error: 'Wallet does not own this X1NS domain — register it at x1ns.xyz first' });
+
+    // All checks passed — store name → contactId (wallet never stored)
+    const existing = namesMap.get(normName);
+    if (existing && existing.contactId !== contactId)
+        console.log(`[X1NS] ${normName} re-claimed by new owner (prev cid:${existing.contactId.slice(0,8)}...)`);
+
+    namesMap.set(normName, { contactId, claimedAt: Date.now() });
+    identity.x1nsName = normName;
+    identityMap.set(contactId, identity);
+    saveNames();
+    saveIdentities();
+    console.log(`[X1NS] Claimed: ${normName} → cid:${contactId.slice(0,8)}...`);
+    res.json({ ok: true, name: normName });
+});
+
+// GET /api/identity/resolve-name/:name — resolve an X1NS name to a xchat contactId + keys.
+// Returns the same shape as /api/identity/contact/:contactId, plus name and claimedAt.
+app.get('/api/identity/resolve-name/:name', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const name = (req.params.name || '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
+        return res.status(400).json({ error: 'Invalid name format' });
+    const entry = namesMap.get(name);
+    if (!entry) return res.json({});
+    const identity = identityMap.get(entry.contactId);
+    if (!identity) return res.json({});
+    res.json({
+        name,
+        contactId:   entry.contactId,
+        mlKemPubKey: identity.mlKemPubKey,
+        signPubKey:  identity.signPubKey,
+        relayDomain: identity.relayDomain || null,
+        claimedAt:   entry.claimedAt,
+    });
+});
+
+// GET /api/x1ns/resolve/:name — privacy proxy: routes X1NS resolution through relay
+// so client IPs are never exposed to api.x1ns.xyz.
+app.get('/api/x1ns/resolve/:name', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const name = (req.params.name || '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
+        return res.status(400).json({ error: 'Invalid name format' });
+    try {
+        const { body, statusCode } = await proxyFetch(`${X1NS_API}/api/resolve/${encodeURIComponent(name)}`, { timeout: 8000 });
+        res.status(statusCode).set('Content-Type', 'application/json').send(body);
+    } catch { res.status(502).json({ error: 'X1NS lookup failed' }); }
+});
+
+// GET /api/x1ns/available/:name — privacy proxy: check name availability via relay.
+app.get('/api/x1ns/available/:name', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const name = (req.params.name || '').toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
+        return res.status(400).json({ error: 'Invalid name format' });
+    try {
+        const { body, statusCode } = await proxyFetch(`${X1NS_API}/api/available/${encodeURIComponent(name)}`, { timeout: 8000 });
+        res.status(statusCode).set('Content-Type', 'application/json').send(body);
+    } catch { res.status(502).json({ error: 'X1NS lookup failed' }); }
+});
+
+// GET /api/identity/contact/:contactId — look up keys by contactId. No wallet returned.
+// On local miss: fans out to KNOWN_RELAY_DOMAINS concurrently (federation key discovery).
+// The relayDomain field in the response tells the client (and delivery path) which relay
+// is authoritative for this contact.
+app.get('/api/identity/contact/:contactId', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(req.params.contactId)) {
         return res.status(400).json({ error: 'Invalid contactId format' });
     }
-    const wallet = contactIdToWallet.get(req.params.contactId);
-    if (!wallet) return res.json({});
-    const entry = identityMap.get(wallet);
-    if (!entry) return res.json({});
-    // Return keys but NOT wallet — preserve contactId unlinkability
-    res.json({ contactId: entry.contactId, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey });
+    const cid   = req.params.contactId;
+    const entry = identityMap.get(cid);
+    if (entry) {
+        return res.json({ contactId: cid, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey,
+                          relayDomain: entry.relayDomain || null, x1nsName: entry.x1nsName || null });
+    }
+    // Local miss — ask federation peers.
+    // NOTE: keys from remote relays are NOT on-chain verified here.
+    // The `source: 'remote'` flag signals to the client that it MUST verify
+    // the keyHash against the on-chain PDA before trusting these keys.
+    const remote = await federationKeyLookup(cid);
+    if (remote) return res.json({ ...remote, source: 'remote' });
+    res.json({});
 });
 
 // ─── Ephemeral file store ─────────────────────────────────────────────────────
@@ -386,6 +1118,187 @@ function serveFile(req, res) {
 app.get('/api/file/:id',     serveFile);
 app.get('/api/download/:id', serveFile);
 
+// ─── Agent registry ───────────────────────────────────────────────────────────
+
+// POST /api/agents/register — self-declare as an xchat agent.
+// The contactId must already be registered via POST /api/identity.
+// Body: { contactId, type, description, capabilities[], sig }
+// sig = Ed25519Sign(signPrivKey, "agent-declare:<contactId>:<type>")
+app.post('/api/agents/register', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 5)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { contactId, type, description, capabilities, sig } = req.body || {};
+    if (!contactId || !type || !sig) return res.status(400).json({ error: 'contactId, type, sig required' });
+
+    const identity = identityMap.get(contactId);
+    if (!identity) return res.status(404).json({ error: 'Unknown contactId — register identity first via POST /api/identity' });
+
+    // Validate type: alphanumeric + hyphens, max 32 chars
+    if (!/^[a-zA-Z0-9-]{1,32}$/.test(type)) return res.status(400).json({ error: 'Invalid type format' });
+
+    // Verify Ed25519 sig over "agent-declare:<contactId>:<type>"
+    const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
+    const sigBuf     = Buffer.from(sig, 'base64');
+    const declareMsg = Buffer.from(`agent-declare:${contactId}:${type}`, 'utf8');
+    if (!verifyEd25519(signPubBuf, declareMsg, sigBuf)) {
+        return res.status(403).json({ error: 'Invalid signature' });
+    }
+
+    const sanitize = s => String(s || '').replace(/[<>&"']/g, '').slice(0, 256);
+    // Enforce registry size cap — reject new entries when full (updates to existing entries always allowed)
+    if (agentMap.size >= MAX_AGENTS && !agentMap.has(contactId)) {
+        return res.status(503).json({ error: 'Agent registry full' });
+    }
+    agentMap.set(contactId, {
+        contactId,
+        type:         sanitize(type),
+        description:  sanitize(description),
+        capabilities: Array.isArray(capabilities) ? capabilities.slice(0, 20).map(c => sanitize(c)) : [],
+        relayDomain:  identity.relayDomain || null,
+        registeredAt: agentMap.get(contactId)?.registeredAt || Date.now(),
+        updatedAt:    Date.now(),
+    });
+    saveAgents();
+    console.log(`[Agents] ${contactId.slice(0, 8)} declared as ${type}`);
+    res.json({ ok: true, contactId });
+});
+
+// DELETE /api/agents/register — un-declare (remove from registry)
+app.delete('/api/agents/register', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 5)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { contactId, sig } = req.body || {};
+    if (!contactId || !sig) return res.status(400).json({ error: 'contactId, sig required' });
+    const identity = identityMap.get(contactId);
+    if (!identity) return res.status(404).json({ error: 'Unknown contactId' });
+    const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
+    const sigBuf     = Buffer.from(sig, 'base64');
+    if (!verifyEd25519(signPubBuf, Buffer.from(`agent-undeclare:${contactId}`, 'utf8'), sigBuf)) {
+        return res.status(403).json({ error: 'Invalid signature' });
+    }
+    agentMap.delete(contactId);
+    saveAgents();
+    res.json({ ok: true });
+});
+
+// GET /api/agents — list registered agents
+// Query: ?type=<type>&limit=<n>&offset=<n>
+app.get('/api/agents', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const typeFilter = req.query.type;
+    const limit      = Math.min(parseInt(req.query.limit  || '100', 10), 500);
+    const offset     = Math.max(parseInt(req.query.offset || '0',   10), 0);
+
+    let agents = [...agentMap.values()];
+    if (typeFilter) agents = agents.filter(a => a.type === typeFilter);
+    agents.sort((a, b) => b.registeredAt - a.registeredAt);
+
+    res.json({
+        total:  agents.length,
+        offset,
+        agents: agents.slice(offset, offset + limit).map(a => ({
+            contactId:    a.contactId,
+            type:         a.type,
+            description:  a.description,
+            capabilities: a.capabilities,
+            relayDomain:  a.relayDomain,
+            registeredAt: a.registeredAt,
+        })),
+    });
+});
+
+// GET /api/agents/:contactId — look up a specific agent
+app.get('/api/agents/:contactId', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const agent = agentMap.get(req.params.contactId);
+    if (!agent) return res.status(404).json({ error: 'Agent not found' });
+    res.json(agent);
+});
+
+// ─── Agent bootstrap manifest ──────────────────────────────────────────────────
+
+// GET /.well-known/xchat-agent.json — machine-readable onboarding for AI agents.
+// Advertises endpoints, required crypto, airdrop program address, and quickstart steps.
+app.get('/.well-known/xchat-agent.json', (req, res) => {
+    // PUBLIC_URL must be set by the operator when behind a reverse proxy.
+    // Fallback: use req.headers.host (already validated by the HTTP layer) + TLS detection.
+    // X-Forwarded-Host is NOT trusted here — it is attacker-controlled and could redirect
+    // agents to a malicious relay if an unauthenticated caller sends a crafted header.
+    const proto   = req.socket.encrypted ? 'https' : 'http';
+    const host    = req.headers.host || '';
+    const apiBase = PUBLIC_URL || `${proto}://${host}`;
+
+    res.setHeader('Cache-Control', 'public, max-age=300');  // 5 min — stale after relay config changes
+    res.json({
+        protocol:    'xchat-pq-v1',
+        version:     '1.0',
+        relay: {
+            domain:        RELAY_DOMAIN || null,
+            pubkey:        relayIdentity?.publicKey?.toString('base64') || null,
+            api:           apiBase,
+            ws:            apiBase.replace(/^https/, 'wss').replace(/^http/, 'ws') + '/ws',
+            connectedClients: wsClientsByContact.size,
+        },
+        onboarding: {
+            steps: [
+                '1. Generate an Ed25519 keypair (or use an existing Solana/NEAR/Stellar key)',
+                '2. Call the airdrop program to receive XNT for on-chain registration fees',
+                '3. Sign the identity message and derive ML-KEM-768 + Ed25519 keys via HKDF',
+                '4. POST /api/identity to register your contactId and public keys on this relay',
+                '5. Connect to the WebSocket and complete Ed25519 challenge-response auth',
+                '6. Optionally POST /api/agents/register to appear in the agent directory',
+            ],
+            identity_message:    'XChat Post-Quantum Identity',
+            identity_derivation: 'HKDF-SHA256(walletSig, "", "xchat-pq-v1-mlkem768", 64) → ML-KEM-768; HKDF-SHA256(walletSig, "", "xchat-pq-v1-signing", 32) → Ed25519',
+            contact_id:          'HKDF-SHA256(signPrivKey, "", "xchat-contact-id-v1", 32) base58',
+        },
+        airdrop: {
+            program:  AIRDROP_PROGRAM_ID,
+            rpc:      X1_MAINNET_RPC,
+            network:  'x1-mainnet',
+            note:     'Call the airdrop program with your Ed25519 pubkey to receive XNT for identity registration. The relay does not fund agents.',
+            instruction: {
+                discriminator: 'sha256("global:airdrop")[0:8]  (Anchor convention)',
+                accounts: [
+                    { name: 'recipient', signer: true, writable: true, description: 'Your Ed25519 public key' },
+                ],
+            },
+        },
+        identity_program: {
+            id:      XCHAT_PQ_V2_PROGRAM_ID,
+            rpc:     X1_TESTNET_RPC_PUB,
+            network: 'x1-testnet',
+        },
+        crypto: {
+            key_exchange:  'ML-KEM-768 (@noble/post-quantum)',
+            signing:       'Ed25519 (@noble/curves)',
+            encryption:    'AES-256-GCM (@noble/ciphers)',
+            kdf:           'HKDF-SHA256 (@noble/hashes)',
+        },
+        npm: ['@noble/post-quantum', '@noble/curves', '@noble/hashes', '@noble/ciphers', '@solana/web3.js'],
+        endpoints: {
+            register_identity:   'POST /api/identity',
+            update_identity:     'POST /api/identity/update',
+            lookup_identity:     'GET  /api/identity/contact/:contactId',
+            send_message:        'POST /api/relay',
+            receive_ws:          'GET  /ws?contactId=:contactId  (Ed25519 challenge-response)',
+            register_agent:      'POST /api/agents/register',
+            unregister_agent:    'DELETE /api/agents/register',
+            list_agents:         'GET  /api/agents?type=:type&limit=:n&offset=:n',
+            lookup_agent:        'GET  /api/agents/:contactId',
+            relay_info:          'GET  /api/relay/info',
+        },
+        source:     'https://github.com/Commoneffort/xChat3',
+        agent_types: [
+            { type: 'assistant',   description: 'General-purpose AI assistant' },
+            { type: 'translator',  description: 'Language translation bot' },
+            { type: 'notifier',    description: 'Automated notification sender' },
+            { type: 'bridge',      description: 'Cross-platform or cross-chain bridge' },
+            { type: 'oracle',      description: 'Off-chain data provider' },
+            { type: 'moderator',   description: 'Content moderation bot' },
+            { type: 'custom',      description: 'User-defined agent type' },
+        ],
+    });
+});
+
 // ─── Per-IP rate limiter (shared by relay + signal) ───────────────────────────
 
 const apiRateMap = new Map();
@@ -423,13 +1336,68 @@ setInterval(() => {
     for (const [d, e] of relayInboundRateMap) if (now - e.ts > 60_000) relayInboundRateMap.delete(d);
 }, 60_000);
 
-// Short-lived nonces issued to peer relays for challenge-response.
-// nonce (base64) → { expires: timestamp }
-const relayChallengeNonces = new Map();
-setInterval(() => {
-    const now = Date.now();
-    for (const [n, v] of relayChallengeNonces) if (v.expires < now) relayChallengeNonces.delete(n);
-}, 30_000);
+// ── Nonce store: time-bucket design ──────────────────────────────────────────
+//
+// Problem: a plain Map with TTL-based eviction has unbounded growth proportional
+// to request rate × window duration. At 100 challenges/s × 60s = 6,000 entries.
+// A timer-based cleanup adds latency spikes and is easy to forget.
+//
+// Solution: 60 buckets indexed by Unix second mod 60.
+//   - On every issue/consume call, clear bucket[now_second % 60] first.
+//     That bucket held nonces from exactly 60 seconds ago — they are now expired.
+//   - Add/look up in the remaining buckets.
+//   - Result: nonce TTL is 59–60s; max live nonces = 60 × (issues per second);
+//     no timer, no unbounded growth, O(1) eviction per operation.
+//
+// Note on hop enforcement:
+//   The hop field is signed so a relay cannot silently inflate it. However, a
+//   malicious relay can drop the hop count entirely by issuing a fresh envelope
+//   with hop=1 and its own re-signature. This is detectable — re-signing
+//   requires the relay's registered keypair, leaving an on-chain-attributable
+//   cryptographic trail. For flat 1–2 hop federation this is acceptable.
+//
+//   For future multi-hop privacy routing (onion-style), hop must move inside
+//   per-hop encrypted layers so no relay knows its position in the chain — that
+//   is a Phase 5+ design and tracked in X1-SOVEREIGN-STACK-PLAN.md.
+
+const NONCE_BUCKET_COUNT = 60;
+const _nonceBuckets      = Array.from({ length: NONCE_BUCKET_COUNT }, () => new Set());
+let   _nonceLastEvicted  = -1; // Unix second of last eviction (prevents clearing current slot twice)
+
+// Evict the slot that is exactly 60 seconds old, but only once per second.
+// Calling this multiple times within the same second is safe — subsequent calls
+// are no-ops. Returns the current slot index.
+//
+// Why guard with _nonceLastEvicted:
+//   Without it, every nonceIssue() within the same second would call .clear() on
+//   the current slot, deleting nonces that were just added moments before.
+function _nonceTick() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const slot   = nowSec % NONCE_BUCKET_COUNT;
+    if (nowSec !== _nonceLastEvicted) {
+        _nonceBuckets[slot].clear(); // evict nonces from 60s ago
+        _nonceLastEvicted = nowSec;
+    }
+    return slot;
+}
+
+function nonceIssue(nonceB64) {
+    const slot = _nonceTick();
+    _nonceBuckets[slot].add(nonceB64);
+}
+
+// Returns true and removes the nonce if found within its ~60s window.
+// Returns false if the nonce is unknown, expired, or already consumed.
+function nonceConsume(nonceB64) {
+    _nonceTick(); // evict stale slot (no-op if already done this second)
+    for (const bucket of _nonceBuckets) {
+        if (bucket.has(nonceB64)) {
+            bucket.delete(nonceB64); // single-use: consumed on first verify
+            return true;
+        }
+    }
+    return false;
+}
 
 // xCFP signing envelope version.
 // Increment when the layout of buildRelaySigningInput changes incompatibly.
@@ -471,34 +1439,236 @@ function buildRelaySigningInput(nonceBuf, blobHash, senderPubkey, to, hop, times
     return Buffer.concat([verBuf, nonceBuf, blobHash, senderPubkey, lenBuf, toBytes, hopBuf, tsBuf]);
 }
 
-// TOFU peer pubkey cache: relay_domain → { publicKey: Buffer, fetchedAt: timestamp }
-// Phase 1 will replace this with on-chain PDA verification.
-const relayPeerPubkeys = new Map();
-const PEER_PUBKEY_TTL = 60 * 60 * 1000; // re-fetch pubkey after 1 hour
+// Build the canonical signing input for site-announce / replicated-notice envelopes.
+// Binds all routing + content fields so a MITM cannot swap domain, CID, or sender.
+//
+// Layout (byte-concatenated):
+//   version        [1 byte]  — XCFP_VERSION
+//   announce_type  [1 byte]  — 0x01 = site-announce, 0x02 = replicated-notice
+//   hop            [1 byte]  — u8
+//   timestamp      [4 bytes] — u32 big-endian Unix seconds
+//   domain_len     [1 byte]  — byte length of domain string (max 128, 0 if absent)
+//   domain_bytes   [N bytes] — UTF-8 domain name
+//   cid_len        [1 byte]  — byte length of CID string (max 64)
+//   cid_bytes      [M bytes] — ASCII CID
+//   manifest_hash  [32 bytes]— raw SHA-256 of manifest.json
+//   sender_pubkey  [32 bytes]— raw Ed25519 pubkey of the signing relay
+function buildAnnounceSigningInput({ hop, timestamp, domain, cid, manifestHash, senderPubkeyBuf, replicated }) {
+    const announceType = replicated ? 0x02 : 0x01;
+    const domainBytes  = Buffer.from(domain || '', 'utf8');
+    const cidBytes     = Buffer.from(cid, 'utf8');
+    const mhBytes      = Buffer.from(manifestHash, 'hex');
+    if (domainBytes.length > 128)      throw new Error('domain too long for signing envelope');
+    if (cidBytes.length > 64)          throw new Error('cid too long for signing envelope');
+    if (mhBytes.length !== 32)         throw new Error('manifestHash must be 64-char hex');
+    if (senderPubkeyBuf.length !== 32) throw new Error('senderPubkey must be 32 bytes');
+    const verBuf  = Buffer.alloc(1); verBuf.writeUInt8(XCFP_VERSION);
+    const typBuf  = Buffer.alloc(1); typBuf.writeUInt8(announceType);
+    const hopBuf  = Buffer.alloc(1); hopBuf.writeUInt8(hop & 0xff);
+    const tsBuf   = Buffer.alloc(4); tsBuf.writeUInt32BE(timestamp >>> 0);
+    const dLenBuf = Buffer.alloc(1); dLenBuf.writeUInt8(domainBytes.length);
+    const cLenBuf = Buffer.alloc(1); cLenBuf.writeUInt8(cidBytes.length);
+    return Buffer.concat([verBuf, typBuf, hopBuf, tsBuf, dLenBuf, domainBytes, cLenBuf, cidBytes, mhBytes, senderPubkeyBuf]);
+}
 
-// Fetch a peer relay's public key via GET /api/relay/info.
+// Popularity score for a CID — used to decide whether to prefetch.
+// score = requests in last 24h + (peer replication count × 2)
+function computePrefetchScore(cid) {
+    const now = Date.now();
+    const rc = requestCountByCid.get(cid);
+    const requests24h = (rc && now - rc.windowStart < 24 * 60 * 60 * 1000) ? rc.count : 0;
+    const peerCount   = peerReplicationByCid.get(cid)?.size || 0;
+    return requests24h + peerCount * 2;
+}
+
+// Returns true if this relay should prefetch the given CID now.
+function shouldPrefetch(cid) {
+    if (prefetchInFlight.has(cid)) return false;
+    if (readCanonicalHash(cid)) return false; // already prefetched and verified
+    return computePrefetchScore(cid) >= PREFETCH_SCORE_THRESHOLD;
+}
+
+// Track a user request against a CID for popularity scoring.
+function trackCidRequest(cid) {
+    const now = Date.now();
+    const rc = requestCountByCid.get(cid);
+    if (!rc || now - rc.windowStart > 48 * 60 * 60 * 1000) {
+        requestCountByCid.set(cid, { count: 1, windowStart: now });
+    } else {
+        rc.count++;
+    }
+}
+
+// ── Federation trust: TRUSTED_RELAY_DOMAINS allowlist ─────────────────────────
+// If set, only these relay domains may send inbound federation messages.
+// Format: comma-separated domains, e.g. TRUSTED_RELAY_DOMAINS=relay.vero.x1,relay.bob.x1
+// Empty = accept all relays (TOFU mode, mitigated by on-chain pubkey verification).
+const TRUSTED_RELAY_DOMAINS = new Set(
+    (process.env.TRUSTED_RELAY_DOMAINS || '').split(',').map(s => s.trim()).filter(Boolean)
+);
+if (TRUSTED_RELAY_DOMAINS.size > 0)
+    console.log(`[Federation] Allowlist active: ${[...TRUSTED_RELAY_DOMAINS].join(', ')}`);
+
+// Sovereign program ID for on-chain relay registry lookups
+const XCHAT_SOVEREIGN_PROGRAM_ID = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
+const X1_TESTNET_RPC             = 'https://rpc.testnet.x1.xyz';
+
+// ── Solana PDA derivation (server-side, no @solana/web3.js dependency) ─────────
+// Used to derive relay registry PDA addresses for on-chain pubkey verification.
+
+const _ED_P = (1n << 255n) - 19n;
+const _ED_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+
+function _edModpow(base, exp, mod) {
+    let result = 1n; base %= mod;
+    while (exp > 0n) { if (exp & 1n) result = result * base % mod; exp >>= 1n; base = base * base % mod; }
+    return result;
+}
+
+// Returns true if the 32-byte hash could be a valid Ed25519 point.
+// A valid Solana PDA requires the hash to NOT be on the curve.
+function _isOnEd25519Curve(bytes) {
+    try {
+        const y = bytes.reduce((acc, b, i) => acc | (BigInt(b) << BigInt(8 * i)), 0n) & ((1n << 255n) - 1n);
+        const y2 = y * y % _ED_P;
+        const u  = (y2 - 1n + _ED_P) % _ED_P;
+        const v  = (_ED_D * y2 % _ED_P + 1n) % _ED_P;
+        const x2 = u * _edModpow(v, _ED_P - 2n, _ED_P) % _ED_P;
+        if (x2 === 0n) return true;
+        return _edModpow(x2, (_ED_P - 1n) / 2n, _ED_P) === 1n;
+    } catch { return false; }
+}
+
+// Derive a Solana PDA — seeds: Array of Buffer/Uint8Array; programIdB58: base58 string.
+// Returns { address: base58String, bump: number } or throws if no valid nonce found.
+function _derivePDA(seeds, programIdB58) {
+    const programId = b58decodeServer(programIdB58);
+    const marker    = Buffer.from('ProgramDerivedAddress');
+    for (let nonce = 255; nonce >= 0; nonce--) {
+        const hasher = crypto.createHash('sha256');
+        for (const seed of seeds) hasher.update(seed);
+        hasher.update(Buffer.from([nonce]));
+        hasher.update(programId);
+        hasher.update(marker);
+        const hash = hasher.digest();
+        if (!_isOnEd25519Curve(hash)) return { address: _b58Encode(hash), bump: nonce };
+    }
+    throw new Error('Could not find valid PDA — no off-curve nonce found');
+}
+
+// Base58 encoder (Solana alphabet) — needed for PDA address output.
+const _B58ALPHA = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function _b58Encode(buf) {
+    let n = 0n;
+    for (const byte of buf) n = (n << 8n) | BigInt(byte);
+    let s = '';
+    while (n > 0n) { s = _B58ALPHA[Number(n % 58n)] + s; n /= 58n; }
+    for (const b of buf) { if (b !== 0) break; s = '1' + s; }
+    return s;
+}
+
+// Lightweight JSON-RPC call to the X1 testnet (bypasses proxyFetch — RPC is a trusted node).
+function _rpcCall(method, params) {
+    return new Promise((resolve, reject) => {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+        const req  = httpsModule.request(
+            { hostname: 'rpc.testnet.x1.xyz', path: '/', method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+              timeout: 8000 },
+            res => { const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); } }); }
+        );
+        req.on('timeout', () => { req.destroy(); reject(new Error('RPC timeout')); });
+        req.on('error', reject);
+        req.write(body); req.end();
+    });
+}
+
+// TOFU peer pubkey cache: relay_domain → { publicKey: Buffer, fetchedAt: timestamp, onChain: bool }
+const relayPeerPubkeys = new Map();
+const PEER_PUBKEY_TTL  = 60 * 60 * 1000;  // re-fetch after 1 hour
+const PEER_PUBKEY_MAX  =  2 * 60 * 60 * 1000; // evict entries older than 2 hours
+
+// Periodic eviction of stale TOFU cache entries.
+// Prevents unbounded growth under sustained attack with many unique relay domains.
+setInterval(() => {
+    const cutoff = Date.now() - PEER_PUBKEY_MAX;
+    for (const [domain, entry] of relayPeerPubkeys) {
+        if (entry.fetchedAt < cutoff) relayPeerPubkeys.delete(domain);
+    }
+}, 60 * 60 * 1000).unref(); // run hourly, don't block process exit
+
+// Fetch a peer relay's public key.
+// Trust order:
+//   1. In-memory cache (fast path)
+//   2. On-chain relay PDA v1 (domain-hash indexed) — blockchain root of trust
+//   3. TOFU /api/relay/info — fallback only; warns if it disagrees with chain
+//
+// Enforces TRUSTED_RELAY_DOMAINS allowlist if configured.
 // SSRF-guarded: domain is checked before any outbound request.
 async function fetchRelayPubkey(relayDomain) {
+    // Allowlist check — fast-fail before any network call
+    if (TRUSTED_RELAY_DOMAINS.size > 0 && !TRUSTED_RELAY_DOMAINS.has(relayDomain))
+        throw new Error(`Relay domain not in TRUSTED_RELAY_DOMAINS allowlist: ${relayDomain}`);
+
     const cached = relayPeerPubkeys.get(relayDomain);
     if (cached && Date.now() - cached.fetchedAt < PEER_PUBKEY_TTL) return cached.publicKey;
 
-    // Construct URL and SSRF-check before fetching
-    let relayUrl;
+    // 1. On-chain lookup via v1 relay PDA (domain-hash indexed)
+    //    RelayRecord layout: [8 disc][32 owner][32 relay_ed25519_pubkey]...
+    let onChainPubkey = null;
     try {
-        relayUrl = new URL(`https://${relayDomain}/api/relay/info`);
-    } catch { throw new Error(`Invalid relay domain: ${relayDomain}`); }
-    if (isPrivateUrl(relayUrl.toString())) throw new Error(`Relay domain resolves to private address: ${relayDomain}`);
+        const domHash = crypto.createHash('sha256').update(relayDomain, 'utf8').digest();
+        const { address } = _derivePDA(
+            [Buffer.from('xchat-relay-v1'), domHash],
+            XCHAT_SOVEREIGN_PROGRAM_ID
+        );
+        const resp = await _rpcCall('getAccountInfo', [address, { encoding: 'base64', commitment: 'confirmed' }]);
+        const data = resp?.result?.value?.data?.[0];
+        if (data) {
+            const raw = Buffer.from(data, 'base64');
+            if (raw.length >= 72) {
+                onChainPubkey = raw.slice(40, 72); // relay_ed25519_pubkey at offset 40
+                console.log(`[Federation] On-chain pubkey resolved for ${relayDomain}`);
+            }
+        }
+    } catch (e) {
+        console.warn(`[Federation] On-chain lookup failed for ${relayDomain}: ${e.message}`);
+    }
 
-    const { body } = await proxyFetch(relayUrl.toString(), { timeout: 6000 });
-    const info = JSON.parse(body.toString('utf8'));
-    if (!info.publicKey || typeof info.publicKey !== 'string') throw new Error('Missing publicKey in relay info');
+    // 2. TOFU fallback — GET /api/relay/info
+    let tofuPubkey = null;
+    try {
+        let relayUrl;
+        try { relayUrl = new URL(`https://${relayDomain}/api/relay/info`); }
+        catch { throw new Error(`Invalid relay domain: ${relayDomain}`); }
+        if (isPrivateUrl(relayUrl.toString())) throw new Error(`Private relay address: ${relayDomain}`);
+        const { body } = await proxyFetch(relayUrl.toString(), { timeout: 6000 });
+        const info = JSON.parse(body.toString('utf8'));
+        if (!info.publicKey || typeof info.publicKey !== 'string') throw new Error('Missing publicKey in relay info');
+        const buf = Buffer.from(info.publicKey, 'base64');
+        if (buf.length !== 32) throw new Error('Invalid pubkey length from relay info');
+        tofuPubkey = buf;
+    } catch (e) {
+        if (!onChainPubkey) throw new Error(`Cannot resolve pubkey for relay ${relayDomain}: ${e.message}`);
+        console.warn(`[Federation] TOFU fetch failed for ${relayDomain} (using on-chain): ${e.message}`);
+    }
 
-    const pubBuf = Buffer.from(info.publicKey, 'base64');
-    if (pubBuf.length !== 32) throw new Error('Invalid pubkey length from relay info');
+    // 3. Compare — on-chain is authoritative; TOFU mismatch = possible DNS hijack
+    let finalPubkey;
+    if (onChainPubkey && tofuPubkey) {
+        if (!onChainPubkey.equals(tofuPubkey)) {
+            console.error(`[Federation] SECURITY: on-chain pubkey for ${relayDomain} does not match ` +
+                          `/api/relay/info response — possible DNS hijack. Trusting on-chain value.`);
+        }
+        finalPubkey = onChainPubkey; // chain wins
+    } else {
+        finalPubkey = onChainPubkey || tofuPubkey;
+    }
 
-    relayPeerPubkeys.set(relayDomain, { publicKey: pubBuf, fetchedAt: Date.now() });
-    console.log(`[Federation] TOFU cached pubkey for ${relayDomain}`);
-    return pubBuf;
+    const onChain = !!onChainPubkey;
+    relayPeerPubkeys.set(relayDomain, { publicKey: finalPubkey, fetchedAt: Date.now(), onChain });
+    console.log(`[Federation] Cached pubkey for ${relayDomain} (${onChain ? 'on-chain' : 'TOFU'})`);
+    return finalPubkey;
 }
 
 // Forward a pq_message blob to a remote relay.
@@ -588,62 +1758,48 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
 
 // ─── Relay ────────────────────────────────────────────────────────────────────
 
-// POST /api/relay — route a message to a recipient by contactId (primary) or wallet (legacy).
-// Body: { to: contactId|wallet, type: 'pq_message'|'typing'|'call_signal'|'read_receipt', ...payload }
+// POST /api/relay — route a message to a recipient by contactId.
+// Body: { to: contactId, type: 'pq_message'|'typing'|'call_signal'|'read_receipt', ...payload }
 app.post('/api/relay', async (req, res) => {
     if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { to, ...payload } = req.body;
+    const { to, toRelay: _toRelayHint, ...payload } = req.body; // toRelay is a routing hint only — strip before forwarding
     if (!to) return res.status(400).json({ error: 'Missing to' });
 
-    const isContactId = contactIdToWallet.has(to);
-
-    // Resolve WebSocket: contactId-connected clients first, then legacy wallet-connected
-    const ws = isContactId
-        ? (wsClientsByContact.get(to) || wsClients.get(contactIdToWallet.get(to)))
-        : wsClients.get(to);
-
+    const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1 /* OPEN */) {
         ws.send(JSON.stringify(payload));
+        messagesRelayed++;
+        bytesRelayed += JSON.stringify(payload).length;
         console.log(`[Relay] ${payload.type} → ${to.slice(0,8)}...`);
         return res.json({ ok: true, delivered: true });
     }
 
     if (payload.type === 'pq_message') {
-        // Check if recipient is registered on a remote relay — if so, forward instead of queuing.
-        if (isContactId) {
-            const wallet = contactIdToWallet.get(to);
-            const identity = wallet ? identityMap.get(wallet) : null;
-            const homeRelay = identity?.relayDomain;
-            if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
-                const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
-                if (forwarded) return res.json({ ok: true, delivered: true, forwarded: true });
-                // Forward failed — fall through to local queue
-                console.warn(`[Federation] Forward to ${homeRelay} failed, queuing locally`);
-            }
+        // Check if recipient is on a remote relay — forward instead of queuing.
+        // remoteKeyCache holds entries for contacts discovered via federation lookup.
+        // toRelay hint: client includes this when it fetched keys directly (e.g. bob@relay format),
+        // bypassing server-side federation lookup, so remoteKeyCache may be empty.
+        const identity  = identityMap.get(to) || remoteKeyCache.get(to);
+        const toRelayHint = typeof _toRelayHint === 'string' && _toRelayHint.length <= 128
+            && !isPrivateUrl(`https://${_toRelayHint}/`) ? _toRelayHint : null;
+        const homeRelay = identity?.relayDomain || toRelayHint;
+        if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
+            const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
+            if (forwarded) return res.json({ ok: true, delivered: true, forwarded: true });
+            console.warn(`[Federation] Forward to ${homeRelay} failed, queuing locally`);
         }
 
-        // Queue by contactId (primary) or wallet (legacy)
-        if (isContactId) {
-            const queue = msgQueueByContact.get(to) || [];
-            if (queue.length < MSG_QUEUE_MAX) {
-                queue.push({ ...payload, queuedAt: Date.now() });
-                msgQueueByContact.set(to, queue);
-                saveQueues();
-                console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${queue.length} pending)`);
-            } else {
-                console.log(`[Queue] Queue full for cid:${to.slice(0,8)}..., dropping`);
-            }
+        const queue = msgQueueByContact.get(to) || [];
+        if (queue.length < MSG_QUEUE_MAX) {
+            queue.push({ ...payload, queuedAt: Date.now() });
+            msgQueueByContact.set(to, queue);
+            saveQueues();
+            console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${queue.length} pending)`);
         } else {
-            const queue = msgQueue.get(to) || [];
-            if (queue.length < MSG_QUEUE_MAX) {
-                queue.push({ ...payload, queuedAt: Date.now() });
-                msgQueue.set(to, queue);
-                saveQueues();
-                console.log(`[Queue] queued for w:${to.slice(0,8)}... (${queue.length} pending)`);
-            } else {
-                console.log(`[Queue] Queue full for w:${to.slice(0,8)}..., dropping`);
-            }
+            console.log(`[Queue] Queue full for cid:${to.slice(0,8)}..., dropping`);
         }
+        messagesRelayed++;
+        bytesRelayed += JSON.stringify(payload).length;
         return res.json({ ok: true, delivered: false, queued: true });
     }
 
@@ -653,16 +1809,1186 @@ app.post('/api/relay', async (req, res) => {
 
 // ─── Federation endpoints ──────────────────────────────────────────────────────
 
+// ─── IPFS CDN endpoint ────────────────────────────────────────────────────────
+//
+// GET /api/content/:cid/*
+//   Serve IPFS files with local disk cache (LRU, 7-day TTL, MAX_CACHE_BYTES cap).
+//   Verifies SHA-256 of fetched content against manifest.files[path] before caching.
+//   Prevents serving tampered content from IPFS gateway.
+
+// In-memory manifest cache: cid → manifest object (request-scoped reuse)
+const _manifestMemCache = new Map();
+
+// Simple MIME type map
+const _mimeMap = {
+    html: 'text/html',
+    htm:  'text/html',
+    css:  'text/css',
+    js:   'application/javascript',
+    mjs:  'application/javascript',
+    json: 'application/json',
+    png:  'image/png',
+    jpg:  'image/jpeg',
+    jpeg: 'image/jpeg',
+    svg:  'image/svg+xml',
+    woff: 'font/woff',
+    woff2:'font/woff2',
+    ico:  'image/x-icon',
+    txt:  'text/plain',
+    map:  'application/json',
+};
+
+function getMime(filename) {
+    const ext = (filename.split('.').pop() || '').toLowerCase();
+    return _mimeMap[ext] || 'application/octet-stream';
+}
+
+// Update access metadata for a CID directory
+function touchCidMeta(cidDir) {
+    try {
+        const metaPath = join(cidDir, '.meta.json');
+        writeFileSync(metaPath, JSON.stringify({ accessedAt: Date.now() }));
+    } catch (_) {}
+}
+
+// Read access metadata for a CID directory; returns 0 if missing
+function readCidMeta(cidDir) {
+    try {
+        const metaPath = join(cidDir, '.meta.json');
+        if (existsSync(metaPath)) {
+            const d = JSON.parse(readFileSync(metaPath, 'utf8'));
+            return d.accessedAt || 0;
+        }
+    } catch (_) {}
+    return 0;
+}
+
+// Read the verified manifestHash recorded for a CID, or null if not cached.
+// The canonical hash is written by prefetchSite after Ed25519 + SHA-256 verification.
+// Used by the CDN handler to find the right per-hash subdirectory.
+function readCanonicalHash(cid) {
+    try {
+        const p = join(IPFS_CACHE_DIR, cid, '.canonical-hash');
+        if (existsSync(p)) return readFileSync(p, 'utf8').trim();
+    } catch (_) {}
+    return null;
+}
+
+// Record the verified manifestHash for a CID.
+function writeCanonicalHash(cid, hash) {
+    try {
+        const cidDir = join(IPFS_CACHE_DIR, cid);
+        mkdirSync(cidDir, { recursive: true });
+        writeFileSync(join(cidDir, '.canonical-hash'), hash);
+    } catch (_) {}
+}
+
+// Async LRU eviction: walk cache dir, sort by accessedAt, delete oldest until under limit
+async function evictIpfsCache() {
+    try {
+        if (!existsSync(IPFS_CACHE_DIR)) return;
+        const cids = readdirSync(IPFS_CACHE_DIR);
+        const entries = [];
+        let totalBytes = 0;
+
+        for (const cid of cids) {
+            const cidDir = join(IPFS_CACHE_DIR, cid);
+            try {
+                const st = statSync(cidDir);
+                if (!st.isDirectory()) continue;
+                let dirBytes = 0;
+                const walkDir = (d) => {
+                    for (const f of readdirSync(d)) {
+                        const fp = join(d, f);
+                        const s = statSync(fp);
+                        if (s.isDirectory()) walkDir(fp);
+                        else dirBytes += s.size;
+                    }
+                };
+                walkDir(cidDir);
+                const accessedAt = readCidMeta(cidDir);
+                entries.push({ cid, cidDir, dirBytes, accessedAt });
+                totalBytes += dirBytes;
+            } catch (_) {}
+        }
+
+        if (totalBytes <= MAX_CACHE_BYTES) return;
+
+        // Sort oldest first
+        entries.sort((a, b) => a.accessedAt - b.accessedAt);
+
+        for (const entry of entries) {
+            if (totalBytes <= MAX_CACHE_BYTES) break;
+            try {
+                // Recursive delete CID directory
+                const rmDir = (d) => {
+                    for (const f of readdirSync(d)) {
+                        const fp = join(d, f);
+                        if (statSync(fp).isDirectory()) rmDir(fp);
+                        else unlinkSync(fp);
+                    }
+                    rmdirSync(d);
+                };
+                rmDir(entry.cidDir);
+                totalBytes -= entry.dirBytes;
+                console.log(`[CDN] Evicted CID ${entry.cid} (freed ${entry.dirBytes} bytes)`);
+            } catch (_) {}
+        }
+    } catch (e) {
+        console.warn('[CDN] Eviction error:', e.message);
+    }
+}
+
+// ─── Gossip / prefetch helpers ────────────────────────────────────────────────
+
+// Fetch a file by CID path from live peers first, then IPFS gateway as fallback.
+// Order: live peers (lastSeen < 90s) → IPFS gateway.
+// Returns Buffer.
+async function fetchFromPeerOrIpfs(cidPath) {
+    const errors = [];
+    const safePath = cidPath.replace(/^\/+/, '');
+
+    for (const [domain, peer] of livePeers) {
+        if (!peer.lastSeen || Date.now() - peer.lastSeen > 90_000) continue;
+        const url = `https://${domain}/api/content/${safePath}`;
+        if (isPrivateUrl(url)) continue;
+        try {
+            const { body, statusCode } = await proxyFetch(url, { timeout: 12000 });
+            if (statusCode === 200) return body;
+            errors.push(`${domain}: HTTP ${statusCode}`);
+        } catch (e) { errors.push(`${domain}: ${e.message}`); }
+    }
+
+    // IPFS gateway fallback
+    const ipfsUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(safePath)}`;
+    try {
+        const { body, statusCode } = await proxyFetch(ipfsUrl, { method: 'POST', timeout: 20000 });
+        if (statusCode === 200) return body;
+        errors.push(`IPFS gateway: HTTP ${statusCode}`);
+    } catch (e) { errors.push(`IPFS gateway: ${e.message}`); }
+
+    throw new Error(`Cannot fetch "${safePath}" from any source: ${errors.join('; ')}`);
+}
+
+// Prefetch all files for a published site CID from peers or IPFS.
+// Verifies manifest hash and Ed25519 signature, then verifies SHA-256 of every file.
+// On completion, broadcasts a replicated-notice to peers and increments replicatedSiteCount.
+// Fire-and-forget — callers do NOT await this.
+async function prefetchSite(cid, manifestHash, sigPubkeyB64) {
+    if (prefetchInFlight.has(cid)) return;
+    prefetchInFlight.add(cid);
+    try {
+        console.log(`[Prefetch] Starting replication for CID ${cid.slice(0,12)}...`);
+
+        // 1. Fetch and verify manifest.json
+        const manifestBuf = await fetchFromPeerOrIpfs(`${cid}/manifest.json`);
+
+        // Verify SHA-256 matches the announced manifestHash
+        const actualManifestHash = crypto.createHash('sha256').update(manifestBuf).digest('hex');
+        if (actualManifestHash !== manifestHash) {
+            console.error(`[Prefetch] Manifest hash mismatch for ${cid.slice(0,12)}: expected ${manifestHash.slice(0,12)} got ${actualManifestHash.slice(0,12)}`);
+            return;
+        }
+
+        let manifest;
+        try { manifest = JSON.parse(manifestBuf.toString('utf8')); }
+        catch { console.error(`[Prefetch] Invalid manifest JSON for ${cid.slice(0,12)}`); return; }
+
+        // 2. Verify Ed25519 signature on manifest if sigPubkey is available
+        if (sigPubkeyB64 && manifest.sig) {
+            const pubBuf = Buffer.from(sigPubkeyB64, 'base64');
+            if (pubBuf.length !== 32) { console.error(`[Prefetch] Invalid sigPubkey length`); return; }
+            const { sig: _, ...rest } = manifest;
+            const sorted    = Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]));
+            const canonical = Buffer.from(JSON.stringify(sorted));
+            const sigBuf    = Buffer.from(manifest.sig, 'base64');
+            if (!verifyEd25519(pubBuf, canonical, sigBuf)) {
+                console.error(`[Prefetch] Manifest Ed25519 signature invalid for ${cid.slice(0,12)}`);
+                return;
+            }
+        }
+
+        // 3. Enforce manifest size limits to prevent IO exhaustion attacks
+        const fileEntries = Object.entries(manifest.files || {});
+        if (fileEntries.length > MAX_PREFETCH_FILES) {
+            console.warn(`[Prefetch] Rejected ${cid.slice(0,12)}: ${fileEntries.length} files exceeds MAX_PREFETCH_FILES (${MAX_PREFETCH_FILES})`);
+            return;
+        }
+
+        // 4. Write manifest.json to hash-namespaced subdirectory.
+        // Structure: cache/{cid}/{manifestHash}/manifest.json + files
+        // This prevents a malicious gateway from poisoning a cached CID by
+        // serving a different manifest under the same CID.
+        const cidDir  = join(IPFS_CACHE_DIR, cid);
+        const hashDir = join(cidDir, manifestHash);
+        mkdirSync(hashDir, { recursive: true });
+        writeFileSync(join(hashDir, 'manifest.json'), manifestBuf);
+        touchCidMeta(cidDir);
+
+        // 5. Fetch and verify each file
+        let fetched = 0;
+        let totalBytes = 0;
+        for (const [relPath, expectedHash] of fileEntries) {
+            // Never overwrite the authoritative manifest.json — it was verified above.
+            // A site containing a file named manifest.json would otherwise replace it.
+            if (relPath === 'manifest.json') continue;
+            // Path traversal guard (manifest is Ed25519-verified above, but defence-in-depth).
+            // Checks: literal '..', leading slash, null bytes, and post-join sentinel.
+            if (relPath.includes('..') || relPath.startsWith('/') || relPath.includes('\x00')) {
+                console.warn(`[Prefetch] Skipping unsafe path: ${JSON.stringify(relPath)}`);
+                continue;
+            }
+            const cachedPath = join(hashDir, relPath);
+            if (!resolvePath(cachedPath).startsWith(resolvePath(hashDir) + '/') &&
+                resolvePath(cachedPath) !== resolvePath(hashDir)) {
+                console.warn(`[Prefetch] Path escaped hashDir: ${JSON.stringify(relPath)}`);
+                continue;
+            }
+            if (existsSync(cachedPath)) { fetched++; continue; } // already cached
+
+            try {
+                const data = await fetchFromPeerOrIpfs(`${cid}/${relPath}`);
+
+                // Per-file size cap
+                if (data.length > MAX_PREFETCH_FILE_BYTES) {
+                    console.warn(`[Prefetch] Skipping ${relPath}: ${data.length} bytes exceeds MAX_PREFETCH_FILE_BYTES (${MAX_PREFETCH_FILE_BYTES})`);
+                    continue;
+                }
+
+                const actualHash = crypto.createHash('sha256').update(data).digest('hex');
+                if (actualHash !== expectedHash) {
+                    console.warn(`[Prefetch] Hash mismatch for ${relPath} — skipping`);
+                    continue;
+                }
+
+                const fileDir = join(hashDir, relPath.split('/').slice(0, -1).join('/') || '.');
+                mkdirSync(fileDir, { recursive: true });
+                writeFileSync(cachedPath, data);
+                fetched++;
+                totalBytes += data.length;
+
+                // Total site size cap — stop fetching further files
+                if (totalBytes > MAX_PREFETCH_TOTAL_BYTES) {
+                    console.warn(`[Prefetch] Size cap reached for ${cid.slice(0,12)} after ${fetched} files (${totalBytes} bytes) — stopping`);
+                    break;
+                }
+            } catch (e) {
+                console.warn(`[Prefetch] Failed to fetch ${relPath}: ${e.message}`);
+            }
+        }
+
+        // Record the verified manifestHash — marks this CID as fully prefetched.
+        // Subsequent requests use this hash to find the right subdirectory.
+        writeCanonicalHash(cid, manifestHash);
+        touchCidMeta(cidDir);
+        replicatedSiteCount++;
+        console.log(`[Prefetch] Replicated ${cid.slice(0,12)}... — ${fetched}/${fileEntries.length} files`);
+        setImmediate(() => evictIpfsCache().catch(() => {}));
+
+        // 5. Broadcast replication-complete notice to peers
+        await broadcastAnnounce({
+            domain:        manifest.domain || null,
+            cid,
+            manifestHash,
+            sigPubkeyB64:  sigPubkeyB64 || null,
+            replicated:    true,
+            hop:           0,
+            excludeDomain: null,
+        });
+    } catch (e) {
+        console.warn(`[Prefetch] Error replicating ${cid.slice(0,12)}...: ${e.message}`);
+    } finally {
+        prefetchInFlight.delete(cid);
+    }
+}
+
+// Broadcast a site-announce (or replicated-notice) to all live peers.
+// Signs the envelope with this relay's Ed25519 keypair.
+// Fire-and-forget for individual peer sends — failures are soft.
+async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, replicated, hop, excludeDomain }) {
+    if (!RELAY_DOMAIN) return; // federation disabled — no domain set
+    if (hop >= GOSSIP_MAX_HOPS) return;
+
+    const timestamp      = Math.floor(Date.now() / 1000);
+    const senderPubkeyBuf = relayIdentity.publicKey;
+    let sigInput;
+    try {
+        sigInput = buildAnnounceSigningInput({
+            hop: hop + 1, timestamp, domain, cid, manifestHash,
+            senderPubkeyBuf, replicated: !!replicated,
+        });
+    } catch (e) {
+        console.warn('[Gossip] Cannot build announce signing input:', e.message);
+        return;
+    }
+    const relaySig = signWithRelayKey(sigInput).toString('base64');
+
+    const bodyStr = JSON.stringify({
+        domain:       domain || null,
+        cid,
+        manifestHash,
+        sigPubkey:    sigPubkeyB64 || null,
+        timestamp,
+        fromRelay:    RELAY_DOMAIN,
+        senderPubkey: senderPubkeyBuf.toString('base64'),
+        relaySig,
+        replicated:   !!replicated,
+        hop:          hop + 1,
+    });
+    const bodyBuf = Buffer.from(bodyStr);
+
+    for (const [peerDomain, peer] of livePeers) {
+        if (peerDomain === excludeDomain) continue;
+        if (!peer.lastSeen || Date.now() - peer.lastSeen > 90_000) continue;
+        // Probabilistic gossip: randomly skip peers when GOSSIP_FANOUT_FRACTION < 1.
+        // Each peer is independently included with probability GOSSIP_FANOUT_FRACTION.
+        // Reduces chatter in dense relay networks while maintaining eventual propagation.
+        if (GOSSIP_FANOUT_FRACTION < 1 && Math.random() > GOSSIP_FANOUT_FRACTION) continue;
+        const url = `https://${peerDomain}/api/relay/site-announce`;
+        if (isPrivateUrl(url)) continue;
+        proxyFetch(url, {
+            method:  'POST',
+            timeout: 8000,
+            reqBody: bodyBuf,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': String(bodyBuf.length) },
+        }).catch(e => console.warn(`[Gossip] Announce to ${peerDomain} failed: ${e.message}`));
+    }
+}
+
+// ─── Gossip peer heartbeat ─────────────────────────────────────────────────────
+//
+// Every 60s:
+//   1. Announce self to all known peers (POST /api/relay/announce)
+//   2. Fetch their info for telemetry scoring (GET /api/relay/info)
+//   3. Fetch their peer list for dynamic discovery (GET /api/relay/peers) — max 16 new peers/exchange
+//   4. Evict peers unseen for > 24h
+//   5. Persist updated peer list to relay-peers.json
+//
+// Note: peers added via exchange start with lastSeen=0 (unverified). They will be probed
+// in the next heartbeat cycle and promoted to live (lastSeen updated) if reachable.
+
+async function relayGossipPeers() {
+    const myDomain  = RELAY_DOMAIN;
+    const myPubkeyB64 = relayIdentity.publicKey.toString('base64');
+
+    // Build our announce payload once (same for all peers in this cycle)
+    let announceBodyBuf = null;
+    if (myDomain) {
+        const timestamp   = Math.floor(Date.now() / 1000);
+        const announceMsg = Buffer.from(`relay-peer-announce:${myDomain}|${myPubkeyB64}|${timestamp}`, 'utf8');
+        const sig         = signWithRelayKey(announceMsg).toString('base64');
+        announceBodyBuf   = Buffer.from(JSON.stringify({ domain: myDomain, pubkey: myPubkeyB64, timestamp, sig }));
+    }
+
+    const allPeerDomains = [...relayPeers.keys()];
+
+    for (const domain of allPeerDomains) {
+        const announceUrl = `https://${domain}/api/relay/announce`;
+        const infoUrl     = `https://${domain}/api/relay/info`;
+        const peersUrl    = `https://${domain}/api/relay/peers`;
+        if (isPrivateUrl(announceUrl)) continue;
+
+        try {
+            // 1. Announce self (skip if no domain configured — can't identify ourselves)
+            if (myDomain && announceBodyBuf) {
+                try {
+                    const { body: annBody, statusCode: annSC } = await proxyFetch(announceUrl, {
+                        method: 'POST', timeout: 6000,
+                        reqBody: announceBodyBuf,
+                        headers: { 'Content-Type': 'application/json', 'Content-Length': String(announceBodyBuf.length) },
+                    });
+                    if (annSC === 200) {
+                        const annData = JSON.parse(annBody.toString('utf8'));
+                        // Peer may return its own pubkey in the response — update TOFU cache
+                        if (annData.pubkey) {
+                            const pBuf = Buffer.from(annData.pubkey, 'base64');
+                            if (pBuf.length === 32) {
+                                relayPeerPubkeys.set(domain, { publicKey: pBuf, fetchedAt: Date.now() });
+                            }
+                        }
+                    }
+                } catch (_) { /* announce failure is non-fatal */ }
+            }
+
+            // 2. Fetch /api/relay/info for telemetry + TOFU pubkey update
+            let info = null;
+            try {
+                const { body: infoBody, statusCode: infoSC } = await proxyFetch(infoUrl, { timeout: 6000 });
+                if (infoSC === 200) {
+                    info = JSON.parse(infoBody.toString('utf8'));
+                    // Update TOFU pubkey cache
+                    if (info.publicKey) {
+                        const pBuf = Buffer.from(info.publicKey, 'base64');
+                        if (pBuf.length === 32) relayPeerPubkeys.set(domain, { publicKey: pBuf, fetchedAt: Date.now() });
+                    }
+                }
+            } catch (_) {}
+
+            const score = info ? scoreRelayPeer(info) : null;
+            addOrUpdatePeer(domain, {
+                lastSeen:         Date.now(),
+                pubkey:           info?.publicKey ? Buffer.from(info.publicKey, 'base64') : null,
+                uptimeSeconds:    info?.uptimeSeconds    ?? null,
+                score,
+                connectedClients: info?.connectedClients ?? null,
+                queueDepth:       info?.queueDepth       ?? null,
+            });
+            console.log(`[Gossip] Peer ${domain} alive${score !== null ? ` score:${score.toFixed(2)}` : ''}`);
+
+            // 3. Peer exchange: fetch their peer list and merge (max 16 new per exchange)
+            try {
+                const { body: peersBody, statusCode: peersSC } = await proxyFetch(peersUrl, { timeout: 5000 });
+                if (peersSC === 200) {
+                    const { peers: peerList } = JSON.parse(peersBody.toString('utf8'));
+                    if (Array.isArray(peerList)) {
+                        let added = 0;
+                        for (const p of peerList) {
+                            if (added >= 16) break;
+                            if (!p.domain || typeof p.domain !== 'string') continue;
+                            if (myDomain && p.domain === myDomain) continue;
+                            if (relayPeers.has(p.domain)) continue;
+                            if (!/^[a-zA-Z0-9._:-]+$/.test(p.domain) || p.domain.length > 128) continue;
+                            try { if (isPrivateUrl(`https://${p.domain.split(':')[0]}/`)) continue; } catch { continue; }
+                            addOrUpdatePeer(p.domain, { lastSeen: 0 }); // unverified — probed next cycle
+                            added++;
+                        }
+                        if (added > 0) console.log(`[Gossip] Learned ${added} new peer(s) from ${domain}`);
+                    }
+                }
+            } catch (_) {}
+
+        } catch (e) {
+            console.warn(`[Gossip] Peer ${domain} unreachable: ${e.message}`);
+            // lastSeen stays old — peer excluded from fanout until it recovers
+        }
+    }
+
+    // Evict peers unseen for > 24 hours (never evict bootstrap seeds that have lastSeen=0
+    // from this session — only evict if they were seen before but went stale)
+    const now = Date.now();
+    for (const [domain, peer] of relayPeers) {
+        if (peer.lastSeen > 0 && now - peer.lastSeen > 24 * 60 * 60 * 1000) {
+            relayPeers.delete(domain);
+            console.log(`[Gossip] Evicted stale peer: ${domain}`);
+        }
+    }
+
+    saveRelayPeers();
+}
+
+// Start peer heartbeat immediately on startup (so first announce has live peers),
+// then every 60s. .unref() so it doesn't block graceful shutdown.
+if (relayPeers.size > 0 || BOOTSTRAP_RELAY_DOMAINS.length) {
+    setImmediate(() => relayGossipPeers().catch(() => {}));
+    setInterval(() => relayGossipPeers().catch(() => {}), 60_000).unref();
+}
+
+// Fetch manifest.json for a CID, returning { manifest, hash } where hash is SHA-256 of the raw bytes.
+// Priority: 1. in-memory cache  2. disk (prefetched + Ed25519-verified)  3. IPFS gateway
+// Using disk-verified manifest prevents a malicious IPFS gateway from swapping the manifest
+// for a CID that was already gossip-prefetched and verified.
+async function fetchManifestForCid(cid) {
+    if (_manifestMemCache.has(cid)) return _manifestMemCache.get(cid);
+
+    // Check for on-disk verified manifest (written by prefetchSite after full verification)
+    const canonicalHash = readCanonicalHash(cid);
+    if (canonicalHash) {
+        const diskPath = join(IPFS_CACHE_DIR, cid, canonicalHash, 'manifest.json');
+        if (existsSync(diskPath)) {
+            try {
+                const raw      = readFileSync(diskPath);
+                const manifest = JSON.parse(raw.toString('utf8'));
+                const result   = { manifest, hash: canonicalHash };
+                _manifestMemCache.set(cid, result);
+                setTimeout(() => _manifestMemCache.delete(cid), 5 * 60 * 1000);
+                return result;
+            } catch (_) { /* fall through to IPFS */ }
+        }
+    }
+
+    // Fetch from IPFS gateway
+    const manifestUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}/manifest.json`;
+    const { body, statusCode } = await proxyFetch(manifestUrl, { method: 'POST', timeout: 12000 });
+    if (statusCode !== 200) throw new Error(`Manifest fetch returned ${statusCode}`);
+    const manifest = JSON.parse(body.toString('utf8'));
+    const hash     = crypto.createHash('sha256').update(body).digest('hex');
+    const result   = { manifest, hash };
+    _manifestMemCache.set(cid, result);
+    setTimeout(() => _manifestMemCache.delete(cid), 5 * 60 * 1000);
+    return result;
+}
+
+app.get('/api/content/:cid/*', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+
+    const { cid } = req.params;
+    const filepath = req.params[0];
+
+    // Validate CID: CIDv0 (Qm..., 46 chars) or CIDv1 (bafy..., up to 62+ chars)
+    if (!/^[a-zA-Z0-9]{46,62}$/.test(cid)) {
+        return res.status(400).json({ error: 'Invalid CID format' });
+    }
+
+    // Validate filepath: no path traversal, no leading slash
+    if (!filepath || filepath.includes('..') || filepath.startsWith('/')) {
+        return res.status(400).json({ error: 'Invalid file path' });
+    }
+
+    const cidDir = join(IPFS_CACHE_DIR, cid);
+
+    // Check for a gossip-prefetched + verified copy in the hash subdirectory first.
+    // This prevents serving content from a malicious IPFS gateway once we have
+    // an Ed25519-verified canonical version on disk.
+    const canonicalHash = readCanonicalHash(cid);
+    const cachedPath = canonicalHash
+        ? join(cidDir, canonicalHash, filepath)   // hash-namespaced (verified)
+        : join(cidDir, filepath);                 // legacy flat path (unverified gateway fetch)
+
+    // Serve from local disk cache if present
+    if (existsSync(cachedPath)) {
+        try {
+            const data = readFileSync(cachedPath);
+            touchCidMeta(cidDir);
+            trackCidRequest(cid);
+            cacheHits++;
+            res.setHeader('Content-Type', getMime(filepath));
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.setHeader('X-CDN-Cache', canonicalHash ? 'HIT-VERIFIED' : 'HIT');
+            return res.send(data);
+        } catch (e) {
+            console.warn(`[CDN] Cache read error for ${cid}/${filepath}:`, e.message);
+            // Fall through to network fetch
+        }
+    }
+
+    cacheMisses++;
+
+    // Cache miss: fetch from IPFS gateway, verify hash, store
+    try {
+        // Fetch manifest to get expected hash (disk-verified if gossip-prefetched)
+        let expectedHash  = null;
+        let fetchHashDir  = canonicalHash; // use existing canonical hash if known
+        try {
+            const { manifest, hash } = await fetchManifestForCid(cid);
+            expectedHash = manifest?.files?.[filepath] || null;
+            if (!fetchHashDir) fetchHashDir = hash; // use manifest hash from this fetch
+        } catch (e) {
+            console.warn(`[CDN] Manifest fetch failed for ${cid}:`, e.message);
+            // Continue without hash verification if manifest unavailable
+        }
+
+        // Fetch the file
+        const fileUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
+        const { body: fileData, statusCode: fileSC } = await proxyFetch(fileUrl, { method: 'POST', timeout: 20000 });
+        if (fileSC !== 200) {
+            return res.status(502).json({ error: `IPFS gateway returned ${fileSC}` });
+        }
+
+        // Verify SHA-256 if we have an expected hash
+        if (expectedHash) {
+            const actualHash = crypto.createHash('sha256').update(fileData).digest('hex');
+            if (actualHash !== expectedHash) {
+                console.error(`[CDN] Hash mismatch for ${cid}/${filepath}: expected ${expectedHash}, got ${actualHash}`);
+                return res.status(502).json({ error: 'Content hash mismatch — IPFS gateway returned tampered content' });
+            }
+        }
+
+        // Store in hash-namespaced subdirectory if we have a manifestHash
+        try {
+            const storeDir = fetchHashDir ? join(cidDir, fetchHashDir) : cidDir;
+            const fileDir  = join(storeDir, filepath.split('/').slice(0, -1).join('/'));
+            mkdirSync(fileDir, { recursive: true });
+            writeFileSync(join(storeDir, filepath), fileData);
+            if (fetchHashDir && !canonicalHash) writeCanonicalHash(cid, fetchHashDir);
+            touchCidMeta(cidDir);
+        } catch (e) {
+            console.warn(`[CDN] Cache write error for ${cid}/${filepath}:`, e.message);
+        }
+
+        trackCidRequest(cid);
+
+        // Async LRU eviction (non-blocking)
+        setImmediate(() => evictIpfsCache().catch(() => {}));
+
+        res.setHeader('Content-Type', getMime(filepath));
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('X-CDN-Cache', 'MISS');
+        return res.send(fileData);
+
+    } catch (e) {
+        console.error(`[CDN] Error serving ${cid}/${filepath}:`, e.message);
+        return res.status(502).json({ error: 'Failed to fetch from IPFS gateway' });
+    }
+});
+
+// POST /api/relay/site-announce — receive a site-publish gossip announce.
+//
+// Two code paths:
+//   Publisher-originated: no fromRelay/senderPubkey/relaySig — accepted without
+//     relay auth. Content is verified independently during prefetchSite().
+//   Relay-forwarded: must include fromRelay/senderPubkey/relaySig with valid Ed25519 sig.
+//
+// On success: immediately ACKs, then fan-outs to peers and conditionally prefetches
+// (both fire-and-forget via setImmediate so the sender's connection is not held).
+app.post('/api/relay/site-announce', async (req, res) => {
+    if (!announceRateLimit(getClientIp(req))) return res.status(429).json({ error: `Announce rate limit exceeded (max ${MAX_ANNOUNCE_PER_MIN}/min per IP)` });
+
+    const { domain, cid, manifestHash, sigPubkey, timestamp,
+            fromRelay, senderPubkey, relaySig, replicated, hop = 0 } = req.body || {};
+
+    // ── Required field validation ─────────────────────────────────────────────
+    if (!cid || !manifestHash || timestamp === undefined) {
+        return res.status(400).json({ error: 'Missing required fields: cid, manifestHash, timestamp' });
+    }
+    if (!/^[a-zA-Z0-9]{46,62}$/.test(cid)) {
+        return res.status(400).json({ error: 'Invalid CID format' });
+    }
+    if (!/^[0-9a-f]{64}$/.test(manifestHash)) {
+        return res.status(400).json({ error: 'Invalid manifestHash: expected 64-char hex SHA-256' });
+    }
+    if (domain !== undefined && domain !== null) {
+        if (typeof domain !== 'string' || domain.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(domain)) {
+            return res.status(400).json({ error: 'Invalid domain format' });
+        }
+    }
+    if (sigPubkey !== undefined && sigPubkey !== null) {
+        if (typeof sigPubkey !== 'string' || Buffer.from(sigPubkey, 'base64').length !== 32) {
+            return res.status(400).json({ error: 'sigPubkey must be base64 of 32 bytes' });
+        }
+    }
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (typeof timestamp !== 'number' || !Number.isInteger(timestamp) || Math.abs(nowSecs - timestamp) > 300) {
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+    }
+    if (typeof hop !== 'number' || !Number.isInteger(hop) || hop < 0 || hop > GOSSIP_MAX_HOPS) {
+        return res.status(400).json({ error: 'Invalid hop value' });
+    }
+
+    // ── Announce deduplication ────────────────────────────────────────────────
+    // Key on cid:manifestHash — keying on CID alone would let an attacker race a wrong
+    // manifestHash to block the legitimate announce for the same CID for 10 minutes.
+    const announceKey = manifestHash ? `${cid}:${manifestHash}` : cid;
+    if (seenAnnounceIds.has(announceKey)) {
+        return res.json({ ok: true, duplicate: true });
+    }
+    if (seenAnnounceIds.size >= 10_000) {
+        // Drop oldest entries to stay under cap
+        const oldest = [...seenAnnounceIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, 500);
+        for (const [k] of oldest) seenAnnounceIds.delete(k);
+    }
+    seenAnnounceIds.set(announceKey, Date.now() + 10 * 60 * 1000); // 10-min TTL
+    gossipAnnouncementsSeen++;
+
+    // ── Relay-forwarded path: verify Ed25519 relay signature ──────────────────
+    const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
+    if (isRelayForwarded) {
+        if (typeof fromRelay !== 'string' || fromRelay.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(fromRelay)) {
+            return res.status(400).json({ error: 'Invalid fromRelay format' });
+        }
+        if (isPrivateUrl(`https://${fromRelay}/`)) {
+            return res.status(403).json({ error: 'Forbidden relay domain' });
+        }
+        if (!relayInboundRateLimit(fromRelay)) {
+            return res.status(429).json({ error: 'Rate limit exceeded for relay domain' });
+        }
+
+        const claimedPubBuf = Buffer.from(senderPubkey, 'base64');
+        if (claimedPubBuf.length !== 32) return res.status(400).json({ error: 'senderPubkey must be 32 bytes' });
+
+        let peerPubkey;
+        try {
+            peerPubkey = await fetchRelayPubkey(fromRelay);
+        } catch (e) {
+            console.warn(`[Gossip] Cannot verify pubkey for ${fromRelay}: ${e.message}`);
+            return res.status(403).json({ error: 'Cannot verify relay identity' });
+        }
+        if (!claimedPubBuf.equals(peerPubkey)) {
+            return res.status(403).json({ error: 'senderPubkey mismatch with registered relay key' });
+        }
+
+        const sigBuf = Buffer.from(relaySig, 'base64');
+        if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid relaySig format' });
+
+        let sigInput;
+        try {
+            sigInput = buildAnnounceSigningInput({
+                hop, timestamp, domain: domain || '', cid, manifestHash,
+                senderPubkeyBuf: claimedPubBuf, replicated: !!replicated,
+            });
+        } catch (e) {
+            return res.status(400).json({ error: 'Signing input error: ' + e.message });
+        }
+        if (!verifyEd25519(peerPubkey, sigInput, sigBuf)) {
+            console.warn(`[Gossip] Bad announce sig from ${fromRelay} (cid:${cid.slice(0,12)}...)`);
+            return res.status(403).json({ error: 'Invalid relay signature' });
+        }
+
+        // Replicated-notice: peer finished prefetching — update our replication count
+        if (replicated) {
+            const peers = peerReplicationByCid.get(cid) || new Set();
+            peers.add(fromRelay);
+            peerReplicationByCid.set(cid, peers);
+            console.log(`[Gossip] Replication notice from ${fromRelay} for ${cid.slice(0,12)}...`);
+            return res.json({ ok: true });
+        }
+    }
+
+    // ── ACK immediately; fanout + prefetch are fire-and-forget ───────────────
+    res.json({ ok: true });
+
+    setImmediate(() => broadcastAnnounce({
+        domain: domain || null, cid, manifestHash, sigPubkeyB64: sigPubkey || null,
+        replicated: false, hop,
+        excludeDomain: fromRelay || null, // don't echo back to sender
+    }));
+
+    setImmediate(() => {
+        if (shouldPrefetch(cid)) {
+            prefetchSite(cid, manifestHash, sigPubkey || null).catch(e =>
+                console.warn(`[Prefetch] Error for ${cid.slice(0,12)}...: ${e.message}`)
+            );
+        }
+    });
+});
+
+// ─── DNS gateway ───────────────────────────────────────────────────────────────
+// Tiny HTML escaper — only used in DNS gateway error pages.
+function escapeHtmlAttr(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+// Resolves .x1 sites for normal browsers (no extension required).
+//
+// Pipeline:
+//   1. DNS TXT lookup: _dnslink.<domain> then <domain> itself
+//      → parse dnslink=/ipfs/<CID>  and  _x1pubkey=ed25519:<b64>
+//   2. Fetch manifest.json (relay CDN first, IPFS gateway fallback)
+//   3. Verify Ed25519 signature server-side
+//   4. Per-file: verify SHA-256 before serving
+//   5. index.html: inject <base href="/x1dns/<domain}/"> so relative
+//      sub-resources are fetched through this verified pipeline
+//
+// Subdomain support:
+//   Set GATEWAY_HOST_SUFFIX=.to  →  alice.x1.to  →  alice.x1
+//   The middleware rewrites Host-based requests to /x1dns/:domain
+//
+// DNS record format (printed by xchat-publish.js):
+//   TXT  _dnslink.<domain>  dnslink=/ipfs/<CID>
+//   TXT  <domain>           _x1pubkey=ed25519:<b64>
+
+// DNS resolution cache — avoids hammering the resolver on every sub-resource fetch.
+// TTL: 5 minutes per entry.
+const dnsCache = new Map(); // domain → { cid, pubkey: b64|null, expiresAt }
+
+/**
+ * Resolve a .x1 domain via DNS TXT records.
+ * Tries _dnslink.<domain> first (IPFS convention), then <domain> itself.
+ * Returns { cid, pubkey } where pubkey may be null if _x1pubkey is absent.
+ */
+async function resolveDomainViaDns(domain) {
+    const cached = dnsCache.get(domain);
+    if (cached && Date.now() < cached.expiresAt) return cached;
+
+    // Validate: only allow safe label characters to prevent DNS injection
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(domain)) {
+        throw new Error(`Invalid domain name: ${domain}`);
+    }
+
+    const lookups = [`_dnslink.${domain}`, domain];
+    let cid    = null;
+    let pubkey = null;
+
+    for (const name of lookups) {
+        let records;
+        try {
+            const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('DNS timeout')), 5000));
+            records = (await Promise.race([dns.resolveTxt(name), timeout])).flat();
+        } catch (_) {
+            continue; // NXDOMAIN / timeout — try next
+        }
+        for (const record of records) {
+            if (!cid && record.startsWith('dnslink=/ipfs/')) {
+                cid = record.slice('dnslink=/ipfs/'.length).trim();
+            }
+            if (!pubkey && record.startsWith('_x1pubkey=ed25519:')) {
+                pubkey = record.slice('_x1pubkey=ed25519:'.length).trim();
+            }
+        }
+        if (cid) break; // found what we need in this lookup
+    }
+
+    if (!cid) throw new Error(`No dnslink TXT record found for ${domain}`);
+
+    // Validate CID format before caching
+    if (!/^[a-zA-Z0-9]{46,62}$/.test(cid)) {
+        throw new Error(`DNS record contains invalid CID: ${cid}`);
+    }
+
+    const result = { cid, pubkey, expiresAt: Date.now() + 5 * 60 * 1000 };
+    dnsCache.set(domain, result);
+    return result;
+}
+
+/**
+ * Verify a manifest's Ed25519 signature server-side.
+ * Returns { verified: true } or { unsigned: true }.
+ * Throws on invalid signature.
+ */
+function verifyManifestSig(manifest, sigPubkeyB64) {
+    // Prefer manifest's embedded pubkey; fall back to DNS-provided pubkey
+    const pubB64 = manifest.sig_pubkey || sigPubkeyB64;
+    if (!pubB64 || !manifest.sig) return { unsigned: true };
+
+    const pubBuf = Buffer.from(pubB64, 'base64');
+    const sigBuf = Buffer.from(manifest.sig, 'base64');
+    if (pubBuf.length !== 32 || sigBuf.length !== 64) {
+        throw new Error('Manifest has malformed sig_pubkey or sig fields');
+    }
+
+    // Canonical JSON: sort top-level keys, omit sig — must match manifestVerifier.js exactly
+    const { sig: _, ...rest } = manifest;
+    const sorted    = Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]));
+    const canonical = Buffer.from(JSON.stringify(sorted));
+
+    if (!verifyEd25519(pubBuf, canonical, sigBuf)) {
+        throw new Error('Manifest Ed25519 signature is invalid — content may have been tampered with');
+    }
+    return { verified: true };
+}
+
+// ── /x1dns/:domain — serve index.html via DNS → IPFS → Ed25519 pipeline ────
+
+app.get('/x1dns/:domain', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+
+    const { domain } = req.params;
+
+    let dnsRecord;
+    try {
+        dnsRecord = await resolveDomainViaDns(domain);
+    } catch (e) {
+        return res.status(404).send(`
+            <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+            <h2 style="color:#ff4444">DNS Resolution Failed</h2>
+            <p style="color:#aaa">${escapeHtmlAttr(e.message)}</p>
+            <p style="color:#666;font-size:12px">Add TXT record: <code>_dnslink.${escapeHtmlAttr(domain)} dnslink=/ipfs/&lt;CID&gt;</code></p>
+            </body></html>`);
+    }
+
+    const { cid, pubkey } = dnsRecord;
+
+    let manifest;
+    try {
+        const fetched = await fetchManifestForCid(cid);
+        manifest = fetched.manifest;
+    } catch (e) {
+        return res.status(502).send(`
+            <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+            <h2 style="color:#ff4444">Manifest Unavailable</h2>
+            <p style="color:#aaa">CID: ${escapeHtmlAttr(cid)}</p>
+            <p style="color:#aaa">${escapeHtmlAttr(e.message)}</p>
+            </body></html>`);
+    }
+
+    // Verify signature — reject if sig present but invalid; warn if unsigned
+    let sigStatus = 'unsigned';
+    try {
+        const result = verifyManifestSig(manifest, pubkey);
+        sigStatus = result.verified ? 'verified' : 'unsigned';
+    } catch (e) {
+        return res.status(403).send(`
+            <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+            <h2 style="color:#ff4444">Signature Invalid</h2>
+            <p style="color:#aaa">${escapeHtmlAttr(e.message)}</p>
+            </body></html>`);
+    }
+
+    // Fetch index.html and verify its SHA-256 hash
+    let indexBytes;
+    try {
+        const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/index.html')}`;
+        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000 });
+        if (statusCode !== 200) throw new Error(`IPFS returned ${statusCode}`);
+        indexBytes = body;
+    } catch (e) {
+        return res.status(502).send(`
+            <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+            <h2 style="color:#ff4444">Fetch Failed</h2>
+            <p style="color:#aaa">${escapeHtmlAttr(e.message)}</p>
+            </body></html>`);
+    }
+
+    const expectedHash = manifest.files?.['index.html'];
+    if (expectedHash) {
+        const actualHash = crypto.createHash('sha256').update(indexBytes).digest('hex');
+        if (actualHash !== expectedHash) {
+            return res.status(502).send(`
+                <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+                <h2 style="color:#ff4444">Hash Mismatch</h2>
+                <p style="color:#aaa">index.html hash does not match manifest — possible tampering</p>
+                </body></html>`);
+        }
+    }
+
+    // Inject <base> so relative sub-resources flow through /x1dns/:domain/*
+    // Also inject a small verification banner so the user can see the CID and sig status
+    // without trusting the relay blindly. The CID is content-addressed — they can verify
+    // independently via any IPFS gateway.
+    let html = indexBytes.toString('utf8');
+    const baseHref    = `/x1dns/${encodeURIComponent(domain)}/`;
+    const baseTag     = `<base href="${baseHref}">`;
+    const cidShort    = cid.slice(0, 12) + '…';
+    const badgeColor  = sigStatus === 'verified' ? '#00ffff' : '#ffc800';
+    const badgeLabel  = sigStatus === 'verified'
+        ? '&#x2713; Ed25519 verified'
+        : '&#x26A0; unsigned — content not cryptographically authenticated';
+    const verifyBanner = `
+<style>
+  #x1-gateway-banner{position:fixed;bottom:0;left:0;right:0;z-index:2147483647;
+    background:rgba(0,0,0,0.88);border-top:1px solid ${badgeColor}40;
+    font:11px/1 monospace;color:#aaa;padding:5px 12px;display:flex;
+    align-items:center;gap:10px;backdrop-filter:blur(6px)}
+  #x1-gateway-banner span.sig{color:${badgeColor};font-weight:700}
+  #x1-gateway-banner a{color:#aaa;text-decoration:none;font-size:10px;margin-left:auto;opacity:.5}
+  #x1-gateway-banner a:hover{opacity:1}
+</style>
+<div id="x1-gateway-banner">
+  <span class="sig">${badgeLabel}</span>
+  <span>${escapeHtmlAttr(domain)}</span>
+  <span style="opacity:.45">CID: ${cidShort}</span>
+  <a href="#" onclick="this.closest('#x1-gateway-banner').remove();return false">&#x2715;</a>
+</div>`;
+
+    const inject = `${baseTag}\n${verifyBanner}`;
+    if (/<head[^>]*>/i.test(html)) {
+        html = html.replace(/(<head[^>]*>)/i, `$1\n  ${inject}`);
+    } else {
+        html = inject + '\n' + html;
+    }
+
+    // Stamp a trust header visible in DevTools
+    res.setHeader('X-X1-Domain',     domain);
+    res.setHeader('X-X1-CID',        cid);
+    res.setHeader('X-X1-Sig-Status', sigStatus);
+    res.setHeader('Content-Type',    'text/html; charset=utf-8');
+    res.setHeader('Cache-Control',   'no-store');
+    // Prevent third-party site scripts from accessing the relay's own origin cookies/API.
+    // allow-same-origin is intentionally omitted — the hosted page runs in a null origin,
+    // so fetch('/api/...') from inline scripts will be cross-origin and blocked by CORS.
+    res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox");
+    res.send(html);
+});
+
+// ── /x1dns/:domain/* — serve sub-resources, hash-verified ─────────────────
+
+app.get('/x1dns/:domain/*', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+
+    const { domain } = req.params;
+    const filepath   = req.params[0];
+
+    if (!filepath || filepath.includes('..') || filepath.startsWith('/')) {
+        return res.status(400).send('Invalid path');
+    }
+
+    let dnsRecord;
+    try {
+        dnsRecord = await resolveDomainViaDns(domain); // served from cache after first request
+    } catch (e) {
+        return res.status(404).send('DNS resolution failed');
+    }
+
+    const { cid, pubkey } = dnsRecord;
+
+    // Check local CDN cache first (populated by gossip prefetch)
+    const canonHash  = readCanonicalHash(cid);
+    const cachedPath = canonHash ? join(IPFS_CACHE_DIR, cid, canonHash, filepath) : null;
+    if (cachedPath && existsSync(cachedPath)) {
+        try {
+            const data = readFileSync(cachedPath);
+            trackCidRequest(cid);
+            res.setHeader('Content-Type',  getMime(filepath));
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.setHeader('X-CDN-Cache',   'HIT-VERIFIED');
+            return res.send(data);
+        } catch (_) { /* fall through */ }
+    }
+
+    // Fetch manifest for hash verification
+    let manifest;
+    try {
+        manifest = (await fetchManifestForCid(cid)).manifest;
+    } catch (_) {
+        manifest = null; // serve without hash check if manifest unavailable
+    }
+
+    // Fetch file from IPFS
+    let fileData;
+    try {
+        const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
+        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000 });
+        if (statusCode !== 200) return res.status(502).send('IPFS fetch failed');
+        fileData = body;
+    } catch (e) {
+        return res.status(502).send('IPFS fetch failed');
+    }
+
+    // Verify SHA-256 hash
+    const expectedHash = manifest?.files?.[filepath];
+    if (expectedHash) {
+        const actualHash = crypto.createHash('sha256').update(fileData).digest('hex');
+        if (actualHash !== expectedHash) {
+            console.error(`[DNS-GW] Hash mismatch ${domain}/${filepath}`);
+            return res.status(502).send('Content hash mismatch — IPFS gateway returned tampered content');
+        }
+    }
+
+    res.setHeader('Content-Type',  getMime(filepath));
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(fileData);
+});
+
+// ─── x1-bootstrap resolver routes ─────────────────────────────────────────────
+// /x1/:domain serves the resolver index.html (SPA pattern)
+// /x1-bootstrap/* serves resolver static assets (resolver.js, service-worker.js, etc.)
+
+app.get('/x1/:domain', (req, res) => {
+    const bootstrapIndex = join(__dirname, '..', 'x1-bootstrap', 'index.html');
+    if (existsSync(bootstrapIndex)) return res.sendFile(bootstrapIndex);
+    res.status(404).send('x1-bootstrap not found');
+});
+app.use('/x1-bootstrap', express.static(join(__dirname, '..', 'x1-bootstrap'), {
+    setHeaders: (res, filePath) => {
+        if (/\.(js|css|html)$/.test(filePath)) res.setHeader('Cache-Control', 'no-store');
+    }
+}));
+
 // GET /api/relay/info — relay identity card.
 // Returns this relay's domain, public key, and protocol version.
 // Used by peer relays for TOFU pubkey discovery (Phase 0).
 // Phase 1: superseded by on-chain PDA verification.
 app.get('/api/relay/info', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'rate limited' });
+
+    let queueDepth = 0;
+    for (const msgs of msgQueueByContact.values()) queueDepth += msgs.length;
+
+    const totalRequests = cacheHits + cacheMisses;
     res.json({
-        domain:    relayIdentity.domain || null,
-        publicKey: relayIdentity.publicKey.toString('base64'),
-        version:   1,
-        xchat:     'xCFP/1.0',
+        domain:                 relayIdentity.domain || null,
+        publicKey:              relayIdentity.publicKey.toString('base64'),
+        version:                1,
+        xchat:                  'xCFP/1.0',
+        cdn:                    true,
+        uptimeSeconds:          Math.floor((Date.now() - SERVER_START_TIME) / 1000),
+        connectedClients:       wsClientsByContact.size,
+        queueDepth:             queueDepth,
+        replicatedSites:        replicatedSiteCount,
+        gossipPeers:            [...relayPeers.values()].filter(p => p.lastSeen && Date.now() - p.lastSeen < 90_000).length,
+        knownPeers:             relayPeers.size,
+        prefetchQueue:          prefetchInFlight.size,
+        cacheHitRate:           totalRequests > 0 ? Math.round(cacheHits / totalRequests * 1000) / 1000 : null,
+        gossipAnnouncementsSeen,
+    });
+});
+
+// GET /api/relay/stats — accounting counters for relay reward hooks + monitoring.
+// messagesRelayed / bytesRelayed: traffic since startup.
+// sitesPinned: replicatedSiteCount (IPFS CDN sites cached locally).
+app.get('/api/relay/stats', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'rate limited' });
+    res.json({
+        messagesRelayed,
+        bytesRelayed,
+        sitesPinned:    replicatedSiteCount,
+        cacheHits,
+        cacheMisses,
+        gossipAnnouncementsSeen,
+        uptimeSeconds:  Math.floor((Date.now() - SERVER_START_TIME) / 1000),
+    });
+});
+
+// GET /api/relay/peers — return the list of peers this relay knows about.
+// Relays call this during gossip exchange to discover new peers.
+// Only returns peers seen in the last 10 minutes + self.
+app.get('/api/relay/peers', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const now   = Date.now();
+    const peers = [];
+    for (const [domain, peer] of relayPeers) {
+        if (!peer.lastSeen || now - peer.lastSeen > 10 * 60 * 1000) continue;
+        peers.push({
+            domain,
+            pubkey:        peer.pubkey ? peer.pubkey.toString('base64') : null,
+            uptimeSeconds: peer.uptimeSeconds ?? null,
+        });
+    }
+    // Include self so peers can discover us via exchange
+    if (RELAY_DOMAIN) {
+        peers.push({
+            domain:        RELAY_DOMAIN,
+            pubkey:        relayIdentity.publicKey.toString('base64'),
+            uptimeSeconds: Math.floor((Date.now() - SERVER_START_TIME) / 1000),
+        });
+    }
+    res.json({ peers });
+});
+
+// POST /api/relay/announce — relay self-announcement for peer discovery.
+// Body: { domain, pubkey, timestamp, sig }
+//   domain    : announcing relay's domain (e.g. "relay.vero.x1")
+//   pubkey    : base64 raw 32-byte Ed25519 pubkey of the announcing relay
+//   timestamp : Unix seconds (±5 min window)
+//   sig       : Ed25519 sig over 'relay-peer-announce:{domain}|{pubkey}|{timestamp}'
+//
+// On success: adds/updates peer in relayPeers, returns own identity so the
+// announcing relay can add us to its list without a separate roundtrip.
+app.post('/api/relay/announce', (req, res) => {
+    if (!announceRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Announce rate limit exceeded' });
+    const { domain, pubkey, timestamp, sig } = req.body || {};
+
+    if (!domain || typeof domain !== 'string' || domain.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(domain))
+        return res.status(400).json({ error: 'Invalid domain' });
+    try { if (isPrivateUrl(`https://${domain.split(':')[0]}/`)) return res.status(403).json({ error: 'Private domain not allowed' }); }
+    catch { return res.status(400).json({ error: 'Invalid domain' }); }
+
+    if (!pubkey || typeof pubkey !== 'string')
+        return res.status(400).json({ error: 'Missing pubkey' });
+    const pubBuf = Buffer.from(pubkey, 'base64');
+    if (pubBuf.length !== 32)
+        return res.status(400).json({ error: 'pubkey must be 32 bytes' });
+
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (typeof timestamp !== 'number' || Math.abs(nowSecs - timestamp) > 300)
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+
+    if (!sig || typeof sig !== 'string')
+        return res.status(400).json({ error: 'Missing sig' });
+    const sigBuf = Buffer.from(sig, 'base64');
+    if (sigBuf.length !== 64)
+        return res.status(400).json({ error: 'Invalid sig length' });
+
+    // Verify sig: proves announcing relay controls privkey for claimed pubkey
+    const msg = Buffer.from(`relay-peer-announce:${domain}|${pubkey}|${timestamp}`, 'utf8');
+    if (!verifyEd25519(pubBuf, msg, sigBuf))
+        return res.status(401).json({ error: 'Invalid signature' });
+
+    // Add/update peer — update TOFU cache too
+    addOrUpdatePeer(domain, { pubkey: pubBuf, lastSeen: Date.now() });
+    relayPeerPubkeys.set(domain, { publicKey: pubBuf, fetchedAt: Date.now() });
+    saveRelayPeers();
+
+    console.log(`[Gossip] Peer announced: ${domain} (${relayPeers.size} total peers)`);
+
+    // Return own identity so the announcing relay can register us without a separate fetch
+    res.json({
+        ok:     true,
+        domain: RELAY_DOMAIN || null,
+        pubkey: relayIdentity.publicKey.toString('base64'),
     });
 });
 
@@ -670,9 +2996,8 @@ app.get('/api/relay/info', (req, res) => {
 // Peer relay uses this nonce to compute relay_sig before calling /api/relay/inbound.
 app.get('/api/relay/challenge', (req, res) => {
     if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const nonce = crypto.randomBytes(32);
-    const nonceB64 = nonce.toString('base64');
-    relayChallengeNonces.set(nonceB64, { expires: Date.now() + 60_000 }); // 60s window
+    const nonceB64 = crypto.randomBytes(32).toString('base64');
+    nonceIssue(nonceB64); // stored in time-bucket; evicted automatically after ~60s
     res.json({ nonce: nonceB64 });
 });
 
@@ -695,6 +3020,7 @@ app.get('/api/relay/challenge', (req, res) => {
 //   • re-attribution (swapped `from_relay` — sender_pubkey must match TOFU/on-chain record)
 //   The version byte in the envelope rejects downgrade to older (weaker) formats.
 app.post('/api/relay/inbound', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { from_relay, nonce, sender_pubkey, to, blob, hop, timestamp, relay_sig } = req.body || {};
 
     // Input validation
@@ -734,12 +3060,11 @@ app.post('/api/relay/inbound', async (req, res) => {
         return res.status(429).json({ error: 'Rate limit exceeded' });
     }
 
-    // Nonce: must have been issued by us and not yet consumed (replay prevention)
-    const nonceRecord = relayChallengeNonces.get(nonce);
-    if (!nonceRecord || nonceRecord.expires < Date.now()) {
+    // Nonce: must have been issued by us, still within the ~60s window, and not yet consumed.
+    // nonceConsume() handles eviction of the oldest bucket and single-use deletion atomically.
+    if (!nonceConsume(nonce)) {
         return res.status(403).json({ error: 'Invalid or expired nonce' });
     }
-    relayChallengeNonces.delete(nonce); // consume — single use
 
     // Decode and validate sender_pubkey from body
     const claimedPubkeyBuf = Buffer.from(sender_pubkey, 'base64');
@@ -810,22 +3135,33 @@ app.post('/api/relay/inbound', async (req, res) => {
     res.json({ ok: true, delivered: false, queued: false });
 });
 
-// ─── Call signaling (unchanged, uses relay under the hood) ────────────────────
+// ─── Call signaling — Ed25519 authenticated ────────────────────────────────────
+// Caller must prove ownership of 'from' contactId to prevent signal spoofing,
+// forged call invitations, and unauthenticated STUN IP extraction from recipients.
 
 app.post('/api/signal', (req, res) => {
     if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { from, to, signal } = req.body;
-    if (!from || !to || !signal) {
-        return res.status(400).json({ error: 'Missing from, to, or signal' });
-    }
-    if (typeof from !== 'string' || typeof to !== 'string' || typeof signal !== 'object') {
+    const { from, to, signal, sig, timestamp } = req.body;
+    if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
+    if (typeof from !== 'string' || typeof to !== 'string' || typeof signal !== 'object')
         return res.status(400).json({ error: 'Invalid field types' });
-    }
-    const ws = wsClientsByContact.get(to) || wsClients.get(to)
-            || (contactIdToWallet.has(to) ? wsClients.get(contactIdToWallet.get(to)) : null);
-    if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'call_signal', from, signal }));
-    }
+
+    // Verify caller owns the 'from' contactId
+    const fromIdentity = identityMap.get(from);
+    if (!fromIdentity?.signPubKey) return res.status(403).json({ error: 'Unknown sender — register identity first' });
+    if (!sig || typeof timestamp !== 'number') return res.status(401).json({ error: 'Signal requires Ed25519 sig + timestamp' });
+
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSecs - timestamp) > 30) return res.status(401).json({ error: 'Signal timestamp out of window (±30s)' });
+
+    const message = Buffer.from(`call-signal:${from}:${to}:${timestamp}`);
+    const sigBuf  = Buffer.from(sig, 'base64');
+    const pubBuf  = Buffer.from(fromIdentity.signPubKey, 'base64');
+    if (sigBuf.length !== 64 || pubBuf.length !== 32) return res.status(401).json({ error: 'Invalid sig/pubkey length' });
+    if (!verifyEd25519(pubBuf, message, sigBuf)) return res.status(401).json({ error: 'Signal signature invalid' });
+
+    const ws = wsClientsByContact.get(to);
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'call_signal', from, signal }));
     res.json({ ok: true });
 });
 
@@ -878,11 +3214,15 @@ function isPrivateUrl(url) {
         const { hostname } = new URL(url);
         // Block all RFC-1918, loopback, link-local (incl. cloud metadata 169.254.169.254),
         // unique-local IPv6, and encoded variants
-        return /^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.|0\.0\.0\.0|::1$|fc00:|fe80:|fd[0-9a-f]{2}:|0{0,4}:)/i.test(hostname)
-            // Also block decimal/hex/octal encoded loopback: 2130706433 == 127.0.0.1
-            || /^(0x7f|2130706433|017700000001)/i.test(hostname)
-            // IPv4-mapped IPv6 loopback
-            || /^::ffff:(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(hostname);
+        // RFC-1918, loopback, link-local, unique-local IPv6
+        if (/^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.|0\.0\.0\.0|::1$|fc00:|fe80:|fd[0-9a-f]{2}:|0{0,4}:)/i.test(hostname)) return true;
+        // Decimal/hex/octal loopback: 2130706433=127.0.0.1, 0x7f..., dotted-octal 0177.x.x.x
+        if (/^(0x7f|2130706433|017700000001|0177\.)/i.test(hostname)) return true;
+        // IPv4-mapped IPv6 private ranges
+        if (/^::ffff:(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(hostname)) return true;
+        // IPv6 loopback with URL brackets: [::1]
+        if (/^\[::1\]$/.test(hostname)) return true;
+        return false;
     } catch { return true; }
 }
 
@@ -891,6 +3231,10 @@ const TRACKING_PARAMS = ['utm_source','utm_medium','utm_campaign','utm_term','ut
     'ref','referrer','source','igshid','s_cid','_hsenc','_hsmi','mkt_tok'];
 
 app.get('/api/proxy', async (req, res) => {
+    // Same-origin guard — this endpoint is for the xchat frontend only; block unauthenticated open-proxy abuse
+    const reqOrigin = (req.headers.origin || req.headers.referer || '').replace(/\/$/, '');
+    const originOk = [...ALLOWED_ORIGINS].some(o => reqOrigin === o || reqOrigin.startsWith(o + '/'));
+    if (!originOk) return res.status(403).json({ error: 'Forbidden' });
     if (!proxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const raw = req.query.url;
     if (!raw || typeof raw !== 'string') return res.status(400).json({ error: 'Missing url param' });
@@ -923,6 +3267,10 @@ function isYouTubeUrl(url) {
 }
 
 app.get('/api/og', async (req, res) => {
+    // Same-origin guard — this endpoint is for the xchat frontend only; block unauthenticated open-proxy abuse
+    const reqOrigin = (req.headers.origin || req.headers.referer || '').replace(/\/$/, '');
+    const originOk = [...ALLOWED_ORIGINS].some(o => reqOrigin === o || reqOrigin.startsWith(o + '/'));
+    if (!originOk) return res.status(403).json({ error: 'Forbidden' });
     if (!proxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const raw = req.query.url;
     if (!raw) return res.status(400).json({ error: 'Missing url' });
@@ -1012,67 +3360,68 @@ function verifyEd25519(pubKeyBytes, message, signature) {
 
 // contactId → { nonce, timer } for connections awaiting auth
 const pendingChallenges = new Map();
+// Per-IP WebSocket connection tracking — limits concurrent WS connections per IP
+// to prevent pendingChallenges memory exhaustion and auth-displacement DoS.
+const wsConnectionsByIp = new Map(); // ip → count
+const WS_MAX_PER_IP = 20;
 
 function attachWss(server) {
     const wss = new WebSocketServer({ server, path: '/ws' });
     wss.on('connection', (ws, req) => {
         const params    = new URL(req.url, 'http://x').searchParams;
         const contactId = params.get('contactId');
-        const wallet    = params.get('wallet');
 
-        if (!contactId && !wallet) { ws.close(1008, 'Missing contactId or wallet param'); return; }
+        if (!contactId) { ws.close(1008, 'Missing contactId param'); return; }
 
-        const logKey = (contactId || wallet).slice(0, 8);
+        // Per-IP connection limit
+        const ip    = req.socket.remoteAddress || 'unknown';
+        const count = (wsConnectionsByIp.get(ip) || 0) + 1;
+        if (count > WS_MAX_PER_IP) {
+            ws.close(1008, 'Too many connections from this IP');
+            return;
+        }
+        wsConnectionsByIp.set(ip, count);
+        ws.on('close', () => {
+            const c = wsConnectionsByIp.get(ip) || 1;
+            if (c <= 1) wsConnectionsByIp.delete(ip);
+            else wsConnectionsByIp.set(ip, c - 1);
+        });
 
-        function flushQueue(cid, wlt) {
-            let flushed = false;
-            if (cid) {
-                const byCid = msgQueueByContact.get(cid);
-                if (byCid?.length) {
-                    msgQueueByContact.delete(cid);
-                    for (const { queuedAt, ...msg } of byCid) ws.send(JSON.stringify(msg));
-                    console.log(`[Queue] Flushed ${byCid.length} msg(s) to cid:${logKey}...`);
-                    flushed = true;
-                }
-                const walletKey = wlt || contactIdToWallet.get(cid);
-                if (walletKey) {
-                    const byWallet = msgQueue.get(walletKey);
-                    if (byWallet?.length) {
-                        msgQueue.delete(walletKey);
-                        for (const { queuedAt, ...msg } of byWallet) ws.send(JSON.stringify(msg));
-                        console.log(`[Queue] Flushed ${byWallet.length} legacy msg(s) to ${logKey}...`);
-                        flushed = true;
-                    }
-                }
-            } else if (wlt) {
-                const queued = msgQueue.get(wlt);
-                if (queued?.length) {
-                    msgQueue.delete(wlt);
-                    for (const { queuedAt, ...msg } of queued) ws.send(JSON.stringify(msg));
-                    console.log(`[Queue] Flushed ${queued.length} msg(s) to w:${logKey}...`);
-                    flushed = true;
-                }
+        const logKey = contactId.slice(0, 8);
+
+        function flushQueue(cid) {
+            const msgs = msgQueueByContact.get(cid);
+            if (msgs?.length) {
+                msgQueueByContact.delete(cid);
+                for (const { queuedAt, ...msg } of msgs) ws.send(JSON.stringify(msg));
+                console.log(`[Queue] Flushed ${msgs.length} msg(s) to cid:${logKey}...`);
+                saveQueues();
             }
-            if (flushed) saveQueues();
         }
 
         if (contactId) {
             // Challenge-response auth required before registering contactId connection
-            const identity = [...identityMap.values()].find(v => v.contactId === contactId);
+            const identity = identityMap.get(contactId);
             if (!identity || !identity.signPubKey) {
-                // No known public key — cannot verify; reject
                 ws.close(1008, 'Unknown contactId');
                 return;
             }
 
             const nonce = crypto.randomBytes(32);
+            // Use object identity for the timer check — prevents a race where a second
+            // connection's timer fires and deletes the *first* connection's pending entry.
+            const pendingEntry = { ws, nonce };
             const timer = setTimeout(() => {
-                pendingChallenges.delete(contactId);
-                if (ws.readyState === 1) ws.close(1008, 'Auth timeout');
-                console.log(`[WS] Auth timeout: ${logKey}...`);
+                // Only act if this specific entry is still pending (not replaced by a newer connection)
+                if (pendingChallenges.get(contactId) === pendingEntry) {
+                    pendingChallenges.delete(contactId);
+                    if (ws.readyState === 1) ws.close(1008, 'Auth timeout');
+                    console.log(`[WS] Auth timeout: ${logKey}...`);
+                }
             }, 10000);
+            pendingEntry.timer = timer;
 
-            pendingChallenges.set(contactId, { ws, nonce, timer });
+            pendingChallenges.set(contactId, pendingEntry);
             ws.send(JSON.stringify({ type: 'auth_challenge', nonce: nonce.toString('base64') }));
             console.log(`[WS] Challenge sent: ${logKey}...`);
 
@@ -1108,25 +3457,16 @@ function attachWss(server) {
                     wsClientsByContact.set(contactId, ws);
 
                     ws.send(JSON.stringify({ type: 'auth_success' }));
-                    flushQueue(contactId, null);
+                    flushQueue(contactId);
                     console.log(`[WS] Auth OK: ${logKey}... (cid:${wsClientsByContact.size})`);
                 } catch (_) { /* ignore parse errors */ }
             });
 
-        } else {
-            // Legacy wallet-keyed connection — no auth (wallet clients are being phased out)
-            const existing = wsClients.get(wallet);
-            if (existing && existing.readyState === 1) existing.close(1001, 'Replaced by new connection');
-            wsClients.set(wallet, ws);
-            ws.send(JSON.stringify({ type: 'connected' }));
-            flushQueue(null, wallet);
-            console.log(`[WS] Connected (legacy): ${logKey}... (w:${wsClients.size})`);
         }
 
         ws.on('close', () => {
             pendingChallenges.delete(contactId);
-            if (contactId && wsClientsByContact.get(contactId) === ws) wsClientsByContact.delete(contactId);
-            if (wallet && wsClients.get(wallet) === ws) wsClients.delete(wallet);
+            if (wsClientsByContact.get(contactId) === ws) wsClientsByContact.delete(contactId);
             console.log(`[WS] Disconnected: ${logKey}...`);
         });
 
@@ -1135,34 +3475,76 @@ function attachWss(server) {
     return wss;
 }
 
-attachWss(httpServer);
-if (httpsServer) attachWss(httpsServer);
+if (!UI_ONLY) {
+    attachWss(httpServer);
+    if (httpsServer) attachWss(httpsServer);
+}
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 
-httpServer.listen(PORT, () => {
-    console.log(`\nxChat PQ Relay Server`);
-    console.log(`=====================`);
-    console.log(`http://localhost:${PORT}`);
-    if (RELAY_DOMAIN) console.log(`Federation domain : ${RELAY_DOMAIN}`);
-    console.log(`\nEndpoints:`);
-    console.log(`  WS   /ws?contactId=<cid>         - Real-time relay connection (primary)`);
-    console.log(`  POST /api/relay                  - Relay message to recipient`);
-    console.log(`  POST /api/identity               - Register wallet → contactId mapping`);
-    console.log(`  GET  /api/identity/:w            - Look up contactId + keys by wallet`);
-    console.log(`  GET  /api/identity/contact/:cid  - Look up keys by contactId (no wallet returned)`);
-    console.log(`  POST /api/signal                 - Call signaling`);
-    console.log(`  GET  /api/og                     - Link preview proxy`);
-    console.log(`  GET  /api/proxy                  - Privacy proxy`);
-    console.log(`  GET  /api/relay/info             - Relay identity card (xCFP federation)`);
-    console.log(`  GET  /api/relay/challenge        - Issue nonce for relay-to-relay auth`);
-    console.log(`  POST /api/relay/inbound          - Receive message from peer relay\n`);
-});
+async function startServer() {
+    // In relay mode: auto-detect public IP if RELAY_DOMAIN not set
+    if (RELAY_MODE) await autoDetectRelayDomain();
 
-if (httpsServer) {
-    httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
-        console.log(`HTTPS: https://localhost:${HTTPS_PORT}`);
+    // In relay mode: auto-generate self-signed certs if none exist
+    if (RELAY_MODE && (!existsSync(TLS_CERT) || !existsSync(TLS_KEY))) {
+        const ok = await ensureSelfSignedCert(TLS_CERT, TLS_KEY);
+        if (ok) {
+            // Re-create HTTPS server with the new certs
+            const { createServer: createHttpsServer } = await import('https');
+            const { readFileSync: readFs } = await import('fs');
+            const newHttps = createHttpsServer({ cert: readFs(TLS_CERT), key: readFs(TLS_KEY) }, app);
+            attachWss(newHttps);
+            newHttps.listen(HTTPS_PORT, '0.0.0.0', () => {
+                console.log(`HTTPS: https://localhost:${HTTPS_PORT}`);
+            });
+        }
+    }
+
+    httpServer.listen(PORT, () => {
+        const mode = RELAY_MODE ? 'RELAY NODE' : UI_ONLY ? 'UI ONLY' : 'FULL';
+        console.log(`\nxChat PQ — ${mode}`);
+        console.log(`${'='.repeat(30)}`);
+        console.log(`http://localhost:${PORT}`);
+        if (RELAY_DOMAIN) console.log(`Federation domain : ${RELAY_DOMAIN}`);
+        if (RELAY_MODE) {
+            console.log(`\nRelay endpoints:`);
+            console.log(`  WS   /ws?contactId=<cid>    - WebSocket relay`);
+            console.log(`  POST /api/relay             - Route message`);
+            console.log(`  POST /api/identity          - Register identity`);
+            console.log(`  GET  /api/relay/info        - Relay info`);
+            console.log(`  GET  /api/relay/stats       - Traffic counters`);
+            console.log(`  GET  /api/relay/peers       - Known peers`);
+            console.log(`  POST /api/relay/announce    - Peer discovery`);
+            console.log(`  GET  /api/content/:cid/*    - IPFS CDN`);
+            console.log(`  GET  /x1/:domain            - X1NS resolver\n`);
+        } else {
+            console.log(`\nEndpoints:`);
+            console.log(`  WS   /ws?contactId=<cid>         - Real-time relay connection (primary)`);
+            console.log(`  POST /api/relay                  - Relay message to recipient`);
+            console.log(`  POST /api/identity               - Register contactId → keys (signed, no wallet)`);
+            console.log(`  GET  /api/identity/contact/:cid  - Look up keys by contactId`);
+            console.log(`  POST /api/signal                 - Call signaling`);
+            console.log(`  GET  /api/og                     - Link preview proxy`);
+            console.log(`  GET  /api/proxy                  - Privacy proxy`);
+            console.log(`  GET  /api/relay/info             - Relay identity card (xCFP federation, cdn:true)`);
+            console.log(`  GET  /api/relay/stats            - Traffic counters`);
+            console.log(`  GET  /api/relay/challenge        - Issue nonce for relay-to-relay auth`);
+            console.log(`  POST /api/relay/inbound          - Receive message from peer relay`);
+            console.log(`  GET  /api/relay/peers            - List known gossip peers`);
+            console.log(`  POST /api/relay/announce         - Relay self-announcement (peer discovery)`);
+            console.log(`  GET  /api/content/:cid/*         - IPFS CDN cache endpoint`);
+            console.log(`  GET  /x1/:domain                 - X1NS resolver bootstrap UI\n`);
+        }
     });
-} else {
-    console.log(`No TLS certs at ${TLS_CERT}/${TLS_KEY} — HTTPS disabled.\n`);
+
+    if (httpsServer) {
+        httpsServer.listen(HTTPS_PORT, '0.0.0.0', () => {
+            console.log(`HTTPS: https://localhost:${HTTPS_PORT}`);
+        });
+    } else if (!RELAY_MODE) {
+        console.log(`No TLS certs at ${TLS_CERT}/${TLS_KEY} — HTTPS disabled.\n`);
+    }
 }
+
+startServer().catch(e => { console.error('[Startup] Fatal:', e.message); process.exit(1); });

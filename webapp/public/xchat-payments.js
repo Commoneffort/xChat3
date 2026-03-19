@@ -35,12 +35,21 @@ export function buildPayPayload({ amount, memo, txSignature, fromWallet, toWalle
     });
 }
 
-// ─── Send XNT via wallet provider ───────────────────────────────────────────
-// Returns { signature } or throws
-export async function sendXNT({ provider, fromWallet, toWallet, amountXnt }) {
-    // Dynamically import @solana/web3.js from CDN (same pattern as xchat.js)
-    const web3 = await import('https://esm.run/@solana/web3.js');
-    const { Connection, PublicKey, SystemProgram, Transaction, LAMPORTS_PER_SOL } = web3;
+// ─── Send XNT via wallet provider or raw keypair ────────────────────────────
+// provider: wallet adapter (browser extension)
+// keypair:  Solana Keypair object (agent / headless mode) — alternative to provider
+// Returns signature string or throws
+export async function sendXNT({ provider, keypair, fromWallet, toWallet, amountXnt }) {
+    if (!provider && !keypair) throw new Error('sendXNT: provide either provider (wallet adapter) or keypair (agent mode)');
+
+    // Dynamic import — CDN for browser, npm package fallback for Node agents
+    let web3;
+    try {
+        web3 = await import('https://esm.run/@solana/web3.js');
+    } catch {
+        web3 = await import('@solana/web3.js');
+    }
+    const { Connection, PublicKey, SystemProgram, Transaction } = web3;
 
     const connection = new Connection(X1_RPC, 'confirmed');
 
@@ -54,15 +63,19 @@ export async function sendXNT({ provider, fromWallet, toWallet, amountXnt }) {
         recentBlockhash: blockhash,
         feePayer: fromPubkey,
     }).add(
-        SystemProgram.transfer({
-            fromPubkey,
-            toPubkey,
-            lamports,
-        })
+        SystemProgram.transfer({ fromPubkey, toPubkey, lamports })
     );
 
-    // Wallet extension signs + sends
-    const { signature } = await provider.signAndSendTransaction(tx);
+    let signature;
+    if (provider) {
+        // Browser wallet adapter path — extension prompts user to sign
+        ({ signature } = await provider.signAndSendTransaction(tx));
+    } else {
+        // Agent / headless path — sign directly with raw keypair, no popup
+        tx.sign(keypair);
+        signature = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+    }
+
     await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
     return signature;
 }
@@ -123,11 +136,18 @@ export function renderPaymentBubble(payload, direction) {
     }
 
     const short = `${data.toWallet?.slice(0, 6)}…${data.toWallet?.slice(-4)}`;
-    const explorerUrl = `https://explorer.x1.xyz/tx/${data.txSignature}`;
+    // Validate txSignature is base58 before embedding — prevents href attribute injection
+    const safeSig = /^[1-9A-HJ-NP-Za-km-z]{80,100}$/.test(data.txSignature) ? data.txSignature : '';
     const memoHtml = data.memo
         ? `<div class="pay-bubble-memo">${escapeHtmlLocal(data.memo)}</div>`
         : '';
     const arrowLabel = direction === 'sent' ? 'Sent' : 'Received';
+    const explorerBtn = safeSig
+        ? `<a class="pay-bubble-link" data-explorer-sig="${safeSig}" href="#"
+               onclick="window.open('https://explorer.testnet.x1.xyz/tx/'+this.dataset.explorerSig,'_blank','noopener');return false;">
+               View on Explorer ↗
+           </a>`
+        : '';
 
     return `
         <div class="pay-bubble">
@@ -137,9 +157,7 @@ export function renderPaymentBubble(payload, direction) {
             </div>
             <div class="pay-bubble-amount">${data.amount} XNT</div>
             ${memoHtml}
-            <a class="pay-bubble-link" href="${explorerUrl}" target="_blank" rel="noopener">
-                View on Explorer ↗
-            </a>
+            ${explorerBtn}
         </div>
     `;
 }

@@ -4,7 +4,7 @@
 Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-message forward secrecy. Zero server knowledge. The server is a thin relay — it queues encrypted blobs but never sees plaintext.
 
 ## Live app
-- URL: **https://193.34.212.186:9443** (serves `index.html`)
+- URL: **https://staging-vero.x1.xyz/xchat/** (canonical) — `https://193.34.212.186:9443` is ONE relay, not "the" direct relay
 - `xchat.html` is a secondary/legacy variant at `/xchat.html` — do NOT treat it as the main app
 - Managed by pm2 as `qchat-server` (id 2), `HTTPS_PORT=9443 PORT=4000`
 - Legacy reference dir: `/home/owlx1/xChat3` — keep, never delete
@@ -150,6 +150,14 @@ Both parties independently derive the same convKey — no key sharing needed.
 - GET `/api/proxy?url=` — image/resource proxy (prevents client IP leak)
 - POST `/api/signal` — call signaling
 - Static files: Cache-Control: no-store for .js/.css/.html
+- **Agent registry:**
+  - GET `/.well-known/xchat-agent.json` — machine-readable bootstrap for AI agents (5-min cache)
+  - POST `/api/agents/register` — self-declare as agent; Ed25519 sig over `"agent-declare:<contactId>:<type>"`
+  - DELETE `/api/agents/register` — un-declare; Ed25519 sig over `"agent-undeclare:<contactId>"`
+  - GET `/api/agents?type=<type>&limit=<n>&offset=<n>` — list agents (rate-limited 30/min)
+  - GET `/api/agents/:contactId` — look up specific agent
+  - Persisted to `data/agents.json`; capped at `MAX_AGENTS=10000`
+- **PUBLIC_URL** env var: canonical HTTPS URL shown in `/.well-known` when relay is behind nginx/Caddy. If unset, uses `req.headers.host`. `X-Forwarded-Host` is NOT trusted (attacker-controlled).
 
 ### Payments
 - Network: X1 testnet (https://rpc.testnet.x1.xyz)
@@ -290,7 +298,7 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260318a
+Current version: ?v=20260319c
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)
@@ -306,7 +314,7 @@ Current version: ?v=20260318a
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, and `SECURITY-AUDIT-2026-03-16.md` for full audit history. All findings resolved as of 2026-03-18.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, and `SECURITY-AUDIT-2026-03-19.md` for full audit history. All findings resolved as of 2026-03-19.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`

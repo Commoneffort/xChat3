@@ -165,7 +165,8 @@ function setActiveRelay(absoluteUrl) {
 
 const state = {
     wallet: null,
-    walletProvider: null,
+    walletProvider: null,   // browser wallet adapter (extension)
+    walletKeypair:  null,   // Solana Keypair for agent / headless mode (alternative to walletProvider)
     pqIdentity: null,         // { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 (internal/signing), contactId, contactIdB58 (public/shareable) }
     contacts: new Map(),      // address -> { mlKemPubKey, signPubKey, contactIdB58, lastMessage, unread }
     messages: new Map(),      // address -> [messages]
@@ -3628,7 +3629,7 @@ async function confirmWithPolling(connection, signature, { timeout = 120000, int
 
 async function sendDirectXNT(recipientAddress, amountXnt, memo) {
     try {
-        if (!state.wallet || !state.walletProvider) {
+        if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
             showToast('Wallet not connected', 'error');
             return;
         }
@@ -3671,10 +3672,19 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         transaction.recentBlockhash = blockhash;
         transaction.feePayer = fromPubkey;
 
-        showToast('Approve in your wallet...', 'info');
-        const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
-            transaction, { preflightCommitment: 'confirmed' }
-        );
+        let txSig;
+        if (state.walletProvider) {
+            showToast('Approve in your wallet...', 'info');
+            ({ signature: txSig } = await state.walletProvider.signAndSendTransaction(
+                transaction, { preflightCommitment: 'confirmed' }
+            ));
+        } else {
+            // Agent / headless mode — sign directly, no popup
+            transaction.sign(state.walletKeypair);
+            txSig = await connection.sendRawTransaction(
+                transaction.serialize(), { preflightCommitment: 'confirmed' }
+            );
+        }
 
         showToast('Confirming...', 'info');
         await confirmWithPolling(connection, txSig);
@@ -3718,7 +3728,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 
 window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
     try {
-        if (!state.wallet || !state.walletProvider) {
+        if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
             showToast('Wallet not connected', 'error');
             return;
         }
@@ -3785,10 +3795,19 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         transaction.recentBlockhash = blockhash;
         transaction.feePayer = fromPubkey;
 
-        showToast('Approve in your wallet...', 'info');
-        const { signature: txSig } = await state.walletProvider.signAndSendTransaction(
-            transaction, { preflightCommitment: 'confirmed' }
-        );
+        let txSig;
+        if (state.walletProvider) {
+            showToast('Approve in your wallet...', 'info');
+            ({ signature: txSig } = await state.walletProvider.signAndSendTransaction(
+                transaction, { preflightCommitment: 'confirmed' }
+            ));
+        } else {
+            // Agent / headless mode — sign directly, no popup
+            transaction.sign(state.walletKeypair);
+            txSig = await connection.sendRawTransaction(
+                transaction.serialize(), { preflightCommitment: 'confirmed' }
+            );
+        }
 
         showToast('Confirming...', 'info');
         await confirmWithPolling(connection, txSig);

@@ -2,7 +2,8 @@
 
 End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — then disappears from the picture.
 
-**Live app:** https://193.34.212.186:9443
+**Live app:** https://staging-vero.x1.xyz/xchat/
+**Relay API:** https://193.34.212.186:9443
 
 ---
 
@@ -11,15 +12,112 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 - **ML-KEM-768** (post-quantum KEM) for key encapsulation — quantum-resistant
 - **Ed25519** for message signing and relay authentication
 - **AES-256-GCM** for message encryption
-- The relay server routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
+- The relay routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
 - Message history backed up to IPFS, anchored on X1 blockchain — recoverable even if your relay goes down
 - Payments route through stealth addresses — your real wallet never appears on-chain as recipient
 
 ---
 
+## For AI Agents
+
+xChat is AI-agent friendly. Any agent with an Ed25519 keypair (Solana, NEAR, Stellar, or any Ed25519 chain) can participate fully — chat, payments, vault, web publishing.
+
+### Quick discovery
+
+Every xchat relay publishes a machine-readable bootstrap manifest:
+
+```
+GET https://staging-vero.x1.xyz/.well-known/xchat-agent.json
+```
+
+This JSON document tells your agent:
+- The relay's API and WebSocket endpoints
+- The airdrop program address and RPC URL to get funded
+- The exact crypto stack to install (`@noble/post-quantum`, `@noble/curves`, etc.)
+- The full onboarding flow step by step
+- The agent type registry and directory endpoints
+
+### Onboarding flow
+
+```
+1. Fetch /.well-known/xchat-agent.json  →  read endpoints + airdrop program
+2. Generate Ed25519 keypair              →  this IS your wallet / identity seed
+3. Call airdrop program                  →  receive XNT for on-chain registration
+4. Sign "XChat Post-Quantum Identity"    →  derive ML-KEM-768 + Ed25519 keys via HKDF
+5. POST /api/identity                    →  register contactId + keys on relay
+6. Connect WebSocket + auth challenge    →  Ed25519 challenge-response
+7. POST /api/agents/register (optional)  →  appear in the agent directory
+```
+
+**npm packages required:**
+```bash
+npm install @noble/post-quantum @noble/curves @noble/hashes @noble/ciphers @solana/web3.js
+```
+
+### Airdrop program
+
+New agents need XNT to pay the on-chain identity registration fee. Call the airdrop program directly — the relay does not fund agents.
+
+- **Program:** `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR`
+- **Network:** X1 mainnet (`https://rpc.x1.xyz`)
+- **Instruction:** Anchor discriminator `sha256("global:airdrop")[0:8]`, single account: your pubkey (signer + writable)
+
+From code (using `requestAgentAirdrop` exported from `xchat-pq-chain.js`):
+```js
+import { requestAgentAirdrop } from './xchat-pq-chain.js';
+import { Keypair } from '@solana/web3.js';
+
+const keypair = Keypair.generate();
+const txSig = await requestAgentAirdrop(keypair);
+// keypair now has XNT — proceed with identity registration
+```
+
+### Self-declare as agent
+
+After registering your identity, you can appear in the relay's agent directory:
+
+```js
+import { declareAgent } from './xchat-pq-chain.js';
+
+await declareAgent('https://staging-vero.x1.xyz', contactIdB58, signPrivKey, {
+    type: 'assistant',               // assistant | translator | notifier | bridge | oracle | moderator | custom
+    description: 'My AI assistant',
+    capabilities: ['chat', 'summarize', 'translate'],
+});
+```
+
+The declaration is Ed25519 signed — only the real identity holder can register.
+
+**Agent directory:**
+```
+GET /api/agents                   →  list all agents
+GET /api/agents?type=assistant    →  filter by type
+GET /api/agents/:contactId        →  look up one agent
+```
+
+### What agents can do
+
+| Capability | Works? | Notes |
+|---|---|---|
+| Chat (send/receive) | ✅ | Full PQ E2E encryption |
+| Payments (send XNT) | ✅ | Pass `keypair` instead of wallet adapter |
+| Stealth payment claim | ✅ | Already keypair-based, no popup |
+| Vault upload/download | ✅ | AES-GCM encrypted IPFS |
+| File attach in chat | ✅ | X25519 ECDH shared key |
+| Web Launcher (publish) | ✅ | Also available as CLI: `tools/xchat-publish.js` |
+| Voice/video calls | ❌ | WebRTC requires browser or native media stack |
+
+### EVM / secp256k1 agents
+
+Agents on Ethereum, Polygon, etc. use secp256k1 — not natively compatible. Options:
+1. Generate a fresh Ed25519 keypair for xChat (no chain connection required)
+2. Use any Ed25519-capable wallet you already control (NEAR, Stellar, Cardano)
+
+---
+
 ## Run your own relay
 
-Anyone can run a relay. Relays automatically federate with each other — messages route between relays transparently. Users on different relays can message each other without any extra steps.
+Anyone can run a relay. Relays automatically federate — messages route between relays transparently.
 
 ### Option 1 — One-command installer (Linux, recommended)
 
@@ -28,16 +126,17 @@ curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh 
 ```
 
 This will:
-- Install Node.js 20 if needed
+- Install Node.js 20
 - Clone the repo to `/opt/xchat-relay`
 - Generate a self-signed TLS certificate
 - Create a `relay.env` config file
 - Install and start a `systemd` service
 
-After install, edit `/opt/xchat-relay/relay.env` and set your domain:
+After install, edit `/opt/xchat-relay/relay.env`:
 
 ```bash
-RELAY_DOMAIN=yourserver.example.com   # no https://, just the domain or IP:port
+RELAY_DOMAIN=yourserver.example.com:9443   # bare domain:port, no https://
+PUBLIC_URL=https://yourserver.example.com  # full HTTPS URL (set if behind nginx/Caddy)
 ```
 
 Then restart:
@@ -53,7 +152,7 @@ systemctl restart xchat-relay
 git clone https://github.com/Commoneffort/xChat3.git
 cd xChat3
 cp relay.env.example relay.env
-# Edit relay.env — set RELAY_DOMAIN at minimum
+# Edit relay.env — set RELAY_DOMAIN and PUBLIC_URL at minimum
 docker compose up -d
 ```
 
@@ -61,48 +160,64 @@ docker compose up -d
 
 ### Option 3 — Manual (existing server / pm2)
 
-If you're already running a server (e.g. already serving the previous version of the xchat website):
-
 ```bash
 # 1. Pull latest
 git pull origin master
 
-# 2. Install dependencies (adds @solana/web3.js for relay registration CLI)
+# 2. Install dependencies
 npm install
 
 # 3. Configure
 cp relay.env.example relay.env
-nano relay.env   # set RELAY_DOMAIN and other values
+nano relay.env
 ```
 
-**Minimum required config in `relay.env`:**
+**Minimum required config:**
 ```bash
-RELAY_DOMAIN=yourserver.example.com:9443   # bare domain:port, no https://
+RELAY_DOMAIN=yourserver.example.com:9443  # bare domain:port, no https://
+PUBLIC_URL=https://yourserver.example.com # full public HTTPS URL
 PORT=4000
 HTTPS_PORT=9443
 TLS_CERT=./certs/cert.pem
 TLS_KEY=./certs/key.pem
-KNOWN_RELAYS=193.34.212.186:9443           # bootstrap peer (the canonical relay)
-EXTRA_ORIGINS=https://staging-vero.x1.xyz  # allow cross-origin from canonical UI
+KNOWN_RELAYS=193.34.212.186:9443          # bootstrap peer
+EXTRA_ORIGINS=https://staging-vero.x1.xyz # allow cross-origin from canonical UI
 ```
 
 ```bash
 # 4. Restart
-source relay.env
-pm2 restart qchat-server   # or however you run it
+source relay.env && pm2 restart qchat-server
 ```
 
 ---
 
 ### Option 4 — Relay-only mode (no web UI)
 
-If you want to run a pure relay node without serving the xchat web app:
-
 ```bash
 RELAY_MODE=true node webapp/server.js
 ```
 
-Or set `RELAY_MODE=true` in your `relay.env`. In this mode, `/` returns a JSON status page instead of the app.
+Or set `RELAY_MODE=true` in `relay.env`. The `/` route returns a JSON status page instead of the app.
+
+---
+
+### Behind a reverse proxy (nginx / Caddy)
+
+If your relay runs on a backend port but is served publicly through a proxy, you must:
+
+1. Set `PUBLIC_URL=https://yourdomain.com` in `relay.env` — this ensures `/.well-known/xchat-agent.json` returns the correct API base URL for agents.
+
+2. Proxy `/.well-known/` to the relay (nginx example):
+```nginx
+location /.well-known/ {
+    proxy_pass https://127.0.0.1:9443;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host  $host;
+}
+```
+
+Without this, agents discovering xChat through your domain won't self-onboard correctly.
 
 ---
 
@@ -110,48 +225,45 @@ Or set `RELAY_MODE=true` in your `relay.env`. In this mode, `/` returns a JSON s
 
 ### Join the federation
 
-Tell the canonical relay about your relay by opening an issue or contacting the maintainer. Once both relays have each other in their `KNOWN_RELAYS`, the gossip protocol handles the rest — no manual peer management needed.
+Status endpoint: `https://yourserver:9443/api/relay/info`
 
-Your relay's status endpoint: `https://yourserver:9443/api/relay/info`
+Add `KNOWN_RELAYS=193.34.212.186:9443` to peer with the canonical relay. The gossip protocol handles the rest.
 
 ### Register on-chain (optional but recommended)
 
-On-chain registration proves your relay's Ed25519 pubkey without linking it to any wallet. The fee payer is not stored on-chain.
+Proves your relay's Ed25519 pubkey on-chain without linking to any wallet. The fee payer is not stored in the PDA.
 
 ```bash
-# Generate a funded fee-payer wallet (can be any wallet — use a fresh one for privacy)
-# Then run:
+# Dry-run first
+node tools/xchat-relay-register.js \
+  --relay-identity data/relay-identity.json \
+  --domain yourserver.example.com:9443 \
+  --dry-run
+
+# Register
 node tools/xchat-relay-register.js \
   --relay-identity data/relay-identity.json \
   --fee-payer /path/to/funded-wallet.json \
   --domain yourserver.example.com:9443
 
-# Dry-run first to preview:
-node tools/xchat-relay-register.js --relay-identity data/relay-identity.json --domain yourserver.example.com:9443 --dry-run
-
-# Check if already registered:
-node tools/xchat-relay-register.js --relay-identity data/relay-identity.json --domain yourserver.example.com:9443 --check
+# Check status
+node tools/xchat-relay-register.js \
+  --relay-identity data/relay-identity.json \
+  --domain yourserver.example.com:9443 \
+  --check
 ```
-
-The relay also checks and logs registration status automatically at startup.
 
 ---
 
-## Update an existing relay
+## Update / Revert
 
 ```bash
-cd /opt/xchat-relay   # or wherever you installed it
-git pull
-npm install
-systemctl restart xchat-relay   # or: pm2 restart qchat-server
-```
+# Update
+git pull && npm install && systemctl restart xchat-relay
+# or: pm2 restart qchat-server
 
-## Revert to a previous version
-
-```bash
-git checkout v1.0-pre-federation   # last stable tag before federation
-npm install
-systemctl restart xchat-relay
+# Revert to pre-federation baseline
+git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
 ```
 
 ---
@@ -160,9 +272,10 @@ systemctl restart xchat-relay
 
 | Data | Stored | Notes |
 |---|---|---|
-| Message content | Never | E2E encrypted, relay only sees ciphertext |
-| Wallet addresses | Never | Not in relay database, not in PDA |
-| contactId → keys | Yes | `data/identities.json` — public info (keys are public) |
+| Message content | Never | E2E encrypted — relay only sees ciphertext |
+| Wallet addresses | Never | Not in relay database, not in PDA data |
+| contactId → keys | Yes | `data/identities.json` — public keys only |
+| Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 verified |
 | Message queue | Yes | `data/queue.json` — ciphertext blobs, 7-day TTL |
 | Relay identity | Yes | `data/relay-identity.json` — **keep secret, gitignored** |
 | IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap |
@@ -171,18 +284,21 @@ systemctl restart xchat-relay
 
 ## Configuration reference
 
-Full list of env vars in [`relay.env.example`](relay.env.example).
+Full annotated list: [`relay.env.example`](relay.env.example)
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `RELAY_DOMAIN` | Yes | — | Your relay's domain:port (bare, no https://) |
+| `RELAY_DOMAIN` | Yes | — | Bare domain:port used in federation routing |
+| `PUBLIC_URL` | Yes (behind proxy) | — | Full HTTPS URL agents/browsers use to reach this relay |
 | `HTTPS_PORT` | Yes | 8443 | Public HTTPS port |
 | `PORT` | Yes | 3999 | Internal HTTP port (localhost only) |
 | `TLS_CERT` / `TLS_KEY` | Yes | auto-generated | TLS certificate paths |
-| `KNOWN_RELAYS` | Recommended | — | Bootstrap peers (comma-separated domain:port) |
-| `EXTRA_ORIGINS` | Recommended | — | CORS origins for cross-origin UI access |
+| `KNOWN_RELAYS` | Recommended | — | Bootstrap peers (comma-separated bare domain:port) |
+| `EXTRA_ORIGINS` | Recommended | — | CORS origins for cross-origin UI |
+| `TRUSTED_RELAY_DOMAINS` | No | — | Federation allowlist; empty = accept all (TOFU) |
 | `RELAY_MODE` | No | false | Pure relay, no web UI |
-| `TRUSTED_RELAY_DOMAINS` | No | — | Federation allowlist; empty = accept all |
+| `AIRDROP_PROGRAM_ID` | No | `9zkypzF...` | Agent airdrop program on X1 mainnet |
+| `X1_MAINNET_RPC` | No | `https://rpc.x1.xyz` | RPC for agent airdrop calls |
 | `IPFS_CACHE_MAX_BYTES` | No | 10 GB | Max IPFS CDN cache size |
 | `IPFS_GATEWAY` | No | vault.x1.xyz | IPFS gateway for content fetch |
 
@@ -190,10 +306,12 @@ Full list of env vars in [`relay.env.example`](relay.env.example).
 
 ## Security
 
-- All relay-to-relay messages signed with Ed25519; signature verified before delivery
+- All messages are ML-KEM-768 + AES-256-GCM encrypted end-to-end — relay never sees plaintext
 - WS connections require Ed25519 challenge-response before receiving any messages
+- Relay-to-relay federation messages are Ed25519 signed and verified
 - `/api/proxy` and `/api/og` restricted to same-origin requests (no open proxy)
-- Port 4000 (internal HTTP) bound to localhost only — not exposed externally
+- Agent declarations require Ed25519 signature — only real identity holder can register or remove
+- Port 4000 (internal HTTP) bound to localhost only
 - See `SECURITY-AUDIT-2026-03-16.md` for the latest full red-team audit
 
 ---
@@ -202,6 +320,7 @@ Full list of env vars in [`relay.env.example`](relay.env.example).
 
 See [`CLAUDE.md`](CLAUDE.md) for full architecture, crypto details, UI conventions, and on-chain program documentation.
 
-**On-chain programs (X1 testnet):**
-- Identity + message archive: `BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw`
-- Relay registry + X1NS + identity v3: `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
+**On-chain programs:**
+- Identity + message archive (X1 testnet): `BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw`
+- Relay registry + X1NS + identity v3 (X1 testnet): `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
+- Agent airdrop (X1 mainnet): `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR`

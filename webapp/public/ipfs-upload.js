@@ -90,7 +90,12 @@ async function ipfsFetch(cid) {
     // vault.x1.xyz uses the Kubo RPC API — cat is at /api/v0/cat?arg=<cid>
     const res = await fetch(`${IPFS_API}/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
     if (!res.ok) throw new Error(`IPFS fetch failed (${res.status})`);
-    return new Uint8Array(await res.arrayBuffer());
+    // Guard against malicious CIDs pointing to unbounded blobs — check Content-Length first
+    const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
+    if (contentLength > MAX_FILE_BYTES) throw new Error(`IPFS file too large (${contentLength} bytes, max ${MAX_FILE_BYTES})`);
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > MAX_FILE_BYTES) throw new Error(`IPFS file too large (${bytes.byteLength} bytes, max ${MAX_FILE_BYTES})`);
+    return bytes;
 }
 
 // ── Base64 helpers (for embedding iv in message JSON) ────────────────────────

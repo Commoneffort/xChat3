@@ -726,6 +726,111 @@ export async function updateIdentityV3({ rpcUrl, wallet, walletAddress, contactI
     return sendAndConfirm(connection, wallet, walletPk, [ix]);
 }
 
+// ── Agent Airdrop + Self-Declaration ─────────────────────────────────────────
+
+export const AIRDROP_PROGRAM_ID = '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
+export const X1_MAINNET_RPC     = 'https://rpc.x1.xyz';
+
+/**
+ * Request an XNT airdrop for a new agent identity from the xchat airdrop program.
+ * The agent signs the transaction directly (no wallet adapter popup).
+ *
+ * Prerequisite: the agent keypair must have a tiny amount of XNT to pay the
+ * transaction fee. If starting from zero, obtain a seed amount from the airdrop
+ * program's sponsor or an external faucet first.
+ *
+ * @param {{ publicKey: Uint8Array, secretKey: Uint8Array }} agentKeypair  Solana Keypair
+ * @param {string} [rpcUrl]  defaults to X1_MAINNET_RPC
+ * @returns {Promise<string>} transaction signature
+ */
+export async function requestAgentAirdrop(agentKeypair, rpcUrl) {
+    let web3;
+    try { web3 = await import('https://esm.sh/@solana/web3.js@1.95.3'); }
+    catch { web3 = await import('@solana/web3.js'); }
+    const { Connection, PublicKey, Transaction, TransactionInstruction } = web3;
+
+    const connection  = new Connection(rpcUrl || X1_MAINNET_RPC, 'confirmed');
+    const agentPubkey = new PublicKey(agentKeypair.publicKey);
+    const programPk   = new PublicKey(AIRDROP_PROGRAM_ID);
+
+    // Anchor discriminator: sha256("global:airdrop")[0:8]
+    const discriminator = anchorDisc('airdrop');
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [{ pubkey: agentPubkey, isSigner: true, isWritable: true }],
+        data: Buffer.from(discriminator),
+    });
+
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ recentBlockhash: blockhash, feePayer: agentPubkey }).add(ix);
+    tx.sign(agentKeypair);
+    const signature = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    return signature;
+}
+
+/**
+ * Declare self as an xchat agent in the relay's agent registry.
+ * Must already be registered via POST /api/identity.
+ *
+ * Signing message: "agent-declare:<contactIdB58>:<type>"
+ *
+ * @param {string}     apiBase       relay base URL, e.g. "https://relay.x1.xyz"
+ * @param {string}     contactIdB58  your contactId
+ * @param {Uint8Array} signPrivKey   your Ed25519 signing private key
+ * @param {{ type: string, description?: string, capabilities?: string[] }} meta
+ *   type: 'assistant' | 'translator' | 'notifier' | 'bridge' | 'oracle' | 'moderator' | 'custom'
+ */
+export async function declareAgent(apiBase, contactIdB58, signPrivKey, { type, description = '', capabilities = [] }) {
+    const { ed25519 } = await import('@noble/curves/ed25519');
+    const msg = new TextEncoder().encode(`agent-declare:${contactIdB58}:${type}`);
+    const sig = ed25519.sign(msg, signPrivKey);
+    const res = await fetch(`${apiBase}/api/agents/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            contactId:    contactIdB58,
+            type,
+            description,
+            capabilities,
+            sig: btoa(String.fromCharCode(...sig)),
+        }),
+    });
+    if (!res.ok) throw new Error(`Agent declaration failed: ${(await res.json().catch(() => ({}))).error}`);
+    return res.json();
+}
+
+/**
+ * Remove self from the agent registry.
+ * Signing message: "agent-undeclare:<contactIdB58>"
+ */
+export async function undeclareAgent(apiBase, contactIdB58, signPrivKey) {
+    const { ed25519 } = await import('@noble/curves/ed25519');
+    const msg = new TextEncoder().encode(`agent-undeclare:${contactIdB58}`);
+    const sig = ed25519.sign(msg, signPrivKey);
+    const res = await fetch(`${apiBase}/api/agents/register`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            contactId: contactIdB58,
+            sig: btoa(String.fromCharCode(...sig)),
+        }),
+    });
+    if (!res.ok) throw new Error(`Agent undeclaration failed: ${(await res.json().catch(() => ({}))).error}`);
+    return res.json();
+}
+
+/**
+ * Fetch the relay's agent bootstrap manifest.
+ * @param {string} relayUrl  e.g. "https://relay.x1.xyz"
+ */
+export async function fetchAgentManifest(relayUrl) {
+    const res = await fetch(`${relayUrl}/.well-known/xchat-agent.json`);
+    if (!res.ok) throw new Error('Failed to fetch agent manifest');
+    return res.json();
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 async function rpcCall(url, method, params) {
