@@ -731,7 +731,7 @@ app.use((req, res, next) => {
         "script-src 'self' 'unsafe-inline' https://esm.run https://cdn.jsdelivr.net https://esm.sh",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "connect-src 'self' wss: https://rpc.testnet.x1.xyz wss://rpc.testnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
+        "connect-src 'self' https: wss: https://rpc.testnet.x1.xyz wss://rpc.testnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
         "img-src 'self' data: blob: https:",
         "media-src blob:",
         "frame-ancestors 'none'",
@@ -853,7 +853,7 @@ app.post('/api/identity', (req, res) => {
         return res.status(400).json({ error: 'Missing registration signature' });
     }
     if (relayDomain !== undefined) {
-        if (typeof relayDomain !== 'string' || relayDomain.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(relayDomain)) {
+        if (typeof relayDomain !== 'string' || relayDomain.length > 128 || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(relayDomain)) {
             return res.status(400).json({ error: 'Invalid relayDomain format' });
         }
         if (isPrivateUrl(`https://${relayDomain}/`)) {
