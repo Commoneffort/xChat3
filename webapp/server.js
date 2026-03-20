@@ -2493,7 +2493,10 @@ app.post('/api/relay/site-announce', async (req, res) => {
     // ── Relay-forwarded path: verify Ed25519 relay signature ──────────────────
     const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
     if (isRelayForwarded) {
-        if (typeof fromRelay !== 'string' || fromRelay.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(fromRelay)) {
+        const _frGossipPort = fromRelay.includes(':') ? parseInt(fromRelay.split(':').pop(), 10) : null;
+        if (typeof fromRelay !== 'string' || fromRelay.length < 3 || fromRelay.length > 128
+            || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(fromRelay)
+            || (_frGossipPort !== null && (_frGossipPort < 1 || _frGossipPort > 65535))) {
             return res.status(400).json({ error: 'Invalid fromRelay format' });
         }
         if (isPrivateUrl(`https://${fromRelay}/`)) {
@@ -3038,7 +3041,10 @@ app.post('/api/relay/inbound', async (req, res) => {
     if (!from_relay || !nonce || !sender_pubkey || !to || !blob || hop === undefined || timestamp === undefined || !relay_sig) {
         return res.status(400).json({ error: 'Missing required fields' });
     }
-    if (typeof from_relay !== 'string' || from_relay.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(from_relay)) {
+    const _frPort = from_relay.includes(':') ? parseInt(from_relay.split(':').pop(), 10) : null;
+    if (typeof from_relay !== 'string' || from_relay.length < 3 || from_relay.length > 128
+        || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(from_relay)
+        || (_frPort !== null && (_frPort < 1 || _frPort > 65535))) {
         return res.status(400).json({ error: 'Invalid from_relay' });
     }
     if (typeof to !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(to)) {
