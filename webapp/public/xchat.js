@@ -3435,11 +3435,13 @@ function updateWalletDisplay() {
                 stealthEl.dataset.tooltip = state.x1nsName
                     ? `Your X1NS name: ${state.x1nsName}\nYour xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy xchat ID bundle`
                     : `Your xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy`;
-                stealthEl.onclick = (e) => {
+                stealthEl.onclick = async (e) => {
                     e.stopPropagation(); // prevent walletBadge onclick (copyWalletAddress)
+                    const relayDomain = await getRelayDomain();
                     const bundle = JSON.stringify({
                         contactId:  cid,
                         signPubKey: b64encode(state.pqIdentity.signPubKey),
+                        ...(relayDomain ? { relayDomain } : {}),
                     }, null, 2);
                     navigator.clipboard?.writeText(bundle).then(() => showToast('xchat ID copied', 'success'));
                 };
@@ -4586,7 +4588,8 @@ window.startNewChat = async function() {
             const bundle = JSON.parse(trimmed);
             if (bundle.contactId) {
                 contactId     = bundle.contactId;
-                if (bundle.keyHash) bundleKeyHash = bundle.keyHash;
+                if (bundle.keyHash)     bundleKeyHash     = bundle.keyHash;
+                if (bundle.relayDomain) remoteRelayDomain = bundle.relayDomain;
             }
         } catch (_) {}
     }
@@ -4602,9 +4605,9 @@ window.startNewChat = async function() {
         const atIdx = trimmed.lastIndexOf('@');
         const maybeCid   = trimmed.slice(0, atIdx).trim();
         const maybeDomain = trimmed.slice(atIdx + 1).trim();
-        // Validate: contactId must be base58, domain must be hostname-like
+        // Validate: contactId must be base58, domain must be hostname-like (allow host:port)
         if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(maybeCid) &&
-            /^[a-zA-Z0-9._-]{3,128}$/.test(maybeDomain)) {
+            /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(maybeDomain) && maybeDomain.length <= 128) {
             contactId         = maybeCid;
             remoteRelayDomain = maybeDomain;
         }
