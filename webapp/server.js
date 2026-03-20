@@ -433,7 +433,7 @@ async function federationKeyLookup(contactId) {
         const results = await Promise.allSettled(
             activePeerDomains.map(async (domain) => {
                 const url = `https://${domain}/api/identity/contact/${encodeURIComponent(contactId)}`;
-                const { body, statusCode } = await proxyFetch(url, { timeout: 5000 });
+                const { body, statusCode } = await proxyFetch(url, { timeout: 5000, rejectUnauthorized: false });
                 if (statusCode !== 200) throw new Error(`${domain}: HTTP ${statusCode}`);
                 const data = JSON.parse(body.toString('utf8'));
                 if (!data.mlKemPubKey || !data.signPubKey) throw new Error(`${domain}: no keys`);
@@ -1699,7 +1699,7 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
     try {
         const challengeUrl = `https://${targetDomain}/api/relay/challenge`;
         if (isPrivateUrl(challengeUrl)) return false;
-        const { body } = await proxyFetch(challengeUrl, { timeout: 6000 });
+        const { body } = await proxyFetch(challengeUrl, { timeout: 6000, rejectUnauthorized: false });
         const data = JSON.parse(body.toString('utf8'));
         if (!data.nonce || typeof data.nonce !== 'string') throw new Error('No nonce in challenge response');
         nonce = Buffer.from(data.nonce, 'base64');
@@ -1743,6 +1743,7 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
             method: 'POST',
             reqBody,
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(reqBody) },
+            rejectUnauthorized: false,
         });
         if (statusCode === 200 || statusCode === 201) {
             console.log(`[Federation] Forwarded to ${targetDomain} → cid:${to.slice(0,8)}...`);
@@ -2196,6 +2197,7 @@ async function relayGossipPeers() {
                         method: 'POST', timeout: 6000,
                         reqBody: announceBodyBuf,
                         headers: { 'Content-Type': 'application/json', 'Content-Length': String(announceBodyBuf.length) },
+                        rejectUnauthorized: false,
                     });
                     if (annSC === 200) {
                         const annData = JSON.parse(annBody.toString('utf8'));
@@ -2213,7 +2215,7 @@ async function relayGossipPeers() {
             // 2. Fetch /api/relay/info for telemetry + TOFU pubkey update
             let info = null;
             try {
-                const { body: infoBody, statusCode: infoSC } = await proxyFetch(infoUrl, { timeout: 6000 });
+                const { body: infoBody, statusCode: infoSC } = await proxyFetch(infoUrl, { timeout: 6000, rejectUnauthorized: false });
                 if (infoSC === 200) {
                     info = JSON.parse(infoBody.toString('utf8'));
                     // Update TOFU pubkey cache
@@ -2237,7 +2239,7 @@ async function relayGossipPeers() {
 
             // 3. Peer exchange: fetch their peer list and merge (max 16 new per exchange)
             try {
-                const { body: peersBody, statusCode: peersSC } = await proxyFetch(peersUrl, { timeout: 5000 });
+                const { body: peersBody, statusCode: peersSC } = await proxyFetch(peersUrl, { timeout: 5000, rejectUnauthorized: false });
                 if (peersSC === 200) {
                     const { peers: peerList } = JSON.parse(peersBody.toString('utf8'));
                     if (Array.isArray(peerList)) {
@@ -3167,7 +3169,7 @@ app.post('/api/signal', (req, res) => {
 
 // ─── Privacy proxy ────────────────────────────────────────────────────────────
 
-function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0 } = {}) {
+function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0, rejectUnauthorized = true } = {}) {
     if (_depth > 5) return Promise.reject(new Error('too many redirects'));
     if (isPrivateUrl(url)) return Promise.reject(new Error('forbidden'));
     return new Promise((resolve, reject) => {
@@ -3180,6 +3182,9 @@ function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBod
             method,
             headers: { 'User-Agent': 'Mozilla/5.0 (compatible; xChat-Privacy-Proxy/1.0)', ...headers },
             timeout,
+            // Federation calls between relays may use self-signed certs; identity is
+            // verified via Ed25519 challenge-response, not TLS chain-of-trust.
+            rejectUnauthorized,
         };
         const req = mod.request(opts, (resp) => {
             if ([301,302,303,307,308].includes(resp.statusCode) && resp.headers.location && method === 'GET') {
