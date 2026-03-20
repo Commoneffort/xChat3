@@ -404,8 +404,19 @@ All files SHA-256 verified client-side regardless of source.
 
 ### Contact bundle (includes relayDomain)
 - When a user copies their xchat ID from the sidebar, the bundle includes `relayDomain` and `keyHash`
-- `startNewChat` extracts `relayDomain` and uses `lookupContactOnRemoteRelay` directly — bypasses the server-side CRIT-2 flag that would discard remotely-sourced keys
-- `keyHash` in the bundle is verified at `startNewChat` (existing `bundleKeyHash` guard) — prevents key substitution via a malicious `relayDomain`
+- `startNewChat` extracts `relayDomain` and tries `lookupContactOnRemoteRelay` (direct browser fetch). If that fails (e.g. self-signed cert on target relay), falls through to own relay's federation lookup
+- If `bundleKeyHash` is present, CRIT-2 discard is skipped — keyHash verification at `startNewChat` is equivalent protection
+- `keyHash` verified against relay-served keys — prevents key substitution via a malicious `relayDomain`
+
+### relayDomain stamping (server.js)
+- `POST /api/identity` stamps `RELAY_DOMAIN` as default only for **brand-new** registrations (`!existing`) — never overwrites an existing entry's relayDomain with the local domain
+- This prevents foreign contacts cached via federation lookup from being misidentified as local users
+- `relayAnnounceIdentity` on the client always sends `relayDomain` via `getRelayDomain()`, so the default only applies to legacy clients
+
+### Message routing (server.js)
+- `homeRelay` resolved from: `identityMap.relayDomain` → `remoteKeyCache.relayDomain` → `toRelayHint` (client hint)
+- If `homeRelay === RELAY_DOMAIN` (or missing) AND recipient is NOT connected via WebSocket: do a fresh `federationKeyLookup` before queuing — catches stale or wrongly-stamped relayDomain entries
+- `from_relay` / `fromRelay` validation allows `host:port` format (colon permitted) — required for bare-IP relays like `193.34.212.186:9443`
 
 ### Website pinning across relays
 - Publishing via Web Launcher or `xchat-publish` CLI → home relay POSTs `site-announce` → gossips to all peers

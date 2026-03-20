@@ -84,8 +84,37 @@ Full resolution requires pinning all peer pubkeys to on-chain PDAs and rejecting
 
 ---
 
+---
+
+## Additional Findings (2026-03-20, post-federation testing)
+
+### HIGH-3: `from_relay` / `fromRelay` Regex Rejected Bare-IP Relays (Fixed)
+
+**Impact:** `/api/relay/inbound` and `/api/relay/site-announce` validated the sender domain against `^[a-zA-Z0-9._-]+$` — no colon allowed. Any relay identified by bare IP and port (e.g. `193.34.212.186:9443`) was rejected with HTTP 400 before signature verification. Inbound federation from IP-addressed relays was completely broken in both directions.
+
+**Fix:** Updated both validators to `^[a-zA-Z0-9._-]+(:\d{1,5})?$` with explicit port range check `1–65535`, matching the pattern used in `/api/identity`.
+
+---
+
+### MEDIUM-3: relayDomain Auto-Stamp Overwrote Foreign Identities (Fixed)
+
+**Impact:** `POST /api/identity` stamped `RELAY_DOMAIN` as the default `relayDomain` for any identity that didn't supply one — including existing entries with `relayDomain: null` that had been cached via federation key lookup. A backfill run to fix legacy null entries compounded this: it stamped all null-domain entries with the local relay's domain, including contacts registered on other relays. Result: the routing code saw `homeRelay === RELAY_DOMAIN` for remote contacts and queued instead of forwarding.
+
+**Fix:** Auto-stamp only applies to brand-new registrations (`!existing`). Re-registrations of existing entries keep whatever relayDomain is already stored. Affected identities were corrected directly in `data/identities.json`.
+
+---
+
+### LOW-2: Routing Trusted Stale relayDomain Without Connectivity Check (Fixed)
+
+**Impact:** If a contact's `relayDomain` in `identityMap` pointed to this relay but the contact was not connected via WebSocket, the message was queued locally with no attempt to verify the relayDomain was still accurate. A stale or incorrectly-stamped relayDomain would silently drop messages into the local queue indefinitely.
+
+**Fix:** Added routing fallback: if `homeRelay === RELAY_DOMAIN` (or missing) AND the recipient has no active WebSocket connection, perform a fresh `federationKeyLookup` before queuing. If a peer returns a different relayDomain, forward there and update the cached entry.
+
+---
+
 ## Deployment Notes
 
 - Reverse proxies (HAProxy, nginx, Caddy) must route **both** `/api/` and `/.well-known/` to the relay backend. Proxying only `/.well-known/` leaves federation broken — key lookups and inbound message delivery use `/api/` paths.
 - `X-Forwarded-Host` is not trusted by server.js. Operators behind a proxy must set `PUBLIC_URL` in relay.env.
 - `pm2 reload ecosystem.config.cjs --update-env` — use `reload` (zero-downtime) not `restart` when updating env vars.
+- Other relay operators should pull `webapp/server.js` to get the `from_relay` regex fix — without it their relay rejects inbound messages from IP:port relays.
