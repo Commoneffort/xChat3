@@ -1,8 +1,10 @@
 # xChat Relay Node — Docker Image
 #
-# Build:  docker build -t xchat-relay .
-# Run:    docker run -d -p 9443:9443 -e RELAY_DOMAIN=https://myrelay.example xchat-relay
-# Compose: docker compose up -d
+# Build:   docker build -t xchat-relay .
+# Run:     docker run -d -p 9443:9443 -e RELAY_DOMAIN=myrelay.example:9443 xchat-relay
+# Compose: cp relay.env.example relay.env && docker compose up -d
+#
+# RELAY_DOMAIN is bare domain:port — no https:// prefix.
 
 FROM node:20-alpine
 

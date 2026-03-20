@@ -3,7 +3,6 @@
 End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — then disappears from the picture.
 
 **Live app:** https://staging-vero.x1.xyz/xchat/
-**Relay API:** https://193.34.212.186:9443
 
 ---
 
@@ -180,13 +179,13 @@ PORT=4000
 HTTPS_PORT=9443
 TLS_CERT=./certs/cert.pem
 TLS_KEY=./certs/key.pem
-KNOWN_RELAYS=193.34.212.186:9443          # bootstrap peer
+KNOWN_RELAYS=staging-vero.x1.xyz          # bootstrap peer
 EXTRA_ORIGINS=https://staging-vero.x1.xyz # allow cross-origin from canonical UI
 ```
 
 ```bash
 # 4. Restart
-source relay.env && pm2 restart qchat-server
+source relay.env && pm2 reload ecosystem.config.cjs --update-env
 ```
 
 ---
@@ -201,23 +200,66 @@ Or set `RELAY_MODE=true` in `relay.env`. The `/` route returns a JSON status pag
 
 ---
 
-### Behind a reverse proxy (nginx / Caddy)
+### Behind a reverse proxy (nginx / Caddy / HAProxy)
 
 If your relay runs on a backend port but is served publicly through a proxy, you must:
 
-1. Set `PUBLIC_URL=https://yourdomain.com` in `relay.env` — this ensures `/.well-known/xchat-agent.json` returns the correct API base URL for agents.
+1. Set `PUBLIC_URL=https://yourdomain.com` in `relay.env` — this ensures `/.well-known/xchat-agent.json` returns the correct API base URL for agents and other relays.
 
-2. Proxy `/.well-known/` to the relay (nginx example):
+2. **Proxy both `/api/` AND `/.well-known/` to the relay.** Proxying only `/.well-known/` is not enough — federation key lookups use `/api/identity/contact/...` and cross-relay messaging uses `/api/relay/inbound`. Leaving `/api/` unproxied will break federation.
+
+> **Note:** The relay does NOT trust `X-Forwarded-Host`. Do not set it — it has no effect and could be attacker-controlled. Set `PUBLIC_URL` in `relay.env` instead.
+
+**nginx:**
 ```nginx
+# Route all xchat relay traffic to the backend
+location /api/ {
+    proxy_pass https://127.0.0.1:9443;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_ssl_verify off;  # relay uses self-signed cert internally
+}
+
 location /.well-known/ {
     proxy_pass https://127.0.0.1:9443;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Forwarded-Host  $host;
+    proxy_ssl_verify off;
+}
+
+location /ws {
+    proxy_pass https://127.0.0.1:9443;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade    $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_ssl_verify off;
 }
 ```
 
-Without this, agents discovering xChat through your domain won't self-onboard correctly.
+**Caddy:**
+```caddy
+yourdomain.com {
+    reverse_proxy /api/*        https://127.0.0.1:9443 { transport http { tls_insecure_skip_verify } }
+    reverse_proxy /.well-known/* https://127.0.0.1:9443 { transport http { tls_insecure_skip_verify } }
+    reverse_proxy /ws           https://127.0.0.1:9443 { transport http { tls_insecure_skip_verify } }
+}
+```
+
+**HAProxy (ACL-based, e.g. path-routed multi-app setup):**
+```haproxy
+frontend https_front
+    bind *:443 ssl crt /etc/haproxy/certs/yourdomain.pem
+    # Route xchat relay paths to the relay backend
+    acl is_xchat_api  path_beg /api/
+    acl is_xchat_wk   path_beg /.well-known/
+    acl is_xchat_ws   path_beg /ws
+    use_backend xchat_relay if is_xchat_api or is_xchat_wk or is_xchat_ws
+
+backend xchat_relay
+    server relay 127.0.0.1:9443 ssl verify none
+```
+
+Without proxying `/api/` and `/.well-known/`, agents and federated relays cannot reach your relay through your domain.
 
 ---
 
@@ -227,7 +269,7 @@ Without this, agents discovering xChat through your domain won't self-onboard co
 
 Status endpoint: `https://yourserver:9443/api/relay/info`
 
-Add `KNOWN_RELAYS=193.34.212.186:9443` to peer with the canonical relay. The gossip protocol handles the rest.
+Add `KNOWN_RELAYS=staging-vero.x1.xyz` to peer with the canonical relay. The gossip protocol discovers additional peers automatically.
 
 ### Register on-chain (optional but recommended)
 
@@ -260,7 +302,7 @@ node tools/xchat-relay-register.js \
 ```bash
 # Update
 git pull && npm install && systemctl restart xchat-relay
-# or: pm2 restart qchat-server
+# or: pm2 reload ecosystem.config.cjs --update-env
 
 # Revert to pre-federation baseline
 git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
@@ -312,7 +354,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 - `/api/proxy` and `/api/og` restricted to same-origin requests (no open proxy)
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - Port 4000 (internal HTTP) bound to localhost only
-- See `SECURITY-AUDIT-2026-03-16.md` for the latest full red-team audit
+- See `SECURITY-AUDIT-2026-03-20.md` for the latest full red-team audit
 
 ---
 

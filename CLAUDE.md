@@ -298,7 +298,7 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260319c
+Current version: ?v=20260320b
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)
@@ -314,7 +314,7 @@ Current version: ?v=20260319c
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, and `SECURITY-AUDIT-2026-03-19.md` for full audit history. All findings resolved as of 2026-03-19.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, and `SECURITY-AUDIT-2026-03-20.md` for full audit history. All findings resolved as of 2026-03-20.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -392,10 +392,20 @@ All files SHA-256 verified client-side regardless of source.
 - Trust tiers: TRUSTED_RELAY_DOMAINS (explicit) > on-chain PDA (blockchain-verified) > TOFU (first-use)
 
 ### `KNOWN_RELAYS` / `BOOTSTRAP_RELAYS` env var
-- Bare domain:port, no `https://` prefix — e.g. `KNOWN_RELAYS=193.34.212.186:9443`
+- Bare domain:port, no `https://` prefix — e.g. `KNOWN_RELAYS=staging-vero.x1.xyz`
 - Governs initial peer seed list and federation key lookup fan-out
 - Server strips `https://` defensively if accidentally included
 - After first contact, peer list grows dynamically via gossip (`/api/relay/announce`, `/api/relay/peers`)
+
+### Federation and reverse proxies
+- Inter-relay calls use `rejectUnauthorized: false` — self-signed certs are accepted for relay-to-relay HTTPS
+- If a relay is behind HAProxy/nginx/Caddy, the proxy **must** route `/api/` AND `/.well-known/` to the relay backend — proxying only `/.well-known/` leaves federation key lookups and inbound message delivery broken
+- `X-Forwarded-Host` is NOT trusted by server.js — set `PUBLIC_URL` in relay.env instead
+
+### Contact bundle (includes relayDomain)
+- When a user copies their xchat ID from the sidebar, the bundle includes `relayDomain` and `keyHash`
+- `startNewChat` extracts `relayDomain` and uses `lookupContactOnRemoteRelay` directly — bypasses the server-side CRIT-2 flag that would discard remotely-sourced keys
+- `keyHash` in the bundle is verified at `startNewChat` (existing `bundleKeyHash` guard) — prevents key substitution via a malicious `relayDomain`
 
 ### Website pinning across relays
 - Publishing via Web Launcher or `xchat-publish` CLI → home relay POSTs `site-announce` → gossips to all peers
