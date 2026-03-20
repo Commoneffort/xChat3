@@ -4624,20 +4624,28 @@ window.startNewChat = async function() {
     // ── Bare contactId ────────────────────────────────────────────────────────
     if (!contactId) contactId = trimmed;
 
-    // Resolve keys: remote relay first (if federated address), then local relay.
+    // Resolve keys: remote relay first (if federated address), then own relay.
+    // Note: direct browser fetch to remoteRelayDomain may fail if it uses a
+    // self-signed cert. We always fall through to the own relay's federation
+    // lookup as a server-side proxy (rejectUnauthorized:false on relay-to-relay).
     let keys = null;
     if (remoteRelayDomain) {
         keys = await lookupContactOnRemoteRelay(contactId, remoteRelayDomain);
-        if (!keys) showToast(`Contact not found on relay ${remoteRelayDomain}`, 'warning');
     }
     if (!keys) keys = await lookupContactKey(contactId);
 
     // If the local relay sourced keys from a remote peer (CRIT-2 mitigation):
     // the server flags these with requiresOnChainVerification. We must verify
-    // keyHash against the on-chain PDA before using them, same as the path below.
+    // keyHash against the on-chain PDA before using them — UNLESS the caller
+    // supplied a bundleKeyHash (from copying the contact's full xchat ID bundle),
+    // in which case the keyHash check below is sufficient and we trust the keys.
     if (keys?.requiresOnChainVerification) {
-        console.warn('[Federation] Remote-sourced keys require on-chain verification for', contactId.slice(0,8));
-        keys = null; // fall through to on-chain verification path below
+        if (bundleKeyHash) {
+            console.log('[Federation] Remote-sourced keys — will verify via bundleKeyHash');
+        } else {
+            console.warn('[Federation] Remote-sourced keys require on-chain verification for', contactId.slice(0,8));
+            keys = null; // fall through to on-chain verification path below
+        }
     }
 
     // Phase 1 federation: if not found locally and no explicit relay provided,
