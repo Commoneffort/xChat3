@@ -878,12 +878,16 @@ app.post('/api/identity', (req, res) => {
     if (existing && existing.signPubKey && existing.signPubKey !== signPubKey) {
         return res.status(409).json({ error: 'Identity already registered with a different key' });
     }
+    // Default to this relay's own domain if client didn't send one.
+    // A user registering here is on this relay — stamp it so federated relays
+    // can route messages back even if the client omitted the field.
+    const storedRelay = relayDomain || existing?.relayDomain || RELAY_DOMAIN || null;
     identityMap.set(contactId, {
         mlKemPubKey: mlKemPubKey || null,
         signPubKey,
-        relayDomain: relayDomain || existing?.relayDomain || null,
+        relayDomain: storedRelay,
     });
-    console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${relayDomain ? ` relay:${relayDomain}` : ''}`);
+    console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${storedRelay ? ` relay:${storedRelay}` : ''}`);
     saveIdentities();
     res.json({ ok: true });
 });
