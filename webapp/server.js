@@ -878,10 +878,11 @@ app.post('/api/identity', (req, res) => {
     if (existing && existing.signPubKey && existing.signPubKey !== signPubKey) {
         return res.status(409).json({ error: 'Identity already registered with a different key' });
     }
-    // Default to this relay's own domain if client didn't send one.
-    // A user registering here is on this relay — stamp it so federated relays
-    // can route messages back even if the client omitted the field.
-    const storedRelay = relayDomain || existing?.relayDomain || RELAY_DOMAIN || null;
+    // Default to this relay's own domain only for brand-new registrations where
+    // the client omitted relayDomain. For existing entries, trust what the client
+    // sends; if they send nothing, keep the existing value (could be a remote relay
+    // whose identity was cached here via federation key lookup).
+    const storedRelay = relayDomain || existing?.relayDomain || (!existing ? RELAY_DOMAIN : null) || null;
     identityMap.set(contactId, {
         mlKemPubKey: mlKemPubKey || null,
         signPubKey,
@@ -1792,7 +1793,21 @@ app.post('/api/relay', async (req, res) => {
         const identity  = identityMap.get(to) || remoteKeyCache.get(to);
         const toRelayHint = typeof _toRelayHint === 'string' && _toRelayHint.length <= 128
             && !isPrivateUrl(`https://${_toRelayHint}/`) ? _toRelayHint : null;
-        const homeRelay = identity?.relayDomain || toRelayHint;
+        let homeRelay = identity?.relayDomain || toRelayHint;
+
+        // If homeRelay points here but recipient isn't connected, the stored relayDomain
+        // may be stale (e.g. backfilled from a remote contact cached locally). Do a fresh
+        // federation key lookup to find their actual home relay before queuing.
+        if ((!homeRelay || homeRelay === RELAY_DOMAIN) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
+            const remote = await federationKeyLookup(to);
+            if (remote?.relayDomain && remote.relayDomain !== RELAY_DOMAIN) {
+                console.log(`[Federation] Routing correction: ${to.slice(0,8)}... is on ${remote.relayDomain}`);
+                homeRelay = remote.relayDomain;
+                // Update stored entry so future messages route correctly without a lookup
+                if (identity) identity.relayDomain = remote.relayDomain;
+            }
+        }
+
         if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
             const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
             if (forwarded) return res.json({ ok: true, delivered: true, forwarded: true });
