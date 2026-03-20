@@ -853,7 +853,10 @@ app.post('/api/identity', (req, res) => {
         return res.status(400).json({ error: 'Missing registration signature' });
     }
     if (relayDomain !== undefined) {
-        if (typeof relayDomain !== 'string' || relayDomain.length > 128 || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(relayDomain)) {
+        const _rdPort = relayDomain.includes(':') ? parseInt(relayDomain.split(':').pop(), 10) : null;
+        if (typeof relayDomain !== 'string' || relayDomain.length < 3 || relayDomain.length > 128
+            || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(relayDomain)
+            || (_rdPort !== null && (_rdPort < 1 || _rdPort > 65535))) {
             return res.status(400).json({ error: 'Invalid relayDomain format' });
         }
         if (isPrivateUrl(`https://${relayDomain}/`)) {
@@ -894,8 +897,10 @@ app.post('/api/identity/update', (req, res) => {
 
     if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
         return res.status(400).json({ error: 'Invalid contactId' });
-    if (!relayDomain || typeof relayDomain !== 'string' || relayDomain.length > 128
-        || !/^[a-zA-Z0-9._:-]+$/.test(relayDomain))
+    const _updPort = relayDomain?.includes(':') ? parseInt(relayDomain.split(':').pop(), 10) : null;
+    if (!relayDomain || typeof relayDomain !== 'string' || relayDomain.length < 3 || relayDomain.length > 128
+        || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(relayDomain)
+        || (_updPort !== null && (_updPort < 1 || _updPort > 65535)))
         return res.status(400).json({ error: 'Invalid relayDomain' });
     if (isPrivateUrl(`https://${relayDomain.split(':')[0]}/`))
         return res.status(400).json({ error: 'Private relayDomain not allowed' });

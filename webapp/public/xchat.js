@@ -3438,9 +3438,14 @@ function updateWalletDisplay() {
                 stealthEl.onclick = async (e) => {
                     e.stopPropagation(); // prevent walletBadge onclick (copyWalletAddress)
                     const relayDomain = await getRelayDomain();
+                    // keyHash = SHA-256(mlKemPubKey || signPubKey) — lets recipient verify
+                    // the relay returned the correct keys (same protection as compact format).
+                    const keyHash = b64encode(computeKeyHash(
+                        state.pqIdentity.mlKemPubKey, state.pqIdentity.signPubKey));
                     const bundle = JSON.stringify({
                         contactId:  cid,
                         signPubKey: b64encode(state.pqIdentity.signPubKey),
+                        keyHash,
                         ...(relayDomain ? { relayDomain } : {}),
                     }, null, 2);
                     navigator.clipboard?.writeText(bundle).then(() => showToast('xchat ID copied', 'success'));
@@ -4606,8 +4611,11 @@ window.startNewChat = async function() {
         const maybeCid   = trimmed.slice(0, atIdx).trim();
         const maybeDomain = trimmed.slice(atIdx + 1).trim();
         // Validate: contactId must be base58, domain must be hostname-like (allow host:port)
+        const _atPort = maybeDomain.includes(':') ? parseInt(maybeDomain.split(':').pop(), 10) : null;
         if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(maybeCid) &&
-            /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(maybeDomain) && maybeDomain.length <= 128) {
+            /^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(maybeDomain) &&
+            maybeDomain.length >= 3 && maybeDomain.length <= 128 &&
+            (_atPort === null || (_atPort >= 1 && _atPort <= 65535))) {
             contactId         = maybeCid;
             remoteRelayDomain = maybeDomain;
         }
