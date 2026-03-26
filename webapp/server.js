@@ -437,7 +437,7 @@ async function federationKeyLookup(contactId) {
                 if (statusCode !== 200) throw new Error(`${domain}: HTTP ${statusCode}`);
                 const data = JSON.parse(body.toString('utf8'));
                 if (!data.mlKemPubKey || !data.signPubKey) throw new Error(`${domain}: no keys`);
-                return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: domain };
+                return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: data.relayDomain || domain };
             })
         );
 
