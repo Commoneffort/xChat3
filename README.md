@@ -297,6 +297,100 @@ node tools/xchat-relay-register.js \
 
 ---
 
+## Adding a new relay to the network
+
+### On the new relay (operator side)
+
+**1. Clone, install, configure `ecosystem.config.cjs`:**
+
+```js
+env: {
+  PORT:               4000,
+  HTTPS_PORT:         9443,
+  TLS_CERT:           '/path/to/cert.pem',
+  TLS_KEY:            '/path/to/key.pem',
+  RELAY_DOMAIN:       'newrelay.com',          // bare domain:port, no https://
+  PUBLIC_URL:         'https://newrelay.com',  // full URL, used in /.well-known
+  KNOWN_RELAYS:       'staging-vero.x1.xyz',   // at least one seed peer (bare domain)
+  EXTRA_ORIGINS:      'https://staging-vero.x1.xyz,https://kryptark.com',  // all existing relay origins
+  INBOUND_RATE_LIMIT: 6000,                    // default 100 = 1.67 msgs/sec — too low
+}
+```
+
+**2. Start and verify:**
+```bash
+npm install
+pm2 start ecosystem.config.cjs --update-env && pm2 save
+curl -k https://newrelay.com/api/relay/info   # should return { domain, uptimeSeconds, ... }
+```
+
+**3. Register on-chain (optional but recommended):**
+```bash
+node tools/xchat-relay-register.js \
+  --relay-identity data/relay-identity.json \
+  --fee-payer /path/to/funded-wallet.json \
+  --domain newrelay.com
+```
+
+---
+
+### On existing relays (network maintainer side)
+
+**1. Add the new relay to each existing relay's `ecosystem.config.cjs`:**
+```js
+KNOWN_RELAYS:  '...,newrelay.com',
+EXTRA_ORIGINS: '....,https://newrelay.com',
+```
+Then on each existing relay: `pm2 restart qchat-server --update-env`
+
+**2. Add to the UI relay picker in `webapp/public/xchat.js` line 44:**
+```js
+{ domain: 'newrelay.com', url: 'https://newrelay.com', name: 'Relay Display Name' },
+```
+Bump the `xchat.js` version string, commit and push. Tell all relay operators to `git pull && pm2 restart qchat-server --update-env`.
+
+---
+
+### What gossip handles automatically
+Once any two relays share a `KNOWN_RELAYS` seed, the gossip protocol (`/api/relay/announce`, `/api/relay/peers`) propagates the new relay to all others via `relay-peers.json`. You only need **one mutual seed** — you don't need to add every new relay to every existing relay's config manually.
+
+### What will break if forgotten
+
+| Forgotten | Symptom |
+|---|---|
+| `EXTRA_ORIGINS` missing new relay domain | Browser CORS errors when users on the new relay try to reach existing relays |
+| `INBOUND_RATE_LIMIT` left at default 100 | Federation silently drops messages after ~1.67 cross-relay msgs/sec |
+| `KNOWN_RELAYS` has no seed peer | New relay is isolated — gossip never starts, no federation |
+| `xchat.js` relay list not updated | New relay never appears in the login picker for new users |
+| Existing relays not restarted after `git pull` | Old routing bugs may persist on relays that didn't update |
+
+---
+
+## Load testing
+
+`tools/loadtest.js` — benchmarks the relay without a browser. Requires packages already in `package.json`.
+
+```bash
+# HTTP endpoint throughput
+node tools/loadtest.js --test http-baseline --relay https://yourserver:9443 --count 200
+
+# Concurrent identity registrations (stress-tests identities.json write path)
+node tools/loadtest.js --test registration-storm --relay https://yourserver:9443 --count 30
+
+# Fill offline queue (200 msgs) then connect and measure flush speed
+node tools/loadtest.js --test queue-flood --relay https://yourserver:9443
+
+# WebSocket message delivery latency (N clients, M messages each)
+node tools/loadtest.js --test ws-throughput --relay https://yourserver:9443 --clients 10 --messages 50
+
+# Cross-relay federation latency (requires two running relays)
+node tools/loadtest.js --test federation --relay https://relay1.example.com --relay2 https://relay2.example.com --clients 5 --messages 20
+```
+
+> **Note:** Per-IP rate limits (120/min for relay, 10/min for identity) will dominate single-machine tests. Run from separate IPs for realistic throughput numbers. Set `INBOUND_RATE_LIMIT=6000` on both relays before running the federation test.
+
+---
+
 ## Update / Revert
 
 ```bash
@@ -316,11 +410,11 @@ git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
 |---|---|---|
 | Message content | Never | E2E encrypted — relay only sees ciphertext |
 | Wallet addresses | Never | Not in relay database, not in PDA data |
-| contactId → keys | Yes | `data/identities.json` — public keys only |
+| contactId → keys | Yes | `data/identities.json` — public keys only; atomic writes, zero corruption risk |
 | Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 verified |
 | Message queue | Yes | `data/queue.json` — ciphertext blobs, 7-day TTL |
 | Relay identity | Yes | `data/relay-identity.json` — **keep secret, gitignored** |
-| IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap |
+| IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap (configurable) |
 
 ---
 
@@ -338,6 +432,10 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `KNOWN_RELAYS` | Recommended | — | Bootstrap peers (comma-separated bare domain:port) |
 | `EXTRA_ORIGINS` | Recommended | — | CORS origins for cross-origin UI |
 | `TRUSTED_RELAY_DOMAINS` | No | — | Federation allowlist; empty = accept all (TOFU) |
+| `INBOUND_RATE_LIMIT` | No | 100 | Max inbound federation messages/min — **set to 6000 in production** (default 100 = 1.67 msgs/sec, too low for active use) |
+| `LB_SUGGEST_THRESHOLD` | No | 500 | Connected client count above which `POST /api/identity` returns a `suggestedRelay` pointing to the least-loaded peer |
+| `IDENTITY_SNAPSHOT_ENABLED` | No | false | Publish hourly `{contactId, keyHash}` snapshot to IPFS for trustless key verification. Off by default — opt in consciously (makes contactId list publicly enumerable) |
+| `IPFS_API_URL` | No | — | Local IPFS daemon RPC (e.g. `http://localhost:5001`). When set, CDN content is pinned locally and snapshots upload to the daemon |
 | `RELAY_MODE` | No | false | Pure relay, no web UI |
 | `AIRDROP_PROGRAM_ID` | No | `9zkypzF...` | Agent airdrop program on X1 mainnet |
 | `X1_MAINNET_RPC` | No | `https://rpc.x1.xyz` | RPC for agent airdrop calls |
@@ -354,7 +452,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 - `/api/proxy` and `/api/og` restricted to same-origin requests (no open proxy)
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - Port 4000 (internal HTTP) bound to localhost only
-- See `SECURITY-AUDIT-2026-03-20.md` for the latest full red-team audit
+- See `SECURITY-AUDIT-2026-03-27.md` for the latest full red-team audit
 
 ---
 

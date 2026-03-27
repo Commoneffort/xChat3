@@ -142,8 +142,17 @@ TLS_KEY=./certs/key.pem
 # Your relay's public domain. Set to your domain or IP:
 RELAY_DOMAIN=${RELAY_DOMAIN_GUESS}
 
+# Canonical HTTPS URL (required when behind nginx/Caddy/HAProxy):
+# PUBLIC_URL=https://yourserver.example.com
+
 # Federation bootstrap peers (bare domain:port, no https://):
-BOOTSTRAP_RELAYS=193.34.212.186:9443
+KNOWN_RELAYS=staging-vero.x1.xyz,193.34.212.186:9443
+
+# CORS: add your relay's origin so users on other relays can reach yours:
+# EXTRA_ORIGINS=https://yourserver.example.com
+
+# Max inbound federation messages/min — default 100 is too low for production:
+INBOUND_RATE_LIMIT=6000
 
 # Relay mode — disables chat UI, runs relay-only endpoints.
 # Remove or set to false if you also want to serve the xchat web app:
@@ -151,6 +160,9 @@ RELAY_MODE=true
 
 # IPFS CDN cache size (default 10 GB):
 # IPFS_CACHE_MAX_BYTES=10737418240
+
+# Local IPFS daemon (optional — pins CDN content locally):
+# IPFS_API_URL=http://localhost:5001
 EOF
     ok "relay.env created"
 else

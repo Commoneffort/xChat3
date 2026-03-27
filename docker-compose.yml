@@ -26,8 +26,16 @@ services:
       # EXTRA_ORIGINS: ${EXTRA_ORIGINS:-}
       # Relay-only mode — no chat web UI served
       RELAY_MODE: "true"
+      # Max inbound federation messages/min — default 100 is too low for production
+      INBOUND_RATE_LIMIT: ${INBOUND_RATE_LIMIT:-6000}
+      # Load balancing: suggest a peer relay when connected clients reaches this threshold
+      # LB_SUGGEST_THRESHOLD: ${LB_SUGGEST_THRESHOLD:-500}
       # Optional: cap IPFS CDN cache (default 10 GB)
       # IPFS_CACHE_MAX_BYTES: "10737418240"
+      # Optional: local IPFS daemon for CDN pinning
+      # IPFS_API_URL: ${IPFS_API_URL:-}
+      # Optional: publish {contactId, keyHash} snapshot to IPFS (opt-in, off by default)
+      # IDENTITY_SNAPSHOT_ENABLED: ${IDENTITY_SNAPSHOT_ENABLED:-false}
     volumes:
       # Persist relay identity, message queues, peer list, and IPFS cache
       - relay-data:/app/data
