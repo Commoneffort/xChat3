@@ -146,7 +146,7 @@ RELAY_DOMAIN=${RELAY_DOMAIN_GUESS}
 # PUBLIC_URL=https://yourserver.example.com
 
 # Federation bootstrap peers (bare domain:port, no https://):
-KNOWN_RELAYS=staging-vero.x1.xyz,193.34.212.186:9443
+KNOWN_RELAYS=kryptark.com,staging-vero.x1.xyz
 
 # CORS: add your relay's origin so users on other relays can reach yours:
 # EXTRA_ORIGINS=https://yourserver.example.com

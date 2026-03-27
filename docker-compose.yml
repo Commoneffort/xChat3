@@ -21,7 +21,7 @@ services:
       TLS_CERT: /app/certs/cert.pem
       TLS_KEY:  /app/certs/key.pem
       # Bootstrap peers for federation (bare domain:port, comma-separated)
-      KNOWN_RELAYS: ${KNOWN_RELAYS:-staging-vero.x1.xyz,193.34.212.186:9443}
+      KNOWN_RELAYS: ${KNOWN_RELAYS:-kryptark.com,staging-vero.x1.xyz}
       # CORS: origins allowed to use this relay cross-origin
       # EXTRA_ORIGINS: ${EXTRA_ORIGINS:-}
       # Relay-only mode — no chat web UI served

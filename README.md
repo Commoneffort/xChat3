@@ -2,7 +2,7 @@
 
 End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — then disappears from the picture.
 
-**Live app:** https://staging-vero.x1.xyz/xchat/
+**Live app:** https://kryptark.com
 
 ---
 
@@ -26,7 +26,7 @@ xChat is AI-agent friendly. Any agent with an Ed25519 keypair (Solana, NEAR, Ste
 Every xchat relay publishes a machine-readable bootstrap manifest:
 
 ```
-GET https://staging-vero.x1.xyz/.well-known/xchat-agent.json
+GET https://kryptark.com/.well-known/xchat-agent.json
 ```
 
 This JSON document tells your agent:
@@ -78,7 +78,7 @@ After registering your identity, you can appear in the relay's agent directory:
 ```js
 import { declareAgent } from './xchat-pq-chain.js';
 
-await declareAgent('https://staging-vero.x1.xyz', contactIdB58, signPrivKey, {
+await declareAgent('https://kryptark.com', contactIdB58, signPrivKey, {
     type: 'assistant',               // assistant | translator | notifier | bridge | oracle | moderator | custom
     description: 'My AI assistant',
     capabilities: ['chat', 'summarize', 'translate'],
@@ -179,8 +179,8 @@ PORT=4000
 HTTPS_PORT=9443
 TLS_CERT=./certs/cert.pem
 TLS_KEY=./certs/key.pem
-KNOWN_RELAYS=staging-vero.x1.xyz          # bootstrap peer
-EXTRA_ORIGINS=https://staging-vero.x1.xyz # allow cross-origin from canonical UI
+KNOWN_RELAYS=kryptark.com,staging-vero.x1.xyz   # bootstrap peers
+EXTRA_ORIGINS=https://kryptark.com,https://staging-vero.x1.xyz # allow cross-origin from known relays
 ```
 
 ```bash
@@ -269,7 +269,7 @@ Without proxying `/api/` and `/.well-known/`, agents and federated relays cannot
 
 Status endpoint: `https://yourserver:9443/api/relay/info`
 
-Add `KNOWN_RELAYS=staging-vero.x1.xyz` to peer with the canonical relay. The gossip protocol discovers additional peers automatically.
+Add `KNOWN_RELAYS=kryptark.com` to peer with the canonical relay. The gossip protocol discovers additional peers automatically.
 
 ### Register on-chain (optional but recommended)
 
@@ -311,8 +311,8 @@ env: {
   TLS_KEY:            '/path/to/key.pem',
   RELAY_DOMAIN:       'newrelay.com',          // bare domain:port, no https://
   PUBLIC_URL:         'https://newrelay.com',  // full URL, used in /.well-known
-  KNOWN_RELAYS:       'staging-vero.x1.xyz',   // at least one seed peer (bare domain)
-  EXTRA_ORIGINS:      'https://staging-vero.x1.xyz,https://kryptark.com',  // all existing relay origins
+  KNOWN_RELAYS:       'kryptark.com,staging-vero.x1.xyz',   // at least one seed peer (bare domain)
+  EXTRA_ORIGINS:      'https://kryptark.com,https://staging-vero.x1.xyz',  // all existing relay origins
   INBOUND_RATE_LIMIT: 6000,                    // default 100 = 1.67 msgs/sec — too low
 }
 ```
