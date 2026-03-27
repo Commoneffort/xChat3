@@ -38,6 +38,11 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
 const IPFS_CACHE_DIR   = join(__dirname, '..', 'data', 'cache', 'ipfs');
 const MAX_CACHE_BYTES  = parseInt(process.env.IPFS_CACHE_MAX_BYTES || String(10 * 1024 * 1024 * 1024), 10);
 const IPFS_GATEWAY_CDN = process.env.IPFS_GATEWAY || 'https://vault.x1.xyz';
+// IPFS_API_URL: local IPFS daemon RPC endpoint. Set to http://localhost:5001 when
+// running `ipfs daemon` on the relay. When set, prefetched CDN content is pinned
+// locally — the relay becomes a real IPFS node, not just a disk cache.
+// If unset, all IPFS reads/writes go through IPFS_GATEWAY_CDN (vault.x1.xyz).
+const IPFS_API_URL     = (process.env.IPFS_API_URL || '').replace(/\/$/, '');
 
 // ─── Federation config ────────────────────────────────────────────────────────
 // RELAY_DOMAIN: human-readable domain for this relay (e.g. relay.vero.x1).
@@ -936,7 +941,25 @@ app.post('/api/identity', (req, res) => {
     });
     console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${storedRelay ? ` relay:${storedRelay}` : ''}`);
     saveIdentities();
-    res.json({ ok: true });
+
+    // Soft load balancing: if this relay is over the suggestion threshold and a less-loaded
+    // peer is known, hint the client so they can re-register on the better relay.
+    // The client is never forced — this is advisory only.
+    const LB_THRESHOLD = parseInt(process.env.LB_SUGGEST_THRESHOLD || '500', 10);
+    let suggestedRelay = null;
+    if (wsClientsByContact.size >= LB_THRESHOLD) {
+        let bestDomain = null, bestLoad = wsClientsByContact.size;
+        for (const [domain, peer] of relayPeers) {
+            if (!peer.lastSeen || Date.now() - peer.lastSeen > 90_000) continue;
+            if (peer.connectedClients !== null && peer.connectedClients < bestLoad * 0.7) {
+                bestLoad = peer.connectedClients;
+                bestDomain = domain;
+            }
+        }
+        suggestedRelay = bestDomain;
+    }
+
+    res.json({ ok: true, ...(suggestedRelay ? { suggestedRelay } : {}) });
 });
 
 // POST /api/identity/update — update relayDomain for an existing identity.
@@ -1812,38 +1835,65 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
     const signingInput = buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, timestamp);
     const sig = signWithRelayKey(signingInput);
 
-    // 3. POST to target relay's /api/relay/inbound
-    const reqBody = JSON.stringify({
-        from_relay:    RELAY_DOMAIN,
-        nonce:         nonce.toString('base64'),
-        sender_pubkey: senderPubkey.toString('base64'),
-        to,
-        blob,
-        hop,
-        timestamp,
-        relay_sig:     sig.toString('base64'),
-    });
+    // 3. POST to target relay's /api/relay/inbound.
+    // Retry once on 403 (stale nonce): evict cache, fetch fresh, rebuild envelope.
+    const inboundUrl = `https://${targetDomain}/api/relay/inbound`;
+    if (isPrivateUrl(inboundUrl)) return false;
 
-    try {
-        const inboundUrl = `https://${targetDomain}/api/relay/inbound`;
-        if (isPrivateUrl(inboundUrl)) return false;
-        const { statusCode } = await proxyFetch(inboundUrl, {
-            timeout: 10000,
-            method: 'POST',
-            reqBody,
-            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(reqBody) },
-            rejectUnauthorized: false,
-        });
-        if (statusCode === 200 || statusCode === 201) {
-            console.log(`[Federation] Forwarded to ${targetDomain} → cid:${to.slice(0,8)}...`);
-            return true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt === 1) {
+            // Stale nonce (403) — evict cache entry and fetch a brand-new nonce
+            noncePrecache.delete(targetDomain);
+            try {
+                nonce = await getOrFetchNonce(targetDomain);
+                // Rebuild signing envelope with the new nonce + refreshed timestamp
+                const ts2 = Math.floor(Date.now() / 1000);
+                const si2 = buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2);
+                Object.assign({ nonce, timestamp: ts2, relay_sig: signWithRelayKey(si2) },
+                    { nonce, timestamp: ts2, relay_sig: signWithRelayKey(si2) });
+                // Re-derive locals for the retry body
+                const sig2 = signWithRelayKey(buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2));
+                var retryBody = JSON.stringify({
+                    from_relay: RELAY_DOMAIN, nonce: nonce.toString('base64'),
+                    sender_pubkey: senderPubkey.toString('base64'),
+                    to, blob, hop, timestamp: ts2, relay_sig: sig2.toString('base64'),
+                });
+            } catch (e) {
+                console.warn(`[Federation] Retry nonce fetch failed for ${targetDomain}:`, e.message);
+                return false;
+            }
         }
-        console.warn(`[Federation] Forward to ${targetDomain} returned ${statusCode}`);
-        return false;
-    } catch (e) {
-        console.warn(`[Federation] Failed to forward to ${targetDomain}:`, e.message);
-        return false;
+
+        const body = attempt === 0 ? JSON.stringify({
+            from_relay:    RELAY_DOMAIN,
+            nonce:         nonce.toString('base64'),
+            sender_pubkey: senderPubkey.toString('base64'),
+            to, blob, hop, timestamp,
+            relay_sig:     sig.toString('base64'),
+        }) : retryBody;
+
+        try {
+            const { statusCode } = await proxyFetch(inboundUrl, {
+                timeout: 10000, method: 'POST', reqBody: body,
+                headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+                rejectUnauthorized: false,
+            });
+            if (statusCode === 200 || statusCode === 201) {
+                console.log(`[Federation] Forwarded to ${targetDomain} → cid:${to.slice(0,8)}...${attempt ? ' (retry)' : ''}`);
+                return true;
+            }
+            if (statusCode === 403 && attempt === 0) {
+                console.warn(`[Federation] Nonce rejected by ${targetDomain} — retrying with fresh nonce`);
+                continue; // retry
+            }
+            console.warn(`[Federation] Forward to ${targetDomain} returned ${statusCode}`);
+            return false;
+        } catch (e) {
+            console.warn(`[Federation] Failed to forward to ${targetDomain}:`, e.message);
+            return false;
+        }
     }
+    return false;
 }
 
 // ─── Relay ────────────────────────────────────────────────────────────────────
@@ -2286,7 +2336,22 @@ async function relayGossipPeers() {
 
     const allPeerDomains = [...relayPeers.keys()];
 
+    // Gossip fanout: always contact bootstrap seeds; limit discovered peers to
+    // ceil(sqrt(n)) so gossip traffic grows as O(n√n) not O(n²).
+    // With 50 relays: √50 ≈ 8 contacts/cycle instead of 50. With 100: 10 instead of 100.
+    const bootstrapSet = new Set(BOOTSTRAP_RELAY_DOMAINS);
+    const discoveredDomains = allPeerDomains.filter(d => !bootstrapSet.has(d));
+    const fanout = Math.ceil(Math.sqrt(Math.max(1, discoveredDomains.length)));
+    // Fisher-Yates shuffle for random subset
+    const shuffled = [...discoveredDomains];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    const gossipTargets = new Set([...BOOTSTRAP_RELAY_DOMAINS, ...shuffled.slice(0, fanout)]);
+
     for (const domain of allPeerDomains) {
+        if (!gossipTargets.has(domain)) continue; // skip non-selected peers this cycle
         const announceUrl = `https://${domain}/api/relay/announce`;
         const infoUrl     = `https://${domain}/api/relay/info`;
         const peersUrl    = `https://${domain}/api/relay/peers`;
@@ -2438,6 +2503,54 @@ setInterval(async () => {
     }
 }, 60_000);
 
+// ─── Trustless identity registry — IPFS snapshot ──────────────────────────────
+// Periodically publish the full identity map to IPFS. Any relay or client can
+// independently verify the key set: CID is the hash of the content, and each
+// key can be cross-checked against its on-chain key_hash PDA.
+// Exposes CID via GET /api/relay/identity-snapshot.
+let _identitySnapshotCid = null;
+let _identitySnapshotPublishedAt = null;
+let _identitySnapshotCount = 0;
+
+async function publishIdentitySnapshot() {
+    if (!RELAY_DOMAIN || identityMap.size === 0) return;
+    const ipfsBase = IPFS_API_URL || IPFS_GATEWAY_CDN;
+    try {
+        // Canonical JSON: sorted keys so CID is deterministic for the same content
+        const sorted = Object.fromEntries([...identityMap.entries()].sort(([a], [b]) => a.localeCompare(b)));
+        const snapshotJson = JSON.stringify({ relay: RELAY_DOMAIN, publishedAt: Date.now(), count: identityMap.size, identities: sorted });
+        const blob = Buffer.from(snapshotJson, 'utf8');
+        const boundary = `xchat-snapshot-${Date.now()}`;
+        const formBody = Buffer.concat([
+            Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="identity-snapshot.json"\r\nContent-Type: application/json\r\n\r\n`),
+            blob,
+            Buffer.from(`\r\n--${boundary}--\r\n`),
+        ]);
+        const { body, statusCode } = await proxyFetch(`${ipfsBase}/api/v0/add?pin=true`, {
+            method: 'POST', timeout: 30000, rejectUnauthorized: false,
+            reqBody: formBody,
+            headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': String(formBody.length) },
+        });
+        if (statusCode === 200) {
+            const { Hash } = JSON.parse(body.toString('utf8'));
+            if (Hash) {
+                _identitySnapshotCid = Hash;
+                _identitySnapshotPublishedAt = Date.now();
+                _identitySnapshotCount = identityMap.size;
+                console.log(`[Snapshot] Identity snapshot published: ${Hash} (${identityMap.size} identities)`);
+            }
+        }
+    } catch (e) {
+        console.warn('[Snapshot] Failed to publish identity snapshot:', e.message);
+    }
+}
+
+// Publish on startup (after 30s to let init settle) and every hour
+if (RELAY_DOMAIN) {
+    setTimeout(() => publishIdentitySnapshot().catch(() => {}), 30_000);
+    setInterval(() => publishIdentitySnapshot().catch(() => {}), 3_600_000).unref();
+}
+
 // Fetch manifest.json for a CID, returning { manifest, hash } where hash is SHA-256 of the raw bytes.
 // Priority: 1. in-memory cache  2. disk (prefetched + Ed25519-verified)  3. IPFS gateway
 // Using disk-verified manifest prevents a malicious IPFS gateway from swapping the manifest
@@ -2561,6 +2674,14 @@ app.get('/api/content/:cid/*', async (req, res) => {
         }
 
         trackCidRequest(cid);
+
+        // If a local IPFS daemon is configured, pin the CID so this relay becomes
+        // a real IPFS node — popular sites survive even if the origin gateway goes down.
+        if (IPFS_API_URL) {
+            proxyFetch(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`, {
+                method: 'POST', timeout: 10000, rejectUnauthorized: false,
+            }).catch(() => {}); // fire-and-forget — pin failure is non-fatal
+        }
 
         // Async LRU eviction (non-blocking)
         setImmediate(() => evictIpfsCache().catch(() => {}));
@@ -3096,6 +3217,34 @@ app.get('/api/relay/peers', (req, res) => {
     res.json({ peers });
 });
 
+// GET /api/relay/identity-snapshot — CID of the latest published identity map snapshot.
+// Any party can fetch ipfs://<cid> and verify each key against its on-chain key_hash PDA.
+// Returns 404 until the first hourly snapshot has been published (or 30s after startup).
+app.get('/api/relay/identity-snapshot', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!_identitySnapshotCid) return res.status(404).json({ error: 'Snapshot not yet published' });
+    res.json({ cid: _identitySnapshotCid, publishedAt: _identitySnapshotPublishedAt, count: _identitySnapshotCount, relay: RELAY_DOMAIN });
+});
+
+// GET /api/relay/suggest — return the least-loaded live relay from the peer network.
+// Clients call this before registering to find the best home relay.
+// Response: { relay: "domain:port", connectedClients: N } or { relay: null } if no better option.
+app.get('/api/relay/suggest', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const now = Date.now();
+    let bestDomain = RELAY_DOMAIN || null;
+    let bestLoad   = wsClientsByContact.size;
+
+    for (const [domain, peer] of relayPeers) {
+        if (!peer.lastSeen || now - peer.lastSeen > 90_000) continue;
+        if (peer.connectedClients !== null && peer.connectedClients < bestLoad) {
+            bestLoad   = peer.connectedClients;
+            bestDomain = domain;
+        }
+    }
+    res.json({ relay: bestDomain, connectedClients: bestLoad });
+});
+
 // POST /api/relay/announce — relay self-announcement for peer discovery.
 // Body: { domain, pubkey, timestamp, sig }
 //   domain    : announcing relay's domain (e.g. "relay.vero.x1")
@@ -3564,11 +3713,28 @@ function attachWss(server) {
         }
 
         if (contactId) {
-            // Challenge-response auth required before registering contactId connection
-            const identity = identityMap.get(contactId);
+            // Challenge-response auth required before registering contactId connection.
+            // Identity portability: if contactId is not registered locally, do a federation
+            // key lookup so users can connect to ANY relay and still authenticate.
+            // This lets users receive live messages even when connecting to a non-home relay.
+            // The connection handler is sync, so portability lookup runs in an async IIFE
+            // that completes before the challenge is sent.
+            (async () => {
+            let identity = identityMap.get(contactId);
             if (!identity || !identity.signPubKey) {
-                ws.close(1008, 'Unknown contactId');
-                return;
+                if (RELAY_DOMAIN) {
+                    try {
+                        const remote = await federationKeyLookup(contactId);
+                        if (remote?.signPubKey) {
+                            identity = remote; // use federated keys for this WS session
+                            console.log(`[WS] Portable auth: ${logKey}... via ${remote.relayDomain || 'federation'}`);
+                        }
+                    } catch { /* fall through to 1008 */ }
+                }
+                if (!identity || !identity.signPubKey) {
+                    ws.close(1008, 'Unknown contactId');
+                    return;
+                }
             }
 
             const nonce = crypto.randomBytes(32);
@@ -3626,6 +3792,7 @@ function attachWss(server) {
                 } catch (_) { /* ignore parse errors */ }
             });
 
+            })(); // end async IIFE for portable auth
         }
 
         ws.on('close', () => {
