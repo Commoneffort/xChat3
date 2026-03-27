@@ -31,7 +31,8 @@ import { sha256 } from '@noble/hashes/sha256';
 const IPFS_API       = 'https://vault.x1.xyz/ipfs';
 const DOMAIN_SEP     = 'x1-msg-v1';              // same as xchat.js
 const FILE_LABEL     = 'x1-file-v1';             // sub-label for file encryption
-const MAX_FILE_BYTES = 50 * 1024 * 1024;         // 50 MB
+const MAX_FILE_BYTES = 50 * 1024 * 1024;         // 50 MB hard cap
+const CHUNK_SIZE     =  5 * 1024 * 1024;         // 5 MB — files larger than this upload in chunks
 
 // ── Shared-secret derivation (mirrors xchat.js computeSharedSecret) ──────────
 
@@ -110,12 +111,26 @@ function fromB64(str) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+// Per-chunk key derivation: derive a unique 32-byte key for each chunk index so
+// that AES-GCM nonces never collide even if IVs are reused across chunks.
+function deriveChunkKey(sharedSecret, chunkIndex) {
+    const indexBytes = new Uint8Array(4);
+    new DataView(indexBytes.buffer).setUint32(0, chunkIndex, false);
+    return hkdf(sha256, sharedSecret, indexBytes,
+        new TextEncoder().encode(DOMAIN_SEP + '-' + FILE_LABEL + '-chunk'), 32);
+}
+
 /**
  * Encrypt a File and upload it to IPFS.
  *
+ * Files ≤ 5 MB: single-blob upload (xchat-file-v1 format, backward compat).
+ * Files >  5 MB: chunked upload (xchat-file-v2 format). Each chunk is read from
+ * disk with File.slice() so only one 5 MB slice is in browser memory at a time —
+ * large files no longer OOM on low-memory devices.
+ *
  * @param {File}       file            - Browser File object
- * @param {Uint8Array} ourPrivateKey   - Sender's X25519 private key (from state.privateKey)
- * @param {Uint8Array} theirPublicKey  - Recipient's X25519 public key (from contact.publicKey)
+ * @param {Uint8Array} ourPrivateKey   - Sender's X25519 private key
+ * @param {Uint8Array} theirPublicKey  - Recipient's X25519 public key
  * @param {Function}   onProgress      - ({ pct, msg }) callback
  * @returns {Object} message attachment payload — embed this in the xChat message
  */
@@ -124,54 +139,117 @@ export async function encryptAndUpload(file, ourPrivateKey, theirPublicKey, onPr
         throw new Error(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 50 MB.`);
     }
 
-    onProgress({ pct: 5, msg: `Reading ${file.name}…` });
-    const fileBytes = new Uint8Array(await file.arrayBuffer());
-
-    onProgress({ pct: 20, msg: 'Deriving shared key…' });
+    onProgress({ pct: 5, msg: 'Deriving shared key…' });
     const sharedSecret = computeSharedSecret(ourPrivateKey, theirPublicKey);
 
-    onProgress({ pct: 35, msg: 'Encrypting…' });
-    const { iv, ciphertext } = await aesEncrypt(sharedSecret, fileBytes);
+    // ── Small file: single-blob path (v1, backward compatible) ────────────────
+    if (file.size <= CHUNK_SIZE) {
+        onProgress({ pct: 15, msg: `Reading ${file.name}…` });
+        const fileBytes = new Uint8Array(await file.arrayBuffer());
 
-    onProgress({ pct: 55, msg: 'Uploading to IPFS…' });
-    const cid = await ipfsUpload(ciphertext, file.name);
+        onProgress({ pct: 35, msg: 'Encrypting…' });
+        const { iv, ciphertext } = await aesEncrypt(sharedSecret, fileBytes);
+
+        onProgress({ pct: 55, msg: 'Uploading to IPFS…' });
+        const cid = await ipfsUpload(ciphertext, file.name);
+
+        onProgress({ pct: 100, msg: 'Done!' });
+        return {
+            type: 'xchat-file-v1',
+            cid,
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            size: file.size,
+            iv:   toB64(iv),
+        };
+    }
+
+    // ── Large file: chunked path (v2) ─────────────────────────────────────────
+    // Only CHUNK_SIZE bytes in memory at a time — safe on mobile.
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const chunks = [];
+
+    for (let i = 0; i < totalChunks; i++) {
+        const start     = i * CHUNK_SIZE;
+        const end       = Math.min(start + CHUNK_SIZE, file.size);
+        const chunkBlob = file.slice(start, end);                         // disk slice — no full load
+        const chunkBytes = new Uint8Array(await chunkBlob.arrayBuffer()); // 5 MB max
+
+        const chunkKey           = deriveChunkKey(sharedSecret, i);
+        const { iv, ciphertext } = await aesEncrypt(chunkKey, chunkBytes);
+        const cid                = await ipfsUpload(ciphertext, `${file.name}.chunk${i}`);
+
+        chunks.push({ cid, iv: toB64(iv) });
+
+        const pct = 10 + Math.round(85 * (i + 1) / totalChunks);
+        onProgress({ pct, msg: `Uploading chunk ${i + 1}/${totalChunks}…` });
+    }
 
     onProgress({ pct: 100, msg: 'Done!' });
-
-    // Payload embedded in the xChat message body as JSON
     return {
-        type:    'xchat-file-v1',
-        cid,
-        name:    file.name,
-        mime:    file.type || 'application/octet-stream',
-        size:    file.size,
-        iv:      toB64(iv),          // 12 bytes — safe to send openly
+        type:   'xchat-file-v2',
+        chunks,
+        name:   file.name,
+        mime:   file.type || 'application/octet-stream',
+        size:   file.size,
     };
 }
 
 /**
  * Fetch and decrypt a file attachment received in an xChat message.
+ * Handles both xchat-file-v1 (single blob) and xchat-file-v2 (chunked).
  *
- * @param {Object}     attachment     - The xchat-file-v1 payload from the message
+ * @param {Object}     attachment     - The xchat-file-v1 or xchat-file-v2 payload
  * @param {Uint8Array} ourPrivateKey  - Recipient's X25519 private key
  * @param {Uint8Array} theirPublicKey - Sender's X25519 public key
  * @param {Function}   onProgress     - ({ pct, msg }) callback
  * @returns {Object} { bytes: Uint8Array, name: string, mime: string }
  */
 export async function fetchAndDecrypt(attachment, ourPrivateKey, theirPublicKey, onProgress = () => {}) {
-    const { cid, name, mime, iv: ivB64 } = attachment;
-
-    onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
-    const ciphertext = await ipfsFetch(cid);
-
-    onProgress({ pct: 60, msg: 'Decrypting…' });
+    const { name, mime } = attachment;
     const sharedSecret = computeSharedSecret(ourPrivateKey, theirPublicKey);
-    const iv           = fromB64(ivB64);
-    const plaintext    = await aesDecrypt(sharedSecret, iv, ciphertext);
+
+    // ── v1: single blob ───────────────────────────────────────────────────────
+    if (attachment.type === 'xchat-file-v1' || attachment.cid) {
+        const { cid, iv: ivB64 } = attachment;
+
+        onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
+        const ciphertext = await ipfsFetch(cid);
+
+        onProgress({ pct: 60, msg: 'Decrypting…' });
+        const plaintext = await aesDecrypt(sharedSecret, fromB64(ivB64), ciphertext);
+
+        onProgress({ pct: 100, msg: 'Done!' });
+        return { bytes: plaintext, name, mime };
+    }
+
+    // ── v2: chunked ───────────────────────────────────────────────────────────
+    const { chunks } = attachment;
+    if (!Array.isArray(chunks) || chunks.length === 0) throw new Error('Invalid v2 attachment: no chunks');
+
+    const parts = [];
+    for (let i = 0; i < chunks.length; i++) {
+        const { cid, iv: ivB64 } = chunks[i];
+        const pctFetch   = Math.round(5  + 55 * i / chunks.length);
+        const pctDecrypt = Math.round(60 + 35 * (i + 1) / chunks.length);
+
+        onProgress({ pct: pctFetch, msg: `Fetching chunk ${i + 1}/${chunks.length}…` });
+        const ciphertext = await ipfsFetch(cid);
+
+        onProgress({ pct: pctDecrypt, msg: `Decrypting chunk ${i + 1}/${chunks.length}…` });
+        const chunkKey  = deriveChunkKey(sharedSecret, i);
+        const plaintext = await aesDecrypt(chunkKey, fromB64(ivB64), ciphertext);
+        parts.push(plaintext);
+    }
+
+    // Concatenate all decrypted chunks into a single Uint8Array
+    const totalBytes = parts.reduce((n, p) => n + p.byteLength, 0);
+    const result = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) { result.set(part, offset); offset += part.byteLength; }
 
     onProgress({ pct: 100, msg: 'Done!' });
-
-    return { bytes: plaintext, name, mime };
+    return { bytes: result, name, mime };
 }
 
 /**
@@ -191,7 +269,10 @@ export function downloadFile(bytes, name, mime) {
  * Check if a parsed message payload is an xchat-file attachment.
  */
 export function isFileAttachment(payload) {
-    return payload && payload.type === 'xchat-file-v1' && payload.cid && payload.name;
+    if (!payload || !payload.name) return false;
+    if (payload.type === 'xchat-file-v1') return !!(payload.cid);
+    if (payload.type === 'xchat-file-v2') return Array.isArray(payload.chunks) && payload.chunks.length > 0;
+    return !!(payload.cid); // legacy: no type field
 }
 
 // ── Bookmarks — Private vault (self-encrypted, only owner can decrypt) ────────

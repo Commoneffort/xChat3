@@ -6,6 +6,7 @@ import express from 'express';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve as resolvePath } from 'path';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, rmdirSync } from 'fs';
+import { writeFile as writeFileAsync } from 'fs/promises';
 import { createServer } from 'https';
 import http from 'http';
 import httpsModule from 'https';
@@ -122,19 +123,27 @@ function loadIdentities() {
     return new Map();
 }
 
-let _savePending = false;
+let _identitiesDirty = false;
+let _identitiesSaving = false;
 function saveIdentities() {
-    if (_savePending) return;
-    _savePending = true;
-    setImmediate(() => {
-        _savePending = false;
-        try {
-            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-            writeFileSync(IDENTITY_FILE, JSON.stringify(Object.fromEntries(identityMap)));
-        } catch (e) {
-            console.warn('[Identity] Failed to save identity file:', e.message);
-        }
-    });
+    _identitiesDirty = true;
+    if (_identitiesSaving) return;
+    setImmediate(_flushIdentities);
+}
+async function _flushIdentities() {
+    if (_identitiesSaving) return;
+    _identitiesDirty = false;
+    _identitiesSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await writeFileAsync(IDENTITY_FILE, JSON.stringify(Object.fromEntries(identityMap)));
+    } catch (e) {
+        console.warn('[Identity] Failed to save identity file:', e.message);
+        _identitiesDirty = true;
+    } finally {
+        _identitiesSaving = false;
+        if (_identitiesDirty) setImmediate(_flushIdentities);
+    }
 }
 
 // ─── Agent registry ───────────────────────────────────────────────────────────
@@ -151,17 +160,27 @@ function loadAgents() {
     return new Map();
 }
 
-let _agentSavePending = false;
+let _agentsDirty = false;
+let _agentsSaving = false;
 function saveAgents() {
-    if (_agentSavePending) return;
-    _agentSavePending = true;
-    setImmediate(() => {
-        _agentSavePending = false;
-        try {
-            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-            writeFileSync(AGENT_REGISTRY_FILE, JSON.stringify(Object.fromEntries(agentMap)));
-        } catch (e) { console.warn('[Agents] Failed to save agents file:', e.message); }
-    });
+    _agentsDirty = true;
+    if (_agentsSaving) return;
+    setImmediate(_flushAgents);
+}
+async function _flushAgents() {
+    if (_agentsSaving) return;
+    _agentsDirty = false;
+    _agentsSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await writeFileAsync(AGENT_REGISTRY_FILE, JSON.stringify(Object.fromEntries(agentMap)));
+    } catch (e) {
+        console.warn('[Agents] Failed to save agents file:', e.message);
+        _agentsDirty = true;
+    } finally {
+        _agentsSaving = false;
+        if (_agentsDirty) setImmediate(_flushAgents);
+    }
 }
 
 const agentMap = loadAgents();
@@ -183,21 +202,29 @@ function loadQueues() {
     return { byContact: new Map() };
 }
 
-let _queueSavePending = false;
+let _queueDirty = false;
+let _queueSaving = false;
 function saveQueues() {
-    if (_queueSavePending) return;
-    _queueSavePending = true;
-    setImmediate(() => {
-        _queueSavePending = false;
-        try {
-            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-            writeFileSync(QUEUE_FILE, JSON.stringify({
-                byContact: Object.fromEntries(msgQueueByContact),
-            }));
-        } catch (e) {
-            console.warn('[Queue] Failed to save queue file:', e.message);
-        }
-    });
+    _queueDirty = true;
+    if (_queueSaving) return;
+    setImmediate(_flushQueues);
+}
+async function _flushQueues() {
+    if (_queueSaving) return;
+    _queueDirty = false;
+    _queueSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await writeFileAsync(QUEUE_FILE, JSON.stringify({
+            byContact: Object.fromEntries(msgQueueByContact),
+        }));
+    } catch (e) {
+        console.warn('[Queue] Failed to save queue file:', e.message);
+        _queueDirty = true;
+    } finally {
+        _queueSaving = false;
+        if (_queueDirty) setImmediate(_flushQueues);
+    }
 }
 
 // ─── X1NS Name Registry ───────────────────────────────────────────────────────
@@ -226,17 +253,27 @@ function loadNames() {
     return new Map();
 }
 
-let _namesSavePending = false;
+let _namesDirty = false;
+let _namesSaving = false;
 function saveNames() {
-    if (_namesSavePending) return;
-    _namesSavePending = true;
-    setImmediate(() => {
-        _namesSavePending = false;
-        try {
-            mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-            writeFileSync(NAMES_FILE, JSON.stringify(Object.fromEntries(namesMap), null, 2));
-        } catch (e) { console.warn('[X1NS] Failed to save names.json:', e.message); }
-    });
+    _namesDirty = true;
+    if (_namesSaving) return;
+    setImmediate(_flushNames);
+}
+async function _flushNames() {
+    if (_namesSaving) return;
+    _namesDirty = false;
+    _namesSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await writeFileAsync(NAMES_FILE, JSON.stringify(Object.fromEntries(namesMap), null, 2));
+    } catch (e) {
+        console.warn('[X1NS] Failed to save names.json:', e.message);
+        _namesDirty = true;
+    } finally {
+        _namesSaving = false;
+        if (_namesDirty) setImmediate(_flushNames);
+    }
 }
 
 const namesMap = loadNames();
@@ -1686,6 +1723,45 @@ async function fetchRelayPubkey(relayDomain) {
 // payload: full message object (same shape as /api/relay body, without 'to')
 // to: recipient contactId
 // hop: current hop count (reject if >= MAX_INBOUND_HOP)
+// ─── Federation nonce pre-cache ───────────────────────────────────────────────
+// Pre-fetch nonces from known relays so federation forwards only need ONE HTTP
+// call (POST inbound) instead of two (GET challenge + POST inbound).
+// Each nonce is single-use and valid for ~60s on the receiving relay; we cache
+// them for up to 25s to leave a comfortable margin.
+
+const noncePrecache = new Map(); // domain → { nonceB64: string, fetchedAt: number }
+const NONCE_PRECACHE_TTL = 25_000;
+
+async function prewarmNonce(domain) {
+    try {
+        if (isPrivateUrl(`https://${domain}/`)) return;
+        const { body } = await proxyFetch(`https://${domain}/api/relay/challenge`,
+            { timeout: 5000, rejectUnauthorized: false });
+        const { nonce } = JSON.parse(body.toString('utf8'));
+        if (typeof nonce === 'string' && Buffer.from(nonce, 'base64').length === 32)
+            noncePrecache.set(domain, { nonceB64: nonce, fetchedAt: Date.now() });
+    } catch { /* best-effort — silent */ }
+}
+
+async function getOrFetchNonce(domain) {
+    const cached = noncePrecache.get(domain);
+    if (cached && Date.now() - cached.fetchedAt < NONCE_PRECACHE_TTL) {
+        noncePrecache.delete(domain); // consume it (single-use)
+        prewarmNonce(domain).catch(() => {}); // async pre-fetch next one
+        return Buffer.from(cached.nonceB64, 'base64');
+    }
+    // Cache miss or stale — fetch fresh, then pre-warm next
+    const url = `https://${domain}/api/relay/challenge`;
+    if (isPrivateUrl(url)) throw new Error('Private domain blocked');
+    const { body } = await proxyFetch(url, { timeout: 6000, rejectUnauthorized: false });
+    const data = JSON.parse(body.toString('utf8'));
+    if (!data.nonce || typeof data.nonce !== 'string') throw new Error('No nonce in challenge response');
+    const nonceBuf = Buffer.from(data.nonce, 'base64');
+    if (nonceBuf.length !== 32) throw new Error('Invalid nonce length');
+    prewarmNonce(domain).catch(() => {}); // pre-warm next nonce for this relay
+    return nonceBuf;
+}
+
 async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
     if (hop >= MAX_INBOUND_HOP) {
         console.warn(`[Federation] Hop limit reached, dropping forward to ${targetDomain}`);
@@ -1704,16 +1780,10 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
         }
     } catch { return false; }
 
-    // 1. Get challenge nonce from target relay
+    // 1. Get challenge nonce from target relay (uses pre-cache if available)
     let nonce;
     try {
-        const challengeUrl = `https://${targetDomain}/api/relay/challenge`;
-        if (isPrivateUrl(challengeUrl)) return false;
-        const { body } = await proxyFetch(challengeUrl, { timeout: 6000, rejectUnauthorized: false });
-        const data = JSON.parse(body.toString('utf8'));
-        if (!data.nonce || typeof data.nonce !== 'string') throw new Error('No nonce in challenge response');
-        nonce = Buffer.from(data.nonce, 'base64');
-        if (nonce.length !== 32) throw new Error('Invalid nonce length');
+        nonce = await getOrFetchNonce(targetDomain);
     } catch (e) {
         console.warn(`[Federation] Failed to get challenge from ${targetDomain}:`, e.message);
         return false;
@@ -2309,8 +2379,8 @@ if (relayPeers.size > 0 || BOOTSTRAP_RELAY_DOMAINS.length) {
     setInterval(() => relayGossipPeers().catch(() => {}), 60_000).unref();
 }
 
-// Fix 3: Pre-warm relay pubkey cache at startup so the first federation forward
-// doesn't pay the full TOFU + RPC cost on a cold start.
+// Pre-warm relay pubkey cache and nonce pre-cache at startup so the first
+// federation forward doesn't pay the full TOFU + challenge round-trip cost.
 if (BOOTSTRAP_RELAY_DOMAINS.length) {
     setTimeout(async () => {
         for (const domain of BOOTSTRAP_RELAY_DOMAINS) {
@@ -2320,8 +2390,13 @@ if (BOOTSTRAP_RELAY_DOMAINS.length) {
             } catch (e) {
                 console.warn(`[Federation] Pubkey warm-up failed for ${domain}: ${e.message}`);
             }
+            await prewarmNonce(domain).catch(() => {});
         }
     }, 5000); // 5s after boot — let identity/gossip init settle first
+    // Refresh nonce pre-cache every 20s (TTL=25s, so we always have a fresh one ready)
+    setInterval(() => {
+        for (const domain of BOOTSTRAP_RELAY_DOMAINS) prewarmNonce(domain).catch(() => {});
+    }, 20_000).unref();
 }
 
 // Fix 1: Periodic federation retry — re-attempt forwarding queued messages destined
