@@ -2309,6 +2309,51 @@ if (relayPeers.size > 0 || BOOTSTRAP_RELAY_DOMAINS.length) {
     setInterval(() => relayGossipPeers().catch(() => {}), 60_000).unref();
 }
 
+// Fix 3: Pre-warm relay pubkey cache at startup so the first federation forward
+// doesn't pay the full TOFU + RPC cost on a cold start.
+if (BOOTSTRAP_RELAY_DOMAINS.length) {
+    setTimeout(async () => {
+        for (const domain of BOOTSTRAP_RELAY_DOMAINS) {
+            try {
+                await fetchRelayPubkey(domain);
+                console.log(`[Federation] Pubkey warm-up: ${domain} cached`);
+            } catch (e) {
+                console.warn(`[Federation] Pubkey warm-up failed for ${domain}: ${e.message}`);
+            }
+        }
+    }, 5000); // 5s after boot — let identity/gossip init settle first
+}
+
+// Fix 1: Periodic federation retry — re-attempt forwarding queued messages destined
+// for remote relays. Without this, failed forwards only retry when the recipient
+// happens to reconnect to this relay via WS (which they never will for remote users).
+setInterval(async () => {
+    if (!RELAY_DOMAIN) return; // federation disabled
+    for (const [contactId, queue] of msgQueueByContact) {
+        if (!queue.length) continue;
+        if (wsClientsByContact.has(contactId)) continue; // user is online locally — flushQueue handles it
+        const identity = identityMap.get(contactId) || remoteKeyCache.get(contactId);
+        const homeRelay = identity?.relayDomain;
+        if (!homeRelay || homeRelay === RELAY_DOMAIN) continue; // local user, skip
+        // Attempt to forward all queued messages for this contact
+        const toForward = [...queue];
+        let forwarded = 0;
+        for (const { queuedAt, ...payload } of toForward) {
+            try {
+                const ok = await forwardToRemoteRelay(homeRelay, contactId, payload, 1);
+                if (ok) forwarded++;
+                else break; // relay unreachable — stop trying this contact for now
+            } catch { break; }
+        }
+        if (forwarded > 0) {
+            queue.splice(0, forwarded);
+            if (queue.length === 0) msgQueueByContact.delete(contactId);
+            saveQueues();
+            console.log(`[Federation] Retry flushed ${forwarded} queued msg(s) for ${contactId.slice(0,8)}... → ${homeRelay}`);
+        }
+    }
+}, 60_000);
+
 // Fetch manifest.json for a CID, returning { manifest, hash } where hash is SHA-256 of the raw bytes.
 // Priority: 1. in-memory cache  2. disk (prefetched + Ed25519-verified)  3. IPFS gateway
 // Using disk-verified manifest prevents a malicious IPFS gateway from swapping the manifest
