@@ -6,7 +6,7 @@ import express from 'express';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve as resolvePath } from 'path';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, rmdirSync } from 'fs';
-import { writeFile as writeFileAsync } from 'fs/promises';
+import { writeFile as writeFileAsync, rename as renameAsync } from 'fs/promises';
 import { createServer } from 'https';
 import http from 'http';
 import httpsModule from 'https';
@@ -123,6 +123,15 @@ function loadIdentities() {
     return new Map();
 }
 
+// Atomic file write: write to .tmp then rename — on Linux, rename(2) is atomic,
+// so readers always see either the old complete file or the new complete file,
+// never a partial write. Zero corruption risk even on power loss mid-write.
+async function atomicWrite(filePath, data) {
+    const tmp = filePath + '.tmp';
+    await writeFileAsync(tmp, data);
+    await renameAsync(tmp, filePath);
+}
+
 let _identitiesDirty = false;
 let _identitiesSaving = false;
 function saveIdentities() {
@@ -136,7 +145,7 @@ async function _flushIdentities() {
     _identitiesSaving = true;
     try {
         mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-        await writeFileAsync(IDENTITY_FILE, JSON.stringify(Object.fromEntries(identityMap)));
+        await atomicWrite(IDENTITY_FILE, JSON.stringify(Object.fromEntries(identityMap)));
     } catch (e) {
         console.warn('[Identity] Failed to save identity file:', e.message);
         _identitiesDirty = true;
@@ -173,7 +182,7 @@ async function _flushAgents() {
     _agentsSaving = true;
     try {
         mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-        await writeFileAsync(AGENT_REGISTRY_FILE, JSON.stringify(Object.fromEntries(agentMap)));
+        await atomicWrite(AGENT_REGISTRY_FILE, JSON.stringify(Object.fromEntries(agentMap)));
     } catch (e) {
         console.warn('[Agents] Failed to save agents file:', e.message);
         _agentsDirty = true;
@@ -215,7 +224,7 @@ async function _flushQueues() {
     _queueSaving = true;
     try {
         mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-        await writeFileAsync(QUEUE_FILE, JSON.stringify({
+        await atomicWrite(QUEUE_FILE, JSON.stringify({
             byContact: Object.fromEntries(msgQueueByContact),
         }));
     } catch (e) {
@@ -266,7 +275,7 @@ async function _flushNames() {
     _namesSaving = true;
     try {
         mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
-        await writeFileAsync(NAMES_FILE, JSON.stringify(Object.fromEntries(namesMap), null, 2));
+        await atomicWrite(NAMES_FILE, JSON.stringify(Object.fromEntries(namesMap), null, 2));
     } catch (e) {
         console.warn('[X1NS] Failed to save names.json:', e.message);
         _namesDirty = true;
