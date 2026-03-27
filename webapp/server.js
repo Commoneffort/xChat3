@@ -43,6 +43,39 @@ const IPFS_GATEWAY_CDN = process.env.IPFS_GATEWAY || 'https://vault.x1.xyz';
 // locally — the relay becomes a real IPFS node, not just a disk cache.
 // If unset, all IPFS reads/writes go through IPFS_GATEWAY_CDN (vault.x1.xyz).
 const IPFS_API_URL     = (process.env.IPFS_API_URL || '').replace(/\/$/, '');
+// IDENTITY_SNAPSHOT_ENABLED: opt-in feature. When true, publishes a periodic
+// snapshot of {contactId, keyHash} pairs to IPFS for trustless verification.
+// Disabled by default — publishing bulk user data to public IPFS is a meaningful
+// privacy trade-off that each relay operator must consciously enable.
+const IDENTITY_SNAPSHOT_ENABLED = process.env.IDENTITY_SNAPSHOT_ENABLED === 'true';
+
+/**
+ * POST to a local IPFS daemon URL (IPFS_API_URL).
+ * Uses raw http.request — does NOT go through proxyFetch — so it can reach
+ * localhost/loopback addresses that isPrivateUrl would otherwise block.
+ * Only call this with IPFS_API_URL, which is operator-configured, never user-supplied.
+ */
+function ipfsDaemonPost(url, { body, headers = {}, timeout = 10000 } = {}) {
+    return new Promise((resolve, reject) => {
+        const parsed = new URL(url);
+        const mod = parsed.protocol === 'https:' ? httpsModule : http;
+        const options = {
+            hostname: parsed.hostname, port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+            path: parsed.pathname + parsed.search, method: 'POST',
+            headers: { ...headers, ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}) },
+            timeout,
+        };
+        const req = mod.request(options, res => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => resolve({ statusCode: res.statusCode, body: Buffer.concat(chunks) }));
+        });
+        req.on('timeout', () => { req.destroy(); reject(new Error('IPFS daemon timeout')); });
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+    });
+}
 
 // ─── Federation config ────────────────────────────────────────────────────────
 // RELAY_DOMAIN: human-readable domain for this relay (e.g. relay.vero.x1).
@@ -469,7 +502,10 @@ const pendingFedLookups = new Map(); // contactId → Promise — deduplicates c
  */
 async function federationKeyLookup(contactId) {
     const cached = remoteKeyCache.get(contactId);
-    if (cached && Date.now() < cached.expiresAt) return cached;
+    if (cached && Date.now() < cached.expiresAt) {
+        if (cached.notFound) return null; // negative cache — don't re-fan-out yet
+        return cached;
+    }
 
     // Use dynamic peer registry — only query peers seen in the last 15 minutes
     const activePeerDomains = [...relayPeers.entries()]
@@ -500,6 +536,9 @@ async function federationKeyLookup(contactId) {
                 return entry;
             }
         }
+        // Cache negative result for 30s — prevents DoS amplification via repeated WS connects
+        // with unknown contactIds, each of which would otherwise fan out to all active peers.
+        remoteKeyCache.set(contactId, { notFound: true, expiresAt: Date.now() + 30_000 });
         return null;
     })();
 
@@ -1848,10 +1887,6 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
                 nonce = await getOrFetchNonce(targetDomain);
                 // Rebuild signing envelope with the new nonce + refreshed timestamp
                 const ts2 = Math.floor(Date.now() / 1000);
-                const si2 = buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2);
-                Object.assign({ nonce, timestamp: ts2, relay_sig: signWithRelayKey(si2) },
-                    { nonce, timestamp: ts2, relay_sig: signWithRelayKey(si2) });
-                // Re-derive locals for the retry body
                 const sig2 = signWithRelayKey(buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2));
                 var retryBody = JSON.stringify({
                     from_relay: RELAY_DOMAIN, nonce: nonce.toString('base64'),
@@ -2514,11 +2549,24 @@ let _identitySnapshotCount = 0;
 
 async function publishIdentitySnapshot() {
     if (!RELAY_DOMAIN || identityMap.size === 0) return;
-    const ipfsBase = IPFS_API_URL || IPFS_GATEWAY_CDN;
+    const ipfsBase = IPFS_GATEWAY_CDN; // snapshot always goes to public IPFS gateway, not local daemon
     try {
-        // Canonical JSON: sorted keys so CID is deterministic for the same content
-        const sorted = Object.fromEntries([...identityMap.entries()].sort(([a], [b]) => a.localeCompare(b)));
-        const snapshotJson = JSON.stringify({ relay: RELAY_DOMAIN, publishedAt: Date.now(), count: identityMap.size, identities: sorted });
+        // Publish only {contactId, keyHash} pairs — not raw public keys.
+        // keyHash = SHA-256(mlKemPub || signPub) is already on-chain in every identity PDA,
+        // so this adds no new information beyond what the blockchain already reveals.
+        // Raw public keys are intentionally excluded: they are available on-demand via
+        // GET /api/identity/contact/:id but should not be bulk-exported to permanent IPFS.
+        const sortedEntries = [...identityMap.entries()].sort(([a], [b]) => a.localeCompare(b));
+        const identities = Object.fromEntries(sortedEntries.map(([cid, v]) => {
+            const khBase64 = v.keyHash || (() => {
+                // Compute keyHash if not cached: SHA-256(mlKemPub || signPub) as base64
+                const mlBuf = Buffer.from(v.mlKemPubKey || '', 'base64');
+                const sigBuf = Buffer.from(v.signPubKey || '', 'base64');
+                return crypto.createHash('sha256').update(Buffer.concat([mlBuf, sigBuf])).digest('base64');
+            })();
+            return [cid, { keyHash: khBase64, relayDomain: v.relayDomain }];
+        }));
+        const snapshotJson = JSON.stringify({ relay: RELAY_DOMAIN, publishedAt: Date.now(), count: identityMap.size, identities });
         const blob = Buffer.from(snapshotJson, 'utf8');
         const boundary = `xchat-snapshot-${Date.now()}`;
         const formBody = Buffer.concat([
@@ -2526,11 +2574,19 @@ async function publishIdentitySnapshot() {
             blob,
             Buffer.from(`\r\n--${boundary}--\r\n`),
         ]);
-        const { body, statusCode } = await proxyFetch(`${ipfsBase}/api/v0/add?pin=true`, {
-            method: 'POST', timeout: 30000, rejectUnauthorized: false,
-            reqBody: formBody,
-            headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': String(formBody.length) },
-        });
+        // Use ipfsDaemonPost if a local daemon is configured (avoids isPrivateUrl block),
+        // otherwise use proxyFetch to the public IPFS gateway.
+        const { body, statusCode } = await (IPFS_API_URL
+            ? ipfsDaemonPost(`${IPFS_API_URL}/api/v0/add?pin=true`, {
+                body: formBody, timeout: 30000,
+                headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+              })
+            : proxyFetch(`${ipfsBase}/api/v0/add?pin=true`, {
+                method: 'POST', timeout: 30000, rejectUnauthorized: false,
+                reqBody: formBody,
+                headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': String(formBody.length) },
+              })
+        );
         if (statusCode === 200) {
             const { Hash } = JSON.parse(body.toString('utf8'));
             if (Hash) {
@@ -2545,10 +2601,13 @@ async function publishIdentitySnapshot() {
     }
 }
 
-// Publish on startup (after 30s to let init settle) and every hour
-if (RELAY_DOMAIN) {
+// Publish on startup (after 30s to let init settle) and every hour.
+// Opt-in: set IDENTITY_SNAPSHOT_ENABLED=true in relay.env to enable.
+if (RELAY_DOMAIN && IDENTITY_SNAPSHOT_ENABLED) {
     setTimeout(() => publishIdentitySnapshot().catch(() => {}), 30_000);
     setInterval(() => publishIdentitySnapshot().catch(() => {}), 3_600_000).unref();
+} else if (RELAY_DOMAIN) {
+    console.log('[Snapshot] Identity snapshot disabled (set IDENTITY_SNAPSHOT_ENABLED=true to enable)');
 }
 
 // Fetch manifest.json for a CID, returning { manifest, hash } where hash is SHA-256 of the raw bytes.
@@ -2677,10 +2736,10 @@ app.get('/api/content/:cid/*', async (req, res) => {
 
         // If a local IPFS daemon is configured, pin the CID so this relay becomes
         // a real IPFS node — popular sites survive even if the origin gateway goes down.
+        // Uses ipfsDaemonPost (not proxyFetch) because IPFS_API_URL is localhost.
         if (IPFS_API_URL) {
-            proxyFetch(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`, {
-                method: 'POST', timeout: 10000, rejectUnauthorized: false,
-            }).catch(() => {}); // fire-and-forget — pin failure is non-fatal
+            ipfsDaemonPost(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`)
+                .catch(() => {}); // fire-and-forget — pin failure is non-fatal
         }
 
         // Async LRU eviction (non-blocking)
@@ -3752,6 +3811,7 @@ function attachWss(server) {
             pendingEntry.timer = timer;
 
             pendingChallenges.set(contactId, pendingEntry);
+            if (ws.readyState !== 1 /* OPEN */) return; // socket closed during async federation lookup
             ws.send(JSON.stringify({ type: 'auth_challenge', nonce: nonce.toString('base64') }));
             console.log(`[WS] Challenge sent: ${logKey}...`);
 
@@ -3792,7 +3852,7 @@ function attachWss(server) {
                 } catch (_) { /* ignore parse errors */ }
             });
 
-            })(); // end async IIFE for portable auth
+            })().catch(e => console.warn('[WS] Portable auth IIFE error:', e.message)); // end async IIFE for portable auth
         }
 
         ws.on('close', () => {

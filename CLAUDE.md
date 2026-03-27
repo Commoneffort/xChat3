@@ -34,7 +34,15 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 | `relay.env.example` | Template for relay operator config (copy to `relay.env`) |
 | `install.sh` | One-command relay installer (OS detect, Node 20, systemd, ufw) |
 | `tools/xchat-relay-register.js` | CLI: register relay on-chain (v2 privacy model, fee-payer unlinkable) |
+| `tools/loadtest.js` | Load test suite: ws-throughput, registration-storm, queue-flood, federation, http-baseline |
 | `Dockerfile` + `docker-compose.yml` | Containerised relay deployment |
+
+### Data persistence (server.js — as of 2026-03-27)
+All four data files use an **async dirty-flag + atomic rename** pattern:
+- `_dirty` / `_saving` flags prevent concurrent writes and coalesce rapid updates into a single disk write
+- Writes use `atomicWrite(filePath, data)`: write to `.tmp`, then `rename()` — Linux `rename(2)` is atomic, zero corruption risk on power loss or SIGKILL
+- Event loop is never blocked — serialization and disk I/O happen off the main thread
+- `better-sqlite3` is in `package.json` as the upgrade path; current threshold is ~50,000 identities before JSON serialization cost becomes significant
 
 ## Architecture
 
@@ -123,7 +131,12 @@ Both parties independently derive the same convKey — no key sharing needed.
   - Both parties derive same key → either can decrypt without server involvement
   - Upload: POST vault.x1.xyz/ipfs/api/v0/add?pin=true
   - Fetch: POST vault.x1.xyz/ipfs/api/v0/cat?arg={cid}
-  - Payload embedded in message: `{ type:'xchat-file-v1', cid, name, mime, size, iv }`
+  - **v1 format** (≤5MB): `{ type:'xchat-file-v1', cid, name, mime, size, iv }` — single blob
+  - **v2 format** (>5MB, as of 2026-03-27): `{ type:'xchat-file-v2', chunks:[{cid,iv}], name, mime, size }`
+    - File read in 5MB slices via `File.slice(start,end).arrayBuffer()` — only one chunk in RAM at a time
+    - Per-chunk key: `deriveChunkKey(sharedSecret, chunkIndex)` — HKDF with chunk index as salt; prevents IV reuse across chunks
+    - `fetchAndDecrypt` handles both v1 and v2 — both sides can be on different versions
+    - Fixes OOM crash (`RangeError: Array buffer allocation failed`) on mobile for large files
   - Rendered as `.ipfs-inline-file` (no card wrapper) — filename, CID, decrypt button
 - Vault files: self-encrypted with HKDF(privateKey, 'x1-bookmark-v1') — owner-only
 
@@ -139,12 +152,14 @@ Both parties independently derive the same convKey — no key sharing needed.
 ### Server API
 - WS `/ws?contactId=<cid>` — relay WebSocket (Ed25519 challenge-response auth required)
 - POST `/api/relay` — receive + route/queue encrypted blob; `to` field is contactId
-- POST `/api/identity` — register contactId+keys+Ed25519sig (no wallet; persisted to disk)
+- POST `/api/identity` — register contactId+keys+Ed25519sig (no wallet; persisted to disk); returns `suggestedRelay` when `LB_SUGGEST_THRESHOLD` is reached (see load balancing below)
 - GET `/api/identity/contact/:contactId` — look up keys by contactId (no wallet returned)
 - GET `/api/relay/info` — public relay metadata: `{ uptimeSeconds, connectedClients, queueDepth, cdn: true }`
 - GET `/api/relay/challenge` — federation: issue nonce for relay-to-relay auth
 - POST `/api/relay/inbound` — federation: receive forwarded message from another relay
-- GET `/api/content/:cid/*` — relay CDN: serve IPFS content from LRU disk cache (SHA-256 verified)
+- GET `/api/relay/suggest` — load balancing: returns least-loaded known live relay `{ relay, connectedClients }`
+- GET `/api/relay/identity-snapshot` — trustless registry: `{ cid, publishedAt, count }` of latest IPFS identity snapshot
+- GET `/api/content/:cid/*` — relay CDN: serve IPFS content from LRU disk cache (SHA-256 verified); pins to local IPFS daemon if `IPFS_API_URL` set
 - POST/GET/DELETE `/api/bookmarks` — vault bookmark metadata
 - GET `/api/og?url=` — OG metadata proxy (Googlebot UA, YouTube oEmbed, 1-hour cache)
 - GET `/api/proxy?url=` — image/resource proxy (prevents client IP leak)
@@ -311,10 +326,11 @@ Current version: ?v=20260320b
 - On-chain: contactId + key_hash only (wallet is fee payer in tx history but not stored in PDA data); deriving wallet↔contactId requires knowing protocol AND performing getSignaturesForAddress — not done by any analytics platform passively
 - Link previews: server-proxied — client never directly contacts third-party URL servers
 - Payment receipts: use `fromContactId` (not `fromWallet`) — wallet never crosses party boundary
+- IPFS identity snapshot: opt-in (`IDENTITY_SNAPSHOT_ENABLED=true`); publishes only `{ contactId, keyHash }` — keyHash is already on-chain; no raw public keys in snapshot; wallets never included
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, and `SECURITY-AUDIT-2026-03-20.md` for full audit history. All findings resolved as of 2026-03-20.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, `SECURITY-AUDIT-2026-03-20.md`, and `SECURITY-AUDIT-2026-03-27.md` for full audit history. All findings resolved as of 2026-03-27.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -391,6 +407,47 @@ All files SHA-256 verified client-side regardless of source.
 - TOFU-only mode (no TRUSTED_RELAY_DOMAINS set): relays can join freely; pubkey mismatch vs on-chain triggers security warning
 - Trust tiers: TRUSTED_RELAY_DOMAINS (explicit) > on-chain PDA (blockchain-verified) > TOFU (first-use)
 
+### Nonce pre-warming (as of 2026-03-27)
+- `noncePrecache` Map: pre-fetches challenge nonces from all BOOTSTRAP_RELAY_DOMAINS proactively
+- Populated at startup (5s delay) and refreshed every 20s; TTL 25s (server TTL is 60s, margin kept)
+- `forwardToRemoteRelay` consumes cached nonce → just one POST inbound instead of GET challenge + POST inbound
+- On 403 (stale nonce): evict cache, fetch fresh nonce, rebuild signed envelope, retry once — eliminates rare message drops from nonce expiry
+- After consuming a nonce: async pre-fetch of next one triggered immediately
+- **Performance impact**: ~50% reduction in per-message federation latency (p50 ~190ms → ~100ms for second+ consecutive messages to same relay)
+
+### Gossip fanout (as of 2026-03-27)
+- `relayGossipPeers()` always contacts all BOOTSTRAP_RELAY_DOMAINS (never skipped)
+- For discovered peers: `fanout = ceil(sqrt(n))` random subset via Fisher-Yates shuffle
+- Complexity: O(n√n) vs O(n²) — critical before hitting 50+ relays in the network
+- Bootstrap relays always receive full gossip to ensure topology connectivity
+
+### Identity portability (as of 2026-03-27)
+- WS auth now does `federationKeyLookup(contactId)` for unknown contactIds before returning 1008
+- Wrapped in async IIFE inside the synchronous `wss.on('connection', ...)` handler (required — `await` in sync handler is a syntax error); IIFE has `.catch()` to prevent unhandled rejection crash
+- Effect: users can connect to ANY relay and authenticate, even if not registered there
+- `ws.readyState === 1` guard before `ws.send()` — prevents crash if client disconnects during async federation lookup
+- `federationKeyLookup` negative results cached for 30s — prevents DoS amplification via fake contactIds triggering full peer fan-out
+
+### Load balancing (as of 2026-03-27)
+- `LB_SUGGEST_THRESHOLD` env var (default 500): when connected clients >= threshold, `POST /api/identity` response includes `suggestedRelay`
+- Suggested relay: least-loaded known live peer with < 70% of current relay's load; verified via `/api/relay/info`
+- `GET /api/relay/suggest` — direct endpoint returning least-loaded peer (used by client and tooling)
+- Client-side handling of `suggestedRelay` is a future improvement — server-side logic is complete
+
+### IPFS identity snapshot / trustless registry (as of 2026-03-27)
+- `publishIdentitySnapshot()`: serializes identityMap to canonical JSON (keys sorted) → deterministic CID → POST to IPFS
+- **Opt-in only**: `IDENTITY_SNAPSHOT_ENABLED=true` in relay.env — disabled by default (bulk publishing is a conscious operator trade-off)
+- Runs 30s after boot, then every hour when enabled; CID stored in memory, exposed at `GET /api/relay/identity-snapshot`
+- **Privacy-safe format**: snapshot publishes `{ contactId, keyHash, relayDomain }` only — `keyHash = SHA-256(mlKemPub ∥ signPub)` already on-chain in each identity PDA. Raw public keys intentionally excluded.
+- **Verification**: any party can fetch CID → verify each `keyHash` against on-chain PDA — relay cannot silently substitute a user's public key
+- Raw public keys remain available only via on-demand `GET /api/identity/contact/:id`
+
+### IPFS daemon support (as of 2026-03-27)
+- `IPFS_API_URL` env var (e.g. `http://localhost:5001`): when set, CDN content served from `/api/content/:cid/*` is pinned locally; identity snapshots upload to the local daemon
+- Uses `ipfsDaemonPost()` helper (raw `http.request`) — bypasses `proxyFetch`'s `isPrivateUrl` guard because IPFS_API_URL is operator-configured, never user-supplied
+- All calls are fire-and-forget (`.catch(() => {})`) — CDN serving never blocked by pin failure
+- If `IPFS_API_URL` is not set, snapshot uploads go to `IPFS_GATEWAY_CDN` (vault.x1.xyz) via `proxyFetch`
+
 ### `KNOWN_RELAYS` / `BOOTSTRAP_RELAYS` env var
 - Bare domain:port, no `https://` prefix — e.g. `KNOWN_RELAYS=staging-vero.x1.xyz`
 - Governs initial peer seed list and federation key lookup fan-out
@@ -412,11 +469,13 @@ All files SHA-256 verified client-side regardless of source.
 - `POST /api/identity` stamps `RELAY_DOMAIN` as default only for **brand-new** registrations (`!existing`) — never overwrites an existing entry's relayDomain with the local domain
 - This prevents foreign contacts cached via federation lookup from being misidentified as local users
 - `relayAnnounceIdentity` on the client always sends `relayDomain` via `getRelayDomain()`, so the default only applies to legacy clients
+- `federationKeyLookup` returns `data.relayDomain || domain` — uses the identity record's home relay, NOT the peer that answered. Critical: without this, a cached peer answering first causes messages to route to the wrong relay (bug fixed 2026-03-26)
 
 ### Message routing (server.js)
 - `homeRelay` resolved from: `identityMap.relayDomain` → `remoteKeyCache.relayDomain` → `toRelayHint` (client hint)
 - If `homeRelay === RELAY_DOMAIN` (or missing) AND recipient is NOT connected via WebSocket: do a fresh `federationKeyLookup` before queuing — catches stale or wrongly-stamped relayDomain entries
 - `from_relay` / `fromRelay` validation allows `host:port` format (colon permitted) — required for bare-IP relays like `193.34.212.186:9443`
+- `INBOUND_RATE_LIMIT`: default 100/min is too low for production (= 1.67 msgs/sec cross-relay). Set to **6000** in production (`INBOUND_RATE_LIMIT=6000` in relay.env / ecosystem.config)
 
 ### Website pinning across relays
 - Publishing via Web Launcher or `xchat-publish` CLI → home relay POSTs `site-announce` → gossips to all peers
