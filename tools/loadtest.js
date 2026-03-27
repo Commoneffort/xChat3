@@ -46,6 +46,12 @@ const VERBOSE  = args.verbose === 'true' || args.verbose === true;
 // Ignore self-signed TLS certs (relay uses self-signed)
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
+// Prevent mysterious exit-255 from unhandled promise rejections — surface them clearly
+process.on('unhandledRejection', (reason) => {
+    console.error('\n[loadtest] Unhandled rejection:', reason);
+    process.exit(1);
+});
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 const b64enc = b => Buffer.from(b).toString('base64');
@@ -469,7 +475,7 @@ async function testFederation() {
     const pendingDeliveries = new Map();
     let errors = 0;
 
-    receiverWs.forEach(ws => {
+    receiverWs.forEach((ws, i) => {
         ws.on('message', raw => {
             try {
                 const msg = JSON.parse(raw.toString());
@@ -481,6 +487,8 @@ async function testFederation() {
                 }
             } catch { /* skip */ }
         });
+        ws.on('error', err => { if (VERBOSE) console.warn(`  [WS] receiver ${i} error: ${err.message}`); });
+        ws.on('close', code => { if (VERBOSE) console.warn(`  [WS] receiver ${i} closed: ${code}`); });
     });
 
     console.log(`  Sending ${MESSAGES} messages per pair cross-relay...`);
