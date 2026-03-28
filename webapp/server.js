@@ -13,6 +13,7 @@ import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
 import { promises as dns } from 'dns';
+import { PublicKey } from '@solana/web3.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -27,6 +28,10 @@ const AIRDROP_PROGRAM_ID   = process.env.AIRDROP_PROGRAM_ID  || '9zkypzFPQ2s3D5U
 const X1_MAINNET_RPC       = process.env.X1_MAINNET_RPC      || 'https://rpc.x1.xyz';
 const XCHAT_PQ_V2_PROGRAM_ID = 'BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw';
 const X1_TESTNET_RPC_PUB     = 'https://rpc.testnet.x1.xyz';
+// When true (default), POST /api/identity rejects contactIds that have no confirmed PDA on X1.
+// This prevents agents/clients from registering keys without the required on-chain anchor.
+// Set REQUIRE_ONCHAIN_REGISTRATION=false only in isolated dev/test environments.
+const REQUIRE_ONCHAIN_REGISTRATION = process.env.REQUIRE_ONCHAIN_REGISTRATION !== 'false';
 const MAX_AGENTS             = parseInt(process.env.MAX_AGENTS || '10000', 10);
 // PUBLIC_URL: the canonical HTTPS URL agents and browsers use to reach this relay.
 // Set this when the relay is behind a reverse proxy (nginx, Caddy, etc.) so that
@@ -921,10 +926,54 @@ if (!RELAY_MODE) {
 // Only the holder of signPrivKey can produce a valid sig, so only the real owner
 // can register or update a contactId's keys.
 
+// Derive the on-chain PDA address for a contactId using the xchat-id-v2 seed layout.
+function xchatPdaAddress(contactId) {
+    const contactIdBytes = b58decodeServer(contactId);
+    const [pda] = PublicKey.findProgramAddressSync(
+        [Buffer.from('xchat-id-v2'), Buffer.from(contactIdBytes)],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+// Call X1 testnet RPC to verify the contactId has an on-chain PDA and that its
+// stored key_hash matches SHA-256(mlKemPubKey_bytes || signPubKey_bytes).
+// Returns true if verified, false if missing/mismatched, throws only on unrecoverable errors.
+async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
+    let pdaAddress;
+    try { pdaAddress = xchatPdaAddress(contactId); } catch { return false; }
+    let rpcResp;
+    try {
+        const rpcBody = Buffer.from(JSON.stringify({
+            jsonrpc: '2.0', id: 1,
+            method: 'getAccountInfo',
+            params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
+        }));
+        const { statusCode, body } = await proxyFetch(X1_TESTNET_RPC_PUB, {
+            method: 'POST',
+            reqBody: rpcBody,
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            timeout: 8000,
+        });
+        if (statusCode !== 200) return false;
+        rpcResp = JSON.parse(body.toString('utf8'));
+    } catch { return false; }
+    if (!rpcResp?.result?.value?.data?.[0]) return false; // PDA does not exist
+    const data = Buffer.from(rpcResp.result.value.data[0], 'base64');
+    // Anchor layout: 8-byte discriminator | 32-byte contactId | 32-byte key_hash
+    if (data.length < 72) return false;
+    const onChainKeyHash = data.slice(40, 72);
+    const computedKeyHash = crypto.createHash('sha256')
+        .update(Buffer.from(mlKemPubKey, 'base64'))
+        .update(Buffer.from(signPubKey, 'base64'))
+        .digest();
+    return computedKeyHash.equals(onChainKeyHash);
+}
+
 // POST /api/identity — register or refresh a contactId → keys mapping.
 // Body: { contactId, mlKemPubKey, signPubKey, sig, relayDomain? }
 // sig = Ed25519Sign(signPrivKey, Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`))
-app.post('/api/identity', (req, res) => {
+app.post('/api/identity', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { contactId, mlKemPubKey, signPubKey, sig, relayDomain } = req.body;
     if (!contactId || typeof contactId !== 'string') {
@@ -967,6 +1016,18 @@ app.post('/api/identity', (req, res) => {
     const existing = identityMap.get(contactId);
     if (existing && existing.signPubKey && existing.signPubKey !== signPubKey) {
         return res.status(409).json({ error: 'Identity already registered with a different key' });
+    }
+    // On-chain anchor verification — ensures the contactId + keys are anchored in a PDA
+    // on X1 before we accept them as authoritative. Prevents agents or clients from
+    // self-registering arbitrary keys without completing the on-chain registration step.
+    // Skipped for key-refresh calls (same contactId + same signPubKey already in identityMap)
+    // because the PDA was verified at initial registration.
+    if (REQUIRE_ONCHAIN_REGISTRATION && mlKemPubKey && !existing) {
+        const verified = await verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey);
+        if (!verified) {
+            console.warn(`[Identity] Rejected ${contactId.slice(0,8)}... — no confirmed PDA on X1 (REQUIRE_ONCHAIN_REGISTRATION=true)`);
+            return res.status(403).json({ error: 'Identity not anchored on-chain. Call xchatRegisterKey() first to create your PDA on X1.' });
+        }
     }
     // Default to this relay's own domain only for brand-new registrations where
     // the client omitted relayDomain. For existing entries, trust what the client
@@ -2517,8 +2578,15 @@ setInterval(async () => {
         if (!queue.length) continue;
         if (wsClientsByContact.has(contactId)) continue; // user is online locally — flushQueue handles it
         const identity = identityMap.get(contactId) || remoteKeyCache.get(contactId);
-        const homeRelay = identity?.relayDomain;
-        if (!homeRelay || homeRelay === RELAY_DOMAIN) continue; // local user, skip
+        let homeRelay = identity?.relayDomain;
+        if (!homeRelay || homeRelay === RELAY_DOMAIN) {
+            // Unknown homeRelay — try federation lookup to find where this contact lives.
+            // This handles remote users who accumulated messages while remoteKeyCache was empty
+            // (e.g. after a server restart before any inbound messages repopulate the cache).
+            const remote = await federationKeyLookup(contactId).catch(() => null);
+            homeRelay = remote?.relayDomain;
+        }
+        if (!homeRelay || homeRelay === RELAY_DOMAIN) continue; // local user or unknown, skip
         // Attempt to forward all queued messages for this contact
         const toForward = [...queue];
         let forwarded = 0;

@@ -21,7 +21,7 @@ services:
       TLS_CERT: /app/certs/cert.pem
       TLS_KEY:  /app/certs/key.pem
       # Bootstrap peers for federation (bare domain:port, comma-separated)
-      KNOWN_RELAYS: ${KNOWN_RELAYS:-kryptark.com,staging-vero.x1.xyz}
+      KNOWN_RELAYS: ${KNOWN_RELAYS:-kryptark.com}
       # CORS: origins allowed to use this relay cross-origin
       # EXTRA_ORIGINS: ${EXTRA_ORIGINS:-}
       # Relay-only mode — no chat web UI served
@@ -36,6 +36,9 @@ services:
       # IPFS_API_URL: ${IPFS_API_URL:-}
       # Optional: publish {contactId, keyHash} snapshot to IPFS (opt-in, off by default)
       # IDENTITY_SNAPSHOT_ENABLED: ${IDENTITY_SNAPSHOT_ENABLED:-false}
+      # On-chain PDA check for new identity registrations.
+      # true = production (blocks agents without on-chain anchor), false = dev/test
+      REQUIRE_ONCHAIN_REGISTRATION: ${REQUIRE_ONCHAIN_REGISTRATION:-true}
     volumes:
       # Persist relay identity, message queues, peer list, and IPFS cache
       - relay-data:/app/data

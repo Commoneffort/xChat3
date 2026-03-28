@@ -4,7 +4,7 @@
 Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-message forward secrecy. Zero server knowledge. The server is a thin relay — it queues encrypted blobs but never sees plaintext.
 
 ## Live app
-- URL: **https://staging-vero.x1.xyz/xchat/** (canonical) — `https://193.34.212.186:9443` is ONE relay, not "the" direct relay
+- URL: **https://kryptark.com** (canonical) — `https://193.34.212.186:9443` is the dev relay
 - `xchat.html` is a secondary/legacy variant at `/xchat.html` — do NOT treat it as the main app
 - Managed by pm2 as `qchat-server` (id 2), `HTTPS_PORT=9443 PORT=4000`
 - Legacy reference dir: `/home/owlx1/xChat3` — keep, never delete
@@ -152,7 +152,7 @@ Both parties independently derive the same convKey — no key sharing needed.
 ### Server API
 - WS `/ws?contactId=<cid>` — relay WebSocket (Ed25519 challenge-response auth required)
 - POST `/api/relay` — receive + route/queue encrypted blob; `to` field is contactId
-- POST `/api/identity` — register contactId+keys+Ed25519sig (no wallet; persisted to disk); returns `suggestedRelay` when `LB_SUGGEST_THRESHOLD` is reached (see load balancing below)
+- POST `/api/identity` — register contactId+keys+Ed25519sig (no wallet; persisted to disk); when `REQUIRE_ONCHAIN_REGISTRATION=true` (default), verifies PDA exists on X1 and `key_hash = SHA-256(mlKemPub ∥ signPub)` matches before storing; returns `suggestedRelay` when `LB_SUGGEST_THRESHOLD` is reached (see load balancing below)
 - GET `/api/identity/contact/:contactId` — look up keys by contactId (no wallet returned)
 - GET `/api/relay/info` — public relay metadata: `{ uptimeSeconds, connectedClients, queueDepth, cdn: true }`
 - GET `/api/relay/challenge` — federation: issue nonce for relay-to-relay auth
@@ -330,7 +330,7 @@ Current version: ?v=20260320b
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, `SECURITY-AUDIT-2026-03-20.md`, and `SECURITY-AUDIT-2026-03-27.md` for full audit history. All findings resolved as of 2026-03-27.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, `SECURITY-AUDIT-2026-03-20.md`, and `SECURITY-AUDIT-2026-03-27.md` for full audit history. All findings resolved as of 2026-03-28 (on-chain identity verification added).
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -340,6 +340,7 @@ See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-
 - Content-Security-Policy: `default-src 'none'`, explicit allowlists for script/style/img/media/connect
 - CORS: restricted to `ALLOWED_ORIGINS` set — no wildcard
 - `/api/identity` validates key lengths: mlKemPubKey 1400–1700 chars, signPubKey 40–50 chars
+- On-chain PDA verification: `REQUIRE_ONCHAIN_REGISTRATION=true` (default) — `POST /api/identity` derives `xchat-id-v2` PDA from contactId, calls X1 testnet RPC `getAccountInfo`, verifies `SHA-256(mlKemPub ∥ signPub)` matches on-chain `key_hash` before storing. Skipped for existing identities (same contactId + same signPubKey already in identityMap). Set `false` on dev/test relays.
 - File store: 30min TTL, 500MB cap, rate-limited upload
 - `conversation_cleared` / `message_deleted` relay frames dropped client-side — relay cannot delete local state
 

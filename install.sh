@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # xChat Relay — One-Command Installer
-# Usage: curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | bash
+# Usage: curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo bash
 set -euo pipefail
 
 REPO="https://github.com/Commoneffort/xChat3.git"
@@ -12,165 +12,144 @@ PORT="${PORT:-4000}"
 RED='\033[0;31m'; CYAN='\033[0;36m'; GREEN='\033[0;32m'; BOLD='\033[1m'; RESET='\033[0m'
 
 banner() { echo -e "\n${CYAN}${BOLD}$*${RESET}"; }
-ok()     { echo -e "${GREEN}✓ $*${RESET}"; }
+ok()     { echo -e "  ${GREEN}✓${RESET} $*"; }
 err()    { echo -e "${RED}✗ $*${RESET}" >&2; exit 1; }
+info()   { echo -e "  → $*"; }
 
-# ── Require root ──────────────────────────────────────────────────────────────
 [[ $EUID -eq 0 ]] || err "Run as root: sudo bash install.sh"
 
-banner "xChat Relay Node Installer"
-echo "Installing to: $INSTALL_DIR"
-echo "Relay port:    $HTTPS_PORT (HTTPS) / $PORT (HTTP)"
+banner "xChat Relay Installer"
+echo "  Install dir : $INSTALL_DIR"
+echo "  HTTPS port  : $HTTPS_PORT"
 
-# ── Detect OS ─────────────────────────────────────────────────────────────────
+# ── OS detection ──────────────────────────────────────────────────────────────
 OS="unknown"
 if   [[ -f /etc/debian_version ]]; then OS="debian"
 elif [[ -f /etc/alpine-release ]]; then OS="alpine"
-elif [[ -f /etc/fedora-release ]];  then OS="fedora"
-elif [[ "$(uname)" == "Darwin" ]];  then OS="macos"
+elif [[ -f /etc/fedora-release  ]]; then OS="fedora"
+elif [[ "$(uname)" == "Darwin"  ]]; then OS="macos"
 fi
 
-banner "Installing system dependencies ($OS)..."
-
-install_node() {
-    if command -v node &>/dev/null && node -e "process.exit(parseInt(process.version.slice(1))>=18?0:1)" 2>/dev/null; then
-        ok "Node.js $(node --version) already installed"
-        return
-    fi
-    echo "Installing Node.js 20..."
+# ── Install Node.js 20+ ───────────────────────────────────────────────────────
+banner "Checking Node.js..."
+if command -v node &>/dev/null && node -e "process.exit(parseInt(process.version.slice(1))>=20?0:1)" 2>/dev/null; then
+    ok "Node.js $(node --version) already installed"
+else
+    echo "  Installing Node.js 20..."
     case $OS in
         debian)
-            apt-get update -q
-            apt-get install -y curl ca-certificates
+            apt-get update -q && apt-get install -y curl ca-certificates
             curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-            apt-get install -y nodejs
-            ;;
-        alpine)
-            apk add --no-cache nodejs npm
-            ;;
-        fedora)
-            dnf install -y nodejs npm
-            ;;
+            apt-get install -y nodejs ;;
+        alpine) apk add --no-cache nodejs npm ;;
+        fedora) dnf install -y nodejs npm ;;
         macos)
             command -v brew &>/dev/null || err "Install Homebrew first: https://brew.sh"
-            brew install node@20
-            ;;
+            brew install node@20 ;;
         *) err "Unsupported OS. Install Node.js 20+ manually then re-run." ;;
     esac
     ok "Node.js $(node --version) installed"
-}
+fi
 
-install_deps() {
-    local pkgs=("git" "openssl")
-    case $OS in
-        debian) apt-get install -y "${pkgs[@]}" ;;
-        alpine) apk add --no-cache "${pkgs[@]}" ;;
-        fedora) dnf install -y "${pkgs[@]}" ;;
-        macos)  brew install "${pkgs[@]}" 2>/dev/null || true ;;
-    esac
-    ok "Dependencies installed"
-}
+# ── Install git + openssl ─────────────────────────────────────────────────────
+case $OS in
+    debian) apt-get install -y git openssl ;;
+    alpine) apk add --no-cache git openssl ;;
+    fedora) dnf install -y git openssl ;;
+    macos)  brew install git openssl 2>/dev/null || true ;;
+esac
 
-install_node
-install_deps
-
-# ── Clone or update repo ──────────────────────────────────────────────────────
-banner "Setting up xChat relay..."
-
+# ── Clone or update ───────────────────────────────────────────────────────────
+banner "Setting up relay code..."
 if [[ -d "$INSTALL_DIR/.git" ]]; then
-    echo "Updating existing installation..."
     git -C "$INSTALL_DIR" pull --ff-only
     ok "Repository updated"
 else
     git clone --depth=1 "$REPO" "$INSTALL_DIR"
-    ok "Repository cloned"
+    ok "Repository cloned to $INSTALL_DIR"
 fi
-
 cd "$INSTALL_DIR"
 
-# ── npm install ───────────────────────────────────────────────────────────────
-echo "Installing Node dependencies..."
 npm ci --omit=dev --silent
 ok "Node dependencies installed"
 
-# ── Create system user ────────────────────────────────────────────────────────
+# ── System user ───────────────────────────────────────────────────────────────
 if ! id "$SERVICE_USER" &>/dev/null; then
     case $OS in
         debian|fedora) useradd -r -s /bin/false -d "$INSTALL_DIR" "$SERVICE_USER" ;;
         alpine)        adduser -S -D -H -s /bin/false "$SERVICE_USER" ;;
-        macos)         true ;; # skip on macOS
+        macos)         true ;;
     esac
     ok "Created system user: $SERVICE_USER"
 fi
 
-# ── Create data and cert directories ─────────────────────────────────────────
 mkdir -p data certs
 [[ "$OS" != "macos" ]] && chown -R "$SERVICE_USER":"$SERVICE_USER" "$INSTALL_DIR" 2>/dev/null || true
 
-# ── Generate self-signed cert (relay mode generates its own if missing, ───────
-# but we pre-generate here so the service starts HTTPS on first boot)
+# ── TLS certificate ───────────────────────────────────────────────────────────
 if [[ ! -f certs/cert.pem ]] || [[ ! -f certs/key.pem ]]; then
-    echo "Generating self-signed TLS certificate..."
+    banner "Generating TLS certificate..."
     openssl req -x509 -newkey rsa:2048 \
         -keyout certs/key.pem -out certs/cert.pem \
         -days 3650 -nodes -subj "/CN=xchat-relay" 2>/dev/null
-    ok "Self-signed cert generated (valid 10 years)"
-    echo "  → For production: replace certs/cert.pem + certs/key.pem with real certificates"
-    echo "  → Recommended: certbot certonly --standalone -d yourdomain.com"
+    ok "Self-signed cert generated (10-year validity)"
+    info "For production: replace certs/cert.pem + certs/key.pem with real certs"
+    info "Tip: certbot certonly --standalone -d yourdomain.com"
 fi
 
 # ── Detect public IP ──────────────────────────────────────────────────────────
 PUBLIC_IP=""
 PUBLIC_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
-RELAY_DOMAIN_GUESS=""
-if [[ -n "$PUBLIC_IP" ]]; then
-    RELAY_DOMAIN_GUESS="${PUBLIC_IP}:${HTTPS_PORT}"
-    ok "Detected public IP: $PUBLIC_IP"
-fi
+[[ -n "$PUBLIC_IP" ]] && ok "Detected public IP: $PUBLIC_IP"
 
 # ── Write relay.env ───────────────────────────────────────────────────────────
-if [[ ! -f relay.env ]]; then
+banner "Creating relay.env config..."
+if [[ -f relay.env ]]; then
+    ok "relay.env already exists — skipping (delete it to regenerate)"
+else
     cat > relay.env <<EOF
-# xChat Relay — environment configuration
-# Generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
+# ─── xChat Relay configuration ─────────────────────────────────────────────
+# Generated by install.sh — edit before starting the relay.
+# The two lines you MUST change are marked with ← CHANGE
 
 PORT=$PORT
 HTTPS_PORT=$HTTPS_PORT
 TLS_CERT=./certs/cert.pem
 TLS_KEY=./certs/key.pem
 
-# Your relay's public domain. Set to your domain or IP:
-RELAY_DOMAIN=${RELAY_DOMAIN_GUESS}
+# Your relay's public hostname or IP:port (bare, no https://)    ← CHANGE
+RELAY_DOMAIN=${PUBLIC_IP:+${PUBLIC_IP}:${HTTPS_PORT}}${PUBLIC_IP:-yourserver.example.com:${HTTPS_PORT}}
 
-# Canonical HTTPS URL (required when behind nginx/Caddy/HAProxy):
+# Only needed when behind nginx/Caddy/HAProxy:                   ← CHANGE if proxied
 # PUBLIC_URL=https://yourserver.example.com
 
-# Federation bootstrap peers (bare domain:port, no https://):
-KNOWN_RELAYS=kryptark.com,staging-vero.x1.xyz
+# Bootstrap peer — discovers the rest of the network via gossip
+KNOWN_RELAYS=kryptark.com
 
-# CORS: add your relay's origin so users on other relays can reach yours:
+# Allow your relay's own origin in CORS (so users can reach other relays)
 # EXTRA_ORIGINS=https://yourserver.example.com
 
-# Max inbound federation messages/min — default 100 is too low for production:
+# Production gate: require on-chain PDA before accepting new identity registrations.
+# Prevents agents from self-registering without the on-chain anchor step.
+REQUIRE_ONCHAIN_REGISTRATION=true
+
+# Inbound federation rate limit (default 100 = 1.67 msg/sec — far too low)
 INBOUND_RATE_LIMIT=6000
 
-# Relay mode — disables chat UI, runs relay-only endpoints.
-# Remove or set to false if you also want to serve the xchat web app:
+# Run as relay-only (no chat web UI). Remove or set false to serve the app too.
 RELAY_MODE=true
 
-# IPFS CDN cache size (default 10 GB):
-# IPFS_CACHE_MAX_BYTES=10737418240
-
-# Local IPFS daemon (optional — pins CDN content locally):
-# IPFS_API_URL=http://localhost:5001
+# Optional — uncomment to enable:
+# IPFS_API_URL=http://localhost:5001       # pin CDN content to local IPFS daemon
+# LB_SUGGEST_THRESHOLD=500                 # redirect users when relay is busy
+# IDENTITY_SNAPSHOT_ENABLED=true          # publish {contactId, keyHash} to IPFS hourly
 EOF
     ok "relay.env created"
-else
-    ok "relay.env already exists — skipping"
 fi
 
-# ── Install systemd service (Linux only) ─────────────────────────────────────
+# ── systemd service ───────────────────────────────────────────────────────────
 if command -v systemctl &>/dev/null && [[ "$OS" != "macos" ]]; then
+    banner "Installing systemd service..."
     cat > /etc/systemd/system/xchat-relay.service <<EOF
 [Unit]
 Description=xChat Relay Node
@@ -182,11 +161,10 @@ Type=simple
 User=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
 EnvironmentFile=$INSTALL_DIR/relay.env
-ExecStart=/usr/bin/node webapp/server.js relay
+ExecStart=/usr/bin/node webapp/server.js
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
-# Harden the service
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=$INSTALL_DIR/data $INSTALL_DIR/certs
@@ -198,41 +176,52 @@ EOF
     systemctl enable xchat-relay
     ok "systemd service installed and enabled"
 
-    # Open firewall if ufw is available
     if command -v ufw &>/dev/null; then
         ufw allow "$HTTPS_PORT/tcp" 2>/dev/null || true
-        # Port $PORT (HTTP) is internal only — do NOT open it externally.
-        # All external traffic must use HTTPS on port $HTTPS_PORT.
-        ok "Firewall rules added (ufw) — HTTPS port $HTTPS_PORT only"
+        ok "Firewall: opened port $HTTPS_PORT (ufw)"
     fi
 
-    banner "Starting xChat relay..."
+    banner "Starting relay..."
     systemctl start xchat-relay
-    sleep 2
-    systemctl is-active --quiet xchat-relay && ok "Relay is running!" || echo "Check logs: journalctl -u xchat-relay -n 50"
+    sleep 3
+    if systemctl is-active --quiet xchat-relay; then
+        ok "Relay is running!"
+    else
+        echo ""
+        echo "  Relay failed to start. Check logs:"
+        echo "  journalctl -u xchat-relay -n 30 --no-pager"
+        exit 1
+    fi
+
 else
-    # macOS / no systemd — just start in foreground
-    banner "Starting xChat relay..."
-    echo "  (No systemd detected — starting in foreground. Use pm2 or launchd for persistence.)"
+    # macOS / no systemd
+    banner "Starting relay (foreground)..."
+    info "No systemd detected — use pm2 for production: npm i -g pm2 && pm2 start ecosystem.config.cjs"
     set -a; source relay.env; set +a
-    node webapp/server.js relay &
+    node webapp/server.js &
     sleep 2
     ok "Relay started (PID $!)"
 fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
-banner "Installation complete!"
+DOMAIN="${PUBLIC_IP:-<your-ip>}"
+banner "Done! Your relay is live."
 echo ""
-echo "  Relay URL   : https://${PUBLIC_IP:-<your-ip>}:${HTTPS_PORT}"
-echo "  Status API  : https://${PUBLIC_IP:-<your-ip>}:${HTTPS_PORT}/api/relay/info"
-echo "  Stats API   : https://${PUBLIC_IP:-<your-ip>}:${HTTPS_PORT}/api/relay/stats"
-echo "  Config file : $INSTALL_DIR/relay.env"
-echo "  Data dir    : $INSTALL_DIR/data"
+echo "  Relay URL    : https://${DOMAIN}:${HTTPS_PORT}"
+echo "  Status check : curl -sk https://${DOMAIN}:${HTTPS_PORT}/api/relay/info"
+echo "  Config file  : $INSTALL_DIR/relay.env"
+echo "  Logs         : journalctl -u xchat-relay -f"
 echo ""
-echo "  Service commands (Linux):"
-echo "    systemctl status xchat-relay"
-echo "    systemctl restart xchat-relay"
-echo "    journalctl -u xchat-relay -f"
+echo "  ── Next steps ─────────────────────────────────────────────────────────"
+echo "  1. Edit relay.env — set RELAY_DOMAIN and PUBLIC_URL if behind a proxy"
+echo "  2. Restart:  systemctl restart xchat-relay"
+echo "  3. Verify:   curl -sk https://${DOMAIN}:${HTTPS_PORT}/api/relay/info"
+echo "  4. Register on-chain (optional but recommended):"
+echo "     node tools/xchat-relay-register.js \\"
+echo "       --relay-identity data/relay-identity.json \\"
+echo "       --fee-payer /path/to/wallet.json \\"
+echo "       --domain ${DOMAIN}:${HTTPS_PORT}"
 echo ""
-echo "  To update: cd $INSTALL_DIR && git pull && npm ci --omit=dev && systemctl restart xchat-relay"
+echo "  ── Update ─────────────────────────────────────────────────────────────"
+echo "  cd $INSTALL_DIR && git pull && npm ci --omit=dev && systemctl restart xchat-relay"
 echo ""
