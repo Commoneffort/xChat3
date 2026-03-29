@@ -4675,14 +4675,19 @@ window.startNewChat = async function() {
                                     return;
                                 }
                             } else {
-                                // No on-chain record yet — accept keys from home relay (TOFU)
-                                console.warn('[Federation] No v2 on-chain record for', contactId.slice(0,8), '— accepting from home relay (TOFU)');
-                                keys = directKeys;
+                                // No v2 PDA found — this contact has not completed on-chain registration.
+                                // Reject: every legitimate xchat user and agent must anchor on-chain.
+                                showToast('Contact has no on-chain identity — they must complete xchat registration first', 'error');
+                                console.warn('[Federation] No v2 on-chain record for', contactId.slice(0,8), '— rejecting (on-chain registration required)');
+                                remoteRelayDomain = null;
                             }
                         }
                     } catch (_) {
-                        // RPC unavailable — accept keys from home relay with warning
-                        console.warn('[Federation] Could not verify v2 key_hash (RPC error) — accepting from home relay');
+                        // X1 RPC unreachable — accept keys but flag as unverified.
+                        // This is a pragmatic fallback: blocking all cross-relay contacts when
+                        // the RPC is down would be worse than the risk of an unverified relay response.
+                        console.warn('[Federation] Could not verify v2 key_hash (X1 RPC error) — proceeding with relay-sourced keys');
+                        showToast('Warning: could not verify on-chain identity (X1 RPC unavailable)', 'warning');
                         keys = directKeys;
                     }
                 }
