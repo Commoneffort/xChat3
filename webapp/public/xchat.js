@@ -41,9 +41,8 @@ const X1_TESTNET_WSS  = 'wss://rpc.testnet.x1.xyz';
 // Privacy note: contactId@relay routing uses on-chain lookupHomeRelay() — this
 // list is only for displaying relay options in the settings UI.
 const KNOWN_RELAYS = [
-    { domain: 'staging-vero.x1.xyz', url: 'https://staging-vero.x1.xyz', name: 'Vero Staging' },
-    { domain: 'relay.vero.x1',       url: 'https://relay.vero.x1',       name: 'Vero Relay (X1 testnet)' },
-    { domain: '193.34.212.186',      url: 'https://193.34.212.186:9443',  name: 'xChat Dev Relay' },
+    { domain: 'kryptark.com',        url: 'https://kryptark.com',         name: 'Kryptark (production)' },
+    { domain: '193.34.212.186:9443', url: 'https://193.34.212.186:9443',  name: 'xChat Dev Relay' },
 ];
 
 // Score a relay from its /api/relay/info response.
