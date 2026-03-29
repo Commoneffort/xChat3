@@ -1224,6 +1224,15 @@ body {
 /* Claim to wallet button — dark text on teal gradient background */
 button[onclick*="claimStealthPayment"] { color: #001818 !important; }
 
+/* Pay XNT button — the * wildcard rule overrides inline color/weight/radius/shadow,
+   so we restore them here with a more-specific attribute selector */
+button[onclick*="confirmPayment"] {
+    color: #1a1a1a !important;
+    font-weight: 700 !important;
+    border-radius: 8px !important;
+    box-shadow: 0 0 16px rgba(0,255,255,0.4), 0 2px 6px rgba(0,0,0,0.4) !important;
+}
+
 /* -----------------------------------------------------------
    PQ BADGES — hidden
    ----------------------------------------------------------- */

@@ -3786,6 +3786,8 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         if (balance < lamports + FEE_RESERVE) {
             const have = (balance / 1_000_000_000).toFixed(4);
             showToast(`Insufficient balance: ${have} XNT available`, 'error');
+            state.paidRequestIds.delete(requestId);
+            renderMessages();
             return;
         }
 
