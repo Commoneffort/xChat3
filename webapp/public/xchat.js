@@ -5415,11 +5415,20 @@ async function tryAutoReconnect() {
         const provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
                          window.phantom?.solana || window.solana;
 
-        if (provider?.publicKey) {
-            const currentAddr = provider.publicKey.toString();
-            if (currentAddr !== cachedWallet) {
-                console.log('[Auto] Wallet account changed, clearing cached session');
-                localStorage.removeItem('x1msg-wallet');
+        // Re-establish the wallet connection so signAndSendTransaction works.
+        // onlyIfTrusted: true reconnects silently if site is already approved — no popup.
+        if (provider) {
+            try {
+                const resp = await provider.connect({ onlyIfTrusted: true });
+                const currentAddr = (resp?.publicKey || provider.publicKey)?.toString();
+                if (currentAddr && currentAddr !== cachedWallet) {
+                    console.log('[Auto] Wallet account changed, clearing cached session');
+                    localStorage.removeItem('x1msg-wallet');
+                    return;
+                }
+            } catch (e) {
+                // connect() rejected = user has not approved this site, or wallet locked
+                console.log('[Auto] Silent reconnect rejected:', e.message);
                 return;
             }
         }
