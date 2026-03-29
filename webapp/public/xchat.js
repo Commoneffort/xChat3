@@ -4643,8 +4643,50 @@ window.startNewChat = async function() {
         if (bundleKeyHash) {
             console.log('[Federation] Remote-sourced keys — will verify via bundleKeyHash');
         } else {
+            const relayHint = keys.relayDomain;
             console.warn('[Federation] Remote-sourced keys require on-chain verification for', contactId.slice(0,8));
             keys = null; // fall through to on-chain verification path below
+            // Shortcut: use the relay domain hint returned by federation to fetch keys
+            // directly from the contact's home relay, then verify against the v2 on-chain
+            // key_hash (SHA-256(mlKemPub||signPub) stored in the xchat-id-v2 PDA).
+            // This path handles users who have not yet done v3 identity registration.
+            if (relayHint && !remoteRelayDomain) {
+                remoteRelayDomain = relayHint;
+                const directKeys = await lookupContactOnRemoteRelay(contactId, relayHint);
+                if (directKeys) {
+                    console.log(`[Federation] Direct home relay lookup: ${relayHint}`);
+                    try {
+                        const web3 = await getWeb3();
+                        if (web3) {
+                            const anchor = await lookupIdentityAnchor(contactId, X1_TESTNET_RPC, web3);
+                            if (anchor?.keyHash) {
+                                const mlKemB = typeof directKeys.mlKemPubKey === 'string'
+                                    ? b64decode(directKeys.mlKemPubKey) : directKeys.mlKemPubKey;
+                                const signB  = typeof directKeys.signPubKey  === 'string'
+                                    ? b64decode(directKeys.signPubKey)  : directKeys.signPubKey;
+                                const computed = computeKeyHash(mlKemB, signB);
+                                if (anchor.keyHash.every((b, i) => b === computed[i])) {
+                                    console.log('[Federation] v2 on-chain key_hash verified ✓');
+                                    keys = directKeys;
+                                } else {
+                                    showToast('On-chain key mismatch — possible MITM attack', 'error');
+                                    console.error('[startNewChat] v2 keyHash mismatch for', contactId.slice(0,8));
+                                    remoteRelayDomain = null;
+                                    return;
+                                }
+                            } else {
+                                // No on-chain record yet — accept keys from home relay (TOFU)
+                                console.warn('[Federation] No v2 on-chain record for', contactId.slice(0,8), '— accepting from home relay (TOFU)');
+                                keys = directKeys;
+                            }
+                        }
+                    } catch (_) {
+                        // RPC unavailable — accept keys from home relay with warning
+                        console.warn('[Federation] Could not verify v2 key_hash (RPC error) — accepting from home relay');
+                        keys = directKeys;
+                    }
+                }
+            }
         }
     }
 
