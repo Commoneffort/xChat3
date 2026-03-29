@@ -113,7 +113,11 @@ export async function archiveAllPending(anchorOnChain = false) {
             const did = await archiveConversation(contactId, { silent: true, anchorOnChain });
             if (did) archived++;
         } catch (e) {
-            console.warn(`[Archive] Failed for ${contactId.slice(0, 8)}:`, e.message);
+            // Suppress periodic noise for contacts with incomplete keys (old format).
+            // Still warn on logout path (anchorOnChain=true) since that's user-initiated.
+            if (anchorOnChain || e.message !== 'Identity not ready for archive') {
+                console.warn(`[Archive] Failed for ${contactId.slice(0, 8)}:`, e.message);
+            }
         }
     }
     if (archived > 0) console.log(`[Archive] Archived ${archived} conversation(s)${anchorOnChain ? ' + anchored on-chain' : ' (IPFS only)'}`);

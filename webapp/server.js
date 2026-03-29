@@ -974,7 +974,7 @@ async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
 // Body: { contactId, mlKemPubKey, signPubKey, sig, relayDomain? }
 // sig = Ed25519Sign(signPrivKey, Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`))
 app.post('/api/identity', async (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!identityRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { contactId, mlKemPubKey, signPubKey, sig, relayDomain } = req.body;
     if (!contactId || typeof contactId !== 'string') {
         return res.status(400).json({ error: 'Missing contactId' });
@@ -1066,7 +1066,7 @@ app.post('/api/identity', async (req, res) => {
 // Lightweight migration: no key material needed, just proof of signPrivKey ownership.
 // Called by clients when they switch relays so old relays can forward messages correctly.
 app.post('/api/identity/update', (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!identityRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { contactId, relayDomain, timestamp, sig } = req.body || {};
 
     if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
@@ -1478,8 +1478,9 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
     });
 });
 
-// ─── Per-IP rate limiter (shared by relay + signal) ───────────────────────────
+// ─── Per-IP rate limiters ─────────────────────────────────────────────────────
 
+// General API rate map (relay, signal, bookmarks, etc.)
 const apiRateMap = new Map();
 function apiRateLimit(ip, limitPerMin = 120) {
     const now = Date.now();
@@ -1488,9 +1489,24 @@ function apiRateLimit(ip, limitPerMin = 120) {
     e.count++;
     return e.count <= limitPerMin;
 }
+
+// Separate rate map for identity registration — isolated so normal API traffic
+// (bookmarks, relay info, OG fetches) does not exhaust the identity budget.
+// connectWallet makes 2 calls to POST /api/identity per session; 20/min per IP
+// is generous enough for reconnects + key refreshes without being abusable.
+const identityRateMap = new Map();
+function identityRateLimit(ip, limitPerMin = 20) {
+    const now = Date.now();
+    let e = identityRateMap.get(ip);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; identityRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= limitPerMin;
+}
+
 setInterval(() => {
     const now = Date.now();
-    for (const [ip, e] of apiRateMap) if (now - e.ts > 60_000) apiRateMap.delete(ip);
+    for (const [ip, e] of apiRateMap)      if (now - e.ts > 60_000) apiRateMap.delete(ip);
+    for (const [ip, e] of identityRateMap) if (now - e.ts > 60_000) identityRateMap.delete(ip);
 }, 60_000);
 
 function getClientIp(req) {
