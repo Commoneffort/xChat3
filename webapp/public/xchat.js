@@ -16,7 +16,7 @@ import {
 } from './xchat-pq-crypto.js';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
-         registerIdentityV3,
+         registerIdentityV3, X1_MAINNET_RPC,
          buildUserFaucetTx, buildAnchorIdentityTxForSoftWallet } from './xchat-pq-chain.js';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
@@ -2040,7 +2040,7 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const xntWhole = (xntRaw / 1_000_000_000n).toString();
             const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
-            const explorerUrl = conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${conf.txSignature}`;
+            const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
             const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
             const label = isSent ? 'Payment Sent' : 'Payment Received';
             const memoLine = conf.memo ? `<div style="${PAY_MEMO}">${escapeHtml(conf.memo)}</div>` : '';
@@ -3652,7 +3652,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         const { Connection, PublicKey, SystemProgram, Transaction } =
             await import('https://esm.sh/@solana/web3.js@1.95.3');
 
-        const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
+        const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
         const toPubkey   = new PublicKey(stealthAddress);   // ← stealth, not real wallet
         const lamports = Math.round(amountXnt * 1_000_000_000);
@@ -3708,7 +3708,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             stealthAddress,
             stealthEphPub: b64encode(ephX25519Pub),
             paidAt: Date.now(),
-            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
+            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
         };
         attachPaymentReceipt(conf);
         const input = document.getElementById('messageInput');
@@ -3765,7 +3765,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         const { Connection, PublicKey, SystemProgram, Transaction } =
             await import('https://esm.sh/@solana/web3.js@1.95.3');
 
-        const connection = new Connection(X1_TESTNET_RPC, 'confirmed');
+        const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
         const toPubkey   = new PublicKey(stealthAddress);
         const lamportsBig = BigInt(amountStr);
@@ -3831,7 +3831,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             stealthAddress,
             stealthEphPub: b64encode(sEph),
             paidAt: Date.now(),
-            explorerUrl: `https://explorer.testnet.x1.xyz/tx/${txSig}`
+            explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
         };
         attachPaymentReceipt(conf);
         const msgContent = '__PAYMENT_CONFIRM__:' + JSON.stringify(conf);
@@ -3865,7 +3865,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
         (conf.fromWallet    && conf.fromWallet    === state.wallet)
     );
     const tx2Sig = state.claimSigs?.get(conf.txSignature) || null;
-    const tx2Url = tx2Sig ? safeUrl(`https://explorer.testnet.x1.xyz/tx/${tx2Sig}`) : null;
+    const tx2Url = tx2Sig ? safeUrl(`https://explorer.x1.xyz/tx/${tx2Sig}`) : null;
 
     // ── Verification section ──────────────────────────────────────────────────
     // Sender: decrypt own receipt blob (keyed to their signPrivKey × Tx1).
@@ -3937,7 +3937,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
     const paidDate = new Date(r.paidAt || conf.paidAt).toLocaleString();
     const memo     = escapeHtml(r.memo || conf.memo || '\u2014');
     const tx1Sig   = conf.txSignature || '\u2014';
-    const tx1Url   = safeUrl(conf.explorerUrl || `https://explorer.testnet.x1.xyz/tx/${tx1Sig}`);
+    const tx1Url   = safeUrl(conf.explorerUrl || `https://explorer.x1.xyz/tx/${tx1Sig}`);
     // Sender identity: contactId is what travels in conf (wallet-unlinkable).
     // The sender's actual wallet is only known locally (state.wallet on sender's device).
     const senderContactId = r.fromContactId || conf.fromContactId || '\u2014';
@@ -4070,7 +4070,7 @@ window.claimStealthPayment = async function(btn) {
         const { Connection, PublicKey, Keypair, SystemProgram, Transaction } =
             await import('https://esm.sh/@solana/web3.js@1.95.3');
 
-        const connection     = new Connection(X1_TESTNET_RPC, 'confirmed');
+        const connection     = new Connection(X1_MAINNET_RPC, 'confirmed');
         const stealthKeypair = Keypair.fromSeed(stealthSeed);
 
         const balance = await connection.getBalance(stealthKeypair.publicKey);

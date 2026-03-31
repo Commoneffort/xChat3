@@ -2,9 +2,7 @@
 // Triggered by /pay <amount> [memo] in the message box
 // Payment flow: parse command → confirm modal → wallet transfer → encrypted xchat-pay-v1 message
 
-// SECURITY: must match the rest of the codebase — all on X1 testnet.
-// Was incorrectly set to mainnet (would have sent real funds); corrected 2026-03-16.
-const X1_RPC = 'https://rpc.testnet.x1.xyz';
+const X1_RPC = 'https://rpc.mainnet.x1.xyz';
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
 // ─── Message type tag ───────────────────────────────────────────────────────
@@ -144,7 +142,7 @@ export function renderPaymentBubble(payload, direction) {
     const arrowLabel = direction === 'sent' ? 'Sent' : 'Received';
     const explorerBtn = safeSig
         ? `<a class="pay-bubble-link" data-explorer-sig="${safeSig}" href="#"
-               onclick="window.open('https://explorer.testnet.x1.xyz/tx/'+this.dataset.explorerSig,'_blank','noopener');return false;">
+               onclick="window.open('https://explorer.x1.xyz/tx/'+this.dataset.explorerSig,'_blank','noopener');return false;">
                View on Explorer ↗
            </a>`
         : '';
