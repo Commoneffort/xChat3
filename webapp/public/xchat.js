@@ -818,7 +818,7 @@ async function getOrCreateContact(address) {
         }
         if (!keys) {
             console.log('[Contact] Key not found for:', address?.slice(0,8));
-            showToast('Contact not found — they need to connect to xChat first', 'warning');
+            showToast('Contact not found — they need to connect to Kryptark first', 'warning');
             return null;
         }
         // Key change detection: if we've seen this contact before with a different keyHash,
@@ -1125,7 +1125,7 @@ async function submitX1nsClaim(name) {
         if (statusEl) statusEl.style.color = '';
         saveX1nsName(normName);
         closeX1nsModal();
-        showToast(`Name ${normName} linked to your xchat identity`, 'success');
+        showToast(`Name ${normName} linked to your Kryptark identity`, 'success');
         updateContactsList();
     } catch (e) {
         if (statusEl) { statusEl.textContent = 'Network error — try again'; statusEl.style.color = '#ff6666'; }
@@ -3233,8 +3233,8 @@ window.selectChat = function(address) {
             chatName.textContent = contact?.x1nsName || shortenAddress(address);
             // address is now the contactId — show full ID as tooltip
             chatName.title = contact?.x1nsName
-                ? `${contact.x1nsName} — xchat ID: ${address}`
-                : `xchat ID: ${address}`;
+                ? `${contact.x1nsName} — Kryptark ID: ${address}`
+                : `Kryptark ID: ${address}`;
         }
 
         const chatStatus = document.getElementById('chatStatus');
@@ -3352,23 +3352,28 @@ window.copyWalletAddress = function() {
     }
 };
 
-// ── Compact xchat ID format ──────────────────────────────────────────────────
-// Format: "xchat1:<base58(contactId_32 || keyHash_32)>"  (~96 chars total)
+// ── Compact Kryptark ID format ────────────────────────────────────────────────
+// Format: "kryptark1:<base58(contactId_32 || keyHash_32)>"  (~96 chars total)
 // keyHash = SHA-256(mlKemPubKey || signPubKey) — verifies relay-served keys.
 // signPubKey is intentionally omitted — it is redundant once keyHash is present.
+// Legacy "xchat1:" prefix is also accepted for backward compatibility.
 function encodeXchatId(contactIdB58, mlKemPubKey, signPubKey) {
     const contactIdBytes = b58decode(contactIdB58);
     const keyHashBytes   = computeKeyHash(mlKemPubKey, signPubKey);
     const combined       = new Uint8Array(64);
     combined.set(contactIdBytes, 0);
     combined.set(keyHashBytes,  32);
-    return 'xchat1:' + b58encode(combined);
+    return 'kryptark1:' + b58encode(combined);
 }
 
 function decodeXchatId(str) {
-    if (!str.startsWith('xchat1:')) return null;
+    // Accept both new kryptark1: and legacy xchat1: prefix
+    let payload = null;
+    if (str.startsWith('kryptark1:')) payload = str.slice(10);
+    else if (str.startsWith('xchat1:'))   payload = str.slice(7);
+    if (!payload) return null;
     try {
-        const bytes = b58decode(str.slice(7));
+        const bytes = b58decode(payload);
         if (bytes.length !== 64) return null;
         return {
             contactId: b58encode(bytes.slice(0, 32)),
@@ -3381,16 +3386,16 @@ window.copyXchatId = function() {
     const cid = state.pqIdentity?.contactIdB58;
     if (cid) {
         const compact = encodeXchatId(cid, state.pqIdentity.mlKemPubKey, state.pqIdentity.signPubKey);
-        navigator.clipboard?.writeText(compact).then(() => showToast('xchat ID copied', 'success'));
+        navigator.clipboard?.writeText(compact).then(() => showToast('Kryptark ID copied', 'success'));
     } else if (state.wallet) {
         navigator.clipboard.writeText(state.wallet);
-        showToast('Wallet address copied (xchat ID not ready)', 'info');
+        showToast('Wallet address copied (Kryptark ID not ready)', 'info');
     }
 };
 
 window.toggleQrPanel = function() {
     const cid = state.pqIdentity?.contactIdB58;
-    if (!cid) { showToast('xchat ID not ready — connect wallet first', 'error'); return; }
+    if (!cid) { showToast('Kryptark ID not ready — connect wallet first', 'error'); return; }
 
     const panel  = document.getElementById('walletQrPanel');
     const canvas = document.getElementById('qrCanvas');
@@ -3423,8 +3428,8 @@ function updateWalletDisplay() {
                 stealthEl.textContent = displayName;
                 stealthEl.style.cursor = 'pointer';
                 stealthEl.dataset.tooltip = state.x1nsName
-                    ? `Your X1NS name: ${state.x1nsName}\nYour xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy xchat ID bundle`
-                    : `Your xchat ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull xchat ID:\n${cid}\n\nClick to copy`;
+                    ? `Your X1NS name: ${state.x1nsName}\nYour Kryptark ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull Kryptark ID:\n${cid}\n\nClick to copy Kryptark ID bundle`
+                    : `Your Kryptark ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull Kryptark ID:\n${cid}\n\nClick to copy`;
                 stealthEl.onclick = async (e) => {
                     e.stopPropagation(); // prevent walletBadge onclick (copyWalletAddress)
                     const relayDomain = await getRelayDomain();
@@ -3438,7 +3443,7 @@ function updateWalletDisplay() {
                         keyHash,
                         ...(relayDomain ? { relayDomain } : {}),
                     }, null, 2);
-                    navigator.clipboard?.writeText(bundle).then(() => showToast('xchat ID copied', 'success'));
+                    navigator.clipboard?.writeText(bundle).then(() => showToast('Kryptark ID copied', 'success'));
                 };
             } else {
                 stealthEl.textContent = '';
@@ -3881,7 +3886,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
             const pubB64 = b64encode(state.pqIdentity.signPubKey);
             verificationSection = `
 <h2 class="section-hdr">Independent Verification (Sender Attestation)</h2>
-<p class="note">Signed by the sender's identity key. Decrypt the blob and verify the Ed25519 signature to confirm the sender created this receipt. The signing key is your own xchat identity key — never transmitted in this receipt.</p>
+<p class="note">Signed by the sender's identity key. Decrypt the blob and verify the Ed25519 signature to confirm the sender created this receipt. The signing key is your own Kryptark identity key — never transmitted in this receipt.</p>
 <div class="row"><span class="label">AES-256-GCM Key</span><span class="value mono">${keyHex}</span></div>
 <div class="row"><span class="label">IV</span><span class="value mono">${ivHex}</span></div>
 <div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${conf.receiptCt}</span></div>
@@ -3913,7 +3918,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
             const pubB64 = b64encode(state.pqIdentity.signPubKey);
             verificationSection = `
 <h2 class="section-hdr">Independent Verification (Recipient Attestation)</h2>
-<p class="note">Signed by the recipient's identity key, keyed to the claim transaction (Tx 2). The signing key is your own xchat identity key — never transmitted.</p>
+<p class="note">Signed by the recipient's identity key, keyed to the claim transaction (Tx 2). The signing key is your own Kryptark identity key — never transmitted.</p>
 <div class="row"><span class="label">AES-256-GCM Key</span><span class="value mono">${keyHex}</span></div>
 <div class="row"><span class="label">IV</span><span class="value mono">${ivHex}</span></div>
 <div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${ctB64}</span></div>
@@ -3955,7 +3960,7 @@ window.downloadPaymentReceipt = function(mode, confB64) {
 <div class="row"><span class="label">Amount</span><span class="value cyan">${xnt} XNT</span></div>
 <div class="row"><span class="label">Memo / Purpose</span><span class="value">${memo}</span></div>
 <div class="row"><span class="label">Payer Wallet</span><span class="value mono">${escapeHtml(senderWallet || '\u2014')}</span></div>
-<div class="row"><span class="label">Payer xchat ID</span><span class="value mono">${escapeHtml(senderContactId)}</span></div>
+<div class="row"><span class="label">Payer Kryptark ID</span><span class="value mono">${escapeHtml(senderContactId)}</span></div>
 <div class="row"><span class="label">Recipient</span><span class="value muted">[withheld]</span></div>
 <div class="row explorer"><span class="label">Payment TX</span><span class="value"><a href="${tx1Url}" target="_blank">${tx1Sig}</a></span></div>`;
     } else if (mode === 'receipt') {
@@ -3982,7 +3987,7 @@ ${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX</span><span c
 <div class="row"><span class="label">Date</span><span class="value">${paidDate}</span></div>
 <div class="row"><span class="label">Amount</span><span class="value cyan">${xnt} XNT</span></div>
 <div class="row"><span class="label">Memo / Purpose</span><span class="value">${memo}</span></div>
-<div class="row"><span class="label">Sender xchat ID</span><span class="value mono">${escapeHtml(senderContactId)}</span></div>
+<div class="row"><span class="label">Sender Kryptark ID</span><span class="value mono">${escapeHtml(senderContactId)}</span></div>
 <div class="row"><span class="label">Sender Wallet</span><span class="value">${senderWallet ? `<span class="mono">${escapeHtml(senderWallet)}</span>` : '<span class="muted">[only visible on sender\'s device]</span>'}</span></div>
 <div class="row"><span class="label">Stealth Address</span><span class="value mono">${stealthAddr}</span></div>
 <div class="row"><span class="label">Recipient Wallet</span><span class="value">${recipientWallet ? `<span class="mono">${escapeHtml(recipientWallet)}</span>` : '<span class="muted">[only visible on recipient\'s device]</span>'}</span></div>
@@ -3991,7 +3996,7 @@ ${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX (Tx 2)</span>
     }
 
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>xChat — ${title}</title>
+<title>Kryptark — ${title}</title>
 <style>
   body{font-family:monospace;background:#000;color:#fff;padding:40px;max-width:680px;margin:0 auto}
   h1{color:#00ffff;border-bottom:2px solid #00ffff;padding-bottom:12px;font-size:22px;margin-bottom:6px}
@@ -4022,8 +4027,8 @@ ${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX (Tx 2)</span>
     .explorer a{color:#336699} .note{color:#999}
   }
 </style></head><body>
-<h1>xChat — ${title}</h1>
-<div class="subtitle">xChat PQ &bull; X1 Testnet &bull; Post-Quantum Encrypted Payments</div>
+<h1>Kryptark — ${title}</h1>
+<div class="subtitle">Kryptark &bull; X1 Mainnet &bull; Post-Quantum Encrypted Payments</div>
 ${badge}
 ${privacyNote}
 ${bodyRows}
@@ -4035,7 +4040,7 @@ ${verificationSection}
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href = url;
-    a.download = `xchat-${mode}-receipt-${tx1Sig.slice(0,8)}.html`;
+    a.download = `kryptark-${mode}-receipt-${tx1Sig.slice(0,8)}.html`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -4348,7 +4353,7 @@ window.wlPublish = async function() {
             sig_pubkey: sigPubkeyB64,
             sig:        null,
         };
-        _wlLog('Signing manifest with xchat Ed25519 key…');
+        _wlLog('Signing manifest with Kryptark Ed25519 key…');
         const sigBytes  = await signRaw(state.pqIdentity.signPrivKey, _wlCanonicalize(manifest));
         manifest.sig    = b64encode(sigBytes);
         _wlLog(`  sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
@@ -4544,7 +4549,7 @@ window.vaultUpload = async function(event) {
 window.startNewChat = async function() {
     const input = document.getElementById('newChatAddress').value.trim();
     if (!input) {
-        showToast('Enter an xchat ID or paste an identity bundle', 'error');
+        showToast('Enter a Kryptark ID or paste an identity bundle', 'error');
         return;
     }
 
@@ -4560,7 +4565,7 @@ window.startNewChat = async function() {
         showToast(`Resolving ${trimmed}…`, 'info');
         const resolved = await resolveX1nsNameToContactId(trimmed.toLowerCase());
         if (!resolved?.contactId) {
-            showToast(`"${trimmed}" not linked to an xchat identity — they need to claim it in xchat first`, 'error');
+            showToast(`"${trimmed}" not linked to a Kryptark identity — they need to claim it in Kryptark first`, 'error');
             return;
         }
         contactId        = resolved.contactId;
@@ -4571,7 +4576,7 @@ window.startNewChat = async function() {
     }
 
     // ── Compact format: xchat1:<base58(contactId_32 || keyHash_32)> ──────────
-    if (!contactId && trimmed.startsWith('xchat1:')) {
+    if (!contactId && (trimmed.startsWith('kryptark1:') || trimmed.startsWith('xchat1:'))) {
         const decoded = decodeXchatId(trimmed);
         if (decoded) {
             contactId    = decoded.contactId;
@@ -4735,7 +4740,7 @@ window.startNewChat = async function() {
     }
 
     if (!keys) {
-        showToast('User not found — they need to register on xChat first', 'error');
+        showToast('User not found — they need to register on Kryptark first', 'error');
         return;
     }
 
@@ -4757,7 +4762,7 @@ window.startNewChat = async function() {
 
     // Prevent chatting with yourself
     if (contactId === state.pqIdentity?.contactIdB58) {
-        showToast('That is your own xchat ID', 'info');
+        showToast('That is your own Kryptark ID', 'info');
         return;
     }
 
