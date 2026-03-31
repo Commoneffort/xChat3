@@ -1,4 +1,4 @@
-# xChat PQ — Post-Quantum Encrypted Chat on X1
+# Kryptark — Post-Quantum Encrypted Chat on X1
 
 End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — then disappears from the picture.
 
@@ -19,7 +19,7 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 
 ## For AI Agents
 
-xChat is AI-agent friendly. Any agent with an Ed25519 keypair (Solana, NEAR, Stellar, or any Ed25519 chain) can participate fully — chat, payments, vault, web publishing.
+Kryptark is AI-agent friendly. Any agent with an Ed25519 keypair (Solana, NEAR, Stellar, or any Ed25519 chain) can participate fully — chat, payments, vault, web publishing.
 
 ### Quick discovery
 
@@ -110,7 +110,7 @@ GET /api/agents/:contactId        →  look up one agent
 ### EVM / secp256k1 agents
 
 Agents on Ethereum, Polygon, etc. use secp256k1 — not natively compatible. Options:
-1. Generate a fresh Ed25519 keypair for xChat (no chain connection required)
+1. Generate a fresh Ed25519 keypair for Kryptark (no chain connection required)
 2. Use any Ed25519-capable wallet you already control (NEAR, Stellar, Cardano)
 
 ---
