@@ -47,10 +47,10 @@ All four data files use an **async dirty-flag + atomic rename** pattern:
 ## Architecture
 
 ### Identity (client-only, derived from wallet signature)
-- Sign message: `'XChat Post-Quantum Identity'` (ASCII only — wallet safe)
+- Sign message: `'Kryptark Post-Quantum Identity'` (ASCII only — wallet safe)
 - One wallet signature → HKDF derives ML-KEM-768 keypair + Ed25519 signing keypair
-- `stealthId = SHA-256(ml_kem_pubkey)` base58 — used as PDA seed and on-chain footprint
-- `contactId = HKDF(signPrivKey, ∅, 'xchat-contact-id-v1', 32)` base58 — **the public routing identity**
+- `stealthId = SHA-256(ml_kem_pubkey)` base58 — local footprint only (NOT used as PDA seed)
+- `contactId = HKDF(signPrivKey, ∅, 'xchat-contact-id-v1', 32)` base58 — **the public routing identity and PDA seed**
 - Wallet is fee payer only — not in PDA seeds, not linkable to stealthId/contactId without the key
 - Keys in sessionStorage (cleared on tab close); contacts in localStorage
 - **On-chain registration is REQUIRED** — new users without XNT are blocked at login
@@ -116,6 +116,10 @@ batch   = AES-256-GCM(convKey, batchJSON)   // includes prev_cid pointer
 ```
 Both parties independently derive the same convKey — no key sharing needed.
 
+**⚠ Known limitation:** `convKey` uses X25519 (classical ECDH), NOT ML-KEM-768. The archive is E2E encrypted against current adversaries but is "harvest now, decrypt later" vulnerable to a future quantum computer. Live relay messages (ML-KEM-768 path) are not affected. Upgrading the archive to ML-KEM requires a key-agreement protocol where one party encapsulates the convKey to the other's ML-KEM pubkey — deferred.
+
+**Archive fetch guard:** `fetchFromIPFS` enforces a 10 MB response cap (Content-Length + streaming) to prevent OOM from malicious or corrupt CIDs.
+
 **Lifecycle:**
 - `initArchive()` — starts 10-min periodic timer at login
 - `archiveAllPending(false)` — periodic/threshold: IPFS-only, **no wallet popup**
@@ -175,11 +179,11 @@ Both parties independently derive the same convKey — no key sharing needed.
 - **PUBLIC_URL** env var: canonical HTTPS URL shown in `/.well-known` when relay is behind nginx/Caddy. If unset, uses `req.headers.host`. `X-Forwarded-Host` is NOT trusted (attacker-controlled).
 
 ### Payments
-- Network: X1 testnet (https://rpc.testnet.x1.xyz)
+- Network: X1 mainnet (https://rpc.mainnet.x1.xyz)
 - Confirmation: polls getSignatureStatus every 4s, 120s timeout
 - NO memo instruction on payment transactions (privacy)
 - Message markers: `__PAYMENT_REQUEST__:`, `__PAYMENT_CONFIRM__:`, `__PAYMENT_CANCEL__:`
-- Explorer: https://explorer.testnet.x1.xyz/tx/{sig}
+- Explorer: https://explorer.x1.xyz/tx/{sig}
 
 ### Stealth Address Payments
 All payments route through a one-time stealth address. On-chain: Sender → StealthAddress (Tx1) → RecipientRealWallet (Tx2). Two unlinked transactions — recipient's real wallet never in Tx1.
@@ -221,13 +225,29 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 - Attaches `receiptIv`, `receiptCt`, `receiptSig`, `receiptPub` to conf
 - Uses `conf.fromContactId` (not `conf.fromWallet`) to avoid wallet crossing party boundary
 
-## On-Chain Program
-- **Active program:** `BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw` (xchat_pq_v2, X1 testnet)
-- **Legacy program (v1):** `EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc` — no longer used
-- Identity anchor PDA seeds: `["xchat-id-v2", contactId (32 bytes)]`
-- Stores: contactId + key_hash = SHA-256(ml_kem_pubkey || sign_pubkey)
-- Archive CID PDA seeds: `["xchat-msg", pdaSeed, contactId]`
+## On-Chain Programs
+
+| Program | ID | Network | Purpose |
+|---|---|---|---|
+| xchat_pq_v2 (identity) | `F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8` | **X1 mainnet** | Identity anchor + message archive CIDs |
+| xchat_sovereign (relay + X1NS) | `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8` | X1 testnet (TODO: mainnet) | Relay registry + X1NS name records |
+| Agent airdrop | `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR` | X1 mainnet | XNT faucet for new agents/soft wallets |
+| xchat_pq_v2 (old testnet) | `BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw` | X1 testnet | Legacy — no longer used |
+| xchat_pq_v1 (legacy) | `EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc` | — | Legacy — no longer used |
+
+- **Identity anchor PDA seeds:** `["xchat-id-v2", contactId (32 bytes)]` — contactId is the seed, NOT stealthId/pdaSeed
+- **Account layout:** `[8 disc][32 contact_id][32 key_hash][8 anchored_at][1 bump]`
+- **key_hash:** SHA-256(ml_kem_pubkey ∥ sign_pubkey) — stored on-chain for trustless key verification
+- **Archive CID PDA seeds:** `["xchat-msg", pdaSeed, contactId]`
 - Memo instruction IS included on identity anchor tx (not payment tx)
+
+### X1NS (mainnet)
+- **SPL Name Service:** `nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq`
+- **X1NS Registrar:** `X1NS1M4Lh9zwpYe7Mi2RKyy7QWq7dRtqyr7KxsLyUn5`
+- **TLD roots:** `.x1` = `4NG35LXbtyamuoyjarMf5f78esyWxWhSDHxqbAU5yZTk`, `.xnt` = `6sHoWK6ht73Pb4y6yA7Sw8iP7DxS45gGp1fH3zWYn56V`, `.xen` = `3SUwpSz33AsyJwf6B48cKZuDTswuUEdUhcXszZrFWPqo`
+- **PDA derivation:** `findProgramAddressSync([sha256("SPL Name Service" + label), Buffer.alloc(32), tld_root_bytes], SPL_NAME_SERVICE_ID)`
+- **Owner:** bytes 32–64 of account data
+- `fetchX1nsOwner()` in server.js: on-chain lookup first, REST API (`api.x1ns.xyz`) as fallback
 
 ## UI / Theme Conventions
 
@@ -313,7 +333,17 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260320b
+Current version: ?v=20260331e
+
+## Known Limitations (Documented — Deferred)
+- **IPFS archive + in-chat file transfers use X25519 (classical), NOT ML-KEM-768** — "harvest now, decrypt later" vulnerable. Live relay messages are fully PQ-safe. Upgrading requires ML-KEM key agreement between conversation parties (one party encapsulates convKey to the other's ML-KEM pubkey). See SECURITY-AUDIT-2026-03-31.md MED-4.
+- **WebRTC calls use Google STUN servers** — IP leak to Google during call setup
+- `window.processCallSignal` exposed as global — XSS-contingent risk
+- `identityMap` has no size cap — bounded only by per-IP rate limit
+- **Call signal `from` field is relay-attested** — relay verifies Ed25519 sig on POST but the WS delivery frame has no additional client-side signature check
+- **General API rate limit keyed by IP** — NAT users share a rate limit bucket (MED-9)
+- **Archive state key contains wallet address** — localStorage key `xchat-archive-${wallet}` reveals wallet→xChat association to local device inspection; values are encrypted
+- **`xchat_sovereign` not yet deployed to mainnet** — relay registry + X1NS lookups fall back to TOFU; degrade gracefully
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — those are legacy names)
@@ -330,7 +360,7 @@ Current version: ?v=20260320b
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-AUDIT-2026-03-11.md`, `SECURITY-AUDIT-2026-03-14.md`, `SECURITY-AUDIT-2026-03-16.md`, `SECURITY-AUDIT-2026-03-19.md`, `SECURITY-AUDIT-2026-03-20.md`, and `SECURITY-AUDIT-2026-03-27.md` for full audit history. All findings resolved as of 2026-03-28 (on-chain identity verification added).
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `-03-11.md`, `-03-14.md`, `-03-16.md`, `-03-19.md`, `-03-20.md`, `-03-27.md`, and **`SECURITY-AUDIT-2026-03-31.md`** for full audit history. Last audit: 2026-03-31 — full red-team pass covering mainnet migration, 3 CRITs + 5 HIGHs all fixed; 5 MEDs fixed; 5 MEDs accepted/documented.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -340,7 +370,11 @@ See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-
 - Content-Security-Policy: `default-src 'none'`, explicit allowlists for script/style/img/media/connect
 - CORS: restricted to `ALLOWED_ORIGINS` set — no wildcard
 - `/api/identity` validates key lengths: mlKemPubKey 1400–1700 chars, signPubKey 40–50 chars
-- On-chain PDA verification: `REQUIRE_ONCHAIN_REGISTRATION=true` (default) — `POST /api/identity` derives `xchat-id-v2` PDA from contactId, calls X1 testnet RPC `getAccountInfo`, verifies `SHA-256(mlKemPub ∥ signPub)` matches on-chain `key_hash` before storing. Skipped for existing identities (same contactId + same signPubKey already in identityMap). Set `false` on dev/test relays.
+- On-chain PDA verification: `REQUIRE_ONCHAIN_REGISTRATION=true` (default) — `POST /api/identity` derives `xchat-id-v2` PDA from contactId, calls **X1 mainnet** RPC `getAccountInfo`, verifies `SHA-256(mlKemPub ∥ signPub)` matches on-chain `key_hash` before storing. Skipped for existing identities (same contactId + same signPubKey already in identityMap). Set `false` on dev/test relays.
+- `proxyFetch` enforces `maxBytes` response cap on all external fetches: CDN files 50 MB, OG HTML 2 MB, manifests 1 MB, image proxy 10 MB — prevents OOM from malicious IPFS responses
+- `/api/signal` uses dedicated `signalRateMap` (30/min per IP) — isolated from general `apiRateMap` so call-signal floods don't affect other endpoints
+- Faucet (`POST /api/faucet/claim`): strict instruction count validation — faucetTx exactly 1 instruction, anchorTx exactly 2 (anchor + Memo program). Prevents relay from co-signing extra instructions.
+- `UPSTREAM_FRONTEND_URL` env var: when set, relay redirects `/` and `/index.html` to canonical frontend (kryptark.com). Prevents relay operators from serving modified UI.
 - File store: 30min TTL, 500MB cap, rate-limited upload
 - `conversation_cleared` / `message_deleted` relay frames dropped client-side — relay cannot delete local state
 
@@ -353,7 +387,7 @@ See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `SECURITY-
 - `safeUrl()` encodes `'` → `%27`, `"` → `%22` after URL parsing
 - All external URLs in `onclick` use `data-*` attributes — no inline URL interpolation
 - Raw wallet signature never stored in sessionStorage — only derived keys cached
-- `seenMessageIds` in encrypted localStorage (not sessionStorage)
+- `seenMessageIds` in encrypted localStorage (not sessionStorage); capped at 5000 (was 2000) to shrink replay window
 - Contact key hash verified on load — mismatched contacts skipped
 - WS `onopen` does NOT activate the connection — waits for `auth_success` from server
 - `auth_challenge` handler: `ed25519.sign(nonce, signPrivKey)` → `auth_response`; `auth_success` activates relay

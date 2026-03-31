@@ -1227,6 +1227,12 @@ button[onclick*="claimStealthPayment"] { color: #001818 !important; }
 /* Pay XNT button — dark text on cyan gradient, matching Claim to wallet style */
 button[onclick*="confirmPayment"] { color: #1a1a1a !important; }
 
+/* Soft wallet onboarding buttons — override wildcard for inline-styled buttons */
+#softWalletContinueBtn { color: #000 !important; font-weight: 600 !important; border-radius: 0 !important; }
+#softWalletSetup button[onclick*="copySoftWalletSeed"],
+#softWalletSetup button[onclick*="exportSoftWalletKey"] { border-radius: 0 !important; }
+.connect-card > button:last-of-type { border-radius: 0 !important; }
+
 /* -----------------------------------------------------------
    PQ BADGES — hidden
    ----------------------------------------------------------- */

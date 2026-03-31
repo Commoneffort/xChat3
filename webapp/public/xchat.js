@@ -16,7 +16,8 @@ import {
 } from './xchat-pq-crypto.js';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
-         registerIdentityV3 } from './xchat-pq-chain.js';
+         registerIdentityV3,
+         buildUserFaucetTx, buildAnchorIdentityTxForSoftWallet } from './xchat-pq-chain.js';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -543,11 +544,9 @@ async function xchatAnchorIdentityV3(wallet, identity, provider) {
         homeRelayPubkey.some(b => b !== 0) ? '+ relay pubkey ✓' : '(no relay pubkey)');
 }
 
-// On-chain identity anchor: stores pdaSeed + SHA-256(mlKemPubKey||signPubKey) in v2 program.
-// PDA seed = pdaSeed (private, HKDF-derived) — NOT contactId (public).
-// This breaks the contactId → PDA → fee-payer on-chain lookup attack:
-// external observers cannot compute pdaSeed from the shared contactId.
-// Full ML-KEM keys (1184 bytes) stay relay-side; this is a tamper-evident proof.
+// On-chain identity anchor: stores contactId + SHA-256(mlKemPubKey||signPubKey) in v2 program.
+// PDA seeds: ["xchat-id-v2", contactId (32 bytes)] — matches relay's xchatPdaAddress() derivation.
+// Full ML-KEM keys (1184 bytes) stay relay-side; this is a tamper-evident key-hash proof.
 async function xchatAnchorIdentity(wallet, identity, provider) {
     const web3 = await getWeb3();
     // Compute key_hash = SHA-256(ml_kem_pubkey || sign_pubkey)
@@ -557,16 +556,14 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
     combined.set(identity.signPubKey, identity.mlKemPubKey.length);
     const keyHash = sha256(combined);
 
-    // Ensure pdaSeed is available (re-derive if missing from old session)
-    const pdaSeed    = identity.pdaSeed    || derivePdaSeed(identity.signPrivKey).pdaSeed;
-    const pdaSeedB58 = identity.pdaSeedB58 || derivePdaSeed(identity.signPrivKey).pdaSeedB58;
+    const contactIdBytes = b58decode(identity.contactIdB58);
 
-    // Check if already anchored with same key hash using pdaSeed-derived PDA.
+    // Check if already anchored with same key hash.
     // If the RPC lookup fails (network error), return false — non-blocking for returning users.
     try {
-        const existing = await lookupIdentityAnchor(pdaSeedB58, X1_TESTNET_RPC, web3);
+        const existing = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3);
         if (existing && b64encode(existing.keyHash) === b64encode(keyHash)) {
-            console.log('[Anchor] Identity already on-chain (pdaSeed PDA)');
+            console.log('[Anchor] Identity already on-chain');
             return true;
         }
     } catch (_) {
@@ -575,16 +572,19 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
     }
 
     // Not yet registered — anchor is required. Throws on failure (e.g. insufficient XNT).
-    // pdaSeed is passed as the PDA seed — only the owner can derive it from their wallet.
+    if (!provider) {
+        // Soft wallet: anchor was submitted via /api/faucet/claim — skip here.
+        throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
+    }
     await anchorIdentity({
-        rpcUrl:        X1_TESTNET_RPC,
+        rpcUrl:        X1_MAINNET_RPC,
         wallet:        provider,
         walletAddress: wallet,
-        contactId:     pdaSeed,   // field name is 'contactId' in program but we pass pdaSeed
+        contactId:     contactIdBytes,
         keyHash,
         web3,
     });
-    console.log('[Anchor] Identity anchored on-chain (pdaSeed PDA)');
+    console.log('[Anchor] Identity anchored on-chain');
     showToast('PQ identity anchored on-chain ✓', 'success');
     return true;
 }
@@ -1277,15 +1277,6 @@ function connectRelay() {
                 console.log('[Relay] Auth OK — connection live');
                 return;
 
-            } else if (data.type === 'connected') {
-                // Legacy server sends 'connected' — treat as implicit auth success
-                if (!state.relayWs) {
-                    state.relayWs = ws;
-                    updateConnectionStatus(true);
-                    state.historyLoaded = true;
-                    updateContactsList();
-                    renderMessages();
-                }
             } else if (data.type === 'pq_message') {
                 const decrypted = await processIncomingMessage(data);
                 if (decrypted) {
@@ -1606,8 +1597,8 @@ function loadSeenIds() {
 function persistSeenId(id) {
     if (!state.wallet) return;
     const arr = [...state.seenMessageIds];
-    // Cap at 2000 to bound storage; keep newest
-    lsSet(seenIdsKey(), arr.length > 2000 ? arr.slice(-2000) : arr);
+    // Cap at 5000 to bound storage; keep newest (larger cap shrinks replay window)
+    lsSet(seenIdsKey(), arr.length > 5000 ? arr.slice(-5000) : arr);
 }
 
 /**
@@ -5180,6 +5171,194 @@ function updateConnectOverlay(state, walletAddress = null) {
     }
 }
 
+// ── Soft Wallet (no-extension onboarding) ─────────────────────────────────────
+
+const SOFT_SEED_KEY = 'xchat-softwallet-seed'; // localStorage: base58-encoded 32-byte seed
+const SOFT_FLAG_KEY = 'x1msg-softwallet';       // localStorage: '1' when soft wallet active
+
+function getSoftWalletSeed() {
+    const raw = localStorage.getItem(SOFT_SEED_KEY);
+    return raw ? b58decode(raw) : null;
+}
+
+// Derive the soft wallet keypair (Solana Keypair) from stored seed.
+async function getSoftWalletKeypair() {
+    const seed = getSoftWalletSeed();
+    if (!seed) return null;
+    const web3 = await getWeb3();
+    return web3.Keypair.fromSeed(seed);
+}
+
+// Export the soft wallet's 64-byte Solana private key as base58 (importable into Phantom etc.)
+window.exportSoftWalletKey = async function() {
+    const kp = await getSoftWalletKeypair();
+    if (!kp) return;
+    const b58key = b58encode(kp.secretKey);
+    await navigator.clipboard.writeText(b58key).catch(() => {});
+    showToast('Private key copied to clipboard', 'success');
+};
+
+// Copy just the 32-byte seed (recovery key — shorter, same security)
+window.copySoftWalletSeed = function() {
+    const raw = localStorage.getItem(SOFT_SEED_KEY);
+    if (!raw) return;
+    navigator.clipboard.writeText(raw).catch(() => {});
+    showToast('Recovery key copied', 'success');
+};
+
+// Full soft-wallet onboarding: generate keypair, show seed UI, claim faucet, register on-chain.
+window.connectSoftWallet = async function() {
+    const { ed25519 } = await import('@noble/curves/ed25519');
+    const web3 = await getWeb3();
+    const { Keypair } = web3;
+
+    // Generate fresh 32-byte seed
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const keypair = Keypair.fromSeed(seed);
+    const walletAddress = keypair.publicKey.toBase58();
+    const seedB58 = b58encode(seed);
+
+    // Show seed UI and hide the main connect options
+    const setupEl   = document.getElementById('softWalletSetup');
+    const optionsEl = document.getElementById('connectOptions');
+    const seedEl    = document.getElementById('softWalletSeedDisplay');
+    const addrEl    = document.getElementById('softWalletAddr');
+    if (setupEl) {
+        if (seedEl) seedEl.textContent = seedB58;
+        if (addrEl) addrEl.textContent = walletAddress;
+        if (optionsEl) optionsEl.style.display = 'none';
+        setupEl.style.display = 'block';
+        const continueBtn = document.getElementById('softWalletContinueBtn');
+        const check = document.getElementById('softWalletConfirmCheck');
+        if (continueBtn) continueBtn.disabled = true;
+        if (check) check.checked = false;
+    }
+    // Store seed (needed across the async flow; user has been warned by UI before reaching here)
+    // SOFT_FLAG_KEY is NOT set yet — only set after successful on-chain registration to prevent
+    // auto-reconnect loops if the user closes the tab mid-setup.
+    localStorage.setItem(SOFT_SEED_KEY, seedB58);
+    localStorage.setItem('x1msg-wallet', walletAddress);
+};
+
+// Called when user clicks "Create Account" after confirming seed saved.
+window.finishSoftWalletConnect = async function() {
+    const btn = document.getElementById('softWalletContinueBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Creating account…'; }
+
+    try {
+        const { ed25519 } = await import('@noble/curves/ed25519');
+        const { sha256 }  = await import('@noble/hashes/sha256');
+        const web3 = await getWeb3();
+
+        const seed    = getSoftWalletSeed();
+        const keypair = web3.Keypair.fromSeed(seed);
+        const walletAddress = keypair.publicKey.toBase58();
+
+        // Derive xchat identity: sign IDENTITY_MSG with soft wallet key (same HKDF path as extension wallet)
+        const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+        const sigBytes = ed25519.sign(msgBytes, seed);
+        const identity = deriveIdentity(sigBytes);
+
+        state.wallet        = walletAddress;
+        state.walletKeypair = keypair;
+        state.walletProvider = null;
+        state.pqIdentity    = identity;
+        saveIdentityToSession(identity);
+
+        // Compute key material needed for on-chain anchor
+        const combined = new Uint8Array(identity.mlKemPubKey.length + identity.signPubKey.length);
+        combined.set(identity.mlKemPubKey, 0);
+        combined.set(identity.signPubKey, identity.mlKemPubKey.length);
+        const keyHash      = sha256(combined);
+        const contactIdBytes = b58decode(identity.contactIdB58);
+
+        // Fetch relay feePayer pubkey
+        let faucetPayer = null;
+        try {
+            const info = await fetch(`${API_BASE}/api/relay/info`, { signal: AbortSignal.timeout(5000) })
+                             .then(r => r.json());
+            faucetPayer = info.faucetPayer || null;
+        } catch (_) {}
+
+        if (faucetPayer) {
+            if (btn) btn.textContent = 'Registering on-chain…';
+            try {
+                // Build faucet claim tx (mainnet XNT for user)
+                const { tx: fTx } = await buildUserFaucetTx(walletAddress, faucetPayer, web3);
+                fTx.partialSign(keypair);
+                const faucetTxB64 = Buffer.from(fTx.serialize({ requireAllSignatures: false })).toString('base64');
+
+                // Build xchat-id-v2 anchor tx (mainnet) — uses contactId as PDA seed
+                const { tx: aTx } = await buildAnchorIdentityTxForSoftWallet(
+                    walletAddress, contactIdBytes, keyHash, faucetPayer, X1_MAINNET_RPC, web3
+                );
+                aTx.partialSign(keypair);
+                const anchorTxB64 = Buffer.from(aTx.serialize({ requireAllSignatures: false })).toString('base64');
+
+                if (btn) btn.textContent = 'Confirming on-chain…';
+                const resp = await fetch(`${API_BASE}/api/faucet/claim`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ faucetTx: faucetTxB64, anchorTx: anchorTxB64 }),
+                    signal: AbortSignal.timeout(90_000), // server waits for anchor confirmation
+                });
+                if (!resp.ok) {
+                    const err = await resp.json().catch(() => ({}));
+                    throw new Error(err.error || `Faucet error ${resp.status}`);
+                }
+            } catch (e) {
+                console.warn('[SoftWallet] Faucet/anchor error:', e.message);
+                showToast(`Registration warning: ${e.message}`, 'warning');
+                // Non-fatal — continue; relay may accept if PDA appears within retry window
+            }
+        } else {
+            console.warn('[SoftWallet] No faucetPayer configured on this relay');
+        }
+
+        // Announce to relay + verify on-chain anchor (relay checks PDA)
+        if (btn) btn.textContent = 'Connecting…';
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
+        try {
+            await xchatRegisterKey(walletAddress, identity, null);
+        } catch (e) {
+            // Anchor may need more time — don't clear state, let user retry
+            showToast(`Registration pending: ${e.message} — try refreshing in a moment.`, 'warning');
+            if (btn) { btn.disabled = false; btn.textContent = 'Retry'; }
+            return;
+        }
+
+        _completeSoftWalletLogin();
+
+    } catch (e) {
+        console.error('[SoftWallet] Connect failed:', e);
+        showToast('Account creation failed: ' + e.message, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Create Account'; }
+    }
+};
+
+function _clearSoftWalletState() {
+    localStorage.removeItem(SOFT_SEED_KEY);
+    localStorage.removeItem('x1msg-wallet');
+    localStorage.removeItem(SOFT_FLAG_KEY);
+    state.wallet = null; state.walletKeypair = null; state.pqIdentity = null;
+}
+
+function _completeSoftWalletLogin() {
+    localStorage.setItem(SOFT_FLAG_KEY, '1'); // set only after successful on-chain registration
+    document.getElementById('connectOverlay').classList.add('hidden');
+    document.getElementById('disconnectBtn')?.classList.remove('hidden');
+    updateWalletDisplay();
+    loadReadMessages(); loadStarredMessages(); loadPinnedMessages();
+    loadPersistedContacts();
+    state.seenMessageIds = loadSeenIds();
+    loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName();
+    updateContactsList();
+    connectSSE();
+    initArchive();
+    anchorPendingCids().catch(e => console.warn('[Archive] Login anchor check failed:', e.message));
+    showToast('Account created!', 'success');
+}
+
 window.connectWallet = async function() {
     try {
         // Check if wallet is already available
@@ -5209,7 +5388,11 @@ window.connectWallet = async function() {
         }
 
         if (!provider) {
-            showToast('No wallet found. Please install X1 Wallet or Phantom.', 'error');
+            // Show Chrome Web Store link for X1 Wallet in the connect overlay
+            const msgEl = document.getElementById('connectMessage');
+            const btnEl = document.getElementById('connectBtn');
+            if (msgEl) msgEl.innerHTML = 'X1 Wallet extension not detected. <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" rel="noopener" style="color:#00ffff">Get X1 Wallet</a> or use the no-wallet option below.';
+            if (btnEl) { btnEl.textContent = 'Retry'; btnEl.disabled = false; btnEl.style.opacity = '1'; }
             return;
         }
 
@@ -5382,6 +5565,8 @@ window.disconnectWallet = async function() {
         localStorage.removeItem('x1msg-wallet');
         sessionStorage.removeItem(`x1msg-sig-${cachedWallet}`);
     }
+    // Clear soft wallet flag (keep seed so user can re-login without re-saving key)
+    localStorage.removeItem(SOFT_FLAG_KEY);
 
     // Reset UI
     document.getElementById('connectOverlay').classList.remove('hidden');
@@ -5402,6 +5587,46 @@ window.disconnectWallet = async function() {
 async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
+
+    // Soft wallet auto-restore
+    if (localStorage.getItem(SOFT_FLAG_KEY) === '1') {
+        const seed = getSoftWalletSeed();
+        if (!seed) { localStorage.removeItem(SOFT_FLAG_KEY); return; }
+        try {
+            const { ed25519 } = await import('@noble/curves/ed25519');
+            const web3   = await getWeb3();
+            const keypair = web3.Keypair.fromSeed(seed);
+            const walletAddress = keypair.publicKey.toBase58();
+            if (walletAddress !== cachedWallet) {
+                _clearSoftWalletState();
+                return;
+            }
+            const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+            const sigBytes = ed25519.sign(msgBytes, seed);
+            const identity = deriveIdentity(sigBytes);
+            state.wallet        = walletAddress;
+            state.walletKeypair = keypair;
+            state.walletProvider = null;
+            state.pqIdentity    = identity;
+            saveIdentityToSession(identity);
+            await relayAnnounceIdentity(identity.contactIdB58, identity);
+            loadReadMessages(); loadStarredMessages(); loadPinnedMessages();
+            document.getElementById('connectOverlay').classList.add('hidden');
+            document.getElementById('disconnectBtn')?.classList.remove('hidden');
+            updateWalletDisplay();
+            loadPersistedContacts();
+            state.seenMessageIds = loadSeenIds();
+            loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName();
+            updateContactsList();
+            connectSSE();
+            initArchive();
+            anchorPendingCids().catch(e => console.warn('[Archive] Login anchor check failed:', e.message));
+            console.log('[Auto] Soft wallet session restored:', walletAddress);
+        } catch (e) {
+            console.log('[Auto] Soft wallet restore failed:', e.message);
+        }
+        return;
+    }
 
     // Always remove any legacy raw-signature entries written by older app versions.
     // The raw signature must never persist — keys are re-derived from the session identity instead.

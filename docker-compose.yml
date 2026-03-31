@@ -24,6 +24,9 @@ services:
       KNOWN_RELAYS: ${KNOWN_RELAYS:-kryptark.com}
       # CORS: origins allowed to use this relay cross-origin
       # EXTRA_ORIGINS: ${EXTRA_ORIGINS:-}
+      # Redirect / to the canonical Kryptark frontend (recommended for third-party relays).
+      # Ensures users always load the verified UI. Leave unset only on the canonical relay.
+      UPSTREAM_FRONTEND_URL: ${UPSTREAM_FRONTEND_URL:-https://kryptark.com}
       # Relay-only mode — no chat web UI served
       RELAY_MODE: "true"
       # Max inbound federation messages/min — default 100 is too low for production

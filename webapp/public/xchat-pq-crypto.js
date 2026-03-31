@@ -32,7 +32,7 @@ export const SIGN_SEED_INFO     = 'xchat-pq-v1-signing';
 export const MSG_INFO           = 'xchat-pq-v1-msg';
 export const TAG_INFO           = 'xchat-pq-v1-tag';
 export const FILE_INFO          = 'xchat-pq-v1-file';
-export const IDENTITY_MSG       = 'XChat Post-Quantum Identity';
+export const IDENTITY_MSG       = 'Kryptark Post-Quantum Identity';
 export const KEM_VARIANT        = 1;   // ML-KEM-768
 export const MATCH_TAG_LEN      = 8;   // bytes — 64-bit tag, 1-in-2^64 false positive rate
 

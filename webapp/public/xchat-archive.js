@@ -70,7 +70,7 @@ export async function anchorPendingCids() {
             const onChain = await lookupMessageArchive(
                 state.pqIdentity.pdaSeed,
                 b58decode(contactId),
-                'https://rpc.testnet.x1.xyz',
+                'https://rpc.mainnet.x1.xyz',
                 web3
             );
 
@@ -78,7 +78,7 @@ export async function anchorPendingCids() {
             if (onChain && onChain.seq >= local.seq) continue;
 
             await storeMessageCid({
-                rpcUrl:        'https://rpc.testnet.x1.xyz',
+                rpcUrl:        'https://rpc.mainnet.x1.xyz',
                 wallet:        state.walletProvider,
                 walletAddress: state.wallet,
                 pdaSeed:       state.pqIdentity.pdaSeed,
@@ -193,7 +193,7 @@ export async function archiveConversation(contactId, opts = {}) {
             console.warn('[Archive] web3 not available — skipping on-chain anchor');
         } else {
             await storeMessageCid({
-                rpcUrl:        'https://rpc.testnet.x1.xyz',
+                rpcUrl:        'https://rpc.mainnet.x1.xyz',
                 wallet:        state.walletProvider,
                 walletAddress: state.wallet,
                 pdaSeed:       state.pqIdentity.pdaSeed,
@@ -241,7 +241,7 @@ export async function tryRestoreFromIPFS(contactId) {
         anchor = await lookupMessageArchive(
             state.pqIdentity.pdaSeed,
             b58decode(contactId),
-            'https://rpc.testnet.x1.xyz',
+            'https://rpc.mainnet.x1.xyz',
             web3
         );
     } catch (e) {
@@ -337,9 +337,15 @@ async function uploadToIPFS(encryptedBytes) {
 }
 
 async function fetchFromIPFS(cid) {
+    const MAX_ARCHIVE_BYTES = 10 * 1024 * 1024; // 10 MB guard — prevents OOM from malicious/corrupt CIDs
     const res = await fetch(IPFS_CAT_URL + encodeURIComponent(cid), { method: 'POST' });
     if (!res.ok) throw new Error(`IPFS fetch failed: ${res.status} for ${cid}`);
+    const cl = res.headers.get('content-length');
+    if (cl && parseInt(cl, 10) > MAX_ARCHIVE_BYTES)
+        throw new Error(`IPFS blob too large: ${cl} bytes (max ${MAX_ARCHIVE_BYTES})`);
     const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_ARCHIVE_BYTES)
+        throw new Error(`IPFS blob too large: ${buf.byteLength} bytes (max ${MAX_ARCHIVE_BYTES})`);
     return new Uint8Array(buf);
 }
 

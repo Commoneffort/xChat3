@@ -202,6 +202,7 @@ window.startCall = async function(isVideo = false) {
 // ============================================================================
 
 function handleIncomingCall(signal, fromAddress) {
+    if (!signal.sdp || typeof signal.sdp !== 'string' || !signal.callId) return;
     if (callState.status !== 'idle') {
         // Already in a call — send busy
         sendSignal(fromAddress, { type: 'call-reject', callId: signal.callId, reason: 'busy' });
@@ -339,14 +340,21 @@ window.processCallSignal = async function(signal, fromAddress) {
             // Connection will establish via ICE — onconnectionstatechange fires active UI
             break;
 
-        case 'call-ice':
+        case 'call-ice': {
             if (!callState.pc || signal.callId !== callState.callId) return;
+            const cand = signal.candidate;
+            if (!cand || typeof cand !== 'object') return;
+            // Validate expected ICE candidate fields — reject anything with unexpected types
+            if (cand.candidate !== undefined && typeof cand.candidate !== 'string') return;
+            if (cand.sdpMid !== undefined && cand.sdpMid !== null && typeof cand.sdpMid !== 'string') return;
+            if (cand.sdpMLineIndex !== undefined && cand.sdpMLineIndex !== null && typeof cand.sdpMLineIndex !== 'number') return;
             try {
-                await callState.pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+                await callState.pc.addIceCandidate(new RTCIceCandidate(cand));
             } catch (e) {
                 console.warn('[Call] ICE add failed:', e.message);
             }
             break;
+        }
 
         case 'call-reject':
             if (callState.status !== 'outgoing' || signal.callId !== callState.callId) return;

@@ -45,7 +45,7 @@ export async function sendXNT({ provider, keypair, fromWallet, toWallet, amountX
     // Dynamic import — CDN for browser, npm package fallback for Node agents
     let web3;
     try {
-        web3 = await import('https://esm.run/@solana/web3.js');
+        web3 = await import('https://esm.sh/@solana/web3.js@1.95.3');
     } catch {
         web3 = await import('@solana/web3.js');
     }

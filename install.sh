@@ -123,6 +123,11 @@ RELAY_DOMAIN=${PUBLIC_IP:+${PUBLIC_IP}:${HTTPS_PORT}}${PUBLIC_IP:-yourserver.exa
 # Only needed when behind nginx/Caddy/HAProxy:                   ← CHANGE if proxied
 # PUBLIC_URL=https://yourserver.example.com
 
+# Redirect / and /index.html to the canonical Kryptark frontend.
+# Ensures users always get the verified UI, not a relay-local copy.
+# Third-party relay operators SHOULD set this.
+UPSTREAM_FRONTEND_URL=https://kryptark.com
+
 # Bootstrap peer — discovers the rest of the network via gossip
 KNOWN_RELAYS=kryptark.com
 

@@ -1,7 +1,7 @@
 /**
- * xchat-pq-chain.js — xChat PQ On-Chain Identity Anchor + Message Archive
+ * xchat-pq-chain.js — Kryptark PQ On-Chain Identity Anchor + Message Archive
  *
- * Program: BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw (X1 testnet, v2)
+ * Program: F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8 (X1 mainnet, v2)
  * Instructions:
  *   anchor_identity   — PDA ["xchat-id-v2",  contact_id]
  *   store_message_cid — PDA ["xchat-msg",    pda_seed, contact_id]
@@ -10,9 +10,23 @@
 import { sha256 } from '@noble/hashes/sha256';
 
 export const XCHAT_PQ_PROGRAM_ID    = 'EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc'; // v1 legacy
-export const XCHAT_PQ_V2_PROGRAM_ID = 'BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw'; // v2 active
-export const X1_TESTNET_RPC      = 'https://rpc.testnet.x1.xyz';
+export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // v2 active (mainnet)
+export const X1_MAINNET_RPC      = 'https://rpc.mainnet.x1.xyz';
+export const X1_MAINNET_WSS      = 'wss://rpc.mainnet.x1.xyz/';
+export const X1_TESTNET_RPC      = 'https://rpc.testnet.x1.xyz'; // kept for local dev
 export const X1_TESTNET_WSS      = 'wss://rpc.testnet.x1.xyz/';
+
+// ── Official X1NS (mainnet) ───────────────────────────────────────────────────
+// SPL Name Service — stores domain accounts; PDA derivation: sha256("SPL Name Service" + label)
+export const SPL_NAME_SERVICE_ID = 'nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq';
+// X1NS Registrar — handles registration, pricing, primary domain, NFT tokenisation
+export const X1NS_REGISTRAR_ID   = 'X1NS1M4Lh9zwpYe7Mi2RKyy7QWq7dRtqyr7KxsLyUn5';
+// TLD root accounts (on-chain parent for each top-level domain)
+export const X1_TLD_ROOTS = {
+    x1:  '4NG35LXbtyamuoyjarMf5f78esyWxWhSDHxqbAU5yZTk',
+    xnt: '6sHoWK6ht73Pb4y6yA7Sw8iP7DxS45gGp1fH3zWYn56V',
+    xen: '3SUwpSz33AsyJwf6B48cKZuDTswuUEdUhcXszZrFWPqo',
+};
 
 // Anchor discriminators computed from SHA256("global:<instruction_name>")[0:8]
 const TE = new TextEncoder();
@@ -120,7 +134,7 @@ export async function lookupIdentityAnchor(contactIdB58, rpcUrl, web3) {
     const raw = base64ToBytes(info.data[0]);
     if (raw.length < 81) return null;
 
-    // Layout: [8 disc][32 stealth_id][32 key_hash][8 anchored_at][1 bump]
+    // Layout: [8 disc][32 contact_id][32 key_hash][8 anchored_at][1 bump]
     return {
         contactId:  raw.slice(8, 40),
         keyHash:    raw.slice(40, 72),
@@ -726,10 +740,101 @@ export async function updateIdentityV3({ rpcUrl, wallet, walletAddress, contactI
     return sendAndConfirm(connection, wallet, walletPk, [ix]);
 }
 
+// ── User Faucet (soft-wallet onboarding) ─────────────────────────────────────
+
+export const USER_FAUCET_PROGRAM_ID  = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
+export const USER_FAUCET_POOL_PUBKEY = '49jLJR3F1h9nA4JNFwpkKg3yJdPzouBPeXPzvKgDPufD';
+// Anchor discriminator for claim_user_airdrop: sha256("global:claim_user_airdrop")[0:8]
+const IX_CLAIM_USER_AIRDROP = anchorDisc('claim_user_airdrop');
+
+/**
+ * Build an unsigned claim_user_airdrop transaction.
+ * feePayer = relayFeePayerB58 (relay covers the tx fee).
+ * The caller must call tx.partialSign(walletKeypair) then serialize with
+ * { requireAllSignatures: false } before sending to POST /api/faucet/claim.
+ */
+export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
+
+    const walletPk   = new PublicKey(walletPubkeyB58);
+    const feePayerPk = new PublicKey(relayFeePayerB58);
+    const programPk  = new PublicKey(USER_FAUCET_PROGRAM_ID);
+    const poolPk     = new PublicKey(USER_FAUCET_POOL_PUBKEY);
+
+    const [userPda] = PublicKey.findProgramAddressSync(
+        [Buffer.from('user'), walletPk.toBuffer()],
+        programPk
+    );
+
+    // Instruction data: [8 disc][1 option_tag=0 (parent=None)]
+    const data = new Uint8Array(9);
+    data.set(IX_CLAIM_USER_AIRDROP, 0);
+    data[8] = 0; // parent = None
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: walletPk, isSigner: true,  isWritable: true  },
+            { pubkey: userPda,  isSigner: false, isWritable: true  },
+            { pubkey: poolPk,   isSigner: false, isWritable: true  },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: feePayerPk, recentBlockhash: blockhash }).add(ix);
+    return { tx, blockhash, lastValidBlockHeight };
+}
+
+/**
+ * Build an unsigned xchat-id-v2 anchor tx with a relay fee payer.
+ * Used during soft-wallet onboarding so the relay sponsors the testnet fee.
+ * pdaSeedBytes is the private HKDF-derived seed (NOT the public contactId).
+ * The caller must call tx.partialSign(walletKeypair) then serialize.
+ */
+export async function buildAnchorIdentityTxForSoftWallet(
+    walletAddress, contactIdBytes, keyHash, relayFeePayerB58, rpcUrl, web3
+) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+
+    const walletPk   = new PublicKey(walletAddress);
+    const feePayerPk = new PublicKey(relayFeePayerB58);
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const pdaAddress = deriveIdentityPDA(contactIdBytes, web3);
+    const pdaPk      = new PublicKey(pdaAddress);
+
+    const data = new Uint8Array(72);
+    data.set(IX_ANCHOR_IDENTITY, 0);
+    data.set(contactIdBytes, 8);
+    data.set(keyHash, 40);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: walletPk, isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,    isSigner: false,  isWritable: true  },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM),
+        keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
+        data: new TextEncoder().encode('Kryptark · Post-Quantum Identity · ML-KEM-768 on X1'),
+    });
+
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: feePayerPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    return { tx, blockhash, lastValidBlockHeight };
+}
+
 // ── Agent Airdrop + Self-Declaration ─────────────────────────────────────────
 
 export const AIRDROP_PROGRAM_ID = '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
-export const X1_MAINNET_RPC     = 'https://rpc.x1.xyz';
 
 /**
  * Request an XNT airdrop for a new agent identity from the xchat airdrop program.

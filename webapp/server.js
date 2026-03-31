@@ -13,7 +13,7 @@ import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
 import { promises as dns } from 'dns';
-import { PublicKey } from '@solana/web3.js';
+import { PublicKey, Keypair, Transaction, Connection } from '@solana/web3.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -25,9 +25,31 @@ const TLS_KEY  = process.env.TLS_KEY  || '/tmp/xchat-key.pem';
 // ─── Agent registry config ────────────────────────────────────────────────────
 const AGENT_REGISTRY_FILE  = join(__dirname, '..', 'data', 'agents.json');
 const AIRDROP_PROGRAM_ID   = process.env.AIRDROP_PROGRAM_ID  || '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
-const X1_MAINNET_RPC       = process.env.X1_MAINNET_RPC      || 'https://rpc.x1.xyz';
-const XCHAT_PQ_V2_PROGRAM_ID = 'BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw';
-const X1_TESTNET_RPC_PUB     = 'https://rpc.testnet.x1.xyz';
+const X1_MAINNET_RPC         = process.env.X1_MAINNET_RPC      || 'https://rpc.mainnet.x1.xyz';
+const X1_MAINNET_RPC_PUB     = process.env.X1_MAINNET_RPC      || 'https://rpc.mainnet.x1.xyz';
+const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // mainnet
+const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
+// Official X1NS — SPL Name Service (mainnet)
+const SPL_NAME_SERVICE_ID    = 'nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq';
+const X1_TLD_ROOTS           = {
+    x1:  '4NG35LXbtyamuoyjarMf5f78esyWxWhSDHxqbAU5yZTk',
+    xnt: '6sHoWK6ht73Pb4y6yA7Sw8iP7DxS45gGp1fH3zWYn56V',
+    xen: '3SUwpSz33AsyJwf6B48cKZuDTswuUEdUhcXszZrFWPqo',
+};
+
+// Faucet payer keypair — sponsors tx fees for soft-wallet user onboarding.
+// Set FAUCET_PAYER_KEYPAIR to a JSON array (Solana CLI format) in relay.env.
+// The corresponding public key is exposed in /api/relay/info as faucetPayer.
+let faucetPayerKeypair = null;
+try {
+    const raw = process.env.FAUCET_PAYER_KEYPAIR;
+    if (raw) {
+        faucetPayerKeypair = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(raw)));
+        console.log('[Faucet] Payer loaded:', faucetPayerKeypair.publicKey.toBase58());
+    }
+} catch (e) {
+    console.warn('[Faucet] FAUCET_PAYER_KEYPAIR parse error:', e.message);
+}
 // When true (default), POST /api/identity rejects contactIds that have no confirmed PDA on X1.
 // This prevents agents/clients from registering keys without the required on-chain anchor.
 // Set REQUIRE_ONCHAIN_REGISTRATION=false only in isolated dev/test environments.
@@ -101,8 +123,9 @@ const INBOUND_RATE_LIMIT   = parseInt(process.env.INBOUND_RATE_LIMIT  || '100', 
 const PREFETCH_SCORE_THRESHOLD  = parseInt(process.env.PREFETCH_SCORE_THRESHOLD  || '1',                              10);
 const GOSSIP_MAX_HOPS           = Math.min(parseInt(process.env.GOSSIP_MAX_HOPS  || '1',                              10), 3);
 const KNOWN_RELAY_DOMAINS       = (process.env.KNOWN_RELAYS || '').split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean);
-// X1NS REST API — used server-side for name ownership verification.
-// Client-facing X1NS lookups are always proxied through /api/x1ns/* to preserve client IP privacy.
+// X1NS REST API — used as fallback for availability checks only (not ownership verification).
+// Ownership verification uses on-chain SPL Name Service (trustless, no third-party dependency).
+// Client-facing lookups are always proxied through /api/x1ns/* to preserve client IP privacy.
 const X1NS_API = 'https://api.x1ns.xyz';
 // BOOTSTRAP_RELAYS: initial seed list for peer discovery. Falls back to KNOWN_RELAYS for backward compat.
 // Once relay-peers.json is populated, these are just seeds — the peer list grows dynamically.
@@ -112,6 +135,10 @@ const MAX_RELAY_PEERS           = Math.min(64, Math.max(8, parseInt(process.env.
 // UI_ONLY=true: serve static files only; disable relay WebSocket + API endpoints.
 // Use this when hosting the canonical UI without operating a relay backend.
 const UI_ONLY = process.env.UI_ONLY === 'true';
+// UPSTREAM_FRONTEND_URL: when set, redirect / and /index.html to the canonical frontend.
+// Third-party relay operators set this to https://kryptark.com so users always load
+// the verified frontend rather than a relay-local copy.
+const UPSTREAM_FRONTEND_URL = process.env.UPSTREAM_FRONTEND_URL || '';
 // RELAY_MODE=true (or `node server.js relay`): relay-only mode — no chat UI served.
 // All relay API, WebSocket, IPFS CDN, and federation endpoints remain active.
 // Use this to run a pure relay node without the xchat web app.
@@ -349,17 +376,59 @@ function b58decodeServer(str) {
     return Buffer.from([...Array(leading).fill(0), ...bytes]);
 }
 
-// Fetch the owner wallet address (base58) for an X1NS domain via the X1NS REST API.
-// Routes through proxyFetch so outbound requests use the relay's IP, not the caller's.
+// Fetch the owner wallet address (base58) for an X1NS domain.
+// Verifies on-chain via the official SPL Name Service mainnet program — trustless,
+// no dependency on api.x1ns.xyz uptime. Falls back to REST API if on-chain lookup fails.
+//
+// SPL Name Service PDA derivation for "alice.x1":
+//   hash  = sha256("SPL Name Service" + "alice")      ← label only, no TLD
+//   seeds = [hash, zero32, tld_root_account_bytes]
+//   PDA   = findProgramAddressSync(seeds, SPL_NAME_SERVICE_ID)
+//   Account layout: [32 parent][32 owner][32 class][...data]
+//   Owner = bytes 32–64
 async function fetchX1nsOwner(name) {
     if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(name)) return null;
+    const lower  = name.toLowerCase();
+    const dotIdx = lower.lastIndexOf('.');
+    const label  = lower.slice(0, dotIdx);
+    const tld    = lower.slice(dotIdx + 1);
+    const tldRoot = X1_TLD_ROOTS[tld];
+    if (!tldRoot) return null;
+
+    // ── On-chain verification (authoritative) ────────────────────────────────
     try {
-        const url = `${X1NS_API}/api/resolve/${encodeURIComponent(name)}`;
+        const hash         = crypto.createHash('sha256').update('SPL Name Service' + label).digest();
+        const tldRootBytes = b58decodeServer(tldRoot);
+        const [nameAccount] = PublicKey.findProgramAddressSync(
+            [hash, Buffer.alloc(32), Buffer.from(tldRootBytes)],
+            new PublicKey(SPL_NAME_SERVICE_ID)
+        );
+        const rpcBody = Buffer.from(JSON.stringify({
+            jsonrpc: '2.0', id: 1,
+            method:  'getAccountInfo',
+            params:  [nameAccount.toBase58(), { encoding: 'base64', commitment: 'confirmed' }],
+        }));
+        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_PUB, {
+            method: 'POST', reqBody: rpcBody,
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            timeout: 8000,
+        });
+        if (statusCode === 200) {
+            const resp = JSON.parse(body.toString('utf8'));
+            if (resp?.result?.value?.data?.[0]) {
+                const raw = Buffer.from(resp.result.value.data[0], 'base64');
+                if (raw.length >= 64) return _b58Encode(raw.slice(32, 64));
+            }
+        }
+    } catch (_) { /* fall through to REST API fallback */ }
+
+    // ── REST API fallback ────────────────────────────────────────────────────
+    try {
+        const url = `${X1NS_API}/api/resolve/${encodeURIComponent(lower)}`;
         if (isPrivateUrl(url)) return null;
         const { body, statusCode } = await proxyFetch(url, { timeout: 8000 });
         if (statusCode !== 200) return null;
         const data = JSON.parse(body.toString('utf8'));
-        // Handle multiple possible response shapes
         const addr = data.address || data.owner || data.pubkey || data.data || data.result;
         return (typeof addr === 'string' && addr.length >= 32) ? addr : null;
     } catch (_) { return null; }
@@ -826,7 +895,7 @@ app.use((req, res, next) => {
         "script-src 'self' 'unsafe-inline' https://esm.run https://cdn.jsdelivr.net https://esm.sh",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "connect-src 'self' https: wss: https://rpc.testnet.x1.xyz wss://rpc.testnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
+        "connect-src 'self' https: wss: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
         "img-src 'self' data: blob: https:",
         "media-src blob:",
         "frame-ancestors 'none'",
@@ -898,6 +967,9 @@ if (!RELAY_MODE) {
     };
     app.use('/xchat3', express.static(join(__dirname, 'public'), staticOpts));
     app.use('/xchat2', express.static(join(__dirname, 'public'), staticOpts));
+    if (UPSTREAM_FRONTEND_URL) {
+        app.get(['/', '/index.html'], (req, res) => res.redirect(302, UPSTREAM_FRONTEND_URL));
+    }
     app.use(express.static(join(__dirname, 'public'), staticOpts));
 } else {
     // Relay mode: serve a minimal JSON status page at /
@@ -949,7 +1021,7 @@ async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
             method: 'getAccountInfo',
             params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
         }));
-        const { statusCode, body } = await proxyFetch(X1_TESTNET_RPC_PUB, {
+        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_PUB, {
             method: 'POST',
             reqBody: rpcBody,
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -1392,6 +1464,124 @@ app.get('/api/agents/:contactId', (req, res) => {
     res.json(agent);
 });
 
+// ─── User Faucet — soft-wallet onboarding ─────────────────────────────────────
+
+// Rate limit: max 3 claims per IP per day, tracked separately from general API limits.
+const faucetRateMap = new Map(); // ip → { date: 'YYYY-MM-DD', count: number }
+function faucetRateLimit(ip) {
+    const today = new Date().toISOString().slice(0, 10);
+    let e = faucetRateMap.get(ip);
+    if (!e || e.date !== today) { e = { date: today, count: 0 }; faucetRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= 3;
+}
+
+// POST /api/faucet/claim
+// Body: { faucetTx: base64, anchorTx: base64 }
+//   faucetTx  — partially-signed claim_user_airdrop tx for X1 mainnet (wallet signed, relay feePayer)
+//   anchorTx  — partially-signed xchat-id-v2 anchor tx for X1 testnet (wallet signed, relay feePayer)
+// Both txs must have relay's faucetPayer pubkey as feePayer.
+// Relay adds feePayer signature to each, submits both.
+app.post('/api/faucet/claim', async (req, res) => {
+    if (!faucetPayerKeypair) return res.status(503).json({ error: 'Faucet not configured on this relay' });
+
+    const ip = req.socket.remoteAddress;
+    if (!faucetRateLimit(ip)) return res.status(429).json({ error: 'Too many requests — try again tomorrow' });
+
+    const { faucetTx: faucetTxB64, anchorTx: anchorTxB64 } = req.body || {};
+    if (!faucetTxB64 || !anchorTxB64) return res.status(400).json({ error: 'faucetTx and anchorTx required' });
+
+    try {
+        const faucetTxBuf = Buffer.from(faucetTxB64, 'base64');
+        const anchorTxBuf = Buffer.from(anchorTxB64, 'base64');
+
+        if (faucetTxBuf.length > 4096 || anchorTxBuf.length > 4096)
+            return res.status(400).json({ error: 'Transaction too large' });
+
+        // Deserialize and validate both txs
+        const faucetTx = Transaction.from(faucetTxBuf);
+        const anchorTx = Transaction.from(anchorTxBuf);
+
+        // Security: verify faucetTx has exactly 1 instruction targeting the correct program.
+        // Reject any tx with extra instructions — attacker could add fund-draining instructions
+        // that the relay would co-sign along with the faucet instruction.
+        if (faucetTx.instructions.length !== 1)
+            return res.status(400).json({ error: 'faucetTx must have exactly 1 instruction' });
+        const faucetIx = faucetTx.instructions[0];
+        if (faucetIx.programId.toBase58() !== USER_FAUCET_PROGRAM_ID)
+            return res.status(400).json({ error: 'Invalid faucet program' });
+
+        // Security: verify anchorTx has exactly 2 instructions (anchor + memo).
+        // Same reason: reject any extra instructions before relay co-signs.
+        if (anchorTx.instructions.length !== 2)
+            return res.status(400).json({ error: 'anchorTx must have exactly 2 instructions (anchor + memo)' });
+        const anchorIx = anchorTx.instructions[0];
+        if (anchorIx.programId.toBase58() !== XCHAT_PQ_V2_PROGRAM_ID)
+            return res.status(400).json({ error: 'Invalid anchor program' });
+        const memoIx = anchorTx.instructions[1];
+        if (memoIx.programId.toBase58() !== 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
+            return res.status(400).json({ error: 'anchorTx instruction[1] must be Memo program' });
+
+        // Security: verify both txs have relay's feePayer set
+        const expectedPayer = faucetPayerKeypair.publicKey.toBase58();
+        if (faucetTx.feePayer?.toBase58() !== expectedPayer)
+            return res.status(400).json({ error: 'faucetTx feePayer mismatch' });
+        if (anchorTx.feePayer?.toBase58() !== expectedPayer)
+            return res.status(400).json({ error: 'anchorTx feePayer mismatch' });
+
+        // Add relay feePayer signature to both txs
+        faucetTx.partialSign(faucetPayerKeypair);
+        anchorTx.partialSign(faucetPayerKeypair);
+
+        // Submit faucet tx to X1 mainnet
+        const mainnetConn = new Connection(X1_MAINNET_RPC_PUB, 'confirmed');
+        let faucetTxSig;
+        try {
+            faucetTxSig = await mainnetConn.sendRawTransaction(
+                faucetTx.serialize(), { preflightCommitment: 'confirmed' }
+            );
+            console.log('[Faucet] claim_user_airdrop submitted:', faucetTxSig.slice(0, 12));
+        } catch (e) {
+            // AlreadyClaimed (6000) is OK — user already has mainnet XNT
+            if (e.message?.includes('AlreadyClaimed') || e.message?.includes('already in use')) {
+                faucetTxSig = null;
+                console.log('[Faucet] Already claimed for this wallet — skipping mainnet tx');
+            } else {
+                throw e;
+            }
+        }
+
+        // Submit anchor tx to X1 mainnet and wait for confirmation
+        // (relay verifies PDA on POST /api/identity — must confirm before returning)
+        let anchorTxSig;
+        try {
+            const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
+            anchorTxSig = await mainnetConn.sendRawTransaction(
+                anchorTx.serialize(), { preflightCommitment: 'confirmed' }
+            );
+            console.log('[Faucet] xchat-id-v2 anchor submitted:', anchorTxSig.slice(0, 12));
+            await mainnetConn.confirmTransaction(
+                { signature: anchorTxSig, blockhash, lastValidBlockHeight }, 'confirmed'
+            );
+            console.log('[Faucet] xchat-id-v2 anchor confirmed:', anchorTxSig.slice(0, 12));
+        } catch (e) {
+            // PDA already exists = identity already anchored — not an error
+            if (e.message?.includes('already in use')) {
+                anchorTxSig = null;
+                console.log('[Faucet] Identity already anchored — skipping mainnet tx');
+            } else {
+                throw e;
+            }
+        }
+
+        res.json({ ok: true, faucetTxSig, anchorTxSig });
+
+    } catch (e) {
+        console.error('[Faucet] claim error:', e.message);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // ─── Agent bootstrap manifest ──────────────────────────────────────────────────
 
 // GET /.well-known/xchat-agent.json — machine-readable onboarding for AI agents.
@@ -1425,7 +1615,7 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
                 '5. Connect to the WebSocket and complete Ed25519 challenge-response auth',
                 '6. Optionally POST /api/agents/register to appear in the agent directory',
             ],
-            identity_message:    'XChat Post-Quantum Identity',
+            identity_message:    'Kryptark Post-Quantum Identity',
             identity_derivation: 'HKDF-SHA256(walletSig, "", "xchat-pq-v1-mlkem768", 64) → ML-KEM-768; HKDF-SHA256(walletSig, "", "xchat-pq-v1-signing", 32) → Ed25519',
             contact_id:          'HKDF-SHA256(signPrivKey, "", "xchat-contact-id-v1", 32) base58',
         },
@@ -1443,8 +1633,8 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
         },
         identity_program: {
             id:      XCHAT_PQ_V2_PROGRAM_ID,
-            rpc:     X1_TESTNET_RPC_PUB,
-            network: 'x1-testnet',
+            rpc:     X1_MAINNET_RPC_PUB,
+            network: 'x1-mainnet',
         },
         crypto: {
             key_exchange:  'ML-KEM-768 (@noble/post-quantum)',
@@ -1480,12 +1670,23 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
 
 // ─── Per-IP rate limiters ─────────────────────────────────────────────────────
 
-// General API rate map (relay, signal, bookmarks, etc.)
+// General API rate map (relay, bookmarks, etc.)
 const apiRateMap = new Map();
 function apiRateLimit(ip, limitPerMin = 120) {
     const now = Date.now();
     let e = apiRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; apiRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= limitPerMin;
+}
+
+// Dedicated rate map for /api/signal — isolated so call-signal flooding cannot
+// exhaust the general API budget and knock out other endpoints for the same IP.
+const signalRateMap = new Map();
+function signalRateLimit(ip, limitPerMin = 30) {
+    const now = Date.now();
+    let e = signalRateMap.get(ip);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; signalRateMap.set(ip, e); }
     e.count++;
     return e.count <= limitPerMin;
 }
@@ -1507,6 +1708,7 @@ setInterval(() => {
     const now = Date.now();
     for (const [ip, e] of apiRateMap)      if (now - e.ts > 60_000) apiRateMap.delete(ip);
     for (const [ip, e] of identityRateMap) if (now - e.ts > 60_000) identityRateMap.delete(ip);
+    for (const [ip, e] of signalRateMap)   if (now - e.ts > 60_000) signalRateMap.delete(ip);
 }, 60_000);
 
 function getClientIp(req) {
@@ -1705,8 +1907,9 @@ if (TRUSTED_RELAY_DOMAINS.size > 0)
     console.log(`[Federation] Allowlist active: ${[...TRUSTED_RELAY_DOMAINS].join(', ')}`);
 
 // Sovereign program ID for on-chain relay registry lookups
+// TODO: deploy xchat_sovereign to X1 mainnet; update this ID when done.
 const XCHAT_SOVEREIGN_PROGRAM_ID = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
-const X1_TESTNET_RPC             = 'https://rpc.testnet.x1.xyz';
+const X1_TESTNET_RPC             = X1_MAINNET_RPC_PUB; // relay registry uses mainnet
 
 // ── Solana PDA derivation (server-side, no @solana/web3.js dependency) ─────────
 // Used to derive relay registry PDA addresses for on-chain pubkey verification.
@@ -1762,12 +1965,12 @@ function _b58Encode(buf) {
     return s;
 }
 
-// Lightweight JSON-RPC call to the X1 testnet (bypasses proxyFetch — RPC is a trusted node).
+// Lightweight JSON-RPC call to X1 mainnet (bypasses proxyFetch — RPC is a trusted node).
 function _rpcCall(method, params) {
     return new Promise((resolve, reject) => {
         const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
         const req  = httpsModule.request(
-            { hostname: 'rpc.testnet.x1.xyz', path: '/', method: 'POST',
+            { hostname: 'rpc.mainnet.x1.xyz', path: '/', method: 'POST',
               headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
               timeout: 8000 },
             res => { const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); } }); }
@@ -2719,7 +2922,7 @@ async function fetchManifestForCid(cid) {
 
     // Fetch from IPFS gateway
     const manifestUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}/manifest.json`;
-    const { body, statusCode } = await proxyFetch(manifestUrl, { method: 'POST', timeout: 12000 });
+    const { body, statusCode } = await proxyFetch(manifestUrl, { method: 'POST', timeout: 12000, maxBytes: 1024 * 1024 });
     if (statusCode !== 200) throw new Error(`Manifest fetch returned ${statusCode}`);
     const manifest = JSON.parse(body.toString('utf8'));
     const hash     = crypto.createHash('sha256').update(body).digest('hex');
@@ -2788,9 +2991,10 @@ app.get('/api/content/:cid/*', async (req, res) => {
             // Continue without hash verification if manifest unavailable
         }
 
-        // Fetch the file
+        // Fetch the file — cap at 50 MB to prevent OOM from oversized IPFS blobs
+        const CDN_MAX_FILE_BYTES = 50 * 1024 * 1024;
         const fileUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
-        const { body: fileData, statusCode: fileSC } = await proxyFetch(fileUrl, { method: 'POST', timeout: 20000 });
+        const { body: fileData, statusCode: fileSC } = await proxyFetch(fileUrl, { method: 'POST', timeout: 20000, maxBytes: CDN_MAX_FILE_BYTES });
         if (fileSC !== 200) {
             return res.status(502).json({ error: `IPFS gateway returned ${fileSC}` });
         }
@@ -3133,7 +3337,7 @@ app.get('/x1dns/:domain', async (req, res) => {
     let indexBytes;
     try {
         const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/index.html')}`;
-        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000 });
+        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000, maxBytes: 50 * 1024 * 1024 });
         if (statusCode !== 200) throw new Error(`IPFS returned ${statusCode}`);
         indexBytes = body;
     } catch (e) {
@@ -3252,7 +3456,7 @@ app.get('/x1dns/:domain/*', async (req, res) => {
     let fileData;
     try {
         const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
-        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000 });
+        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000, maxBytes: 50 * 1024 * 1024 });
         if (statusCode !== 200) return res.status(502).send('IPFS fetch failed');
         fileData = body;
     } catch (e) {
@@ -3315,6 +3519,7 @@ app.get('/api/relay/info', (req, res) => {
         prefetchQueue:          prefetchInFlight.size,
         cacheHitRate:           totalRequests > 0 ? Math.round(cacheHits / totalRequests * 1000) / 1000 : null,
         gossipAnnouncementsSeen,
+        faucetPayer: faucetPayerKeypair ? faucetPayerKeypair.publicKey.toBase58() : null,
     });
 });
 
@@ -3593,7 +3798,7 @@ app.post('/api/relay/inbound', async (req, res) => {
 // forged call invitations, and unauthenticated STUN IP extraction from recipients.
 
 app.post('/api/signal', (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!signalRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { from, to, signal, sig, timestamp } = req.body;
     if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
     if (typeof from !== 'string' || typeof to !== 'string' || typeof signal !== 'object')
@@ -3620,7 +3825,7 @@ app.post('/api/signal', (req, res) => {
 
 // ─── Privacy proxy ────────────────────────────────────────────────────────────
 
-function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0, rejectUnauthorized = true } = {}) {
+function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0, rejectUnauthorized = true, maxBytes = 0 } = {}) {
     if (_depth > 5) return Promise.reject(new Error('too many redirects'));
     if (isPrivateUrl(url)) return Promise.reject(new Error('forbidden'));
     return new Promise((resolve, reject) => {
@@ -3641,12 +3846,29 @@ function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBod
             if ([301,302,303,307,308].includes(resp.statusCode) && resp.headers.location && method === 'GET') {
                 const next = new URL(resp.headers.location, url).toString();
                 resp.resume();
-                proxyFetch(next, { timeout, headers, method: 'GET', _depth: _depth + 1 })
+                proxyFetch(next, { timeout, headers, method: 'GET', _depth: _depth + 1, maxBytes })
                     .then(resolve).catch(reject);
                 return;
             }
+            // Enforce response size cap — reject early if Content-Length already exceeds limit
+            if (maxBytes > 0) {
+                const cl = parseInt(resp.headers['content-length'] || '0', 10);
+                if (cl > maxBytes) {
+                    req.destroy();
+                    return reject(new Error(`Response too large: Content-Length ${cl} > ${maxBytes}`));
+                }
+            }
             const chunks = [];
-            resp.on('data', c => chunks.push(c));
+            let received = 0;
+            resp.on('data', c => {
+                received += c.length;
+                if (maxBytes > 0 && received > maxBytes) {
+                    req.destroy();
+                    reject(new Error(`Response too large: streamed ${received} > ${maxBytes}`));
+                    return;
+                }
+                chunks.push(c);
+            });
             resp.on('end', () => resolve({ statusCode: resp.statusCode, headers: resp.headers, body: Buffer.concat(chunks) }));
         });
         req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
@@ -3701,7 +3923,7 @@ app.get('/api/proxy', async (req, res) => {
     } catch { return res.status(400).json({ error: 'Invalid URL' }); }
     if (isPrivateUrl(raw)) return res.status(403).json({ error: 'Forbidden' });
     for (const p of TRACKING_PARAMS) targetUrl.searchParams.delete(p);
-    proxyFetch(targetUrl.toString(), { timeout: 10000 })
+    proxyFetch(targetUrl.toString(), { timeout: 10000, maxBytes: 10 * 1024 * 1024 })
         .then(({ statusCode, headers, body }) => {
             res.setHeader('Content-Type', headers['content-type'] || 'application/octet-stream');
             res.setHeader('X-Proxied-By', 'xChat-Privacy-Proxy');
@@ -3748,9 +3970,10 @@ app.get('/api/og', async (req, res) => {
             });
         }
 
-        // All other URLs: scrape OG / Twitter Card meta tags
+        // All other URLs: scrape OG / Twitter Card meta tags — cap at 2 MB (meta tags are in <head>)
         const { body: htmlBuf } = await proxyFetch(raw, {
             timeout: 8000,
+            maxBytes: 2 * 1024 * 1024,
             headers: {
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'en-US,en;q=0.9',

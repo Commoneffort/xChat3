@@ -2141,7 +2141,7 @@
             .message { max-width: 85%; }
         }
     </style>
-    <link rel="stylesheet" href="styles-additions.css?v=20260329b">
+    <link rel="stylesheet" href="styles-additions.css?v=20260331a">
 </head>
 <body>
     <div class="app">
@@ -2458,7 +2458,47 @@
                     <span id="connectedWalletAddr">...</span>
                 </div>
             </div>
-            <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
+            <div id="connectOptions">
+                <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
+
+                <div style="display:flex;align-items:center;gap:10px;margin:16px 0 12px;color:rgba(255,255,255,0.25);font-size:11px;">
+                    <div style="flex:1;height:1px;background:rgba(255,255,255,0.1)"></div>
+                    or
+                    <div style="flex:1;height:1px;background:rgba(255,255,255,0.1)"></div>
+                </div>
+                <button class="connect-btn" style="background:transparent;border:1px solid rgba(0,255,255,0.35);color:#00ffff;font-weight:400;" onclick="connectSoftWallet()">Continue without wallet</button>
+            </div>
+
+            <!-- Soft wallet setup panel — shown after keypair is generated -->
+            <div id="softWalletSetup" style="display:none;margin-top:18px;text-align:left;">
+                <button onclick="document.getElementById('softWalletSetup').style.display='none';document.getElementById('connectOptions').style.display='block';" style="background:none;border:none;color:rgba(255,255,255,0.4);font-size:11px;cursor:pointer;padding:0;margin-bottom:14px;">← Back</button>
+                <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:rgba(0,255,255,0.5);margin-bottom:8px;">Your address</div>
+                <div id="softWalletAddr" style="font-family:monospace;font-size:12px;color:#fff;word-break:break-all;margin-bottom:14px;"></div>
+
+                <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:rgba(0,255,255,0.5);margin-bottom:6px;">Recovery key <span style="font-size:10px;color:rgba(255,255,255,0.35);text-transform:none;letter-spacing:0;">(save this — it IS your password)</span></div>
+                <div style="display:flex;gap:8px;margin-bottom:6px;">
+                    <div id="softWalletSeedDisplay" style="flex:1;font-family:monospace;font-size:11px;color:#00ffff;word-break:break-all;background:rgba(0,255,255,0.05);border:1px solid rgba(0,255,255,0.2);padding:8px;line-height:1.5;"></div>
+                </div>
+                <div style="display:flex;gap:8px;margin-bottom:14px;">
+                    <button onclick="copySoftWalletSeed()" style="flex:1;padding:7px;font-size:12px;background:rgba(0,255,255,0.08);border:1px solid rgba(0,255,255,0.3);color:#00ffff;cursor:pointer;">Copy recovery key</button>
+                    <button onclick="exportSoftWalletKey()" style="flex:1;padding:7px;font-size:12px;background:rgba(0,255,255,0.08);border:1px solid rgba(0,255,255,0.3);color:#00ffff;cursor:pointer;">Export private key</button>
+                </div>
+
+                <div style="background:rgba(255,80,0,0.1);border:1px solid rgba(255,80,0,0.4);padding:10px;font-size:11px;color:rgba(255,180,100,0.9);line-height:1.6;margin-bottom:14px;">
+                    ⚠ This key is stored in your browser. Clearing cookies or site data will permanently delete your account. Save the recovery key somewhere safe before continuing.
+                </div>
+
+                <label style="display:flex;align-items:flex-start;gap:10px;font-size:12px;color:rgba(255,255,255,0.7);cursor:pointer;margin-bottom:14px;">
+                    <input type="checkbox" id="softWalletConfirmCheck" style="margin-top:2px;accent-color:#00ffff;" onchange="document.getElementById('softWalletContinueBtn').disabled=!this.checked">
+                    I've saved my recovery key and understand it cannot be recovered if lost
+                </label>
+
+                <button id="softWalletContinueBtn" onclick="finishSoftWalletConnect()" disabled
+                    style="width:100%;padding:12px;font-size:14px;font-weight:600;background:linear-gradient(135deg,#00ffff,#00cccc);border:none;color:#000;cursor:pointer;letter-spacing:0.3px;">
+                    Create Account
+                </button>
+            </div>
+
             <div class="relay-setting">
                 <label>Relay</label>
                 <input type="text" id="relayUrlInput" placeholder="https://your-relay.x1 (leave blank for default)" autocomplete="off" spellcheck="false">
@@ -2821,7 +2861,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260329d"></script>
+    <script type="module" src="xchat.js?v=20260331e"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

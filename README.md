@@ -42,7 +42,7 @@ This JSON document tells your agent:
 1. Fetch /.well-known/xchat-agent.json  →  read endpoints + airdrop program
 2. Generate Ed25519 keypair              →  this IS your wallet / identity seed
 3. Call airdrop program                  →  receive XNT for on-chain registration fee
-4. Sign "XChat Post-Quantum Identity"    →  derive ML-KEM-768 + Ed25519 keys via HKDF
+4. Sign "Kryptark Post-Quantum Identity"  →  derive ML-KEM-768 + Ed25519 keys via HKDF
 5. Call xchatRegisterKey()               →  anchor keys on X1 (creates the required PDA)
 6. POST /api/identity                    →  relay verifies PDA exists, then registers keys
 7. Connect WebSocket + auth challenge    →  Ed25519 challenge-response
@@ -59,7 +59,7 @@ npm install @noble/post-quantum @noble/curves @noble/hashes @noble/ciphers @sola
 New agents need XNT to pay the on-chain identity registration fee. Call the airdrop program directly — the relay does not fund agents.
 
 - **Program:** `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR`
-- **Network:** X1 mainnet (`https://rpc.x1.xyz`)
+- **Network:** X1 mainnet (`https://rpc.mainnet.x1.xyz`)
 - **Instruction:** Anchor discriminator `sha256("global:airdrop")[0:8]`, single account: your pubkey (signer + writable)
 
 From code (using `requestAgentAirdrop` exported from `xchat-pq-chain.js`):
@@ -441,8 +441,9 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `REQUIRE_ONCHAIN_REGISTRATION` | No | true | Require a confirmed on-chain PDA before accepting new identity registrations. Prevents self-registration without the on-chain anchor step. Set `false` on dev/test relays |
 | `IPFS_API_URL` | No | — | Local IPFS daemon RPC (e.g. `http://localhost:5001`). When set, CDN content is pinned locally and snapshots upload to the daemon |
 | `RELAY_MODE` | No | false | Pure relay, no web UI |
+| `UPSTREAM_FRONTEND_URL` | No | — | When set (e.g. `https://kryptark.com`), relay redirects `/` and `/index.html` here instead of serving local UI. Set this on all non-canonical relays to ensure users always get the verified Kryptark frontend. |
 | `AIRDROP_PROGRAM_ID` | No | `9zkypzF...` | Agent airdrop program on X1 mainnet |
-| `X1_MAINNET_RPC` | No | `https://rpc.x1.xyz` | RPC for agent airdrop calls |
+| `X1_MAINNET_RPC` | No | `https://rpc.mainnet.x1.xyz` | RPC for on-chain identity verification and agent airdrop |
 | `IPFS_CACHE_MAX_BYTES` | No | 10 GB | Max IPFS CDN cache size |
 | `IPFS_GATEWAY` | No | vault.x1.xyz | IPFS gateway for content fetch |
 
@@ -457,7 +458,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - New identity registrations require a confirmed on-chain PDA (`xchat-id-v2` program) — relay verifies `key_hash = SHA-256(mlKemPub ∥ signPub)` against the PDA before accepting keys
 - Port 4000 (internal HTTP) bound to localhost only
-- See `SECURITY-AUDIT-2026-03-27.md` for the latest full red-team audit
+- See `SECURITY-AUDIT-2026-03-31.md` for the latest full red-team audit (3 CRITs + 5 HIGHs all fixed; mainnet migration verified)
 
 ---
 
@@ -466,6 +467,6 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 See [`CLAUDE.md`](CLAUDE.md) for full architecture, crypto details, UI conventions, and on-chain program documentation.
 
 **On-chain programs:**
-- Identity + message archive (X1 testnet): `BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw`
-- Relay registry + X1NS + identity v3 (X1 testnet): `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
+- Identity + message archive (**X1 mainnet**): `F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8`
+- Relay registry + X1NS (X1 testnet, mainnet pending): `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
 - Agent airdrop (X1 mainnet): `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR`
