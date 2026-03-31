@@ -494,8 +494,19 @@ async function xchatRegisterKey(wallet, identity, provider) {
     // Key distribution uses the relay (persisted to disk). On-chain stores only
     // a 32-byte contactId commitment for censorship-resistant identity anchoring.
     // contactId is wallet-unlinkable — derived from signPrivKey, not from wallet address.
+
+    // Announce first — may be rejected by relay if REQUIRE_ONCHAIN_REGISTRATION=true and
+    // PDA not yet created (new user). Error is silently swallowed; we re-announce after anchor.
     await relayAnnounceIdentity(identity.contactIdB58, identity);
-    await xchatAnchorIdentity(wallet, identity, provider);
+
+    const anchored = await xchatAnchorIdentity(wallet, identity, provider);
+
+    // For new users: first announce may have been rejected (no PDA yet). Re-announce now that
+    // the PDA exists, so the relay can verify and store the identity.
+    if (anchored === true) {
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
+    }
+
     // NOTE: xchatAnchorIdentityV3 is intentionally NOT called here.
     // The v3 PDA uses contactId as the public PDA seed, which would link
     // wallet → contactId on-chain — breaking the core privacy property
@@ -558,12 +569,18 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
 
     const contactIdBytes = b58decode(identity.contactIdB58);
 
-    // Check if already anchored with same key hash.
+    // Check if already anchored. Allow login if PDA exists (any keyHash) — prevents re-anchor
+    // loops after IDENTITY_MSG migrations where the on-chain program rejects duplicate inits.
     // If the RPC lookup fails (network error), return false — non-blocking for returning users.
+    let existingPda = null;
     try {
-        const existing = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3);
-        if (existing && b64encode(existing.keyHash) === b64encode(keyHash)) {
-            console.log('[Anchor] Identity already on-chain');
+        existingPda = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3);
+        if (existingPda) {
+            if (b64encode(existingPda.keyHash) === b64encode(keyHash)) {
+                console.log('[Anchor] Identity already on-chain with matching keyHash');
+            } else {
+                console.warn('[Anchor] PDA exists but keyHash mismatch — keys rotated, login allowed');
+            }
             return true;
         }
     } catch (_) {
@@ -571,7 +588,7 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
         return false;
     }
 
-    // Not yet registered — anchor is required. Throws on failure (e.g. insufficient XNT).
+    // No PDA yet — anchor is required. Throws on failure (e.g. insufficient XNT).
     if (!provider) {
         // Soft wallet: anchor was submitted via /api/faucet/claim — skip here.
         throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
