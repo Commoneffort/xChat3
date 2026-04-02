@@ -820,7 +820,7 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3)
     const poolPk     = new PublicKey(USER_FAUCET_POOL_PUBKEY);
 
     const [userPda] = PublicKey.findProgramAddressSync(
-        [Buffer.from('user'), walletPk.toBuffer()],
+        [strToBytes('user'), walletPk.toBytes()],
         programPk
     );
 
@@ -877,7 +877,7 @@ export async function requestAgentAirdrop(agentKeypair, rpcUrl) {
     const ix = new TransactionInstruction({
         programId: programPk,
         keys: [{ pubkey: agentPubkey, isSigner: true, isWritable: true }],
-        data: Buffer.from(discriminator),
+        data: discriminator,
     });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
