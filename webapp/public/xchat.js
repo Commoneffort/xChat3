@@ -5254,6 +5254,35 @@ window.copySoftWalletSeed = function() {
 
 // Full soft-wallet onboarding: generate keypair, show seed UI, claim faucet, register on-chain.
 window.connectSoftWallet = async function() {
+    // If a seed already exists (e.g. after logout), resume the same account silently.
+    const existingSeed = getSoftWalletSeed();
+    if (existingSeed) {
+        try {
+            const { ed25519 } = await import('@noble/curves/ed25519');
+            const web3 = await getWeb3();
+            const keypair = web3.Keypair.fromSeed(existingSeed);
+            const walletAddress = keypair.publicKey.toBase58();
+            const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+            const sigBytes = ed25519.sign(msgBytes, existingSeed);
+            const identity = deriveIdentity(sigBytes);
+            state.wallet        = walletAddress;
+            state.walletKeypair = keypair;
+            state.walletProvider = null;
+            state.pqIdentity    = identity;
+            saveIdentityToSession(identity);
+            localStorage.setItem('x1msg-wallet', walletAddress);
+            await relayAnnounceIdentity(identity.contactIdB58, identity);
+            _completeSoftWalletLogin();
+            connectSSE();
+            initArchive();
+            anchorPendingCids().catch(() => {});
+            return;
+        } catch (e) {
+            console.warn('[SoftWallet] Resume failed, proceeding to new account setup:', e.message);
+            // Fall through to new account creation
+        }
+    }
+
     const { ed25519 } = await import('@noble/curves/ed25519');
     const web3 = await getWeb3();
     const { Keypair } = web3;
@@ -5594,13 +5623,16 @@ window.disconnectWallet = async function() {
     state.claimSigs.clear();
     clearXChatPQSession();
 
-    // Clear wallet address from localStorage and sig from sessionStorage
+    // Clear wallet address from localStorage and sig from sessionStorage.
+    // For soft wallets: keep x1msg-wallet so tryAutoReconnect can restore the same
+    // account after logout — the seed already persists in SOFT_SEED_KEY.
     const cachedWallet = localStorage.getItem('x1msg-wallet');
+    const isSoftWallet = !!localStorage.getItem(SOFT_SEED_KEY);
     if (cachedWallet) {
-        localStorage.removeItem('x1msg-wallet');
+        if (!isSoftWallet) localStorage.removeItem('x1msg-wallet');
         sessionStorage.removeItem(`x1msg-sig-${cachedWallet}`);
     }
-    // Clear soft wallet flag (keep seed so user can re-login without re-saving key)
+    // Clear soft wallet active flag (seed kept so same account is restored on next login)
     localStorage.removeItem(SOFT_FLAG_KEY);
 
     // Reset UI
