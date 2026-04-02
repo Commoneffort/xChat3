@@ -2461,12 +2461,34 @@
             <div id="connectOptions">
                 <button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>
 
-                <div style="display:flex;align-items:center;gap:10px;margin:16px 0 12px;color:rgba(255,255,255,0.25);font-size:11px;">
+                <!-- Passkey sign-in button — shown only when a passkey-protected account is detected -->
+                <button class="connect-btn" id="passkeyLoginBtn" style="display:none;margin-top:10px;background:transparent;border:1px solid rgba(0,255,255,0.6);color:#00ffff;font-weight:600;" onclick="passkeyLogin()">🔑 Sign in with Face ID / Fingerprint</button>
+
+                <div class="connect-divider" style="display:flex;align-items:center;gap:10px;margin:16px 0 12px;color:rgba(255,255,255,0.25);font-size:11px;">
                     <div style="flex:1;height:1px;background:rgba(255,255,255,0.1)"></div>
                     or
                     <div style="flex:1;height:1px;background:rgba(255,255,255,0.1)"></div>
                 </div>
                 <button class="connect-btn" style="background:transparent;border:1px solid rgba(0,255,255,0.35);color:#00ffff;font-weight:400;" onclick="connectSoftWallet()">Continue without wallet</button>
+                <button class="connect-btn" style="background:transparent;border:none;color:rgba(255,255,255,0.35);font-weight:400;font-size:11px;margin-top:6px;" onclick="document.getElementById('recoveryPanel').style.display='block';document.getElementById('connectOptions').style.display='none';">Restore from recovery key</button>
+            </div>
+
+            <!-- Recovery key import panel -->
+            <div id="recoveryPanel" style="display:none;margin-top:18px;text-align:left;">
+                <button onclick="document.getElementById('recoveryPanel').style.display='none';document.getElementById('connectOptions').style.display='block';" style="background:none;border:none;color:rgba(255,255,255,0.4);font-size:11px;cursor:pointer;padding:0;margin-bottom:14px;">← Back</button>
+                <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.1em;color:rgba(0,255,255,0.5);margin-bottom:8px;">Recovery key</div>
+                <textarea id="recoveryKeyInput" rows="3" placeholder="Paste your recovery key here" style="width:100%;box-sizing:border-box;background:rgba(0,255,255,0.04);border:1px solid rgba(0,255,255,0.2);color:#fff;font-family:monospace;font-size:12px;padding:8px;resize:none;outline:none;"></textarea>
+                <button id="recoveryImportBtn" onclick="importRecoveryKey()" style="width:100%;margin-top:10px;padding:11px;font-size:13px;font-weight:600;background:linear-gradient(135deg,#00ffff,#00cccc);border:none;color:#000;cursor:pointer;">Import Account</button>
+            </div>
+
+            <!-- Passkey offer panel — shown after new account creation or recovery import -->
+            <div id="passkeyOfferPanel" style="display:none;margin-top:18px;text-align:left;">
+                <div style="font-size:13px;font-weight:600;color:#fff;margin-bottom:10px;">Protect your account</div>
+                <div style="font-size:12px;color:rgba(255,255,255,0.6);line-height:1.6;margin-bottom:16px;">
+                    Your device supports biometric authentication. Lock your account with Face ID or fingerprint so the key is never stored in plaintext on this device.
+                </div>
+                <button id="passkeyOfferBtn" onclick="passkeyOfferAccept()" style="width:100%;padding:11px;font-size:13px;font-weight:600;background:linear-gradient(135deg,#00ffff,#00cccc);border:none;color:#000;cursor:pointer;margin-bottom:8px;">🔑 Protect with Face ID / Fingerprint</button>
+                <button onclick="passkeyOfferSkip()" style="width:100%;padding:9px;font-size:12px;background:transparent;border:1px solid rgba(255,255,255,0.15);color:rgba(255,255,255,0.4);cursor:pointer;">Skip for now</button>
             </div>
 
             <!-- Soft wallet setup panel — shown after keypair is generated -->
@@ -2861,7 +2883,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260402j"></script>
+    <script type="module" src="xchat.js?v=20260402k"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

@@ -5219,8 +5219,204 @@ function updateConnectOverlay(state, walletAddress = null) {
 
 // ── Soft Wallet (no-extension onboarding) ─────────────────────────────────────
 
-const SOFT_SEED_KEY = 'xchat-softwallet-seed'; // localStorage: base58-encoded 32-byte seed
-const SOFT_FLAG_KEY = 'x1msg-softwallet';       // localStorage: '1' when soft wallet active
+const SOFT_SEED_KEY   = 'xchat-softwallet-seed';  // localStorage: base58-encoded 32-byte seed (plaintext fallback)
+const SOFT_FLAG_KEY   = 'x1msg-softwallet';        // localStorage: '1' when soft wallet active
+const PASSKEY_CRED_KEY = 'xchat-passkey-credid';  // localStorage: base64 WebAuthn credential ID
+const PASSKEY_SEED_KEY = 'xchat-passkey-seed';    // localStorage: JSON { iv, ct } — seed encrypted with PRF key
+
+// Returns true if a WebAuthn-protected seed exists.
+function hasPasskey() {
+    return !!(localStorage.getItem(PASSKEY_CRED_KEY) && localStorage.getItem(PASSKEY_SEED_KEY));
+}
+
+// Create a WebAuthn credential and use its PRF output to encrypt+store the seed.
+// Deletes the plaintext seed on success. Non-fatal — if the authenticator doesn't
+// support the PRF extension this returns false and plaintext seed is kept.
+async function passkeyProtectSeed(seed) {
+    if (!window.PublicKeyCredential) return false;
+    try {
+        const prfSalt = new Uint8Array(32); // fixed salt — deterministic per credential
+        const cred = await navigator.credentials.create({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                rp: { name: 'Kryptark', id: location.hostname },
+                user: {
+                    id: crypto.getRandomValues(new Uint8Array(16)),
+                    name: 'kryptark-account',
+                    displayName: 'Kryptark'
+                },
+                pubKeyCredParams: [
+                    { type: 'public-key', alg: -7 },  // ES256
+                    { type: 'public-key', alg: -257 }, // RS256 fallback
+                ],
+                authenticatorSelection: {
+                    residentKey: 'required',
+                    requireResidentKey: true,
+                    userVerification: 'required',
+                },
+                extensions: { prf: { eval: { first: prfSalt } } },
+                timeout: 120000,
+            }
+        });
+        if (!cred) return false;
+        const extResults = cred.getClientExtensionResults();
+        // PRF output may come with create() (Chrome) or need a get() (Safari)
+        let prfKey = extResults?.prf?.results?.first
+            ? new Uint8Array(extResults.prf.results.first)
+            : null;
+        if (!extResults?.prf?.enabled && !prfKey) return false; // PRF not supported
+        if (!prfKey) {
+            // Need a separate get() to obtain the first PRF output
+            prfKey = await _passkeyGetPRF(new Uint8Array(cred.rawId));
+        }
+        // AES-256-GCM encrypt the seed
+        const aesKey = await crypto.subtle.importKey('raw', prfKey, { name: 'AES-GCM' }, false, ['encrypt']);
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, seed);
+        localStorage.setItem(PASSKEY_CRED_KEY, b64encode(new Uint8Array(cred.rawId)));
+        localStorage.setItem(PASSKEY_SEED_KEY, JSON.stringify({ iv: b64encode(iv), ct: b64encode(new Uint8Array(ct)) }));
+        localStorage.removeItem(SOFT_SEED_KEY); // plaintext seed no longer needed
+        return true;
+    } catch (e) {
+        console.warn('[Passkey] Protection failed:', e.message);
+        return false;
+    }
+}
+
+// Trigger a WebAuthn assertion and use the PRF output to decrypt the stored seed.
+// Returns the 32-byte seed Uint8Array, or throws if auth fails.
+async function passkeyDecryptSeed() {
+    const credIdB64 = localStorage.getItem(PASSKEY_CRED_KEY);
+    const encJson   = localStorage.getItem(PASSKEY_SEED_KEY);
+    if (!credIdB64 || !encJson) throw new Error('No passkey credential stored');
+    const credId = b64decode(credIdB64);
+    const prfKey = await _passkeyGetPRF(credId);
+    const enc = JSON.parse(encJson);
+    const aesKey = await crypto.subtle.importKey('raw', prfKey, { name: 'AES-GCM' }, false, ['decrypt']);
+    const seed = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: b64decode(enc.iv) }, aesKey, b64decode(enc.ct)
+    );
+    return new Uint8Array(seed);
+}
+
+// Internal: get PRF output via WebAuthn assertion.
+async function _passkeyGetPRF(credId) {
+    const assertion = await navigator.credentials.get({
+        publicKey: {
+            challenge: crypto.getRandomValues(new Uint8Array(32)),
+            rpId: location.hostname,
+            allowCredentials: [{ type: 'public-key', id: credId }],
+            extensions: { prf: { eval: { first: new Uint8Array(32) } } },
+            userVerification: 'required',
+            timeout: 120000,
+        }
+    });
+    const prfKey = assertion?.getClientExtensionResults()?.prf?.results?.first;
+    if (!prfKey) throw new Error('Authenticator did not return a PRF result — try your recovery key instead');
+    return new Uint8Array(prfKey);
+}
+
+// Sign in with stored passkey (triggered by "Sign in" button in overlay).
+window.passkeyLogin = async function() {
+    const btn = document.getElementById('passkeyLoginBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Waiting for biometric…'; }
+    try {
+        const seed = await passkeyDecryptSeed();
+        const { ed25519 } = await import('@noble/curves/ed25519');
+        const web3 = await getWeb3();
+        const keypair = web3.Keypair.fromSeed(seed);
+        const walletAddress = keypair.publicKey.toBase58();
+        const cachedWallet = localStorage.getItem('x1msg-wallet');
+        if (cachedWallet && walletAddress !== cachedWallet) {
+            throw new Error('Passkey does not match the stored account');
+        }
+        const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+        const sigBytes = ed25519.sign(msgBytes, seed);
+        const identity = deriveIdentity(sigBytes);
+        state.wallet        = walletAddress;
+        state.walletKeypair = keypair;
+        state.walletProvider = null;
+        state.pqIdentity    = identity;
+        saveIdentityToSession(identity);
+        localStorage.setItem('x1msg-wallet', walletAddress);
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
+        _completeSoftWalletLogin();
+        connectSSE();
+        initArchive();
+        anchorPendingCids().catch(() => {});
+    } catch (e) {
+        console.error('[Passkey] Login failed:', e.message);
+        showToast(e.message.includes('PRF') || e.message.includes('biometric')
+            ? 'Biometric auth failed — use your recovery key to sign in'
+            : 'Sign in failed: ' + e.message, 'error', 5000);
+        if (btn) { btn.disabled = false; btn.textContent = '🔑 Sign in with Face ID / Fingerprint'; }
+    }
+};
+
+// Import account from recovery key (base58 seed). Used on new device or after passkey loss.
+window.importRecoveryKey = async function() {
+    const input = document.getElementById('recoveryKeyInput');
+    const raw = input?.value?.trim();
+    if (!raw) return;
+    let seed;
+    try { seed = b58decode(raw); } catch { showToast('Invalid recovery key', 'error'); return; }
+    if (seed.length !== 32) { showToast('Recovery key must be 32 bytes', 'error'); return; }
+    const btn = document.getElementById('recoveryImportBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Importing…'; }
+    try {
+        const { ed25519 } = await import('@noble/curves/ed25519');
+        const web3 = await getWeb3();
+        const keypair = web3.Keypair.fromSeed(seed);
+        const walletAddress = keypair.publicKey.toBase58();
+        localStorage.setItem(SOFT_SEED_KEY, raw);
+        localStorage.setItem('x1msg-wallet', walletAddress);
+        const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+        const sigBytes = ed25519.sign(msgBytes, seed);
+        const identity = deriveIdentity(sigBytes);
+        state.wallet        = walletAddress;
+        state.walletKeypair = keypair;
+        state.walletProvider = null;
+        state.pqIdentity    = identity;
+        saveIdentityToSession(identity);
+        await relayAnnounceIdentity(identity.contactIdB58, identity);
+        // Offer passkey protection on this new device
+        document.getElementById('recoveryPanel')?.style && (document.getElementById('recoveryPanel').style.display = 'none');
+        document.getElementById('connectOptions').style.display = 'none';
+        const passkeyOffer = document.getElementById('passkeyOfferPanel');
+        if (passkeyOffer) {
+            passkeyOffer.style.display = 'block';
+            passkeyOffer.dataset.seed = raw; // temporarily keep for passkeyOfferAccept
+        } else {
+            _completeSoftWalletLogin();
+            connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+        }
+    } catch (e) {
+        showToast('Import failed: ' + e.message, 'error');
+        if (btn) { btn.disabled = false; btn.textContent = 'Import'; }
+    }
+};
+
+// Called from passkeyOfferPanel "Protect" button after recovery import.
+window.passkeyOfferAccept = async function() {
+    const panel = document.getElementById('passkeyOfferPanel');
+    const seedB58 = panel?.dataset?.seed;
+    if (!seedB58) return;
+    delete panel.dataset.seed;
+    const seed = b58decode(seedB58);
+    const btn = document.getElementById('passkeyOfferBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Setting up…'; }
+    const ok = await passkeyProtectSeed(seed);
+    if (ok) showToast('Account protected with biometrics ✓', 'success');
+    else    showToast('Biometric setup skipped — using recovery key', 'info');
+    _completeSoftWalletLogin();
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+};
+
+window.passkeyOfferSkip = function() {
+    document.getElementById('passkeyOfferPanel').style.display = 'none';
+    _completeSoftWalletLogin();
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+};
 
 function getSoftWalletSeed() {
     const raw = localStorage.getItem(SOFT_SEED_KEY);
@@ -5254,7 +5450,13 @@ window.copySoftWalletSeed = function() {
 
 // Full soft-wallet onboarding: generate keypair, show seed UI, claim faucet, register on-chain.
 window.connectSoftWallet = async function() {
-    // If a seed already exists (e.g. after logout), resume the same account silently.
+    // If account is passkey-protected, route to biometric login instead.
+    if (hasPasskey() && !localStorage.getItem(SOFT_SEED_KEY)) {
+        await window.passkeyLogin();
+        return;
+    }
+
+    // If a plaintext seed already exists (e.g. after logout), resume the same account silently.
     const existingSeed = getSoftWalletSeed();
     if (existingSeed) {
         try {
@@ -5391,7 +5593,16 @@ window.finishSoftWalletConnect = async function() {
             return;
         }
 
-        _completeSoftWalletLogin();
+        // Offer passkey protection — non-blocking, doesn't affect identity
+        const setupEl = document.getElementById('softWalletSetup');
+        if (setupEl) setupEl.style.display = 'none';
+        const passkeyOffer = document.getElementById('passkeyOfferPanel');
+        if (passkeyOffer && window.PublicKeyCredential) {
+            passkeyOffer.style.display = 'block';
+            passkeyOffer.dataset.seed = b58encode(seed);
+        } else {
+            _completeSoftWalletLogin();
+        }
 
     } catch (e) {
         console.error('[SoftWallet] Connect failed:', e);
@@ -5402,6 +5613,8 @@ window.finishSoftWalletConnect = async function() {
 
 function _clearSoftWalletState() {
     localStorage.removeItem(SOFT_SEED_KEY);
+    localStorage.removeItem(PASSKEY_CRED_KEY);
+    localStorage.removeItem(PASSKEY_SEED_KEY);
     localStorage.removeItem('x1msg-wallet');
     localStorage.removeItem(SOFT_FLAG_KEY);
     state.wallet = null; state.walletKeypair = null; state.pqIdentity = null;
@@ -5654,6 +5867,25 @@ window.disconnectWallet = async function() {
 async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
+
+    // Passkey-protected account: seed is encrypted; need user gesture to decrypt.
+    // Show the "Sign in" button in the overlay — login happens on tap.
+    if (hasPasskey() && !localStorage.getItem(SOFT_SEED_KEY)) {
+        const btn = document.getElementById('passkeyLoginBtn');
+        if (btn) {
+            btn.style.display = 'block';
+            // Hide the generic "Continue without wallet" option so user doesn't create a new account
+            const optionsEl = document.getElementById('connectOptions');
+            if (optionsEl) {
+                optionsEl.querySelectorAll('.connect-btn').forEach(b => {
+                    if (b.id !== 'passkeyLoginBtn') b.style.display = 'none';
+                });
+                const divider = optionsEl.querySelector('.connect-divider');
+                if (divider) divider.style.display = 'none';
+            }
+        }
+        return;
+    }
 
     // Soft wallet auto-restore.
     // Also restore when SOFT_FLAG_KEY is absent but seed exists — covers the case where
