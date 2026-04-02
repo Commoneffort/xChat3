@@ -1309,7 +1309,7 @@ app.get('/api/x1ns/available/:name', async (req, res) => {
 // The relayDomain field in the response tells the client (and delivery path) which relay
 // is authoritative for this contact.
 app.get('/api/identity/contact/:contactId', async (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!apiRateLimit(getClientIp(req), 120)) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(req.params.contactId)) {
         return res.status(400).json({ error: 'Invalid contactId format' });
     }
