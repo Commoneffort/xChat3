@@ -1350,4 +1350,17 @@ a.msg-link:hover { opacity: 0.8; }
     .message.received { margin-right: 5% !important; max-width: 88% !important; }
     .messages-container { padding: 12px 12px 12px !important; }
     .input-wrapper { padding: 0 10px !important; }
+
+    /* Connect overlay: scrollable on mobile so the soft-wallet setup panel is reachable */
+    .connect-overlay {
+        align-items: flex-start !important;
+        overflow-y: auto !important;
+        padding: 24px 16px !important;
+    }
+    .connect-card {
+        width: 100% !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+        padding: 24px 20px !important;
+    }
 }

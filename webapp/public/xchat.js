@@ -1435,17 +1435,18 @@ function showNewMessageToast() {
     }
 }
 
-function showToast(message, type = 'info') {
+function showToast(message, type = 'info', duration = 3000) {
     const container = document.getElementById('toastContainer');
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    toast.textContent = message;
+    // Allow safe HTML (links) — message is always author-controlled, never user/relay input
+    toast.innerHTML = message;
     container.appendChild(toast);
     setTimeout(() => {
         toast.style.opacity = '0';
         toast.style.transform = 'translateX(100%)';
         setTimeout(() => toast.remove(), 300);
-    }, 3000);
+    }, duration);
 }
 
 // Extract a short human-readable preview from raw message content.
@@ -3661,7 +3662,7 @@ async function confirmWithPolling(connection, signature, { timeout = 120000, int
 async function sendDirectXNT(recipientAddress, amountXnt, memo) {
     try {
         if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
-            showToast('Wallet not connected', 'error');
+            showToast('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
             return;
         }
 
@@ -3760,7 +3761,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
     try {
         if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
-            showToast('Wallet not connected', 'error');
+            showToast('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
             return;
         }
 
@@ -5611,10 +5612,14 @@ async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
 
-    // Soft wallet auto-restore
-    if (localStorage.getItem(SOFT_FLAG_KEY) === '1') {
+    // Soft wallet auto-restore.
+    // Also restore when SOFT_FLAG_KEY is absent but seed exists — covers the case where
+    // registration partially failed (no faucet on relay) so SOFT_FLAG_KEY was never set,
+    // but the user's keypair is valid and they should be able to use the app.
+    const hasSoftSeed = !!localStorage.getItem(SOFT_SEED_KEY);
+    if (localStorage.getItem(SOFT_FLAG_KEY) === '1' || hasSoftSeed) {
         const seed = getSoftWalletSeed();
-        if (!seed) { localStorage.removeItem(SOFT_FLAG_KEY); return; }
+        if (!seed) { localStorage.removeItem(SOFT_FLAG_KEY); localStorage.removeItem(SOFT_SEED_KEY); return; }
         try {
             const { ed25519 } = await import('@noble/curves/ed25519');
             const web3   = await getWeb3();
