@@ -32,8 +32,7 @@ import { edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/e
 
 const SIGN_MESSAGE = IDENTITY_MSG; // 'xChat PQ v1 — identity'
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const X1_TESTNET_RPC  = 'https://rpc.testnet.x1.xyz';
-const X1_TESTNET_WSS  = 'wss://rpc.testnet.x1.xyz';
+// X1_MAINNET_RPC imported from xchat-pq-chain.js — https://rpc.mainnet.x1.xyz
 
 // ── Known relay bootstrap list (Phase 5 federation) ─────────────────────────
 // These are well-known relays for initial peer discovery.
@@ -534,7 +533,7 @@ async function xchatAnchorIdentityV3(wallet, identity, provider) {
 
     // Check if already registered with matching data — avoid unnecessary tx.
     try {
-        const existing = await lookupHomeRelayInfo(contactIdBytes, X1_TESTNET_RPC, web3);
+        const existing = await lookupHomeRelayInfo(contactIdBytes, X1_MAINNET_RPC, web3);
         if (existing?.domain === homeRelayDomain) {
             console.log('[Anchor v3] Identity v3 already on-chain');
             return;
@@ -542,7 +541,7 @@ async function xchatAnchorIdentityV3(wallet, identity, provider) {
     } catch (_) {}
 
     await registerIdentityV3({
-        rpcUrl:           X1_TESTNET_RPC,
+        rpcUrl:           X1_MAINNET_RPC,
         wallet:           provider,
         walletAddress:    wallet,
         contactIdBytes,
@@ -658,7 +657,7 @@ async function lookupContactOnRemoteRelay(contactId, relayDomain) {
     // Phase 1: look up authoritative relay URL from on-chain PDA.
     let relayUrl = `https://${relayDomain}`;
     try {
-        const record = await lookupRelayByDomain(relayDomain, X1_TESTNET_RPC, await getWeb3());
+        const record = await lookupRelayByDomain(relayDomain, X1_MAINNET_RPC, await getWeb3());
         if (record?.relayUrl) relayUrl = record.relayUrl;
     } catch (_) { /* fall back to direct construction */ }
     try {
@@ -4672,7 +4671,7 @@ window.startNewChat = async function() {
                     try {
                         const web3 = await getWeb3();
                         if (web3) {
-                            const anchor = await lookupIdentityAnchor(contactId, X1_TESTNET_RPC, web3);
+                            const anchor = await lookupIdentityAnchor(contactId, X1_MAINNET_RPC, web3);
                             if (anchor?.keyHash) {
                                 const mlKemB = typeof directKeys.mlKemPubKey === 'string'
                                     ? b64decode(directKeys.mlKemPubKey) : directKeys.mlKemPubKey;
@@ -4718,7 +4717,7 @@ window.startNewChat = async function() {
             const cidBytes = b58decode(contactId);
             const web3 = await getWeb3();
             if (cidBytes?.length === 32 && web3) {
-                const homeRelayInfo = await lookupHomeRelayInfo(cidBytes, X1_TESTNET_RPC, web3);
+                const homeRelayInfo = await lookupHomeRelayInfo(cidBytes, X1_MAINNET_RPC, web3);
                 if (homeRelayInfo?.domain) {
                     const { domain, pubkey: onChainPubkey } = homeRelayInfo;
 

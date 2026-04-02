@@ -1906,10 +1906,9 @@ const TRUSTED_RELAY_DOMAINS = new Set(
 if (TRUSTED_RELAY_DOMAINS.size > 0)
     console.log(`[Federation] Allowlist active: ${[...TRUSTED_RELAY_DOMAINS].join(', ')}`);
 
-// Sovereign program ID for on-chain relay registry lookups
-// TODO: deploy xchat_sovereign to X1 mainnet; update this ID when done.
+// Sovereign program ID — deployed to X1 mainnet 2026-04-02
 const XCHAT_SOVEREIGN_PROGRAM_ID = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
-const X1_TESTNET_RPC             = X1_MAINNET_RPC_PUB; // relay registry uses mainnet
+const X1_TESTNET_RPC             = X1_MAINNET_RPC_PUB; // both programs now on mainnet
 
 // ── Solana PDA derivation (server-side, no @solana/web3.js dependency) ─────────
 // Used to derive relay registry PDA addresses for on-chain pubkey verification.

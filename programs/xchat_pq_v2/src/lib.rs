@@ -25,7 +25,7 @@
 
 use anchor_lang::prelude::*;
 
-declare_id!("BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw");
+declare_id!("F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8");
 
 // ── Account sizes ─────────────────────────────────────────────────────────────
 // discriminator(8) + contact_id(32) + key_hash(32) + anchored_at(8) + bump(1)

@@ -13,11 +13,14 @@ xchat_pq_v2 = "BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw"
 xchat_pq = "EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc"
 xchat_pq_v2 = "BBNojDoeeeMxzsRXQWzKBu6wR47Gw6BzwXnURBNpGduw"
 
+[programs.mainnet]
+xchat_pq_v2 = "F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8"
+
 [registry]
 url = "https://api.apr.dev"
 
 [provider]
-cluster = "localnet"
+cluster = "mainnet"
 wallet = "~/.config/solana/id.json"
 
 [scripts]
