@@ -3235,6 +3235,18 @@ window.selectChat = function(address) {
     try {
         state.activeChat = address;
 
+        // On mobile: collapse contacts panel so the chat view is visible
+        if (window.innerWidth <= 768) {
+            const panel = document.getElementById('contactsPanel');
+            const sidebar = document.getElementById('sidebar');
+            const navContacts = document.getElementById('navContacts');
+            if (panel && !panel.classList.contains('collapsed')) {
+                panel.classList.add('collapsed');
+                if (sidebar) sidebar.classList.remove('contacts-open');
+                if (navContacts) navContacts.classList.remove('active');
+            }
+        }
+
         // Clear unread and mark messages as read
         const contact = state.contacts.get(address);
         if (contact) {

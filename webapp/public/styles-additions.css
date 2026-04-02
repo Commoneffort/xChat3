@@ -1310,7 +1310,7 @@ a.msg-link:hover { opacity: 0.8; }
         position: fixed !important;
         left: 52px !important;
         top: 56px !important;
-        height: calc(100vh - 56px) !important;
+        height: calc(100dvh - 56px) !important;
         z-index: 100 !important;
         width: 220px !important;
         min-width: 220px !important;
