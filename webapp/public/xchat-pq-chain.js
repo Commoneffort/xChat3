@@ -832,10 +832,11 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3)
     const ix = new TransactionInstruction({
         programId: programPk,
         keys: [
-            { pubkey: walletPk, isSigner: true,  isWritable: true  },
-            { pubkey: userPda,  isSigner: false, isWritable: true  },
-            { pubkey: poolPk,   isSigner: false, isWritable: true  },
-            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+            { pubkey: walletPk,                isSigner: true,  isWritable: true  }, // user
+            { pubkey: userPda,                 isSigner: false, isWritable: true  }, // user_pda
+            { pubkey: poolPk,                  isSigner: false, isWritable: true  }, // pool
+            { pubkey: programPk,               isSigner: false, isWritable: false }, // parent_user (None → program_id placeholder)
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false }, // system_program
         ],
         data,
     });
