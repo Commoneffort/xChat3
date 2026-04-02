@@ -598,7 +598,9 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
                 const { Connection } = web3;
                 const conn = new Connection(X1_MAINNET_RPC, 'confirmed');
                 tx.sign(_kp);
-                const sig = await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+                // skipPreflight: faucet just confirmed so balance exists on-chain;
+                // simulation may hit a lagging RPC node and falsely report zero balance.
+                const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true });
                 return { signature: sig };
             }
         };
