@@ -686,6 +686,8 @@
             padding: 24px 20px 52px; gap: 24px;
             background: linear-gradient(transparent, rgba(0,0,0,0.8));
         }
+        /* Voice mode: keep end button compact so the bar stays slim */
+        #callActiveBar:not(.call-video-mode) #callControls .call-end-btn { width: 36px; height: 36px; }
         #callActiveBar.call-video-mode .call-ctrl-btn { width: 56px; height: 56px; }
         #callActiveBar.call-video-mode .call-end-btn  { width: 56px !important; height: 56px !important; }
         @media (max-width: 768px) {
@@ -2850,7 +2852,7 @@
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
             </button>
             <button class="call-action-btn call-end-btn" title="End call" onclick="window.endCall()">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07A19.42 19.42 0 013.07 9.81a19.79 19.79 0 01-3.07-8.67A2 2 0 012 0h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L6.1 7.91a16 16 0 006.58 5.4z" stroke="none" fill="#ef4444"/><line x1="1" y1="1" x2="23" y2="23" stroke="#ef4444"/></svg>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
         </div>
     </div>
