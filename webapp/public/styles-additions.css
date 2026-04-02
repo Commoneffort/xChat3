@@ -94,6 +94,7 @@ body {
 
 .sidebar.contacts-open {
     border-right-color: rgba(0,255,255,0.55) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.55) !important;
 }
 
 .sidebar-header {
@@ -196,6 +197,7 @@ body {
     background: #08090d !important;
     border-top: 2px solid #00ffff !important;
     border-right: 1px solid rgba(0,255,255,0.28) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.28) !important;
     display: flex !important;
     flex-direction: column !important;
     overflow: hidden !important;
@@ -209,6 +211,7 @@ body {
     width: 0 !important;
     min-width: 0 !important;
     border-right: none !important;
+    border-bottom: none !important;
 }
 
 .contacts-panel-search {
