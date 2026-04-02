@@ -54,7 +54,11 @@ try {
 // This prevents agents/clients from registering keys without the required on-chain anchor.
 // Set REQUIRE_ONCHAIN_REGISTRATION=false only in isolated dev/test environments.
 const REQUIRE_ONCHAIN_REGISTRATION = process.env.REQUIRE_ONCHAIN_REGISTRATION !== 'false';
+if (!REQUIRE_ONCHAIN_REGISTRATION && process.env.RELAY_DOMAIN) {
+    console.warn('[SECURITY] WARNING: REQUIRE_ONCHAIN_REGISTRATION=false on a public relay. Any contactId can be registered without on-chain verification. Set to true for production.');
+}
 const MAX_AGENTS             = parseInt(process.env.MAX_AGENTS || '10000', 10);
+const MAX_IDENTITIES         = parseInt(process.env.MAX_IDENTITIES || '100000', 10);
 // PUBLIC_URL: the canonical HTTPS URL agents and browsers use to reach this relay.
 // Set this when the relay is behind a reverse proxy (nginx, Caddy, etc.) so that
 // /.well-known/xchat-agent.json returns the right api/ws base, not the backend port.
@@ -761,7 +765,7 @@ let _peerSavePending = false;
 function saveRelayPeers() {
     if (_peerSavePending) return;
     _peerSavePending = true;
-    setImmediate(() => {
+    setImmediate(async () => {
         _peerSavePending = false;
         try {
             mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
@@ -776,7 +780,7 @@ function saveRelayPeers() {
                     queueDepth:       peer.queueDepth,
                 };
             }
-            writeFileSync(RELAY_PEERS_FILE, JSON.stringify(obj, null, 2));
+            await atomicWrite(RELAY_PEERS_FILE, JSON.stringify(obj, null, 2));
         } catch (e) { console.warn('[Gossip] Failed to save relay-peers.json:', e.message); }
     });
 }
@@ -1101,6 +1105,11 @@ app.post('/api/identity', async (req, res) => {
             return res.status(403).json({ error: 'Identity not anchored on-chain. Call xchatRegisterKey() first to create your PDA on X1.' });
         }
     }
+    // Hard cap: prevent unbounded identityMap growth (memory exhaustion / event-loop block on serialisation)
+    if (!existing && identityMap.size >= MAX_IDENTITIES) {
+        console.warn(`[Identity] identityMap at capacity (${MAX_IDENTITIES}) — rejecting new registration ${contactId.slice(0,8)}...`);
+        return res.status(503).json({ error: 'Relay identity registry full. Try another relay.' });
+    }
     // Default to this relay's own domain only for brand-new registrations where
     // the client omitted relayDomain. For existing entries, trust what the client
     // sends; if they send nothing, keep the existing value (could be a remote relay
@@ -1349,9 +1358,18 @@ app.post('/api/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) 
     if (totalMB > FILE_STORE_MAX_MB) {
         return res.status(507).json({ error: 'File store full — try again shortly' });
     }
-    const mime         = req.headers['x-file-mime'] || 'application/octet-stream';
+    // Validate MIME against a safe whitelist — never trust client-supplied content-type for HTML/SVG
+    // (would allow stored XSS via text/html MIME on file download)
+    const ALLOWED_MIMES = new Set([
+        'application/octet-stream','application/pdf','application/zip','application/gzip',
+        'application/json','text/plain','text/csv',
+        'image/png','image/jpeg','image/gif','image/webp','image/avif','image/svg+xml',
+        'video/mp4','video/webm','video/ogg','audio/mpeg','audio/ogg','audio/wav','audio/webm',
+    ]);
+    const rawMime      = req.headers['x-file-mime'] || 'application/octet-stream';
+    const mime         = ALLOWED_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
     const originalName = decodeURIComponent(req.headers['x-file-name'] || 'file');
-    const size         = req.body.length;
+const size         = req.body.length;
     const fileId       = Date.now().toString(36) + Math.random().toString(36).slice(2);
     fileStore.set(fileId, { data: req.body, mime, originalName, expires: Date.now() + FILE_TTL_MS });
     console.log(`[File] Stored ${fileId} ${originalName} (${size} bytes)`);
@@ -1362,7 +1380,7 @@ function serveFile(req, res) {
     const f = fileStore.get(req.params.id);
     if (!f) return res.status(404).json({ error: 'File not found or expired' });
     res.setHeader('Content-Type', f.mime);
-    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(f.originalName || 'file')}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(f.originalName || 'file')}"`);
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.send(f.data);
 }
@@ -1512,12 +1530,16 @@ app.post('/api/faucet/claim', async (req, res) => {
         if (faucetTx.feePayer?.toBase58() !== expectedPayer)
             return res.status(400).json({ error: 'faucetTx feePayer mismatch' });
 
+        const mainnetConn = new Connection(X1_MAINNET_RPC_PUB, 'confirmed');
+        // Fetch a fresh blockhash BEFORE signing so the relay co-signs a valid, current tx.
+        // Prevents clients from submitting stale/expired blockhashes to waste relay co-signs.
+        const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
+        faucetTx.recentBlockhash = blockhash;
+        faucetTx.lastValidBlockHeight = lastValidBlockHeight;
         faucetTx.partialSign(faucetPayerKeypair);
 
-        const mainnetConn = new Connection(X1_MAINNET_RPC_PUB, 'confirmed');
         let faucetTxSig;
         try {
-            const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
             faucetTxSig = await mainnetConn.sendRawTransaction(
                 faucetTx.serialize(), { preflightCommitment: 'confirmed' }
             );
@@ -1668,9 +1690,11 @@ function identityRateLimit(ip, limitPerMin = 20) {
 
 setInterval(() => {
     const now = Date.now();
+    const today = new Date().toISOString().slice(0, 10);
     for (const [ip, e] of apiRateMap)      if (now - e.ts > 60_000) apiRateMap.delete(ip);
     for (const [ip, e] of identityRateMap) if (now - e.ts > 60_000) identityRateMap.delete(ip);
     for (const [ip, e] of signalRateMap)   if (now - e.ts > 60_000) signalRateMap.delete(ip);
+    for (const [ip, e] of faucetRateMap)   if (e.date !== today) faucetRateMap.delete(ip);
 }, 60_000);
 
 function getClientIp(req) {
@@ -1930,11 +1954,21 @@ function _b58Encode(buf) {
 function _rpcCall(method, params) {
     return new Promise((resolve, reject) => {
         const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+        const RPC_MAX_BYTES = 512 * 1024; // 512 KB — RPC responses are never legitimately larger
         const req  = httpsModule.request(
             { hostname: 'rpc.mainnet.x1.xyz', path: '/', method: 'POST',
               headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
               timeout: 8000 },
-            res => { const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); } }); }
+            res => {
+                const chunks = [];
+                let total = 0;
+                res.on('data', c => {
+                    total += c.length;
+                    if (total > RPC_MAX_BYTES) { req.destroy(); reject(new Error('RPC response too large')); return; }
+                    chunks.push(c);
+                });
+                res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); } });
+            }
         );
         req.on('timeout', () => { req.destroy(); reject(new Error('RPC timeout')); });
         req.on('error', reject);
@@ -2196,8 +2230,12 @@ app.post('/api/relay', async (req, res) => {
         // toRelay hint: client includes this when it fetched keys directly (e.g. bob@relay format),
         // bypassing server-side federation lookup, so remoteKeyCache may be empty.
         const identity  = identityMap.get(to) || remoteKeyCache.get(to);
+        // toRelayHint is only trusted if it matches a known/cached relay — prevents SSRF where
+        // an attacker-supplied domain causes the relay to make outbound requests to arbitrary hosts.
         const toRelayHint = typeof _toRelayHint === 'string' && _toRelayHint.length <= 128
-            && !isPrivateUrl(`https://${_toRelayHint}/`) ? _toRelayHint : null;
+            && !isPrivateUrl(`https://${_toRelayHint}/`)
+            && (relayPeers.has(_toRelayHint) || remoteKeyCache.has(_toRelayHint) || BOOTSTRAP_RELAY_DOMAINS.includes(_toRelayHint))
+            ? _toRelayHint : null;
         let homeRelay = identity?.relayDomain || toRelayHint;
 
         // If homeRelay points here but recipient isn't connected, the stored relayDomain
@@ -2904,8 +2942,8 @@ app.get('/api/content/:cid/*', async (req, res) => {
         return res.status(400).json({ error: 'Invalid CID format' });
     }
 
-    // Validate filepath: no path traversal, no leading slash
-    if (!filepath || filepath.includes('..') || filepath.startsWith('/')) {
+    // Validate filepath: no path traversal, no leading slash, no null bytes
+    if (!filepath || filepath.includes('..') || filepath.startsWith('/') || filepath.includes('\x00')) {
         return res.status(400).json({ error: 'Invalid file path' });
     }
 
@@ -2918,6 +2956,11 @@ app.get('/api/content/:cid/*', async (req, res) => {
     const cachedPath = canonicalHash
         ? join(cidDir, canonicalHash, filepath)   // hash-namespaced (verified)
         : join(cidDir, filepath);                 // legacy flat path (unverified gateway fetch)
+
+    // Sentinel bounds check: resolved path must remain inside IPFS_CACHE_DIR
+    if (!resolvePath(cachedPath).startsWith(resolvePath(IPFS_CACHE_DIR) + '/')) {
+        return res.status(400).json({ error: 'Invalid file path' });
+    }
 
     // Serve from local disk cache if present
     if (existsSync(cachedPath)) {
@@ -3636,7 +3679,7 @@ app.get('/api/relay/challenge', (req, res) => {
 //   • re-attribution (swapped `from_relay` — sender_pubkey must match TOFU/on-chain record)
 //   The version byte in the envelope rejects downgrade to older (weaker) formats.
 app.post('/api/relay/inbound', async (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 30)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    // Use domain-keyed rate limiter only — IP-based limit causes false DoS for relays sharing egress IPs
     const { from_relay, nonce, sender_pubkey, to, blob, hop, timestamp, relay_sig } = req.body || {};
 
     // Input validation
@@ -4078,6 +4121,14 @@ function attachWss(server) {
             }, 10000);
             pendingEntry.timer = timer;
 
+            // Close any existing pending entry for this contactId before overwriting —
+            // prevents an attacker from repeatedly opening connections to DoS a specific contactId
+            // by resetting its challenge window indefinitely (MED-1).
+            const existingPending = pendingChallenges.get(contactId);
+            if (existingPending && existingPending.ws !== ws && existingPending.ws.readyState === 1) {
+                clearTimeout(existingPending.timer);
+                existingPending.ws.close(1001, 'Replaced by new connection attempt');
+            }
             pendingChallenges.set(contactId, pendingEntry);
             if (ws.readyState !== 1 /* OPEN */) return; // socket closed during async federation lookup
             ws.send(JSON.stringify({ type: 'auth_challenge', nonce: nonce.toString('base64') }));
@@ -4120,7 +4171,11 @@ function attachWss(server) {
                 } catch (_) { /* ignore parse errors */ }
             });
 
-            })().catch(e => console.warn('[WS] Portable auth IIFE error:', e.message)); // end async IIFE for portable auth
+            })().catch(e => {
+                console.warn('[WS] Portable auth IIFE error:', e.message);
+                // Ensure socket is closed if the IIFE throws — prevents wsConnectionsByIp counter leak
+                if (ws.readyState === 1) ws.close(1011, 'Internal error');
+            }); // end async IIFE for portable auth
         }
 
         ws.on('close', () => {

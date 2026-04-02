@@ -157,7 +157,7 @@ export async function anchorIdentityWithKeypair({ rpcUrl, keypair, walletAddress
     const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
     tx.sign(keypair);
 
-    const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: true });
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
 
     // HTTP polling — no WebSocket, works reliably on mobile
     const deadline = Date.now() + 60_000;
@@ -639,7 +639,7 @@ export async function registerRelayOnChain({ rpcUrl, wallet, walletAddress, rela
         ],
         data,
     });
-    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+    return sendAndConfirm(connection, wallet, walletPk, [ix], web3);
 }
 
 /**
@@ -679,7 +679,7 @@ export async function registerX1NsRecord({ rpcUrl, wallet, walletAddress, domain
         ],
         data,
     });
-    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+    return sendAndConfirm(connection, wallet, walletPk, [ix], web3);
 }
 
 /**
@@ -716,7 +716,7 @@ export async function updateX1NsRecord({ rpcUrl, wallet, walletAddress, domainNa
         ],
         data,
     });
-    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+    return sendAndConfirm(connection, wallet, walletPk, [ix], web3);
 }
 
 /**
@@ -757,7 +757,7 @@ export async function registerIdentityV3({ rpcUrl, wallet, walletAddress, contac
         ],
         data,
     });
-    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+    return sendAndConfirm(connection, wallet, walletPk, [ix], web3);
 }
 
 /**
@@ -794,7 +794,7 @@ export async function updateIdentityV3({ rpcUrl, wallet, walletAddress, contactI
         ],
         data,
     });
-    return sendAndConfirm(connection, wallet, walletPk, [ix]);
+    return sendAndConfirm(connection, wallet, walletPk, [ix], web3);
 }
 
 // ── User Faucet (soft-wallet onboarding) ─────────────────────────────────────
@@ -970,8 +970,8 @@ function parseAccountData(resp) {
 }
 
 // Send a transaction and confirm it.
-async function sendAndConfirm(connection, wallet, feePayer, instructions) {
-    const { Transaction } = (await import('https://esm.run/@solana/web3.js'));
+async function sendAndConfirm(connection, wallet, feePayer, instructions, web3) {
+    const { Transaction } = web3;
     const tx = new Transaction();
     for (const ix of instructions) tx.add(ix);
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
@@ -1012,7 +1012,11 @@ function base64ToBytes(b64) {
     return new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)));
 }
 
-export function b64encode(bytes) { return btoa(String.fromCharCode(...bytes)); }
+export function b64encode(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+}
 export function b64decode(s)     { return new Uint8Array(atob(s).split('').map(c => c.charCodeAt(0))); }
 
 function readI64LE(buf, offset) {
