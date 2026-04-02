@@ -1,10 +1,18 @@
 # xChat Relay Node — Docker Image
 #
 # Build:   docker build -t xchat-relay .
-# Run:     docker run -d -p 9443:9443 -e RELAY_DOMAIN=myrelay.example:9443 xchat-relay
+# Run:     docker run -d -p 9443:9443 \
+#            -e RELAY_DOMAIN=myrelay.example:9443 \
+#            -e RELAY_IDENTITY_KEYPAIR="[1,2,...,64]" \
+#            -e FAUCET_PAYER_KEYPAIR="[1,2,...,64]" \
+#            -v relay-data:/app/data \
+#            xchat-relay
 # Compose: cp relay.env.example relay.env && docker compose up -d
 #
 # RELAY_DOMAIN is bare domain:port — no https:// prefix.
+# RELAY_IDENTITY_KEYPAIR and FAUCET_PAYER_KEYPAIR are required 64-byte JSON arrays.
+# Generate: docker run --rm xchat-relay node -e \
+#   "const {Keypair}=require('@solana/web3.js'); console.log(JSON.stringify(Array.from(Keypair.generate().secretKey)))"
 
 FROM node:20-alpine
 

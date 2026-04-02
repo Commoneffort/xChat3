@@ -66,6 +66,38 @@ All four data files use an **async dirty-flag + atomic rename** pattern:
 6. `connectSSE()` — WebSocket connects; challenge-response auth completes; queue flushed on `auth_success`
 7. `initArchive()` — starts 10-min periodic IPFS archive timer
 
+### Soft Wallet + Passkey Onboarding (xchat.js)
+Mobile / no-extension flow for users without the X1 wallet browser extension.
+
+**localStorage keys:**
+- `SOFT_SEED_KEY = 'xchat-soft-seed'` — base64-encoded 32-byte seed (plaintext fallback, cleared after passkey enrollment)
+- `SOFT_FLAG_KEY = 'xchat-soft-wallet'` — present when soft wallet is active; `x1msg-wallet` is kept on logout for account restore
+- `PASSKEY_CRED_KEY = 'xchat-passkey-credid'` — base64 WebAuthn credential ID; presence means passkey enrolled
+- `PASSKEY_SEED_KEY = 'xchat-passkey-seed'` — AES-256-GCM ciphertext `{ iv, ct }` of the seed, encrypted with WebAuthn PRF output
+
+**Soft wallet login flow:**
+1. `connectSoftWallet()` — called from login screen "Create account" button
+2. If `SOFT_SEED_KEY` exists: resume existing account; route to `passkeyLogin()` if passkey enrolled
+3. Otherwise: generate fresh 32-byte seed; sign `IDENTITY_MSG` deterministically via HKDF from seed
+4. Request XNT airdrop from relay faucet (`POST /api/faucet/claim`)
+5. Anchor identity on-chain, announce to relay, connect WS (same flow as wallet login)
+6. After successful login: show `#passkeyOfferPanel` if WebAuthn PRF available in browser
+
+**Passkey protection (WebAuthn PRF):**
+- `passkeyProtectSeed(seed)` — creates WebAuthn credential with `extensions: { prf: { eval: { first: salt } } }`, uses 32-byte PRF output as AES-256-GCM key, stores `{ iv, ct }` in `PASSKEY_SEED_KEY`
+- `passkeyDecryptSeed()` — retrieves credential by ID, asserts with PRF extension, derives same AES key, decrypts seed
+- `_passkeyGetPRF(credId)` — shared assertion helper used by both decrypt and login paths
+- PRF output is hardware-bound to device secure enclave (Touch ID, Face ID, Windows Hello, Android biometrics)
+- Passkeys sync across same-ecosystem devices via iCloud Keychain (Apple) or Google Password Manager (Android)
+- Cross-ecosystem recovery requires the recovery key exported at account creation
+- E2E encryption and privacy model unaffected — only the at-rest seed storage is passkey-protected
+
+**`tryAutoReconnect()` passkey path:**
+- If `hasPasskey()` is true and no plaintext seed in storage: shows `#passkeyLoginBtn` (hidden by default), hides wallet/soft login options
+- User taps Face ID / Touch ID → `passkeyLogin()` → decrypts seed → full login flow
+
+**`_clearSoftWalletState()`:** removes `SOFT_SEED_KEY`, `SOFT_FLAG_KEY`, `PASSKEY_CRED_KEY`, `PASSKEY_SEED_KEY` and `x1msg-wallet` (for hard logout)
+
 ### WebSocket Challenge-Response Authentication
 Prevents contactId hijacking — any attacker knowing a victim's public contactId could previously connect as them and receive queued messages.
 
@@ -333,7 +365,7 @@ Re-derivable any time. Unique per (identity × transaction). Encrypted blob embe
 ## Version Bumping
 When changing xchat.js OR xchat-pq-crypto.js, bump the script version to bust browser cache:
   index.html + xchat.html: `<script type="module" src="xchat.js?v=YYYYMMDD[letter]">`
-Current version: ?v=20260331e
+Current version: ?v=20260402k (xchat.js), ?v=20260402c (styles-additions.css)
 
 ## Known Limitations (Documented — Deferred)
 - **IPFS archive + in-chat file transfers use X25519 (classical), NOT ML-KEM-768** — "harvest now, decrypt later" vulnerable. Live relay messages are fully PQ-safe. Upgrading requires ML-KEM key agreement between conversation parties (one party encapsulates convKey to the other's ML-KEM pubkey). See SECURITY-AUDIT-2026-03-31.md MED-4.
@@ -360,7 +392,7 @@ Current version: ?v=20260331e
 
 ## Security
 
-See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `-03-11.md`, `-03-14.md`, `-03-16.md`, `-03-19.md`, `-03-20.md`, `-03-27.md`, and **`SECURITY-AUDIT-2026-03-31.md`** for full audit history. Last audit: 2026-03-31 — full red-team pass covering mainnet migration, 3 CRITs + 5 HIGHs all fixed; 5 MEDs fixed; 5 MEDs accepted/documented.
+See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `-03-11.md`, `-03-14.md`, `-03-16.md`, `-03-19.md`, `-03-20.md`, `-03-27.md`, `-03-31.md`, and **`SECURITY-AUDIT-2026-04-02.md`** for full audit history. Last audit: 2026-04-02 — full red-team pass. 3 CRITs + 7 HIGHs all fixed (identityMap OOM cap, CDN path traversal, faucet stale blockhash, SSRF via toRelayHint, unpinned CDN dep in xchat-pq-chain.js, b64encode stack overflow, RPC response size cap, wrong rate-limiter on /api/relay/inbound); 9 MEDs fixed; 4 MEDs accepted/documented.
 
 ### Server hardening (server.js)
 - IP from `req.socket.remoteAddress` only — never `X-Forwarded-For`
@@ -377,6 +409,14 @@ See `SECURITY-AUDIT.md` (2026-03-07), `SECURITY-AUDIT-2026-03-08.md`, `-03-11.md
 - `UPSTREAM_FRONTEND_URL` env var: when set, relay redirects `/` and `/index.html` to canonical frontend (kryptark.com). Prevents relay operators from serving modified UI.
 - File store: 30min TTL, 500MB cap, rate-limited upload
 - `conversation_cleared` / `message_deleted` relay frames dropped client-side — relay cannot delete local state
+- `MAX_IDENTITIES = 100000` cap — `POST /api/identity` returns 503 when full (prevents memory exhaustion)
+- CDN path traversal guard: `resolvePath(cachedPath).startsWith(resolvePath(IPFS_CACHE_DIR) + '/')` + null byte check
+- Faucet: relay fetches fresh `getLatestBlockhash('confirmed')` before signing — overwrites client-supplied blockhash
+- `toRelayHint` SSRF: client-supplied relay domain restricted to `relayPeers` / `remoteKeyCache` / `BOOTSTRAP_RELAY_DOMAINS`
+- `_rpcCall`: enforces `RPC_MAX_BYTES = 512 KB` streaming size cap to prevent OOM from malicious RPC endpoints
+- `pendingChallenges` overwrite: closes old pending WS with 1008 before overwriting (prevents connection leak)
+- File upload MIME whitelist (`ALLOWED_MIMES`): unknown MIME falls back to `application/octet-stream`
+- File download: `Content-Disposition: attachment` (not inline) to prevent in-browser HTML execution
 
 ### Client hardening (xchat.js)
 - Payment BigInt guard: reject if amount > Number.MAX_SAFE_INTEGER before Number() cast

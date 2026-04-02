@@ -20,6 +20,19 @@ services:
       HTTPS_PORT: "9443"
       TLS_CERT: /app/certs/cert.pem
       TLS_KEY:  /app/certs/key.pem
+      # ── Required: Relay identity keypair ─────────────────────────────────────
+      # 64-byte Ed25519 keypair as a JSON array (no quotes around the array).
+      # REQUIRED for federation identity and faucet co-signing.
+      #
+      # Generate with:
+      #   docker run --rm xchat-relay node -e \
+      #     "const {Keypair}=require('@solana/web3.js'); console.log(JSON.stringify(Array.from(Keypair.generate().secretKey)))"
+      #
+      # Fund the corresponding address on X1 mainnet with 0.1+ XNT.
+      # Store in relay.env as: RELAY_IDENTITY_KEYPAIR=[1,2,...,64]
+      RELAY_IDENTITY_KEYPAIR: ${RELAY_IDENTITY_KEYPAIR:-}
+      FAUCET_PAYER_KEYPAIR: ${FAUCET_PAYER_KEYPAIR:-}
+      # ─────────────────────────────────────────────────────────────────────────
       # Bootstrap peers for federation (bare domain:port, comma-separated)
       KNOWN_RELAYS: ${KNOWN_RELAYS:-kryptark.com}
       # CORS: origins allowed to use this relay cross-origin
