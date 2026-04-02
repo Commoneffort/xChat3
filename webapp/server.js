@@ -1477,33 +1477,29 @@ function faucetRateLimit(ip) {
 }
 
 // POST /api/faucet/claim
-// Body: { faucetTx: base64, anchorTx: base64 }
-//   faucetTx  — partially-signed claim_user_airdrop tx for X1 mainnet (wallet signed, relay feePayer)
-//   anchorTx  — partially-signed xchat-id-v2 anchor tx for X1 mainnet (wallet signed, relay feePayer)
-// Both txs must have relay's faucetPayer pubkey as feePayer.
-// Relay adds feePayer signature to each, submits both.
+// Body: { faucetTx: base64 }
+//   faucetTx — partially-signed claim_user_airdrop tx (wallet signed, relay feePayer).
+//   Relay co-signs as feePayer (zero-balance bootstrap), submits, waits for confirmation.
+//   After this returns the user has ~0.04 XNT and self-funds all subsequent txs (anchor, etc).
 app.post('/api/faucet/claim', async (req, res) => {
     if (!faucetPayerKeypair) return res.status(503).json({ error: 'Faucet not configured on this relay' });
 
     const ip = req.socket.remoteAddress;
     if (!faucetRateLimit(ip)) return res.status(429).json({ error: 'Too many requests — try again tomorrow' });
 
-    const { faucetTx: faucetTxB64, anchorTx: anchorTxB64 } = req.body || {};
-    if (!faucetTxB64 || !anchorTxB64) return res.status(400).json({ error: 'faucetTx and anchorTx required' });
+    const { faucetTx: faucetTxB64 } = req.body || {};
+    if (!faucetTxB64) return res.status(400).json({ error: 'faucetTx required' });
 
     try {
         const faucetTxBuf = Buffer.from(faucetTxB64, 'base64');
-        const anchorTxBuf = Buffer.from(anchorTxB64, 'base64');
 
-        if (faucetTxBuf.length > 4096 || anchorTxBuf.length > 4096)
+        if (faucetTxBuf.length > 4096)
             return res.status(400).json({ error: 'Transaction too large' });
 
-        // Deserialize and validate both txs
         const faucetTx = Transaction.from(faucetTxBuf);
-        const anchorTx = Transaction.from(anchorTxBuf);
 
-        // Security: verify faucetTx has exactly 1 instruction targeting the correct program.
-        // Reject any tx with extra instructions — attacker could add fund-draining instructions
+        // Security: exactly 1 instruction targeting the correct program.
+        // Reject extra instructions — attacker could add fund-draining instructions
         // that the relay would co-sign along with the faucet instruction.
         if (faucetTx.instructions.length !== 1)
             return res.status(400).json({ error: 'faucetTx must have exactly 1 instruction' });
@@ -1511,70 +1507,36 @@ app.post('/api/faucet/claim', async (req, res) => {
         if (faucetIx.programId.toBase58() !== USER_FAUCET_PROGRAM_ID)
             return res.status(400).json({ error: 'Invalid faucet program' });
 
-        // Security: verify anchorTx has exactly 2 instructions (anchor + memo).
-        // Same reason: reject any extra instructions before relay co-signs.
-        if (anchorTx.instructions.length !== 2)
-            return res.status(400).json({ error: 'anchorTx must have exactly 2 instructions (anchor + memo)' });
-        const anchorIx = anchorTx.instructions[0];
-        if (anchorIx.programId.toBase58() !== XCHAT_PQ_V2_PROGRAM_ID)
-            return res.status(400).json({ error: 'Invalid anchor program' });
-        const memoIx = anchorTx.instructions[1];
-        if (memoIx.programId.toBase58() !== 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
-            return res.status(400).json({ error: 'anchorTx instruction[1] must be Memo program' });
-
-        // Security: verify both txs have relay's feePayer set
+        // Security: relay must be the feePayer (zero-balance bootstrap)
         const expectedPayer = faucetPayerKeypair.publicKey.toBase58();
         if (faucetTx.feePayer?.toBase58() !== expectedPayer)
             return res.status(400).json({ error: 'faucetTx feePayer mismatch' });
-        if (anchorTx.feePayer?.toBase58() !== expectedPayer)
-            return res.status(400).json({ error: 'anchorTx feePayer mismatch' });
 
-        // Add relay feePayer signature to both txs
         faucetTx.partialSign(faucetPayerKeypair);
-        anchorTx.partialSign(faucetPayerKeypair);
 
-        // Submit faucet tx to X1 mainnet
         const mainnetConn = new Connection(X1_MAINNET_RPC_PUB, 'confirmed');
         let faucetTxSig;
         try {
+            const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
             faucetTxSig = await mainnetConn.sendRawTransaction(
                 faucetTx.serialize(), { preflightCommitment: 'confirmed' }
             );
             console.log('[Faucet] claim_user_airdrop submitted:', faucetTxSig.slice(0, 12));
+            await mainnetConn.confirmTransaction(
+                { signature: faucetTxSig, blockhash, lastValidBlockHeight }, 'confirmed'
+            );
+            console.log('[Faucet] claim_user_airdrop confirmed:', faucetTxSig.slice(0, 12));
         } catch (e) {
-            // AlreadyClaimed (6000) is OK — user already has mainnet XNT
+            // AlreadyClaimed (6000) is fine — user already has XNT from a prior claim
             if (e.message?.includes('AlreadyClaimed') || e.message?.includes('already in use')) {
                 faucetTxSig = null;
-                console.log('[Faucet] Already claimed for this wallet — skipping mainnet tx');
+                console.log('[Faucet] Already claimed for this wallet — skipping');
             } else {
                 throw e;
             }
         }
 
-        // Submit anchor tx to X1 mainnet and wait for confirmation
-        // (relay verifies PDA on POST /api/identity — must confirm before returning)
-        let anchorTxSig;
-        try {
-            const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
-            anchorTxSig = await mainnetConn.sendRawTransaction(
-                anchorTx.serialize(), { preflightCommitment: 'confirmed' }
-            );
-            console.log('[Faucet] xchat-id-v2 anchor submitted:', anchorTxSig.slice(0, 12));
-            await mainnetConn.confirmTransaction(
-                { signature: anchorTxSig, blockhash, lastValidBlockHeight }, 'confirmed'
-            );
-            console.log('[Faucet] xchat-id-v2 anchor confirmed:', anchorTxSig.slice(0, 12));
-        } catch (e) {
-            // PDA already exists = identity already anchored — not an error
-            if (e.message?.includes('already in use')) {
-                anchorTxSig = null;
-                console.log('[Faucet] Identity already anchored — skipping mainnet tx');
-            } else {
-                throw e;
-            }
-        }
-
-        res.json({ ok: true, faucetTxSig, anchorTxSig });
+        res.json({ ok: true, faucetTxSig });
 
     } catch (e) {
         console.error('[Faucet] claim error:', e.message);

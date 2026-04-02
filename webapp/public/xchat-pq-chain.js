@@ -788,50 +788,6 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3)
     return { tx, blockhash, lastValidBlockHeight };
 }
 
-/**
- * Build an unsigned xchat-id-v2 anchor tx with a relay fee payer.
- * Used during soft-wallet onboarding so the relay sponsors the testnet fee.
- * pdaSeedBytes is the private HKDF-derived seed (NOT the public contactId).
- * The caller must call tx.partialSign(walletKeypair) then serialize.
- */
-export async function buildAnchorIdentityTxForSoftWallet(
-    walletAddress, contactIdBytes, keyHash, relayFeePayerB58, rpcUrl, web3
-) {
-    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
-    const connection = new Connection(rpcUrl, 'confirmed');
-
-    const walletPk   = new PublicKey(walletAddress);
-    const feePayerPk = new PublicKey(relayFeePayerB58);
-    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
-    const pdaAddress = deriveIdentityPDA(contactIdBytes, web3);
-    const pdaPk      = new PublicKey(pdaAddress);
-
-    const data = new Uint8Array(72);
-    data.set(IX_ANCHOR_IDENTITY, 0);
-    data.set(contactIdBytes, 8);
-    data.set(keyHash, 40);
-
-    const ix = new TransactionInstruction({
-        programId: programPk,
-        keys: [
-            { pubkey: walletPk, isSigner: true,  isWritable: true  },
-            { pubkey: pdaPk,    isSigner: false,  isWritable: true  },
-            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
-        ],
-        data,
-    });
-
-    const memoIx = new TransactionInstruction({
-        programId: new PublicKey(MEMO_PROGRAM),
-        keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
-        data: new TextEncoder().encode('Kryptark · Post-Quantum Identity · ML-KEM-768 on X1'),
-    });
-
-    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-    const tx = new Transaction({ feePayer: feePayerPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
-    return { tx, blockhash, lastValidBlockHeight };
-}
-
 // ── Agent Airdrop + Self-Declaration ─────────────────────────────────────────
 
 export const AIRDROP_PROGRAM_ID = '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';

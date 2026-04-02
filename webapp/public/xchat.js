@@ -17,7 +17,7 @@ import {
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC,
-         buildUserFaucetTx, buildAnchorIdentityTxForSoftWallet } from './xchat-pq-chain.js';
+         buildUserFaucetTx } from './xchat-pq-chain.js';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -589,8 +589,19 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
 
     // No PDA yet — anchor is required. Throws on failure (e.g. insufficient XNT).
     if (!provider) {
-        // Soft wallet: anchor was submitted via /api/faucet/claim — skip here.
-        throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
+        // Soft wallet: user has ~0.04 XNT from the faucet — sign anchor tx with keypair directly.
+        // walletKeypair is set during soft wallet login; user is feePayer (not the relay).
+        if (!state.walletKeypair) throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
+        const _kp = state.walletKeypair;
+        provider = {
+            signAndSendTransaction: async (tx) => {
+                const { Connection } = web3;
+                const conn = new Connection(X1_MAINNET_RPC, 'confirmed');
+                tx.sign(_kp);
+                const sig = await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+                return { signature: sig };
+            }
+        };
     }
     await anchorIdentity({
         rpcUrl:        X1_MAINNET_RPC,
@@ -5286,13 +5297,6 @@ window.finishSoftWalletConnect = async function() {
         state.pqIdentity    = identity;
         saveIdentityToSession(identity);
 
-        // Compute key material needed for on-chain anchor
-        const combined = new Uint8Array(identity.mlKemPubKey.length + identity.signPubKey.length);
-        combined.set(identity.mlKemPubKey, 0);
-        combined.set(identity.signPubKey, identity.mlKemPubKey.length);
-        const keyHash      = sha256(combined);
-        const contactIdBytes = b58decode(identity.contactIdB58);
-
         // Fetch relay feePayer pubkey
         let faucetPayer = null;
         try {
@@ -5302,35 +5306,31 @@ window.finishSoftWalletConnect = async function() {
         } catch (_) {}
 
         if (faucetPayer) {
-            if (btn) btn.textContent = 'Registering on-chain…';
+            if (btn) btn.textContent = 'Funding wallet…';
             try {
-                // Build faucet claim tx (mainnet XNT for user)
+                // Relay is feePayer for the faucet tx only (user has zero balance).
+                // Pool pays user PDA rent + transfers 0.04 XNT to user via invoke_signed.
+                // After this confirms the user self-funds all subsequent txs (anchor, etc).
                 const { tx: fTx } = await buildUserFaucetTx(walletAddress, faucetPayer, web3);
                 fTx.partialSign(keypair);
                 const faucetTxB64 = Buffer.from(fTx.serialize({ requireAllSignatures: false })).toString('base64');
 
-                // Build xchat-id-v2 anchor tx (mainnet) — uses contactId as PDA seed
-                const { tx: aTx } = await buildAnchorIdentityTxForSoftWallet(
-                    walletAddress, contactIdBytes, keyHash, faucetPayer, X1_MAINNET_RPC, web3
-                );
-                aTx.partialSign(keypair);
-                const anchorTxB64 = Buffer.from(aTx.serialize({ requireAllSignatures: false })).toString('base64');
-
-                if (btn) btn.textContent = 'Confirming on-chain…';
+                if (btn) btn.textContent = 'Confirming funding…';
                 const resp = await fetch(`${API_BASE}/api/faucet/claim`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ faucetTx: faucetTxB64, anchorTx: anchorTxB64 }),
-                    signal: AbortSignal.timeout(90_000), // server waits for anchor confirmation
+                    body: JSON.stringify({ faucetTx: faucetTxB64 }),
+                    signal: AbortSignal.timeout(60_000),
                 });
                 if (!resp.ok) {
                     const err = await resp.json().catch(() => ({}));
                     throw new Error(err.error || `Faucet error ${resp.status}`);
                 }
+                // User now has ~0.04 XNT — anchor identity tx will use user as feePayer
             } catch (e) {
-                console.warn('[SoftWallet] Faucet/anchor error:', e.message);
-                showToast(`Registration warning: ${e.message}`, 'warning');
-                // Non-fatal — continue; relay may accept if PDA appears within retry window
+                console.warn('[SoftWallet] Faucet error:', e.message);
+                showToast(`Faucet warning: ${e.message}`, 'warning');
+                // Non-fatal — if user already had XNT the anchor will still succeed
             }
         } else {
             console.warn('[SoftWallet] No faucetPayer configured on this relay');
