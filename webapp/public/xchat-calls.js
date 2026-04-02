@@ -27,6 +27,7 @@ const callState = {
     muted: false,
     videoOff: false,
     speakerOff: false,
+    _pendingIceCandidates: [], // ICE candidates received before PC is ready (callee ring phase)
 };
 
 // ============================================================================
@@ -247,6 +248,13 @@ window.answerCall = async function() {
     await callState.pc.setRemoteDescription({ type: 'offer', sdp: callState._pendingOffer });
     delete callState._pendingOffer;
 
+    // Apply any ICE candidates that arrived during the ring phase (before PC existed)
+    for (const c of callState._pendingIceCandidates) {
+        await callState.pc.addIceCandidate(new RTCIceCandidate(c)).catch(e =>
+            console.warn('[Call] Buffered ICE candidate failed:', e.message));
+    }
+    callState._pendingIceCandidates = [];
+
     // Create answer
     const answer = await callState.pc.createAnswer();
     await callState.pc.setLocalDescription(answer);
@@ -355,13 +363,18 @@ window.processCallSignal = async function(signal, fromAddress) {
             break;
 
         case 'call-ice': {
-            if (!callState.pc || signal.callId !== callState.callId) return;
+            if (signal.callId !== callState.callId) return;
             const cand = signal.candidate;
             if (!cand || typeof cand !== 'object') return;
             // Validate expected ICE candidate fields — reject anything with unexpected types
             if (cand.candidate !== undefined && typeof cand.candidate !== 'string') return;
             if (cand.sdpMid !== undefined && cand.sdpMid !== null && typeof cand.sdpMid !== 'string') return;
             if (cand.sdpMLineIndex !== undefined && cand.sdpMLineIndex !== null && typeof cand.sdpMLineIndex !== 'number') return;
+            if (!callState.pc) {
+                // Callee hasn't answered yet — buffer until setRemoteDescription is called
+                callState._pendingIceCandidates.push(cand);
+                return;
+            }
             try {
                 await callState.pc.addIceCandidate(new RTCIceCandidate(cand));
             } catch (e) {
@@ -454,6 +467,7 @@ function resetCallState() {
     callState.muted = false;
     callState.videoOff = false;
     callState.speakerOff = false;
+    callState._pendingIceCandidates = [];
     delete callState._pendingOffer;
 }
 
@@ -584,17 +598,25 @@ function showActiveCallUI() {
     document.getElementById('callOutgoingOverlay')?.classList.remove('call-visible');
     document.getElementById('callOutgoingOverlay')?.classList.add('call-hidden');
 
-    // Show active call bar
     const bar = document.getElementById('callActiveBar');
     if (!bar) return;
     const name = document.getElementById('callActiveName');
-    const videoArea = document.getElementById('callVideoArea');
     if (name) name.textContent = callState.peerName;
-    if (videoArea) videoArea.style.display = callState.isVideo ? 'block' : 'none';
 
-    // Show/hide video controls
-    const videoBtn = document.getElementById('callVideoBtn');
-    if (videoBtn) videoBtn.style.display = callState.isVideo ? 'flex' : 'none';
+    if (callState.isVideo) {
+        // Fullscreen video mode: CSS handles layout; just flag it and show video area
+        bar.classList.add('call-video-mode');
+        const videoArea = document.getElementById('callVideoArea');
+        if (videoArea) videoArea.style.display = 'block';
+        const videoBtn = document.getElementById('callVideoBtn');
+        if (videoBtn) videoBtn.style.display = 'flex';
+    } else {
+        bar.classList.remove('call-video-mode');
+        const videoArea = document.getElementById('callVideoArea');
+        if (videoArea) videoArea.style.display = 'none';
+        const videoBtn = document.getElementById('callVideoBtn');
+        if (videoBtn) videoBtn.style.display = 'none';
+    }
 
     bar.classList.remove('call-hidden');
     bar.classList.add('call-visible');
@@ -605,8 +627,11 @@ function hideCallUI() {
     document.getElementById('callIncomingOverlay')?.classList.remove('call-visible');
     document.getElementById('callOutgoingOverlay')?.classList.add('call-hidden');
     document.getElementById('callOutgoingOverlay')?.classList.remove('call-visible');
-    document.getElementById('callActiveBar')?.classList.add('call-hidden');
-    document.getElementById('callActiveBar')?.classList.remove('call-visible');
+    const bar = document.getElementById('callActiveBar');
+    if (bar) {
+        bar.classList.add('call-hidden');
+        bar.classList.remove('call-visible', 'call-video-mode');
+    }
 }
 
 // ============================================================================

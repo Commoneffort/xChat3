@@ -641,7 +641,7 @@
         .call-ctrl-btn:hover { background: rgba(255,255,255,0.18); }
         .call-ctrl-btn.active { background: rgba(239,68,68,0.4); border-color: #ef4444; }
 
-        /* Active call bar (compact, shown during active call) */
+        /* Active call bar — compact for voice, fullscreen for video */
         #callActiveBar {
             position: fixed; top: 0; left: 0; right: 0; z-index: 2999;
             background: rgba(34,197,94,0.18); backdrop-filter: blur(8px);
@@ -650,11 +650,49 @@
         }
         #callActiveBar.call-hidden { display: none !important; }
         #callActiveBar.call-visible { display: flex !important; }
+        /* Voice mode: info row is a transparent pass-through in the flex row */
+        #callInfoRow { display: contents; }
         #callTimer { font-variant-numeric: tabular-nums; color: #22c55e; font-size: 13px; min-width: 50px; }
         #callActiveName { font-weight: 600; color: #fff; flex: 1; }
-        #callVideoArea { background: #000; border-radius: 8px; overflow: hidden; }
-        #callLocalVideo  { width: 120px; height: 90px; object-fit: cover; border-radius: 6px; }
-        #callRemoteVideo { width: 240px; height: 180px; object-fit: cover; border-radius: 6px; }
+        #callControls { display: flex; gap: 8px; margin-left: auto; align-items: center; }
+        #callVideoArea { background: #000; overflow: hidden; }
+        #callRemoteVideo { width: 100%; height: 100%; object-fit: cover; display: block; }
+        /* Local video PiP — persistent across all call states */
+        #callLocalVideo {
+            display: none; position: fixed; bottom: 130px; right: 16px;
+            width: 120px; height: 90px; border-radius: 8px; object-fit: cover;
+            z-index: 3001; border: 1px solid rgba(255,255,255,0.2);
+            box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+        }
+        /* Video call: fullscreen mode */
+        #callActiveBar.call-video-mode {
+            top: 0; left: 0; right: 0; bottom: 0;
+            flex-direction: column; justify-content: space-between; align-items: stretch;
+            background: #000; padding: 0; border-bottom: none; z-index: 3000;
+        }
+        #callActiveBar.call-video-mode #callInfoRow {
+            display: flex; align-items: center; gap: 12px; flex: none;
+            position: relative; z-index: 1;
+            padding: 48px 20px 24px;
+            background: linear-gradient(rgba(0,0,0,0.6), transparent);
+        }
+        #callActiveBar.call-video-mode #callVideoArea {
+            position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+            display: block !important; z-index: 0;
+        }
+        #callActiveBar.call-video-mode #callControls {
+            display: flex; justify-content: center; align-items: center;
+            position: relative; z-index: 1; margin-left: 0;
+            padding: 24px 20px 52px; gap: 24px;
+            background: linear-gradient(transparent, rgba(0,0,0,0.8));
+        }
+        #callActiveBar.call-video-mode .call-ctrl-btn { width: 56px; height: 56px; }
+        #callActiveBar.call-video-mode .call-end-btn  { width: 56px !important; height: 56px !important; }
+        @media (max-width: 768px) {
+            #callLocalVideo { width: 88px; height: 66px; bottom: 150px; right: 12px; }
+            #callActiveBar.call-video-mode .call-ctrl-btn { width: 50px; height: 50px; }
+            #callActiveBar.call-video-mode .call-end-btn  { width: 50px !important; height: 50px !important; }
+        }
 
         /* Messages */
         .messages-container {
@@ -2785,34 +2823,40 @@
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
         </div>
-        <video id="callLocalVideo" autoplay muted playsinline style="display:none;position:fixed;bottom:80px;right:16px;width:120px;height:90px;border-radius:8px;object-fit:cover;z-index:3001;border:1px solid rgba(255,255,255,0.2);"></video>
     </div>
+    <!-- Local video PiP — outside all overlays so it persists during active call -->
+    <video id="callLocalVideo" autoplay muted playsinline></video>
 
-    <!-- Call UI: Active call bar -->
+    <!-- Call UI: Active call bar (voice = compact strip, video = fullscreen via call-video-mode) -->
     <div id="callActiveBar" class="call-hidden">
-        <span id="callTimer">00:00</span>
-        <span id="callActiveName"></span>
+        <!-- Info row: transparent pass-through in voice mode, top overlay in video mode -->
+        <div id="callInfoRow">
+            <span id="callTimer">00:00</span>
+            <span id="callActiveName"></span>
+        </div>
+        <!-- Remote video: hidden in voice mode, fullscreen background in video mode -->
         <div id="callVideoArea" style="display:none;">
             <video id="callRemoteVideo" autoplay playsinline></video>
         </div>
-        <div style="display:flex;gap:8px;margin-left:auto;">
+        <!-- Controls: right-side in voice mode, centered bottom overlay in video mode -->
+        <div id="callControls">
             <button id="callMuteBtn" class="call-ctrl-btn" title="Mute" onclick="window.toggleMute()">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/></svg>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/></svg>
             </button>
             <button id="callVideoBtn" class="call-ctrl-btn" title="Camera" onclick="window.toggleVideo()" style="display:none;">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
             </button>
             <button id="callSpeakerBtn" class="call-ctrl-btn" title="Speaker" onclick="window.toggleSpeaker()">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
             </button>
-            <button class="call-action-btn call-end-btn" style="width:36px;height:36px;" title="End call" onclick="window.endCall()">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            <button class="call-action-btn call-end-btn" title="End call" onclick="window.endCall()">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.68 13.31a16 16 0 003.41 2.6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7 2 2 0 011.72 2v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07A19.42 19.42 0 013.07 9.81a19.79 19.79 0 01-3.07-8.67A2 2 0 012 0h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L6.1 7.91a16 16 0 006.58 5.4z" stroke="none" fill="#ef4444"/><line x1="1" y1="1" x2="23" y2="23" stroke="#ef4444"/></svg>
             </button>
         </div>
     </div>
 
 
-    <script src="xchat-calls.js?v=20260402a"></script>
+    <script src="xchat-calls.js?v=20260402c"></script>
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
