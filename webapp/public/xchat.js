@@ -17,7 +17,7 @@ import {
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC,
-         buildUserFaucetTx } from './xchat-pq-chain.js';
+         buildUserFaucetTx, anchorIdentityWithKeypair } from './xchat-pq-chain.js';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -589,21 +589,20 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
 
     // No PDA yet — anchor is required. Throws on failure (e.g. insufficient XNT).
     if (!provider) {
-        // Soft wallet: user has ~0.04 XNT from the faucet — sign anchor tx with keypair directly.
-        // walletKeypair is set during soft wallet login; user is feePayer (not the relay).
+        // Soft wallet path: use HTTP polling instead of WebSocket confirmTransaction.
+        // WebSocket subscriptions are unreliable on mobile and cause 60-90s hangs.
         if (!state.walletKeypair) throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
-        const _kp = state.walletKeypair;
-        provider = {
-            signAndSendTransaction: async (tx) => {
-                const { Connection } = web3;
-                const conn = new Connection(X1_MAINNET_RPC, 'confirmed');
-                tx.sign(_kp);
-                // skipPreflight: faucet just confirmed so balance exists on-chain;
-                // simulation may hit a lagging RPC node and falsely report zero balance.
-                const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true });
-                return { signature: sig };
-            }
-        };
+        await anchorIdentityWithKeypair({
+            rpcUrl:        X1_MAINNET_RPC,
+            keypair:       state.walletKeypair,
+            walletAddress: wallet,
+            contactId:     contactIdBytes,
+            keyHash,
+            web3,
+        });
+        console.log('[Anchor] Identity anchored on-chain (keypair path)');
+        showToast('PQ identity anchored on-chain ✓', 'success');
+        return true;
     }
     await anchorIdentity({
         rpcUrl:        X1_MAINNET_RPC,

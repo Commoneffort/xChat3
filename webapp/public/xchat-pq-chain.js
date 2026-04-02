@@ -116,6 +116,63 @@ export async function anchorIdentity(params) {
 }
 
 /**
+ * Anchor identity using a raw Keypair (soft wallet / agent path).
+ * Identical instruction set to anchorIdentity() but uses HTTP getSignatureStatus
+ * polling instead of WebSocket confirmTransaction — reliable on mobile browsers
+ * where WebSocket subscriptions are unreliable or silently drop.
+ *
+ * @param {{ rpcUrl, keypair, walletAddress, contactId: Uint8Array, keyHash: Uint8Array, web3 }}
+ * @returns {string} transaction signature
+ */
+export async function anchorIdentityWithKeypair({ rpcUrl, keypair, walletAddress, contactId, keyHash, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const walletPk   = new PublicKey(walletAddress);
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const pdaAddress = deriveIdentityPDA(contactId, web3);
+    const pdaPk      = new PublicKey(pdaAddress);
+
+    const data = new Uint8Array(72);
+    data.set(IX_ANCHOR_IDENTITY, 0);
+    data.set(contactId, 8);
+    data.set(keyHash,   40);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: walletPk, isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,    isSigner: false,  isWritable: true  },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM),
+        keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
+        data: new TextEncoder().encode('Kryptark · Post-Quantum Identity · ML-KEM-768 on X1'),
+    });
+
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    tx.sign(keypair);
+
+    const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: true });
+
+    // HTTP polling — no WebSocket, works reliably on mobile
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+        const { value } = await connection.getSignatureStatus(sig, { searchTransactionHistory: true });
+        if (value?.confirmationStatus === 'confirmed' || value?.confirmationStatus === 'finalized') return sig;
+        if (value?.err) throw new Error('Anchor tx failed on-chain: ' + JSON.stringify(value.err));
+        const blockHeight = await connection.getBlockHeight('confirmed').catch(() => 0);
+        if (blockHeight > lastValidBlockHeight) throw new Error('Anchor tx expired — please retry');
+        await new Promise(r => setTimeout(r, 3000));
+    }
+    throw new Error('Anchor tx not confirmed after 60s — please retry');
+}
+
+/**
  * Look up a contactId anchor on-chain (v2 program).
  * Returns { contactId, keyHash, anchoredAt } or null if not anchored.
  */
