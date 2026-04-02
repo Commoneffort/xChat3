@@ -1008,7 +1008,7 @@ function xchatPdaAddress(contactId) {
     return pda.toBase58();
 }
 
-// Call X1 testnet RPC to verify the contactId has an on-chain PDA and that its
+// Call X1 mainnet RPC to verify the contactId has an on-chain PDA and that its
 // stored key_hash matches SHA-256(mlKemPubKey_bytes || signPubKey_bytes).
 // Returns true if verified, false if missing/mismatched, throws only on unrecoverable errors.
 async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
@@ -1479,7 +1479,7 @@ function faucetRateLimit(ip) {
 // POST /api/faucet/claim
 // Body: { faucetTx: base64, anchorTx: base64 }
 //   faucetTx  — partially-signed claim_user_airdrop tx for X1 mainnet (wallet signed, relay feePayer)
-//   anchorTx  — partially-signed xchat-id-v2 anchor tx for X1 testnet (wallet signed, relay feePayer)
+//   anchorTx  — partially-signed xchat-id-v2 anchor tx for X1 mainnet (wallet signed, relay feePayer)
 // Both txs must have relay's faucetPayer pubkey as feePayer.
 // Relay adds feePayer signature to each, submits both.
 app.post('/api/faucet/claim', async (req, res) => {
