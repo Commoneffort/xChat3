@@ -5316,7 +5316,7 @@ window.finishSoftWalletConnect = async function() {
                 // After this confirms the user self-funds all subsequent txs (anchor, etc).
                 const { tx: fTx } = await buildUserFaucetTx(walletAddress, faucetPayer, web3);
                 fTx.partialSign(keypair);
-                const faucetTxB64 = Buffer.from(fTx.serialize({ requireAllSignatures: false })).toString('base64');
+                const faucetTxB64 = b64encode(fTx.serialize({ requireAllSignatures: false }));
 
                 if (btn) btn.textContent = 'Confirming funding…';
                 const resp = await fetch(`${API_BASE}/api/faucet/claim`, {
