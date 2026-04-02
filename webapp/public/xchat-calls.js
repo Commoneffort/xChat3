@@ -293,6 +293,11 @@ function createPeerConnection(peerId) {
     pc.onconnectionstatechange = () => {
         console.log('[Call] Connection state:', pc.connectionState);
         if (pc.connectionState === 'connected') {
+            // Clear any pending disconnect timeout — connection recovered
+            if (callState._disconnectTimeout) {
+                clearTimeout(callState._disconnectTimeout);
+                callState._disconnectTimeout = null;
+            }
             if (callState.status !== 'active') {
                 callState.status = 'active';
                 callState.startTime = Date.now();
@@ -300,8 +305,17 @@ function createPeerConnection(peerId) {
                 showActiveCallUI();
                 playCallTone(880, 0.1);
             }
-        } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        } else if (pc.connectionState === 'failed') {
             endCall('connection-lost');
+        } else if (pc.connectionState === 'disconnected') {
+            // 'disconnected' is transient — WebRTC can recover on its own (e.g. network
+            // blip, ICE restart). Give it 8 seconds before treating it as a real drop.
+            // Ending immediately here is why video calls appeared to disconnect right away.
+            callState._disconnectTimeout = setTimeout(() => {
+                if (callState.pc && callState.pc.connectionState === 'disconnected') {
+                    endCall('connection-lost');
+                }
+            }, 8000);
         }
     };
 
@@ -398,7 +412,7 @@ window.endCall = function(reason = 'local') {
     const remoteAudio = document.getElementById('callRemoteAudio');
     if (remoteAudio) { remoteAudio.srcObject = null; }
     const localVideo = document.getElementById('callLocalVideo');
-    if (localVideo) { localVideo.srcObject = null; }
+    if (localVideo) { localVideo.srcObject = null; localVideo.style.display = 'none'; }
     const remoteVideo = document.getElementById('callRemoteVideo');
     if (remoteVideo) { remoteVideo.srcObject = null; }
 
@@ -424,6 +438,10 @@ window.endCall = function(reason = 'local') {
 };
 
 function resetCallState() {
+    if (callState._disconnectTimeout) {
+        clearTimeout(callState._disconnectTimeout);
+        callState._disconnectTimeout = null;
+    }
     callState.status = 'idle';
     callState.peerId = null;
     callState.peerName = null;
@@ -491,7 +509,11 @@ window.toggleSpeaker = function() {
 
 function attachLocalVideo(stream) {
     const vid = document.getElementById('callLocalVideo');
-    if (vid) { vid.srcObject = stream; vid.play().catch(() => {}); }
+    if (vid) {
+        vid.srcObject = stream;
+        vid.style.display = 'block';
+        vid.play().catch(() => {});
+    }
 }
 
 function attachRemoteVideo(stream) {
