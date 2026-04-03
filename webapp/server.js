@@ -1401,7 +1401,8 @@ app.get('/api/identity/resolve-name/:name', async (req, res) => {
 app.post('/api/relay/name-sync', (req, res) => {
     const { name, contactId, from_relay, claimedAt } = req.body || {};
 
-    if (!name || typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name.toLowerCase()))
+    if (!name || typeof name !== 'string' || name.length > 64
+        || !/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name.toLowerCase()))
         return res.status(400).json({ error: 'Invalid name' });
     if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
         return res.status(400).json({ error: 'Invalid contactId' });
@@ -1416,7 +1417,12 @@ app.post('/api/relay/name-sync', (req, res) => {
     // Rate limit per source domain (not per IP — relay traffic funnels through one IP)
     if (!nameSyncRateLimit(from_relay)) return res.status(429).json({ error: 'Rate limit exceeded' });
 
-    // Only accept from known peers or bootstrap relays — not from random internet clients
+    // Only accept from peers that are actively gossiping with us (proven recent two-way contact).
+    // NOTE: from_relay is caller-supplied and not cryptographically authenticated here —
+    // a caller knowing a valid peer domain string can pass this check. The safety nets are:
+    //   1. existing locally-claimed entries are never overwritten (!existing.peerSource guard)
+    //   2. client-side PDA key_hash check rejects any keys that don't match on-chain record
+    // Full relay signing (nonce+sig like /api/relay/inbound) should be added in a future hardening pass.
     const peer = relayPeers.get(from_relay);
     const isKnownPeer = (peer && peer.lastSeen && Date.now() - peer.lastSeen < 30 * 60 * 1000)
         || BOOTSTRAP_RELAY_DOMAINS.includes(from_relay);
@@ -1860,6 +1866,7 @@ setInterval(() => {
     for (const [ip, e] of identityRateMap)  if (now - e.ts > 60_000) identityRateMap.delete(ip);
     for (const [ip, e] of signalRateMap)    if (now - e.ts > 60_000) signalRateMap.delete(ip);
     for (const [ip, e] of nameClaimRateMap) if (now - e.ts > 60_000) nameClaimRateMap.delete(ip);
+    for (const [d,  e] of nameSyncRateMap)  if (now - e.ts > 60_000) nameSyncRateMap.delete(d);
     for (const [ip, e] of faucetRateMap)   if (e.date !== today) faucetRateMap.delete(ip);
 }, 60_000);
 
