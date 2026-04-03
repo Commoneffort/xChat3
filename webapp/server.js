@@ -945,7 +945,7 @@ app.use((req, res, next) => {
         "script-src 'self' 'unsafe-inline' https://esm.run https://cdn.jsdelivr.net https://esm.sh",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "connect-src 'self' https: wss: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
+        "connect-src 'self' https: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
         "img-src 'self' data: blob: https:",
         "media-src blob:",
         "frame-ancestors 'none'",
@@ -3162,31 +3162,37 @@ app.post('/api/relay/site-announce', async (req, res) => {
     }
 
     // ── .x1 domain ownership check (publisher-originated only) ───────────────
-    // Prevents any client from poisoning siteMap for a domain they don't control.
-    // Relay-forwarded announces skip this — they're already auth'd via relay Ed25519.
+    // Prevents siteMap poisoning. Relay-forwarded announces skip this — already
+    // auth'd via relay Ed25519. For publisher-originated announces the domain must:
+    //   1. Be claimed in namesMap (proves X1NS wallet ownership via claim-name flow)
+    //   2. Have a valid announceSig — Ed25519 over "site-announce:v1:{domain}:{cid}:{ts}"
+    //   3. sigPubkey must match the registered identity for the claimed domain
     const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
     if (domain && /\.(x1|xnt|xen)$/i.test(domain) && !isRelayForwarded) {
+        const normDomain = domain.toLowerCase();
+        // Step 1 — domain must be claimed via /api/identity/claim-name
+        const claim = namesMap.get(normDomain);
+        if (!claim)
+            return res.status(403).json({ error: 'Domain not linked — claim it via the X1NS panel first' });
+        // Step 2 — valid announce signature required
         if (!sigPubkey || !announceSig)
             return res.status(401).json({ error: 'sigPubkey and announceSig required for .x1 domain announces' });
         let pubBuf, sigBuf;
         try {
-            pubBuf = Buffer.from(sigPubkey,    'base64');
-            sigBuf = Buffer.from(announceSig,  'base64');
+            pubBuf = Buffer.from(sigPubkey,   'base64');
+            sigBuf = Buffer.from(announceSig, 'base64');
         } catch { return res.status(400).json({ error: 'Invalid base64 in sigPubkey/announceSig' }); }
         if (pubBuf.length !== 32 || sigBuf.length !== 64)
             return res.status(400).json({ error: 'Invalid sigPubkey or announceSig length' });
-        const announceMsg = Buffer.from(`site-announce:v1:${domain.toLowerCase()}:${cid}:${timestamp}`, 'utf8');
+        const announceMsg = Buffer.from(`site-announce:v1:${normDomain}:${cid}:${timestamp}`, 'utf8');
         if (!verifyEd25519(pubBuf, announceMsg, sigBuf))
             return res.status(401).json({ error: 'Invalid announce signature' });
-        // If domain is already claimed, sigPubkey must match the registered identity
-        const claim = namesMap.get(domain.toLowerCase());
-        if (claim) {
-            const owner = identityMap.get(claim.contactId);
-            if (owner) {
-                const ownerPub = Buffer.from(owner.signPubKey, 'base64');
-                if (!pubBuf.equals(ownerPub))
-                    return res.status(403).json({ error: 'Domain is claimed by a different identity' });
-            }
+        // Step 3 — sigPubkey must match the identity that claimed the domain
+        const owner = identityMap.get(claim.contactId);
+        if (owner) {
+            const ownerPub = Buffer.from(owner.signPubKey, 'base64');
+            if (!pubBuf.equals(ownerPub))
+                return res.status(403).json({ error: 'Domain is claimed by a different identity' });
         }
     }
 
@@ -3262,8 +3268,12 @@ app.post('/api/relay/site-announce', async (req, res) => {
     }
 
     // Store domain → CID for /x1dns/ resolution (.x1 has no real DNS TXT records)
+    const MAX_SITES = 10_000;
     if (domain && /^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(domain)) {
-        siteMap.set(domain.toLowerCase(), { cid, sigPubkey: sigPubkey || null });
+        const normKey = domain.toLowerCase();
+        if (siteMap.size >= MAX_SITES && !siteMap.has(normKey))
+            return res.status(507).json({ error: 'Site registry full — cannot register new domain' });
+        siteMap.set(normKey, { cid, sigPubkey: sigPubkey || null });
         saveSites();
     }
 

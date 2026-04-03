@@ -1438,8 +1438,22 @@ function showToast(message, type = 'info', duration = 3000) {
     const container = document.getElementById('toastContainer');
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    // Allow safe HTML (links) — message is always author-controlled, never user/relay input
-    toast.innerHTML = message;
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateX(100%)';
+        setTimeout(() => toast.remove(), 300);
+    }, duration);
+}
+
+// Like showToast but accepts trusted static HTML (e.g. install-link prompts).
+// NEVER pass user-supplied or relay-supplied strings here.
+function showToastHtml(html, type = 'info', duration = 3000) {
+    const container = document.getElementById('toastContainer');
+    const toast = document.createElement('div');
+    toast.className = `toast ${type}`;
+    toast.innerHTML = html; // safe: only called with hardcoded literal strings
     container.appendChild(toast);
     setTimeout(() => {
         toast.style.opacity = '0';
@@ -3673,7 +3687,7 @@ async function confirmWithPolling(connection, signature, { timeout = 120000, int
 async function sendDirectXNT(recipientAddress, amountXnt, memo) {
     try {
         if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
-            showToast('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
+            showToastHtml('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
             return;
         }
 
@@ -3772,7 +3786,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 window.confirmPayment = async function(requestId, recipientAddress, amountStr, memo) {
     try {
         if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
-            showToast('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
+            showToastHtml('To send payments, install the <a href="https://chromewebstore.google.com/detail/x1-wallet/kcfmcpdmlchhbikbogddmgopmjbflnae" target="_blank" style="color:#00ffff">X1 Wallet</a>', 'error', 6000);
             return;
         }
 
