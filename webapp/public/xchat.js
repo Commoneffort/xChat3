@@ -4425,11 +4425,18 @@ window.wlPublish = async function() {
         _wlLog('Announcing to relay network…');
         const mHashBuf  = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(manifestJson));
         const mHashHex  = [...new Uint8Array(mHashBuf)].map(b => b.toString(16).padStart(2,'0')).join('');
+        const annTimestamp = Math.floor(Date.now()/1000);
+        // Sign the announce to prove domain ownership (required for .x1 domains)
+        let announceSig = null;
+        if (domain) {
+            const announceMsg = new TextEncoder().encode(`site-announce:v1:${domain}:${cid}:${annTimestamp}`);
+            announceSig = b64encode(await signRaw(state.pqIdentity.signPrivKey, announceMsg));
+        }
         try {
             const annRes = await fetch(`${API_BASE}/api/relay/site-announce`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, timestamp: Math.floor(Date.now()/1000) }),
+                body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, announceSig, timestamp: annTimestamp }),
                 signal: AbortSignal.timeout(10000),
             });
             _wlLog(annRes.ok ? '  Relay announced — gossip replication started' : `  Relay: ${annRes.status} (site still published)`,

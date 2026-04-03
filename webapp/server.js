@@ -361,6 +361,47 @@ async function _flushNames() {
 
 const namesMap = loadNames();
 
+const SITES_FILE = join(__dirname, '..', 'data', 'sites.json');
+
+function loadSites() {
+    try {
+        if (existsSync(SITES_FILE)) {
+            const raw = JSON.parse(readFileSync(SITES_FILE, 'utf8'));
+            const map = new Map();
+            for (const [domain, entry] of Object.entries(raw)) {
+                if (typeof domain === 'string' && entry?.cid)
+                    map.set(domain.toLowerCase(), { cid: entry.cid, sigPubkey: entry.sigPubkey || null });
+            }
+            if (map.size > 0) console.log(`[Sites] Loaded ${map.size} published sites`);
+            return map;
+        }
+    } catch (e) { console.warn('[Sites] Failed to load sites.json:', e.message); }
+    return new Map();
+}
+
+let _sitesDirty = false;
+let _sitesSaving = false;
+function saveSites() {
+    _sitesDirty = true;
+    if (_sitesSaving) return;
+    setImmediate(_flushSites);
+}
+async function _flushSites() {
+    if (_sitesSaving) return;
+    _sitesDirty = false;
+    _sitesSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await atomicWrite(SITES_FILE, JSON.stringify(Object.fromEntries(siteMap), null, 2));
+    } catch (e) {
+        console.warn('[Sites] Failed to save sites.json:', e.message);
+        _sitesDirty = true;
+    } finally {
+        _sitesSaving = false;
+        if (_sitesDirty) setImmediate(_flushSites);
+    }
+}
+
 // Minimal base58 decoder — used to compare X1NS owner wallet (base58) with submitted walletPubkey (base64).
 // Only the Solana base58 alphabet is supported.
 const _B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -658,7 +699,7 @@ let replicatedSiteCount = 0;
 // Published site registry: domain (e.g. "dreamteam.x1") → { cid, sigPubkey }
 // Populated when a site-announce arrives with a domain. Used by the /x1dns/ resolver
 // so that .x1 sites are reachable without DNS TXT records (which can't exist for .x1).
-const siteMap = new Map();
+const siteMap = loadSites();
 
 // Observability counters
 let cacheHits               = 0; // CDN cache hits since startup
@@ -1719,9 +1760,10 @@ function identityRateLimit(ip, limitPerMin = 20) {
 setInterval(() => {
     const now = Date.now();
     const today = new Date().toISOString().slice(0, 10);
-    for (const [ip, e] of apiRateMap)      if (now - e.ts > 60_000) apiRateMap.delete(ip);
-    for (const [ip, e] of identityRateMap) if (now - e.ts > 60_000) identityRateMap.delete(ip);
-    for (const [ip, e] of signalRateMap)   if (now - e.ts > 60_000) signalRateMap.delete(ip);
+    for (const [ip, e] of apiRateMap)       if (now - e.ts > 60_000) apiRateMap.delete(ip);
+    for (const [ip, e] of identityRateMap)  if (now - e.ts > 60_000) identityRateMap.delete(ip);
+    for (const [ip, e] of signalRateMap)    if (now - e.ts > 60_000) signalRateMap.delete(ip);
+    for (const [ip, e] of nameClaimRateMap) if (now - e.ts > 60_000) nameClaimRateMap.delete(ip);
     for (const [ip, e] of faucetRateMap)   if (e.date !== today) faucetRateMap.delete(ip);
 }, 60_000);
 
@@ -3088,7 +3130,7 @@ app.get('/api/content/:cid/*', async (req, res) => {
 app.post('/api/relay/site-announce', async (req, res) => {
     if (!announceRateLimit(getClientIp(req))) return res.status(429).json({ error: `Announce rate limit exceeded (max ${MAX_ANNOUNCE_PER_MIN}/min per IP)` });
 
-    const { domain, cid, manifestHash, sigPubkey, timestamp,
+    const { domain, cid, manifestHash, sigPubkey, announceSig, timestamp,
             fromRelay, senderPubkey, relaySig, replicated, hop = 0 } = req.body || {};
 
     // ── Required field validation ─────────────────────────────────────────────
@@ -3119,6 +3161,35 @@ app.post('/api/relay/site-announce', async (req, res) => {
         return res.status(400).json({ error: 'Invalid hop value' });
     }
 
+    // ── .x1 domain ownership check (publisher-originated only) ───────────────
+    // Prevents any client from poisoning siteMap for a domain they don't control.
+    // Relay-forwarded announces skip this — they're already auth'd via relay Ed25519.
+    const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
+    if (domain && /\.(x1|xnt|xen)$/i.test(domain) && !isRelayForwarded) {
+        if (!sigPubkey || !announceSig)
+            return res.status(401).json({ error: 'sigPubkey and announceSig required for .x1 domain announces' });
+        let pubBuf, sigBuf;
+        try {
+            pubBuf = Buffer.from(sigPubkey,    'base64');
+            sigBuf = Buffer.from(announceSig,  'base64');
+        } catch { return res.status(400).json({ error: 'Invalid base64 in sigPubkey/announceSig' }); }
+        if (pubBuf.length !== 32 || sigBuf.length !== 64)
+            return res.status(400).json({ error: 'Invalid sigPubkey or announceSig length' });
+        const announceMsg = Buffer.from(`site-announce:v1:${domain.toLowerCase()}:${cid}:${timestamp}`, 'utf8');
+        if (!verifyEd25519(pubBuf, announceMsg, sigBuf))
+            return res.status(401).json({ error: 'Invalid announce signature' });
+        // If domain is already claimed, sigPubkey must match the registered identity
+        const claim = namesMap.get(domain.toLowerCase());
+        if (claim) {
+            const owner = identityMap.get(claim.contactId);
+            if (owner) {
+                const ownerPub = Buffer.from(owner.signPubKey, 'base64');
+                if (!pubBuf.equals(ownerPub))
+                    return res.status(403).json({ error: 'Domain is claimed by a different identity' });
+            }
+        }
+    }
+
     // ── Announce deduplication ────────────────────────────────────────────────
     // Key on cid:manifestHash — keying on CID alone would let an attacker race a wrong
     // manifestHash to block the legitimate announce for the same CID for 10 minutes.
@@ -3135,7 +3206,6 @@ app.post('/api/relay/site-announce', async (req, res) => {
     gossipAnnouncementsSeen++;
 
     // ── Relay-forwarded path: verify Ed25519 relay signature ──────────────────
-    const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
     if (isRelayForwarded) {
         const _frGossipPort = fromRelay.includes(':') ? parseInt(fromRelay.split(':').pop(), 10) : null;
         if (typeof fromRelay !== 'string' || fromRelay.length < 3 || fromRelay.length > 128
@@ -3194,6 +3264,7 @@ app.post('/api/relay/site-announce', async (req, res) => {
     // Store domain → CID for /x1dns/ resolution (.x1 has no real DNS TXT records)
     if (domain && /^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(domain)) {
         siteMap.set(domain.toLowerCase(), { cid, sigPubkey: sigPubkey || null });
+        saveSites();
     }
 
     // ── ACK immediately; fanout + prefetch are fire-and-forget ───────────────
