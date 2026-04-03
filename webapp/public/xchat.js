@@ -4628,6 +4628,8 @@ window.startNewChat = async function() {
 
     let contactId = null;
     let bundleKeyHash = null;
+    let keys = null;
+    let remoteRelayDomain = null;
 
     const trimmed = input.trim();
 
@@ -4643,8 +4645,16 @@ window.startNewChat = async function() {
         }
         contactId        = resolved.contactId;
         resolvedX1nsName = trimmed.toLowerCase();
-        if (resolved.mlKemPubKey) {
-            // Keys already returned by resolve — skip separate lookup
+        if (resolved.mlKemPubKey && resolved.signPubKey) {
+            // Keys already returned by resolve-name — skip separate lookup.
+            // relayDomain from the resolve response drives federation routing.
+            keys = {
+                mlKemPubKey:  b64decode(resolved.mlKemPubKey),
+                signPubKey:   b64decode(resolved.signPubKey),
+                contactIdB58: resolved.contactId,
+                relayDomain:  resolved.relayDomain || null,
+            };
+            if (resolved.relayDomain) remoteRelayDomain = resolved.relayDomain;
         }
     }
 
@@ -4675,7 +4685,6 @@ window.startNewChat = async function() {
     // The relay domain is used to fetch the contact's keys from the remote relay.
     // Phase 1: relay URL resolved from on-chain PDA via lookupRelayByDomain().
     // Phase 0: relay domain used directly as HTTPS host.
-    let remoteRelayDomain = null;
     if (!contactId && trimmed.includes('@') && !trimmed.startsWith('{')) {
         const atIdx = trimmed.lastIndexOf('@');
         const maybeCid   = trimmed.slice(0, atIdx).trim();
@@ -4698,8 +4707,7 @@ window.startNewChat = async function() {
     // Note: direct browser fetch to remoteRelayDomain may fail if it uses a
     // self-signed cert. We always fall through to the own relay's federation
     // lookup as a server-side proxy (rejectUnauthorized:false on relay-to-relay).
-    let keys = null;
-    if (remoteRelayDomain) {
+    if (!keys && remoteRelayDomain) {
         keys = await lookupContactOnRemoteRelay(contactId, remoteRelayDomain);
     }
     if (!keys) keys = await lookupContactKey(contactId);
