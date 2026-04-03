@@ -389,23 +389,12 @@ export function signRaw(signPrivKey, bytes) {
 // ── Conversation Key (IPFS archive encryption) ────────────────────────────────
 
 /**
- * Derive the shared conversation key for IPFS message archive encryption.
- * Both parties independently derive the same key — no key exchange needed.
+ * [DEPRECATED — v1, classical, X25519] Derive the shared conversation key.
+ * Kept only for reference; no longer called. Old archives encrypted with this
+ * key will fail AES-GCM auth verification and be silently skipped on restore.
  *
- * convKey = HKDF-SHA256(
- *   ikm  = X25519-ECDH(mySignPrivKey→Montgomery, theirSignPubKey→Montgomery),
- *   salt = ∅,
- *   info = 'xchat-conv-v1',
- *   len  = 32
- * )
- *
- * Properties:
- * - Symmetric: A.convKey(B) === B.convKey(A) — both parties get the same key
- * - Private: requires both parties' private keys to derive independently
- * - Deterministic: same parties → same key always (archive is recoverable)
- *
- * @param {Uint8Array} mySignPrivKey    - 32-byte Ed25519 seed (local party)
- * @param {Uint8Array} theirSignPubKey  - 32-byte Ed25519 public key (remote party)
+ * @param {Uint8Array} mySignPrivKey    - 32-byte Ed25519 seed
+ * @param {Uint8Array} theirSignPubKey  - 32-byte Ed25519 public key
  * @returns {Uint8Array} 32-byte AES-256 key
  */
 export function deriveConvKey(mySignPrivKey, theirSignPubKey) {
@@ -413,6 +402,37 @@ export function deriveConvKey(mySignPrivKey, theirSignPubKey) {
     const theirX25519Pub  = edwardsToMontgomeryPub(theirSignPubKey);
     const sharedSecret    = x25519.getSharedSecret(myX25519Priv, theirX25519Pub);
     return hkdf(sha256, sharedSecret, new Uint8Array(0), enc(CONV_KEY_INFO), 32);
+}
+
+/**
+ * Derive the archive encryption key for a conversation (v2 — post-quantum).
+ *
+ * Each party derives their OWN archive key independently; the archive is
+ * self-owned (you only ever decrypt batches you wrote yourself).  No DH or
+ * KEM is needed — the key is a pure HKDF of the owner's identity key with
+ * the contact's public key as a conversation-differentiating salt:
+ *
+ *   convKeyV2 = HKDF-SHA256(
+ *     ikm  = mySignPrivKey,          // 32 bytes — identity entropy
+ *     salt = theirSignPubKey,        // 32 bytes — per-conversation differentiator
+ *     info = 'xchat-archive-v2',
+ *     len  = 32
+ *   )
+ *
+ * Properties:
+ * - Post-quantum: no discrete-log assumption; only HKDF-SHA256 preimage hardness
+ *   (128-bit PQ security against Grover — well above practical attack threshold)
+ * - Deterministic: recoverable on any device given the identity keypair
+ * - Asymmetric: A.convKeyV2(B) ≠ B.convKeyV2(A) — intentional; each party
+ *   only ever decrypts their own batches (looked up via their own on-chain anchor)
+ * - Per-conversation: different theirSignPubKey → different key
+ *
+ * @param {Uint8Array} mySignPrivKey    - 32-byte Ed25519 seed (local party)
+ * @param {Uint8Array} theirSignPubKey  - 32-byte Ed25519 public key (remote party)
+ * @returns {Uint8Array} 32-byte AES-256 key
+ */
+export function deriveConvKeyV2(mySignPrivKey, theirSignPubKey) {
+    return hkdf(sha256, mySignPrivKey, theirSignPubKey, enc('xchat-archive-v2'), 32);
 }
 
 /**

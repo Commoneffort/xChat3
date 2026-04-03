@@ -11,6 +11,7 @@ import {
     signContent, verifyContent,
     derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
     deriveStealthAddress, claimStealthAddress,
+    deriveConvKeyV2,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
 } from './xchat-pq-crypto.js';
@@ -6195,14 +6196,15 @@ document.addEventListener('DOMContentLoaded', () => {
 // ── Narrow cross-module interface (does NOT expose private keys) ──────────────
 // xchat-archive.js and xchat-calls.js use this instead of accessing state directly.
 window.xchat = Object.freeze({
-    // Derive conversation key for a contact without exposing signPrivKey
+    // Derive conversation archive key for a contact without exposing signPrivKey.
+    // Uses deriveConvKeyV2 (HKDF-SHA256 only — post-quantum safe).
     getConvKey(theirSignPubKeyB64OrBytes) {
         if (!state.pqIdentity?.signPrivKey) return null;
         try {
             const key = typeof theirSignPubKeyB64OrBytes === 'string'
                 ? b64decode(theirSignPubKeyB64OrBytes)
                 : theirSignPubKeyB64OrBytes;
-            return deriveConvKey(state.pqIdentity.signPrivKey, key);
+            return deriveConvKeyV2(state.pqIdentity.signPrivKey, key);
         } catch { return null; }
     },
     // Sign a raw byte array with the identity signing key (for call signal auth)

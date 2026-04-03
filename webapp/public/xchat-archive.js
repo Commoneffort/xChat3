@@ -8,9 +8,11 @@
  *   - Both parties derive the same convKey independently — no key sharing needed.
  *   - The relay and IPFS node see only ciphertext.
  *
- * Encryption:
- *   convKey = HKDF(X25519-ECDH(mySignKey→X25519, theirSignKey→X25519), 'xchat-conv-v1')
+ * Encryption (v2 — post-quantum):
+ *   convKey = HKDF-SHA256(ikm=mySignPrivKey, salt=theirSignPubKey, info='xchat-archive-v2')
  *   Batch   = AES-256-GCM(convKey, batchJSON)
+ *   No DH or KEM needed — each party only decrypts their own batches (self-owned archive).
+ *   Classical v1 archives (X25519) will fail AES-GCM auth and be skipped on restore.
  *
  * Lifecycle:
  *   initArchive()        — called at login; starts 10-min periodic timer
