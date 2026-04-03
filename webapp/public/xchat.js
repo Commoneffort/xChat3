@@ -1104,7 +1104,7 @@ async function submitX1nsClaim(name) {
     const normName  = name.toLowerCase().trim();
     const contactId = state.pqIdentity.contactIdB58;
     const timestamp = Math.floor(Date.now() / 1000);
-    const claimMsg  = new TextEncoder().encode(`xchat-name-claim:v1:${normName}:${contactId}:${timestamp}`);
+    const claimMsg  = new TextEncoder().encode(`kryptark-name-claim:v1:${normName}:${contactId}:${timestamp}`);
 
     // Sign with xchat Ed25519 signPrivKey (proves contactId ownership)
     const xchatSigBytes = await signRaw(state.pqIdentity.signPrivKey, claimMsg);

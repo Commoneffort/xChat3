@@ -1191,7 +1191,7 @@ app.post('/api/identity/update', (req, res) => {
 //   walletSig   : Ed25519 sig over claimMsg using X1NS owner wallet key
 //   timestamp   : Unix seconds (±5 min window)
 //
-// claimMsg (UTF-8) = 'xchat-name-claim:v1:{name}:{contactId}:{timestamp}'
+// claimMsg (UTF-8) = 'kryptark-name-claim:v1:{name}:{contactId}:{timestamp}'
 //
 // Verification steps (ALL must pass):
 //   1. xchatSig proves caller controls signPrivKey for this contactId
@@ -1231,7 +1231,7 @@ app.post('/api/identity/claim-name', async (req, res) => {
     // 1. Verify xchat sig — proves caller controls signPrivKey for this contactId
     const identity = identityMap.get(contactId);
     if (!identity) return res.status(404).json({ error: 'contactId not registered on this relay' });
-    const claimMsg   = Buffer.from(`xchat-name-claim:v1:${normName}:${contactId}:${timestamp}`, 'utf8');
+    const claimMsg   = Buffer.from(`kryptark-name-claim:v1:${normName}:${contactId}:${timestamp}`, 'utf8');
     const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
     if (!verifyEd25519(signPubBuf, claimMsg, xchatSigBuf))
         return res.status(401).json({ error: 'Invalid xchat signature' });
