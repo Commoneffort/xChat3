@@ -786,12 +786,12 @@ function saveRelayPeers() {
 }
 
 // Score a relay's info response — used for smart peer eviction.
-// Higher = better: prefer high-uptime, low-load, well-connected relays.
+// Higher = better: prefer high-uptime, well-connected relays.
+// queueDepth intentionally excluded — a deep queue means users are offline, not that the relay is bad.
 function scoreRelayPeer(info) {
     return (
         Math.log((info.uptimeSeconds    || 0) + 1)
         - (info.connectedClients || 0) * 0.01
-        - (info.queueDepth       || 0) * 0.2
         + (info.gossipPeers      || 0) * 0.1
     );
 }
@@ -1201,7 +1201,7 @@ app.post('/api/identity/update', (req, res) => {
 // Privacy: the wallet address is used ONLY for verification and is never stored.
 // The relay stores only: name → { contactId, claimedAt }
 app.post('/api/identity/claim-name', async (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 5)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!nameClaimRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { name, contactId, walletPubkey, xchatSig, walletSig, timestamp } = req.body || {};
 
     if (!name || typeof name !== 'string' ||
@@ -1667,6 +1667,17 @@ function apiRateLimit(ip, limitPerMin = 120) {
 // Dedicated rate map for /api/signal — isolated so call-signal flooding cannot
 // exhaust the general API budget and knock out other endpoints for the same IP.
 const signalRateMap = new Map();
+
+// Dedicated rate map for /api/identity/claim-name — isolated from general apiRateMap
+// so other page-load API calls don't exhaust the low per-minute budget for name claims.
+const nameClaimRateMap = new Map();
+function nameClaimRateLimit(ip, limitPerMin = 5) {
+    const now = Date.now();
+    let e = nameClaimRateMap.get(ip);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; nameClaimRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= limitPerMin;
+}
 function signalRateLimit(ip, limitPerMin = 30) {
     const now = Date.now();
     let e = signalRateMap.get(ip);

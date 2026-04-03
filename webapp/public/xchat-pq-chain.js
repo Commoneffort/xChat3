@@ -98,7 +98,7 @@ export async function anchorIdentity(params) {
     });
 
     // Memo instruction — visible in wallet popup and explorers
-    const memoText = 'xChat · Post-Quantum Identity · ML-KEM-768 on X1';
+    const memoText = 'Kryptark · Post-Quantum Identity · ML-KEM-768 on X1';
     const memoIx = new TransactionInstruction({
         programId: new PublicKey(MEMO_PROGRAM),
         keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
