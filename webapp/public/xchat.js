@@ -4460,12 +4460,21 @@ function _wlRenderResult(cid, domain, sigPubkeyB64) {
     const safePubKey = escapeHtml(`${domain || 'yourname.x1'}  TXT  "_x1pubkey=ed25519:${sigPubkeyB64}"`);
     // Relay CDN serves with correct Content-Type (getMime) — use this for preview
     const previewUrl = `${API_BASE}/api/content/${cid}/index.html`;
+    const siteUrl    = domain ? `${API_BASE}/x1dns/${encodeURIComponent(domain)}` : previewUrl;
+    const safeSiteUrl = escapeHtml(siteUrl);
+
+    const websiteSection = domain ? `
+            <div class="wl-result-label" style="margin-top:10px;">Website</div>
+            <div style="font-size:13px;word-break:break-all;">
+                <a href="${safeSiteUrl}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(siteUrl)}</a>
+            </div>` : '';
 
     el.innerHTML = `
         <div class="wl-result-box">
             <div class="wl-result-title">✓ Published</div>
+            ${websiteSection}
 
-            <div class="wl-result-label">Directory CID</div>
+            <div class="wl-result-label" style="margin-top:10px;">Directory CID</div>
             <div class="wl-result-row">
                 <code class="wl-result-code">${safeCid}</code>
                 <button class="wl-copy-btn" data-copy="${safeCid}" onclick="wlCopy(this)">Copy</button>
@@ -4481,7 +4490,7 @@ function _wlRenderResult(cid, domain, sigPubkeyB64) {
                 <button class="wl-copy-btn" data-copy="${escapeHtml(sigPubkeyB64)}" onclick="wlCopy(this)">Copy</button>
             </div>
 
-            <div class="wl-result-label" style="margin-top:10px;">Preview (via relay CDN)</div>
+            <div class="wl-result-label" style="margin-top:10px;">CDN preview</div>
             <div style="font-size:11px;word-break:break-all;">
                 <a href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(previewUrl)}</a>
             </div>
