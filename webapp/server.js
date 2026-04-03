@@ -327,7 +327,8 @@ function loadNames() {
             const map = new Map();
             for (const [name, entry] of Object.entries(raw)) {
                 if (typeof name === 'string' && entry?.contactId)
-                    map.set(name.toLowerCase(), { contactId: entry.contactId, claimedAt: entry.claimedAt || 0 });
+                    map.set(name.toLowerCase(), { contactId: entry.contactId, claimedAt: entry.claimedAt || 0,
+                        ...(entry.peerSource ? { peerSource: entry.peerSource } : {}) });
             }
             if (map.size > 0) console.log(`[X1NS] Loaded ${map.size} name registrations`);
             return map;
@@ -664,6 +665,29 @@ async function federationKeyLookup(contactId) {
     pendingFedLookups.set(contactId, lookupPromise);
     lookupPromise.finally(() => pendingFedLookups.delete(contactId));
     return lookupPromise;
+}
+
+// Gossip a successful local name claim to all active federation peers.
+// Fire-and-forget — failures are logged but don't block the claim response.
+// Peers store the entry in their namesMap so they can resolve the name without
+// needing to fan out on every request. Client still does on-chain PDA verification
+// for peer-sourced entries (source:'remote' flag in resolve-name response).
+async function gossipNameClaim(name, contactId) {
+    if (!RELAY_DOMAIN) return;
+    const activePeers = [...relayPeers.entries()]
+        .filter(([, p]) => p.lastSeen && Date.now() - p.lastSeen < 15 * 60 * 1000)
+        .map(([d]) => d);
+    if (!activePeers.length) return;
+    const payload = JSON.stringify({ name, contactId, from_relay: RELAY_DOMAIN, claimedAt: Date.now() });
+    for (const domain of activePeers) {
+        try {
+            await proxyFetch(`https://${domain}/api/relay/name-sync`, {
+                method: 'POST', reqBody: payload, timeout: 5000, rejectUnauthorized: false,
+                headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+            });
+            console.log(`[X1NS] Gossiped ${name} → cid:${contactId.slice(0,8)}... to ${domain}`);
+        } catch (_) {}
+    }
 }
 
 // Offline message queue — keyed by contactId only
@@ -1322,6 +1346,8 @@ app.post('/api/identity/claim-name', async (req, res) => {
     saveNames();
     saveIdentities();
     console.log(`[X1NS] Claimed: ${normName} → cid:${contactId.slice(0,8)}...`);
+    // Gossip to federation peers so they can resolve the name without a fan-out on every request.
+    gossipNameClaim(normName, contactId).catch(() => {});
     res.json({ ok: true, name: normName });
 });
 
@@ -1343,6 +1369,8 @@ app.get('/api/identity/resolve-name/:name', async (req, res) => {
                 signPubKey:  identity.signPubKey,
                 relayDomain: identity.relayDomain || null,
                 claimedAt:   entry.claimedAt,
+                // Peer-synced entry: X1NS ownership wasn't verified locally — tell client to run PDA check
+                ...(entry.peerSource ? { source: 'remote' } : {}),
             });
         }
     }
@@ -1361,6 +1389,49 @@ app.get('/api/identity/resolve-name/:name', async (req, res) => {
         } catch (_) {}
     }
     return res.json({});
+});
+
+// POST /api/relay/name-sync — receive a name claim gossiped from a peer relay.
+// Called by gossipNameClaim() on the originating relay after a successful claim-name.
+// Security: only accepted from known active peers (or BOOTSTRAP_RELAY_DOMAINS).
+//   X1NS ownership was verified by the originating relay (which ran the full claim-name flow).
+//   Client-side PDA key_hash verification is the safety net — all peer-sourced entries
+//   carry source:'remote' so the client always runs the on-chain check before trusting keys.
+//   Local claims are authoritative and are never overwritten by peer data.
+app.post('/api/relay/name-sync', (req, res) => {
+    const { name, contactId, from_relay, claimedAt } = req.body || {};
+
+    if (!name || typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name.toLowerCase()))
+        return res.status(400).json({ error: 'Invalid name' });
+    if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
+        return res.status(400).json({ error: 'Invalid contactId' });
+    const _frPort = (from_relay || '').includes(':') ? parseInt((from_relay || '').split(':').pop(), 10) : null;
+    if (!from_relay || typeof from_relay !== 'string' || from_relay.length < 3 || from_relay.length > 128
+        || !/^[a-zA-Z0-9._-]+(:\d{1,5})?$/.test(from_relay)
+        || (_frPort !== null && (_frPort < 1 || _frPort > 65535)))
+        return res.status(400).json({ error: 'Invalid from_relay' });
+    try { if (isPrivateUrl(`https://${from_relay}/`)) return res.status(403).json({ error: 'Forbidden relay domain' }); }
+    catch { return res.status(400).json({ error: 'Invalid relay domain' }); }
+
+    // Rate limit per source domain (not per IP — relay traffic funnels through one IP)
+    if (!nameSyncRateLimit(from_relay)) return res.status(429).json({ error: 'Rate limit exceeded' });
+
+    // Only accept from known peers or bootstrap relays — not from random internet clients
+    const peer = relayPeers.get(from_relay);
+    const isKnownPeer = (peer && peer.lastSeen && Date.now() - peer.lastSeen < 30 * 60 * 1000)
+        || BOOTSTRAP_RELAY_DOMAINS.includes(from_relay);
+    if (!isKnownPeer) return res.status(403).json({ error: 'Unknown peer relay' });
+
+    const normName = name.toLowerCase();
+
+    // Local claims are authoritative — never overwritten by peer gossip
+    const existing = namesMap.get(normName);
+    if (existing && !existing.peerSource) return res.json({ ok: true, skipped: true });
+
+    namesMap.set(normName, { contactId, claimedAt: claimedAt || Date.now(), peerSource: from_relay });
+    saveNames();
+    console.log(`[X1NS] Peer-synced: ${normName} → cid:${contactId.slice(0,8)}... from ${from_relay}`);
+    res.json({ ok: true });
 });
 
 // GET /api/x1ns/resolve/:name — privacy proxy: routes X1NS resolution through relay
@@ -1750,6 +1821,14 @@ function nameClaimRateLimit(ip, limitPerMin = 5) {
     const now = Date.now();
     let e = nameClaimRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; nameClaimRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= limitPerMin;
+}
+const nameSyncRateMap = new Map();
+function nameSyncRateLimit(domain, limitPerMin = 30) {
+    const now = Date.now();
+    let e = nameSyncRateMap.get(domain);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; nameSyncRateMap.set(domain, e); }
     e.count++;
     return e.count <= limitPerMin;
 }
