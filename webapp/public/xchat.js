@@ -4460,7 +4460,7 @@ function _wlRenderResult(cid, domain, sigPubkeyB64) {
     const safePubKey = escapeHtml(`${domain || 'yourname.x1'}  TXT  "_x1pubkey=ed25519:${sigPubkeyB64}"`);
     // Relay CDN serves with correct Content-Type (getMime) — use this for preview
     const previewUrl = `${API_BASE}/api/content/${cid}/index.html`;
-    const siteUrl    = domain ? `${API_BASE}/x1dns/${encodeURIComponent(domain)}` : previewUrl;
+    const siteUrl    = domain ? `${API_BASE}/${encodeURIComponent(domain)}` : previewUrl;
     const safeSiteUrl = escapeHtml(siteUrl);
 
     const websiteSection = domain ? `

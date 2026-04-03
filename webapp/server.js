@@ -655,6 +655,11 @@ const prefetchInFlight = new Set();
 // Total replicated sites counter (reported in /api/relay/info).
 let replicatedSiteCount = 0;
 
+// Published site registry: domain (e.g. "dreamteam.x1") → { cid, sigPubkey }
+// Populated when a site-announce arrives with a domain. Used by the /x1dns/ resolver
+// so that .x1 sites are reachable without DNS TXT records (which can't exist for .x1).
+const siteMap = new Map();
+
 // Observability counters
 let cacheHits               = 0; // CDN cache hits since startup
 let cacheMisses             = 0; // CDN cache misses since startup
@@ -936,6 +941,18 @@ if (GATEWAY_HOST_SUFFIX) {
         next();
     });
 }
+
+// Short path: /dreamteam.x1 or /dreamteam.x1/sub/resource → /x1dns/dreamteam.x1[/sub/resource]
+// Works on every relay — no domain or wildcard cert required.
+app.use((req, res, next) => {
+    const m = req.path.match(/^\/([a-z0-9][a-z0-9-]*\.(x1|xnt|xen))(\/.*)?$/i);
+    if (!m) return next();
+    const domain = m[1].toLowerCase();
+    const rest   = m[3] || '';
+    req._x1ShortPath = domain;
+    req.url = `/x1dns/${encodeURIComponent(domain)}${rest}${req.url.includes('?') ? '?' + req.url.split('?')[1] : ''}`;
+    next();
+});
 
 // Rewrite /xchat/api/* or /xchat2/api/* or /xchat3/api/* to /api/* for proxy compatibility
 app.use((req, res, next) => {
@@ -3174,6 +3191,11 @@ app.post('/api/relay/site-announce', async (req, res) => {
         }
     }
 
+    // Store domain → CID for /x1dns/ resolution (.x1 has no real DNS TXT records)
+    if (domain && /^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(domain)) {
+        siteMap.set(domain.toLowerCase(), { cid, sigPubkey: sigPubkey || null });
+    }
+
     // ── ACK immediately; fanout + prefetch are fire-and-forget ───────────────
     res.json({ ok: true });
 
@@ -3237,6 +3259,18 @@ async function resolveDomainViaDns(domain) {
     // Validate: only allow safe label characters to prevent DNS injection
     if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(domain)) {
         throw new Error(`Invalid domain name: ${domain}`);
+    }
+
+    // .x1/.xnt/.xen are on-chain names — no real DNS TXT records exist.
+    // Check the relay's local siteMap (populated by site-announce) first.
+    if (/\.(x1|xnt|xen)$/i.test(domain)) {
+        const site = siteMap.get(domain.toLowerCase());
+        if (site) {
+            const result = { cid: site.cid, pubkey: site.sigPubkey, expiresAt: Date.now() + 5 * 60 * 1000 };
+            dnsCache.set(domain, result);
+            return result;
+        }
+        throw new Error(`No published site found for ${domain} — publish it first using the Web Launcher`);
     }
 
     const lookups = [`_dnslink.${domain}`, domain];
@@ -3375,12 +3409,13 @@ app.get('/x1dns/:domain', async (req, res) => {
         }
     }
 
-    // Inject <base> so relative sub-resources flow through /x1dns/:domain/*
-    // Also inject a small verification banner so the user can see the CID and sig status
-    // without trusting the relay blindly. The CID is content-addressed — they can verify
-    // independently via any IPFS gateway.
+    // Inject <base> so relative sub-resources resolve correctly.
+    // Short-path access (/dreamteam.x1): base stays under the clean path.
+    // Direct /x1dns/ access: base uses the x1dns path.
     let html = indexBytes.toString('utf8');
-    const baseHref    = `/x1dns/${encodeURIComponent(domain)}/`;
+    const baseHref    = req._x1ShortPath
+        ? `/${encodeURIComponent(req._x1ShortPath)}/`
+        : `/x1dns/${encodeURIComponent(domain)}/`;
     const baseTag     = `<base href="${baseHref}">`;
     const cidShort    = cid.slice(0, 12) + '…';
     const badgeColor  = sigStatus === 'verified' ? '#00ffff' : '#ffc800';
