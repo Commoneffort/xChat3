@@ -4645,9 +4645,9 @@ window.startNewChat = async function() {
         }
         contactId        = resolved.contactId;
         resolvedX1nsName = trimmed.toLowerCase();
-        if (resolved.mlKemPubKey && resolved.signPubKey) {
-            // Keys already returned by resolve-name — skip separate lookup.
-            // relayDomain from the resolve response drives federation routing.
+        if (resolved.mlKemPubKey && resolved.signPubKey && !resolved.source) {
+            // Keys from LOCAL namesMap — this relay verified them at registration.
+            // Safe to use directly; relayDomain drives federation routing.
             keys = {
                 mlKemPubKey:  b64decode(resolved.mlKemPubKey),
                 signPubKey:   b64decode(resolved.signPubKey),
@@ -4656,6 +4656,9 @@ window.startNewChat = async function() {
             };
             if (resolved.relayDomain) remoteRelayDomain = resolved.relayDomain;
         }
+        // source === 'remote': keys came from a federation peer relay — do NOT use
+        // directly. Fall through to lookupContactKey, which returns
+        // requiresOnChainVerification: true and triggers PDA key_hash check.
     }
 
     // ── Compact format: xchat1:<base58(contactId_32 || keyHash_32)> ──────────
