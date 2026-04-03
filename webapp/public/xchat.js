@@ -21,6 +21,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
 import {
     encryptAndUpload, fetchAndDecrypt,
+    encryptAndUploadV3, fetchAndDecryptV3,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
 } from './ipfs-upload.js';
@@ -2274,8 +2275,8 @@ function renderMessages() {
             // Build file attachment HTML if present
             let fileHtml = '';
             if (fileData) {
-                if (fileData.type === 'xchat-file-v1') {
-                    // IPFS-pinned E2E encrypted file
+                if (fileData.type?.startsWith('xchat-file-v')) {
+                    // IPFS-pinned E2E encrypted file (v1/v2 X25519 or v3 ML-KEM-768)
                     const otherParty = direction === 'sent' ? (msg.to || state.activeChat) : (msg.from || state.activeChat);
                     window._ipfsAttachments = window._ipfsAttachments || new Map();
                     window._ipfsAttachments.set(msg.id, { attachment: fileData, contactAddress: otherParty });
@@ -2936,7 +2937,7 @@ window.forwardSelectedMessages = function() {
         // Parse JSON payloads — only forward the text part; skip if it's a file-only message
         try {
             const p = JSON.parse(raw);
-            if (p.file || p.type === 'xchat-file-v1') { skipped++; continue; } // file attachment — can't forward
+            if (p.file || p.type?.startsWith('xchat-file-v')) { skipped++; continue; } // file attachment — can't forward
             if (p.text) { texts.push(p.text); continue; }
         } catch(_) {}
         // Plain text
@@ -4906,8 +4907,9 @@ window.clearFileSelection = function() {
     document.getElementById('filePreviewBar').classList.remove('visible');
 };
 
-// Encrypt file with X25519 shared key and upload to IPFS via vault.x1.xyz.
-// Returns { type:'xchat-file-v1', cid, name, mime, size, iv } — embed in message.
+// Encrypt a file and upload to IPFS.
+// Uses ML-KEM-768 (v3) when the contact has an mlKemPubKey; falls back to
+// X25519 (v1/v2) for legacy contacts that were registered before PQ keys were required.
 async function uploadFile(file) {
     const progressBar  = document.getElementById('uploadProgress');
     const progressFill = document.getElementById('uploadProgressFill');
@@ -4922,18 +4924,26 @@ async function uploadFile(file) {
         const contact = state.contacts.get(state.activeChat);
         if (!contact?.signPubKey) throw new Error('Contact key not available');
 
-        // Derive X25519 keys from Ed25519 signing keys (standard Edwards→Montgomery conversion)
-        const ourX25519Priv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
-        const theirX25519Pub = edwardsToMontgomeryPub(contact.signPubKey);
-
-        const attachment = await encryptAndUpload(file, ourX25519Priv, theirX25519Pub, ({ pct, msg: m }) => {
-            progressFill.style.width = pct + '%';
-            progressText.textContent = m;
-        });
+        let attachment;
+        if (contact.mlKemPubKey) {
+            // v3: ML-KEM-768 — post-quantum file key exchange
+            attachment = await encryptAndUploadV3(file, contact.mlKemPubKey, ({ pct, msg: m }) => {
+                progressFill.style.width = pct + '%';
+                progressText.textContent = m;
+            });
+        } else {
+            // v1/v2 fallback: X25519 ECDH (legacy contacts without ML-KEM key on record)
+            const ourX25519Priv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
+            const theirX25519Pub = edwardsToMontgomeryPub(contact.signPubKey);
+            attachment = await encryptAndUpload(file, ourX25519Priv, theirX25519Pub, ({ pct, msg: m }) => {
+                progressFill.style.width = pct + '%';
+                progressText.textContent = m;
+            });
+        }
 
         fileState.uploading = false;
         progressBar.classList.remove('visible');
-        return attachment; // { type:'xchat-file-v1', cid, name, mime, size, iv }
+        return attachment;
     } catch (e) {
         fileState.uploading = false;
         progressBar.classList.remove('visible');
@@ -4947,18 +4957,25 @@ function isImageMimeType(mimeType) {
 
 // Render an IPFS-pinned E2E encrypted file attachment inline in the chat bubble.
 function renderIpfsFileAttachment(attachment, msgId) {
-    const { cid, name, mime, size } = attachment;
-    const isImage = mime?.startsWith('image/');
-    const icon = isImage ? '🖼' : mime?.startsWith('video/') ? '🎬' : mime?.startsWith('audio/') ? '🎵' : '📎';
-    const safeId = escapeHtml(msgId);
-    const cidShort = cid.slice(0, 16) + '…';
-    const cidTooltip = `IPFS Content Identifier (CID)\n\nA cryptographic fingerprint of this encrypted file stored on the decentralized IPFS network — no single server hosts it.\n\nAnyone with the CID can locate the ciphertext. However, the file is AES-256-GCM encrypted — only you and the other party in this chat hold the shared X25519 key needed to decrypt it.\n\nFull CID:\n${escapeHtml(cid)}\n\nClick to copy.`;
+    const { name, mime, size } = attachment;
+    // Single-blob files have a top-level cid; chunked files (v2/v3) have cid only on each chunk.
+    const cid      = attachment.cid || attachment.chunks?.[0]?.cid || '';
+    const isChunked = !attachment.cid && Array.isArray(attachment.chunks);
+    const isV3     = attachment.type === 'xchat-file-v3';
+    const isImage  = mime?.startsWith('image/');
+    const icon     = isImage ? '🖼' : mime?.startsWith('video/') ? '🎬' : mime?.startsWith('audio/') ? '🎵' : '📎';
+    const safeId   = escapeHtml(msgId);
+    const cidShort = cid ? cid.slice(0, 16) + '…' : '(chunked)';
+    const encNote  = isV3 ? 'ML-KEM-768 (post-quantum)' : 'X25519 ECDH (classical)';
+    const cidTooltip = cid
+        ? `IPFS Content Identifier (CID)\n\nEncrypted with AES-256-GCM · Key exchange: ${encNote}\n\nFull CID:\n${escapeHtml(cid)}\n\nClick to copy.`
+        : `Chunked IPFS file (${attachment.chunks?.length} parts) · Key exchange: ${encNote}`;
     const isViewable = (isImage && mime !== 'image/svg+xml') || mime?.startsWith('video/') || mime?.startsWith('audio/');
     const btnLabel = isImage ? '🖼 Decrypt &amp; View' : mime?.startsWith('video/') ? '🎬 Decrypt &amp; View' : '⬇ Decrypt &amp; Download';
     return `
         <div class="ipfs-inline-file">
             <div class="ipfs-file-name">${icon} ${escapeHtml(name)} <span class="ipfs-file-detail">(${formatFileSize(size)})</span></div>
-            <span class="ipfs-cid" data-tooltip="${cidTooltip}" onclick="navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</span>
+            <span class="ipfs-cid" data-tooltip="${cidTooltip}" onclick="${cid ? `navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))` : ''}" style="${cid ? 'cursor:pointer' : ''}">📌 ${cidShort}</span>
             <button class="ipfs-download-btn" data-ipfs-id="${safeId}" onclick="xchatDownloadIpfsFile('${safeId}')">
                 ${btnLabel}
             </button>
@@ -4977,9 +4994,18 @@ window.xchatDownloadIpfsFile = async function(msgId) {
     if (btn) { btn.textContent = 'Decrypting…'; btn.disabled = true; }
 
     try {
-        const ourPriv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
-        const theirPub = edwardsToMontgomeryPub(contact.signPubKey);
-        const { bytes, name, mime } = await fetchAndDecrypt(attachment, ourPriv, theirPub);
+        let bytes, name, mime;
+        if (attachment.type === 'xchat-file-v3') {
+            // ML-KEM-768: use our secret key to decapsulate the KEM ciphertext
+            if (!state.pqIdentity?.mlKemSecretKey)
+                throw new Error('ML-KEM secret key not available — please reconnect');
+            ({ bytes, name, mime } = await fetchAndDecryptV3(attachment, state.pqIdentity.mlKemSecretKey));
+        } else {
+            // v1/v2: X25519 ECDH
+            const ourPriv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
+            const theirPub = edwardsToMontgomeryPub(contact.signPubKey);
+            ({ bytes, name, mime } = await fetchAndDecrypt(attachment, ourPriv, theirPub));
+        }
 
         if (mime?.startsWith('image/') || mime?.startsWith('video/')) {
             // Show inline

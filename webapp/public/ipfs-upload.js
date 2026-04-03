@@ -25,14 +25,18 @@
 import { x25519 } from '@noble/curves/ed25519';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
+import { xchatEncapsulate, xchatDecapsulate } from './xchat-pq-crypto.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const IPFS_API       = 'https://vault.x1.xyz/ipfs';
 const DOMAIN_SEP     = 'x1-msg-v1';              // same as xchat.js
-const FILE_LABEL     = 'x1-file-v1';             // sub-label for file encryption
+const FILE_LABEL     = 'x1-file-v1';             // sub-label for v1/v2 file encryption (X25519)
+const FILE_LABEL_V3  = 'x1-file-v3';             // sub-label for v3 file key derivation (ML-KEM-768)
 const MAX_FILE_BYTES = 50 * 1024 * 1024;         // 50 MB hard cap
 const CHUNK_SIZE     =  5 * 1024 * 1024;         // 5 MB — files larger than this upload in chunks
+// ML-KEM-768 sizes (from @noble/post-quantum)
+const MLKEM_CT_BYTES = 1088;
 
 // ── Shared-secret derivation (mirrors xchat.js computeSharedSecret) ──────────
 
@@ -265,6 +269,175 @@ export function downloadFile(bytes, name, mime) {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
+// ── ML-KEM-768 file transfer (v3) ────────────────────────────────────────────
+//
+// Key exchange model:
+//   Sender: xchatEncapsulate(recipientMlKemPubKey) → { kemCt (1088 B), sharedSecret (32 B) }
+//           fileKey = HKDF(sharedSecret, 'x1-msg-v1-x1-file-v3')
+//           Embeds base64(kemCt) in the attachment payload.
+//
+//   Receiver: xchatDecapsulate(kemCt, myMlKemSecretKey) → sharedSecret
+//             Derives same fileKey, decrypts with AES-256-GCM.
+//
+// The 1088-byte KEM ciphertext is embedded in the message JSON (≈1.5 KB base64).
+// Per-chunk keys for large files are derived from fileKey with a v3-specific label,
+// domain-separated from v1/v2 chunk keys.
+
+function deriveV3FileKey(sharedSecret) {
+    return hkdf(sha256, sharedSecret, new Uint8Array(0),
+        new TextEncoder().encode(DOMAIN_SEP + '-' + FILE_LABEL_V3), 32);
+}
+
+function deriveV3ChunkKey(fileKey, chunkIndex) {
+    const indexBytes = new Uint8Array(4);
+    new DataView(indexBytes.buffer).setUint32(0, chunkIndex, false);
+    return hkdf(sha256, fileKey, indexBytes,
+        new TextEncoder().encode(DOMAIN_SEP + '-' + FILE_LABEL_V3 + '-chunk'), 32);
+}
+
+/**
+ * Encrypt a File with ML-KEM-768 key exchange and upload to IPFS.
+ *
+ * Files ≤ 5 MB: single-blob (xchat-file-v3 with cid + iv + kemCt).
+ * Files >  5 MB: chunked (xchat-file-v3 with chunks[] + kemCt). One KEM
+ * ciphertext covers all chunks — per-chunk AES keys derived from the fileKey.
+ *
+ * @param {File}       file                  - Browser File object
+ * @param {Uint8Array} recipientMlKemPubKey  - Recipient's ML-KEM-768 public key (1184 bytes)
+ * @param {Function}   onProgress            - ({ pct, msg }) callback
+ * @returns {Object} xchat-file-v3 attachment payload
+ */
+export async function encryptAndUploadV3(file, recipientMlKemPubKey, onProgress = () => {}) {
+    if (file.size > MAX_FILE_BYTES) {
+        throw new Error(`File too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Max 50 MB.`);
+    }
+    if (!(recipientMlKemPubKey instanceof Uint8Array) || recipientMlKemPubKey.length !== 1184) {
+        throw new Error('recipientMlKemPubKey must be a 1184-byte Uint8Array');
+    }
+
+    onProgress({ pct: 5, msg: 'Encapsulating ML-KEM-768 key…' });
+    const { kemCt, sharedSecret } = xchatEncapsulate(recipientMlKemPubKey);
+    const fileKey  = deriveV3FileKey(sharedSecret);
+    const kemCtB64 = toB64(kemCt);
+
+    // ── Small file: single-blob path ──────────────────────────────────────────
+    if (file.size <= CHUNK_SIZE) {
+        onProgress({ pct: 15, msg: `Reading ${file.name}…` });
+        const fileBytes = new Uint8Array(await file.arrayBuffer());
+
+        onProgress({ pct: 35, msg: 'Encrypting…' });
+        const { iv, ciphertext } = await aesEncrypt(fileKey, fileBytes);
+
+        onProgress({ pct: 55, msg: 'Uploading to IPFS…' });
+        const cid = await ipfsUpload(ciphertext, file.name);
+
+        onProgress({ pct: 100, msg: 'Done!' });
+        return {
+            type:  'xchat-file-v3',
+            cid,
+            name:  file.name,
+            mime:  file.type || 'application/octet-stream',
+            size:  file.size,
+            iv:    toB64(iv),
+            kemCt: kemCtB64,
+        };
+    }
+
+    // ── Large file: chunked path ──────────────────────────────────────────────
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const chunks = [];
+
+    for (let i = 0; i < totalChunks; i++) {
+        const start      = i * CHUNK_SIZE;
+        const end        = Math.min(start + CHUNK_SIZE, file.size);
+        const chunkBlob  = file.slice(start, end);
+        const chunkBytes = new Uint8Array(await chunkBlob.arrayBuffer());
+
+        const chunkKey           = deriveV3ChunkKey(fileKey, i);
+        const { iv, ciphertext } = await aesEncrypt(chunkKey, chunkBytes);
+        const cid                = await ipfsUpload(ciphertext, `${file.name}.chunk${i}`);
+
+        chunks.push({ cid, iv: toB64(iv) });
+
+        const pct = 10 + Math.round(85 * (i + 1) / totalChunks);
+        onProgress({ pct, msg: `Uploading chunk ${i + 1}/${totalChunks}…` });
+    }
+
+    onProgress({ pct: 100, msg: 'Done!' });
+    return {
+        type:  'xchat-file-v3',
+        chunks,
+        name:  file.name,
+        mime:  file.type || 'application/octet-stream',
+        size:  file.size,
+        kemCt: kemCtB64,
+    };
+}
+
+/**
+ * Fetch and decrypt a xchat-file-v3 attachment.
+ *
+ * @param {Object}     attachment        - xchat-file-v3 payload (cid+iv or chunks[], plus kemCt)
+ * @param {Uint8Array} myMlKemSecretKey  - Recipient's ML-KEM-768 secret key (2400 bytes)
+ * @param {Function}   onProgress        - ({ pct, msg }) callback
+ * @returns {Object} { bytes: Uint8Array, name: string, mime: string }
+ */
+export async function fetchAndDecryptV3(attachment, myMlKemSecretKey, onProgress = () => {}) {
+    const { name, mime, kemCt: kemCtB64 } = attachment;
+
+    if (!kemCtB64) throw new Error('Missing kemCt in v3 attachment');
+    const kemCt = fromB64(kemCtB64);
+    if (kemCt.length !== MLKEM_CT_BYTES)
+        throw new Error(`Invalid KEM ciphertext length: expected ${MLKEM_CT_BYTES}, got ${kemCt.length}`);
+    if (!(myMlKemSecretKey instanceof Uint8Array) || myMlKemSecretKey.length !== 2400)
+        throw new Error('myMlKemSecretKey must be a 2400-byte Uint8Array');
+
+    const sharedSecret = xchatDecapsulate(kemCt, myMlKemSecretKey);
+    const fileKey      = deriveV3FileKey(sharedSecret);
+
+    // ── Single-blob path ──────────────────────────────────────────────────────
+    if (attachment.cid) {
+        const { cid, iv: ivB64 } = attachment;
+
+        onProgress({ pct: 10, msg: 'Fetching from IPFS…' });
+        const ciphertext = await ipfsFetch(cid);
+
+        onProgress({ pct: 60, msg: 'Decrypting…' });
+        const plaintext = await aesDecrypt(fileKey, fromB64(ivB64), ciphertext);
+
+        onProgress({ pct: 100, msg: 'Done!' });
+        return { bytes: plaintext, name, mime };
+    }
+
+    // ── Chunked path ──────────────────────────────────────────────────────────
+    const { chunks } = attachment;
+    if (!Array.isArray(chunks) || chunks.length === 0)
+        throw new Error('Invalid v3 attachment: no cid and no chunks');
+
+    const parts = [];
+    for (let i = 0; i < chunks.length; i++) {
+        const { cid, iv: ivB64 } = chunks[i];
+        const pctFetch   = Math.round(5  + 55 * i / chunks.length);
+        const pctDecrypt = Math.round(60 + 35 * (i + 1) / chunks.length);
+
+        onProgress({ pct: pctFetch, msg: `Fetching chunk ${i + 1}/${chunks.length}…` });
+        const ciphertext = await ipfsFetch(cid);
+
+        onProgress({ pct: pctDecrypt, msg: `Decrypting chunk ${i + 1}/${chunks.length}…` });
+        const chunkKey  = deriveV3ChunkKey(fileKey, i);
+        const plaintext = await aesDecrypt(chunkKey, fromB64(ivB64), ciphertext);
+        parts.push(plaintext);
+    }
+
+    const totalBytes = parts.reduce((n, p) => n + p.byteLength, 0);
+    const result = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) { result.set(part, offset); offset += part.byteLength; }
+
+    onProgress({ pct: 100, msg: 'Done!' });
+    return { bytes: result, name, mime };
+}
+
 /**
  * Check if a parsed message payload is an xchat-file attachment.
  */
@@ -272,6 +445,7 @@ export function isFileAttachment(payload) {
     if (!payload || !payload.name) return false;
     if (payload.type === 'xchat-file-v1') return !!(payload.cid);
     if (payload.type === 'xchat-file-v2') return Array.isArray(payload.chunks) && payload.chunks.length > 0;
+    if (payload.type === 'xchat-file-v3') return !!(payload.cid) || Array.isArray(payload.chunks);
     return !!(payload.cid); // legacy: no type field
 }
 
