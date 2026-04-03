@@ -945,7 +945,7 @@ app.use((req, res, next) => {
         "script-src 'self' 'unsafe-inline' https://esm.run https://cdn.jsdelivr.net https://esm.sh",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "connect-src 'self' https: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
+        "connect-src 'self' https: wss: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
         "img-src 'self' data: blob: https:",
         "media-src blob:",
         "frame-ancestors 'none'",
@@ -1327,23 +1327,40 @@ app.post('/api/identity/claim-name', async (req, res) => {
 
 // GET /api/identity/resolve-name/:name — resolve an X1NS name to a xchat contactId + keys.
 // Returns the same shape as /api/identity/contact/:contactId, plus name and claimedAt.
-app.get('/api/identity/resolve-name/:name', (req, res) => {
+app.get('/api/identity/resolve-name/:name', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
     const name = (req.params.name || '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
         return res.status(400).json({ error: 'Invalid name format' });
     const entry = namesMap.get(name);
-    if (!entry) return res.json({});
-    const identity = identityMap.get(entry.contactId);
-    if (!identity) return res.json({});
-    res.json({
-        name,
-        contactId:   entry.contactId,
-        mlKemPubKey: identity.mlKemPubKey,
-        signPubKey:  identity.signPubKey,
-        relayDomain: identity.relayDomain || null,
-        claimedAt:   entry.claimedAt,
-    });
+    if (entry) {
+        const identity = identityMap.get(entry.contactId);
+        if (identity) {
+            return res.json({
+                name,
+                contactId:   entry.contactId,
+                mlKemPubKey: identity.mlKemPubKey,
+                signPubKey:  identity.signPubKey,
+                relayDomain: identity.relayDomain || null,
+                claimedAt:   entry.claimedAt,
+            });
+        }
+    }
+    // Local miss — fan out to active federation peers (names are relay-local, not gossiped).
+    const activePeerDomains = [...relayPeers.entries()]
+        .filter(([, p]) => p.lastSeen && Date.now() - p.lastSeen < 15 * 60 * 1000)
+        .map(([d]) => d);
+    for (const domain of activePeerDomains) {
+        try {
+            const url = `https://${domain}/api/identity/resolve-name/${encodeURIComponent(name)}`;
+            const { body, statusCode } = await proxyFetch(url, { timeout: 5000, rejectUnauthorized: false });
+            if (statusCode === 200) {
+                const data = JSON.parse(body.toString('utf8'));
+                if (data.contactId) return res.json({ ...data, source: 'remote' });
+            }
+        } catch (_) {}
+    }
+    return res.json({});
 });
 
 // GET /api/x1ns/resolve/:name — privacy proxy: routes X1NS resolution through relay
