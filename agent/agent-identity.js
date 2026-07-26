@@ -28,10 +28,11 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname }   from 'path';
 
 import {
-    deriveContactId, computeKeyHash, deriveAgentAnchorFeePayerSeed,
+    deriveContactId, computeKeyHash, deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed,
     b58encode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 import { httpRequest } from './agent-http.js';
+import { anchorAgentIdentity, lookupIdentityAnchor } from './agent-anchor.js';
 
 const TE = new TextEncoder();
 const enc = (s) => TE.encode(s);
@@ -95,6 +96,11 @@ export function deriveAgentIdentity(seed) {
     // never via a transfer from the trading wallet.
     const anchorFeePayerSeed = deriveAgentAnchorFeePayerSeed(seed);
 
+    // Disposable fee-payer for the one-time on-chain IDENTITY anchor (distinct from
+    // anchorFeePayerSeed above, which pays for recurring memory-CID anchors) — see
+    // deriveAgentIdentityFeePayerSeed's doc comment in xchat-pq-crypto.js.
+    const identityFeePayerSeed = deriveAgentIdentityFeePayerSeed(seed);
+
     const keyHash = computeKeyHash(mlKemPubKey, signPubKey);
 
     return {
@@ -102,7 +108,7 @@ export function deriveAgentIdentity(seed) {
         mlKemPubKey, mlKemSecretKey,
         signPrivKey, signPubKey,
         contactId, contactIdB58,
-        memoryKey, anchorSeed, walletSeed, anchorFeePayerSeed,
+        memoryKey, anchorSeed, walletSeed, anchorFeePayerSeed, identityFeePayerSeed,
         keyHash,
         mlKemPubKeyB64: b64encode(mlKemPubKey),
         signPubKeyB64:  b64encode(signPubKey),
@@ -151,12 +157,32 @@ export function loadOrCreateSeed(file, createIfMissing = false) {
  * Unlike the old listener skeleton, this publishes the actual ML-KEM public key
  * (1184 B) — without it nobody could ever encapsulate a message to the agent.
  *
+ * Before the POST: anchors the identity's key_hash on-chain if not already anchored
+ * (best-effort, paid by a disposable faucet-funded fee-payer — never the agent's real
+ * trading wallet). Required on any relay with REQUIRE_ONCHAIN_REGISTRATION=true (the
+ * secure default) — without it, registration is silently rejected with no on-chain PDA
+ * to verify against. Agents never had this step before; humans always did.
+ *
  * @param {object} id  - identity from deriveAgentIdentity()
  * @param {string} apiBase - e.g. https://relay.example
  * @param {string} relayDomain - the agent's home relay domain (bare host:port)
  * @returns {Promise<boolean>} true on success
  */
 export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure = false } = {}) {
+    try {
+        const already = await lookupIdentityAnchor({ apiBase, insecure, contactId: id.contactId }).catch(() => null);
+        if (!already) {
+            const sig = await anchorAgentIdentity({
+                apiBase, insecure,
+                identityFeePayerSeed: id.identityFeePayerSeed,
+                contactId: id.contactId, keyHash: id.keyHash,
+            });
+            console.log('[Keygen] identity anchored on-chain:', sig.slice(0, 12));
+        }
+    } catch (e) {
+        console.warn('[Keygen] identity anchor failed — registration may be rejected if this relay requires on-chain anchoring:', e.message);
+    }
+
     const signMsg = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}`);
     const sig = ed25519.sign(signMsg, id.signPrivKey);
     const body = JSON.stringify({

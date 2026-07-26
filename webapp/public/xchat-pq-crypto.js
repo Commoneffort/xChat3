@@ -207,6 +207,25 @@ export function deriveAgentAnchorFeePayerSeed(seed) {
 }
 
 /**
+ * Disposable, faucet-funded fee-payer for an AGENT's own on-chain IDENTITY anchor —
+ * distinct from deriveAgentAnchorFeePayerSeed above, which pays for MEMORY-CID anchor
+ * transactions, not the one-time identity/key_hash anchor every agent needs before a
+ * relay with REQUIRE_ONCHAIN_REGISTRATION=true will accept it (agents had no anchoring
+ * step at all until this was added — a brand-new agent identity has no on-chain PDA,
+ * so POST /api/identity was silently rejected on any relay enforcing that check; humans
+ * always had this step via xchatAnchorIdentity/registerIdentityV3, agents never did).
+ * Same rationale as every other disposable fee-payer here: never sign with the agent's
+ * real, publicly-disclosed trading wallet for a transaction whose instruction data must
+ * contain identity-linking material.
+ *
+ * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
+ * @returns {Uint8Array(32)}
+ */
+export function deriveAgentIdentityFeePayerSeed(seed) {
+    return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-identity-feepayer-v1'), 32);
+}
+
+/**
  * Encrypt a string value for localStorage storage.
  * Returns base64(iv || ciphertext).
  */

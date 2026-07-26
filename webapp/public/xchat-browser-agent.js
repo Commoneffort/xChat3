@@ -24,13 +24,16 @@
 
 import {
     deriveIdentity, deriveStorageKey, deriveAgentWalletSeed, deriveAgentAnchorSeed,
-    deriveAgentAnchorFeePayerSeed,
+    deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js';
-import { storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260726b';
+} from './xchat-pq-crypto.js?v=20260727a';
+import {
+    storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded,
+    anchorIdentityWithKeypair, lookupIdentityAnchor,
+} from './xchat-pq-chain.js?v=20260726f';
 
 // ── Character presets (compact mirror of agent/agent-soul.js) ────────────────────
 export const AGENT_CHARACTERS = {
@@ -848,6 +851,40 @@ export class BrowserAgent {
         const signMsg = new TextEncoder().encode(`${bundle.contactId}:${bundle.mlKemPubKey}:${bundle.signPubKey}`);
         const sig = signRaw(this.identity.signPrivKey, signMsg);
         const relayDomain = this.apiBase.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+
+        // On-chain identity anchor — REQUIRED before POST /api/identity below will succeed
+        // on any relay with REQUIRE_ONCHAIN_REGISTRATION=true (the secure, recommended
+        // production setting). Agents never had this step — humans always did (see
+        // xchatAnchorIdentity/registerIdentityV3 in xchat.js) — so a brand-new agent
+        // identity had no on-chain PDA and was silently rejected by any relay enforcing
+        // that check. The browser agent would still start and appear to work fine (WS
+        // challenge-response auth doesn't check registration status), masking the failure
+        // until something that DOES check it — a Node agent sharing the same identity —
+        // tried to connect and got "Unknown contactId". Paid by a disposable, faucet-funded
+        // fee-payer, never the agent's real trading wallet — see
+        // deriveAgentIdentityFeePayerSeed's doc comment for why.
+        try {
+            const w3 = await this._web3();
+            const rpcUrl = this._rpcUrl();
+            const already = await lookupIdentityAnchor(this.contactId, rpcUrl, w3).catch(() => null);
+            if (!already) {
+                const keyHash = computeKeyHash(this.identity.mlKemPubKey, this.identity.signPubKey);
+                const feePayer = w3.Keypair.fromSeed(deriveAgentIdentityFeePayerSeed(b64decode(this.config.seedB64)));
+                const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
+                if (funded.funded) {
+                    await anchorIdentityWithKeypair({
+                        rpcUrl, keypair: feePayer, walletAddress: feePayer.publicKey.toBase58(),
+                        contactId: this.identity.contactId, keyHash, web3: w3,
+                    });
+                    this.log('identity anchored on-chain');
+                } else {
+                    this.log(`identity anchor fee payer unfunded (${feePayer.publicKey.toBase58()}) — ${funded.error || 'insufficient balance'}; registration may be rejected if this relay requires on-chain anchoring`);
+                }
+            }
+        } catch (e) {
+            this.log('identity anchor attempt failed — ' + e.message + '; registration may be rejected if this relay requires on-chain anchoring');
+        }
+
         try {
             const res = await fetch(`${this.apiBase}/api/identity`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },

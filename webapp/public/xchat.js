@@ -19,9 +19,9 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
-         storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260726b';
+         storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260727a';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260726d';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260726e';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260727a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
 import {
     encryptAndUpload, fetchAndDecrypt,

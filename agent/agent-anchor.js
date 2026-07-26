@@ -26,6 +26,7 @@ import { b58encode, b58decode } from '../webapp/public/xchat-pq-crypto.js';
 
 export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8';
 const IX_STORE_MESSAGE_CID = sha256(new TextEncoder().encode('global:store_message_cid')).slice(0, 8);
+const IX_ANCHOR_IDENTITY = sha256(new TextEncoder().encode('global:anchor_identity')).slice(0, 8);
 
 // Same public user-faucet program the browser/human client uses to bootstrap a brand-new
 // soft wallet (xchat-pq-chain.js buildUserFaucetTx) — reused here to fund the disposable
@@ -170,4 +171,74 @@ export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePaye
         if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return sig;
     }
     throw new Error('anchor tx not confirmed after 60s');
+}
+
+export function deriveIdentityPDA(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-id-v2'), contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+
+/** Read the current on-chain identity anchor. Returns { keyHash } or null if not anchored. */
+export async function lookupIdentityAnchor({ apiBase, insecure = false, contactId }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const pda = deriveIdentityPDA(contactId);
+    const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
+    const v = info?.value;
+    if (!v?.data) return null;
+    const raw = Buffer.from(v.data[0], 'base64');
+    if (raw.length < 72) return null;
+    // Layout: [8 disc][32 contact_id][32 key_hash]
+    return { keyHash: new Uint8Array(raw.subarray(40, 72)) };
+}
+
+/**
+ * Anchor the agent's identity (contactId + key_hash) on-chain — REQUIRED before
+ * POST /api/identity will succeed on any relay with REQUIRE_ONCHAIN_REGISTRATION=true
+ * (the secure, recommended production setting). Agents never had this step before —
+ * humans always did (xchatAnchorIdentity/registerIdentityV3 in xchat.js) — so a
+ * brand-new agent identity had no on-chain PDA and registration was silently rejected
+ * on any relay enforcing that check. Paid by a disposable, faucet-funded fee-payer
+ * derived from identityFeePayerSeed — never the agent's real, publicly-disclosed
+ * trading wallet, for the same reason every other disposable fee-payer here exists.
+ * Best-effort: caller (registerAgentIdentity) proceeds with plain registration even if
+ * this throws — same failure mode as before this fix on a relay that doesn't need it.
+ * @returns {string} transaction signature
+ */
+export async function anchorAgentIdentity({ apiBase, insecure = false, identityFeePayerSeed, contactId, keyHash }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
+    if (!funded) throw new Error(`identity anchor fee payer unfunded (fund it directly: ${wallet.publicKey.toBase58()})`);
+    const pda = deriveIdentityPDA(contactId);
+
+    const data = Buffer.alloc(72);
+    data.set(IX_ANCHOR_IDENTITY, 0);
+    data.set(contactId, 8);
+    data.set(keyHash, 40);
+
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_PQ_V2_PROGRAM_ID),
+        keys: [
+            { pubkey: wallet.publicKey, isSigner: true,  isWritable: true },
+            { pubkey: pda,              isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(ix);
+    tx.sign(wallet);
+    const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false }]);
+
+    for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const s = await rpc('getSignatureStatuses', [[sig]]).catch(() => null);
+        const st = s?.value?.[0];
+        if (st?.err) throw new Error(`identity anchor tx failed: ${JSON.stringify(st.err)}`);
+        if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return sig;
+    }
+    throw new Error('identity anchor tx not confirmed after 60s');
 }
