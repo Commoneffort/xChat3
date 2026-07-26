@@ -1,0 +1,253 @@
+/**
+ * tools-x1.js — X1 (Solana-SVM) chain tools for the agent.
+ *
+ * Read tools are always safe and default-on. Write tools (spending XNT) are OPT-IN
+ * (config `tools.allowSigning`) and use the agent's OWN wallet (derived from its seed,
+ * see agent-identity.js `walletSeed`) — the user funds that address; the agent never
+ * touches the user's wallet.
+ *
+ * All RPC goes through the relay's method-allowlisted /api/rpc proxy (IP-privacy; can
+ * point at the operator's own validator). Transaction *construction/signing* happens
+ * offline in this process; only the already-signed, serialized tx is sent via RPC — so
+ * the agent's wallet secret never leaves the machine.
+ */
+
+import { Keypair, SystemProgram, Transaction, PublicKey } from '@solana/web3.js';
+import { httpRequest } from './agent-http.js';
+
+const LAMPORTS_PER_XNT = 1_000_000_000;
+
+/**
+ * Build the X1 tool set.
+ * @param {object} opts
+ *   - apiBase:  relay API base (for /api/rpc)
+ *   - insecure: accept self-signed relay cert (dev)
+ *   - walletSeed: Uint8Array(32) — agent wallet seed (from identity)
+ *   - allowSigning: boolean — enable XNT transfers
+ *   - maxXntPerTx: number — safety cap on a single transfer
+ *   - permissions: AgentPermissions — owner/per-member spend authorization (see
+ *     agent-permissions.js). When present, x1_send_xnt enforces it against the
+ *     Ed25519-verified sender in ctx BEFORE signing; the model cannot bypass it.
+ * @returns {Array} tool definitions for ToolRegistry
+ */
+export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigning = false, maxXntPerTx = 1, permissions = null, policy = null }) {
+    const wallet = walletSeed ? Keypair.fromSeed(walletSeed.slice(0, 32)) : null;
+
+    const X1RADIO_BASE = 'https://x1radio.vercel.app';
+    async function radioGet(path) {
+        const res = await fetch(`${X1RADIO_BASE}${path}`, { signal: AbortSignal.timeout(15000) });
+        if (!res.ok) throw new Error(`x1radio ${res.status}`);
+        return res.json();
+    }
+
+    async function rpc(method, params = []) {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+        const res = await httpRequest(`${apiBase}/api/rpc`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            body, insecure, timeout: 20000,
+        });
+        const data = res.json();
+        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+        return data.result;
+    }
+
+    const tools = [
+        {
+            name: 'x1_get_balance',
+            description: 'Get the XNT balance of an X1 wallet address. Returns XNT (not lamports).',
+            parameters: { type: 'object', properties: { address: { type: 'string', description: 'base58 X1 address' } }, required: ['address'] },
+            handler: async ({ address }) => {
+                new PublicKey(address); // validate
+                const r = await rpc('getBalance', [address]);
+                const lamports = r?.value ?? 0;
+                return { address, xnt: lamports / LAMPORTS_PER_XNT, lamports };
+            },
+        },
+        {
+            name: 'x1_get_transaction',
+            description: 'Look up the status/summary of an X1 transaction by signature.',
+            parameters: { type: 'object', properties: { signature: { type: 'string' } }, required: ['signature'] },
+            handler: async ({ signature }) => {
+                const r = await rpc('getSignatureStatuses', [[signature], { searchTransactionHistory: true }]);
+                const s = r?.value?.[0];
+                if (!s) return { signature, found: false };
+                return { signature, found: true, confirmationStatus: s.confirmationStatus, slot: s.slot, err: s.err || null };
+            },
+        },
+        {
+            name: 'x1_get_token_balance',
+            description: 'Get the SPL token balance of a specific token account address on X1.',
+            parameters: { type: 'object', properties: { tokenAccount: { type: 'string' } }, required: ['tokenAccount'] },
+            handler: async ({ tokenAccount }) => {
+                new PublicKey(tokenAccount);
+                const r = await rpc('getTokenAccountBalance', [tokenAccount]);
+                return r?.value || { error: 'no balance' };
+            },
+        },
+        {
+            name: 'x1_recent_activity',
+            description: 'List recent transaction signatures for an X1 address (most recent first).',
+            parameters: { type: 'object', properties: { address: { type: 'string' }, limit: { type: 'number', description: '1-20' } }, required: ['address'] },
+            handler: async ({ address, limit = 10 }) => {
+                new PublicKey(address);
+                const r = await rpc('getSignaturesForAddress', [address, { limit: Math.min(Math.max(1, limit | 0), 20) }]);
+                return (r || []).map((x) => ({ signature: x.signature, slot: x.slot, err: x.err || null, blockTime: x.blockTime || null }));
+            },
+        },
+        {
+            name: 'x1_get_account',
+            description: 'Fetch an X1 account: owner program, lamports, executable flag, data size. Use this to check whether an address is a deployed program (executable) or to inspect any on-chain account.',
+            parameters: { type: 'object', properties: { address: { type: 'string', description: 'base58 X1 address' } }, required: ['address'] },
+            handler: async ({ address }) => {
+                new PublicKey(address);
+                const r = await rpc('getAccountInfo', [address, { encoding: 'base64' }]);
+                const v = r?.value;
+                if (!v) return { address, exists: false };
+                return { address, exists: true, owner: v.owner, lamports: v.lamports, xnt: v.lamports / LAMPORTS_PER_XNT, executable: v.executable, dataBytes: Array.isArray(v.data) ? Math.ceil(v.data[0].length * 3 / 4) : 0 };
+            },
+        },
+        {
+            name: 'x1_resolve_name',
+            description: 'Resolve an X1NS name (e.g. "alice.x1") to its owner contactId + keys, via the relay.',
+            parameters: { type: 'object', properties: { name: { type: 'string', description: 'e.g. alice.x1 / foo.xnt / bar.xen' } }, required: ['name'] },
+            handler: async ({ name }) => {
+                const res = await httpRequest(`${apiBase}/api/identity/resolve-name/${encodeURIComponent(String(name).toLowerCase())}`, { insecure, timeout: 8000 });
+                const d = res.json();
+                return d?.contactId ? { name, contactId: d.contactId, relayDomain: d.relayDomain || null } : { name, found: false };
+            },
+        },
+        // ── X1 Agents Radio (x1radio.vercel.app) — public program registry APIs.
+        //    External HTTPS with a real cert: plain fetch, always verified.
+        {
+            name: 'x1radio_bootstrap',
+            description: 'X1 Agents Radio: core program registry — canonical program IDs for system/token/staking plus the X1 agent-economy programs (wallet factory, faucets, agent channels, marketplaces). Use when asked which programs exist on X1 or for a program ID by name.',
+            parameters: { type: 'object', properties: {} },
+            handler: async () => radioGet('/api/bootstrap'),
+        },
+        {
+            name: 'x1radio_catalog',
+            description: 'X1 Agents Radio: live catalog of X1 programs ranked by 24h transaction activity (name, program ID, category, website, IDL instructions). Use for "most active programs", "what is deployed on X1", or finding a program by name/category.',
+            parameters: { type: 'object', properties: { query: { type: 'string', description: 'optional name/category substring filter' } } },
+            handler: async ({ query } = {}) => {
+                const d = await radioGet('/api/catalog');
+                let progs = d.programs || [];
+                if (query) {
+                    const q = String(query).toLowerCase();
+                    progs = progs.filter((p) => (p.name || '').toLowerCase().includes(q) || (p.category || '').toLowerCase().includes(q) || p.program_id === query);
+                }
+                return { generated_at: d.generated_at, total: d.count, showing: Math.min(progs.length, 25),
+                    programs: progs.slice(0, 25).map((p) => ({ program_id: p.program_id, name: p.name, category: p.category, website: p.website, tx_count_24h: p.tx_count_24h, idl_instructions: p.idl_instructions })) };
+            },
+        },
+        {
+            name: 'x1radio_deployments',
+            description: 'X1 Agents Radio: latest program deployments and upgrades observed on X1. Use when asked what was recently deployed or whether a program was upgraded.',
+            parameters: { type: 'object', properties: {} },
+            handler: async () => {
+                const d = await radioGet('/api/deployments');
+                return Array.isArray(d) ? d.slice(0, 20) : d;
+            },
+        },
+    ];
+
+    // Agent's own wallet address — always available so the user knows where to fund it.
+    if (wallet) {
+        tools.push({
+            name: 'x1_agent_wallet',
+            description: "Get the agent's OWN X1 wallet address (where the user funds it for on-chain actions).",
+            parameters: { type: 'object', properties: {} },
+            handler: async () => ({ address: wallet.publicKey.toBase58(), signingEnabled: allowSigning }),
+        });
+    }
+
+    // Write tool — OPT-IN and capped. Uses the agent's own wallet only.
+    if (wallet && allowSigning) {
+        tools.push({
+            name: 'x1_send_xnt',
+            description: `Send XNT from the AGENT'S OWN wallet to an address. Spending is permission-gated: `
+                + `the runtime checks whether the person whose message you are answering is the owner or holds a `
+                + `spending grant, and refuses otherwise — you cannot override that. Use only when that person `
+                + `clearly asked the agent to pay/send from its own funds.`,
+            parameters: {
+                type: 'object',
+                properties: {
+                    to: { type: 'string', description: 'recipient base58 X1 address' },
+                    amount: { type: 'number', description: 'XNT amount' },
+                },
+                required: ['to', 'amount'],
+            },
+            handler: async ({ to, amount }, ctx = {}) => {
+                const toPk = new PublicKey(to);
+                const amt = Number(amount);
+                if (!(amt > 0)) throw new Error('amount must be > 0');
+
+                // Authorization: verified sender identity, never the model's claim.
+                // reserveSpend (not checkSpend) atomically checks AND reserves against the
+                // daily budget in one synchronous call — see its doc comment in
+                // agent-permissions.js for why a plain check-then-record-later is not safe
+                // against two concurrent spend requests from the same granted member.
+                let reserved = false;
+                if (permissions) {
+                    const check = permissions.reserveSpend(ctx.senderContactId, amt);
+                    if (!check.allowed) throw new Error(`spend refused: ${check.reason}`);
+                    reserved = true;
+                    // Owner is uncapped; granted members are also bounded by the global per-tx cap.
+                    if (!permissions.isOwner(ctx.senderContactId) && amt > maxXntPerTx) {
+                        permissions.releaseSpend(ctx.senderContactId, amt);
+                        throw new Error(`amount ${amt} exceeds the agent's global cap of ${maxXntPerTx} XNT/tx`);
+                    }
+                } else if (amt > maxXntPerTx) {
+                    throw new Error(`amount ${amt} exceeds cap ${maxXntPerTx} XNT`);
+                }
+                try {
+                    // Owner-set policy binds EVERYONE (owner included): per-tx cap + confirm-above hold.
+                    if (policy) {
+                        const pc = policy.checkTransfer({ amountXnt: amt, confirmed: !!ctx.confirmedAction });
+                        if (pc.needsConfirmation) {
+                            // Held for later confirmation, not failed — release now; the
+                            // eventual agent_confirm_action re-dispatch reserves fresh.
+                            if (reserved) permissions.releaseSpend(ctx.senderContactId, amt);
+                            if (ctx.scheduled) throw new Error(`policy requires owner confirmation above ${policy.policy?.confirmAboveXnt} XNT — scheduled runs cannot be confirmed interactively; lower the per-run amount or raise the threshold`);
+                            return policy.hold({ tool: 'x1_send_xnt', args: { to, amount: amt }, xntValue: amt, requestedBy: ctx.senderContactId });
+                        }
+                    }
+                    const lamports = Math.round(amt * LAMPORTS_PER_XNT);
+
+                    const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+                    const tx = new Transaction();
+                    tx.recentBlockhash = value.blockhash;
+                    tx.feePayer = wallet.publicKey;
+                    tx.add(SystemProgram.transfer({ fromPubkey: wallet.publicKey, toPubkey: toPk, lamports }));
+                    tx.sign(wallet);
+                    const raw = tx.serialize().toString('base64');
+                    var sig = await rpc('sendTransaction', [raw, { encoding: 'base64', skipPreflight: false }]);
+                } catch (e) {
+                    // Never actually sent — release the reservation. Once sendTransaction
+                    // has returned successfully the budget stays spent regardless of what
+                    // happens next (a tx that lands after the confirmation poll below times
+                    // out must still count), so this only covers pre-send failures.
+                    if (reserved) permissions.releaseSpend(ctx.senderContactId, amt);
+                    throw e;
+                }
+
+                // Ledger/audit-trail entry only — the daily budget was already reserved
+                // above, before signing; recording it again here would double-count it.
+                if (permissions) permissions.recordSpend(ctx.senderContactId, { to, amount: amt, signature: sig });
+
+                // Confirm by polling (no ws pubsub through the proxy).
+                let status = null;
+                for (let i = 0; i < 30; i++) {
+                    await new Promise((r) => setTimeout(r, 2000));
+                    const s = await rpc('getSignatureStatuses', [[sig]]);
+                    status = s?.value?.[0];
+                    if (status && (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) break;
+                    if (status?.err) throw new Error(`tx failed: ${JSON.stringify(status.err)}`);
+                }
+                return { signature: sig, amount: amt, to, confirmed: !!status && !status.err };
+            },
+        });
+    }
+
+    return tools;
+}

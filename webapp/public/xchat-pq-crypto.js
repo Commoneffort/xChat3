@@ -35,6 +35,7 @@ export const FILE_INFO          = 'xchat-pq-v1-file';
 export const IDENTITY_MSG       = 'Kryptark Post-Quantum Identity';
 export const KEM_VARIANT        = 1;   // ML-KEM-768
 export const MATCH_TAG_LEN      = 8;   // bytes — 64-bit tag, 1-in-2^64 false positive rate
+export const PASSKEY_DIRECT_SEED_INFO = 'xchat-passkey-direct-identity-v1';
 
 // ── Stealth Identity Derivation ───────────────────────────────────────────────
 
@@ -121,6 +122,91 @@ export function deriveStorageKey(signPrivKey) {
 }
 
 /**
+ * Derive a deterministic 32-byte identity seed directly from a WebAuthn PRF extension output —
+ * the "sign up with Face ID / Fingerprint" path (no separately generated, separately stored
+ * seed at all). Domain-separated from every other use of a passkey's PRF output via its own
+ * info string, so if this credential is ever also used for a different purpose the two derived
+ * secrets can't collide or be confused for one another.
+ *
+ * Same PRF salt + same credential always reproduces the same seed — that's what makes this
+ * portable across devices for credentials that sync via iCloud Keychain / Google Password
+ * Manager (same origin only — see the RP-ID caveat in the passkey security-model notes),
+ * unlike the older passkeyProtectSeed() flow, which just encrypts an independently-generated
+ * seed and stores the ciphertext in this one browser's localStorage.
+ *
+ * @param {Uint8Array} prfOutput - 32-byte PRF extension result from a WebAuthn assertion
+ * @returns {Uint8Array(32)}
+ */
+export function derivePasskeySeed(prfOutput) {
+    return hkdf(sha256, prfOutput, new Uint8Array(0), enc(PASSKEY_DIRECT_SEED_INFO), 32);
+}
+
+/**
+ * Derive an agent's own X1 wallet seed from its identity seed — same info string as
+ * the Node runtime (agent-identity.js), so the derivation is consistent everywhere.
+ * The resulting keypair lives only in the agent process/tab; it is never shown to
+ * the LLM and never leaves the machine.
+ *
+ * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
+ * @returns {Uint8Array(32)} ed25519 keypair seed for the agent's wallet
+ */
+export function deriveAgentWalletSeed(seed) {
+    return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-wallet-v1'), 32);
+}
+
+/**
+ * Derive an agent's on-chain memory-anchor PDA seed from its identity seed — same
+ * info string as the Node runtime's `anchorSeed` (agent-identity.js), so browser and
+ * Node agents holding the same seed anchor to the same PDA. Never shared; external
+ * observers cannot link the anchor PDA to the agent's contactId without this value.
+ *
+ * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
+ * @returns {Uint8Array(32)}
+ */
+export function deriveAgentAnchorSeed(seed) {
+    return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-anchor-v1'), 32);
+}
+
+/**
+ * Derive a dedicated, disposable keypair used ONLY to sign/pay archive-anchor
+ * transactions (store_message_cid) — never the user's real wallet.
+ *
+ * Why this exists: store_message_cid must pass pdaSeed as plain instruction data, so any
+ * archive-anchor transaction makes pdaSeed a permanent public part of that transaction.
+ * If the REAL wallet signed it, an observer learns {real wallet} <-> {pdaSeed}, and since
+ * pdaSeed is one stable value per identity, that one observation lets them cluster every
+ * other conversation that identity ever anchors. Signing instead with this derived,
+ * disposable keypair — funded via the same public user-faucet program any brand-new
+ * soft-wallet uses (never via a direct, traceable transfer from the real wallet) — means
+ * the fee payer visible on every anchor transaction is indistinguishable from any other
+ * faucet-bootstrapped address, breaking that link. pdaSeed itself is unchanged (still the
+ * PDA-locating value, still needed to find the archive); only WHO PAYS for writing it
+ * changes.
+ *
+ * feePayerSeed = HKDF-SHA256(ikm=signPrivKey, salt=∅, info='xchat-archive-feepayer-v1', len=32)
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @returns {Uint8Array(32)}
+ */
+export function deriveArchiveFeePayerSeed(signPrivKey) {
+    return hkdf(sha256, signPrivKey, new Uint8Array(0), enc('xchat-archive-feepayer-v1'), 32);
+}
+
+/**
+ * Agent-runtime equivalent of deriveArchiveFeePayerSeed above, for the agent's own
+ * memory-anchor transactions — same rationale (anchorSeed must appear in plain instruction
+ * data, so don't sign with the agent's real, publicly-disclosed trading wallet). Derived
+ * from the agent's root seed (like deriveAgentAnchorSeed/deriveAgentWalletSeed), not from
+ * the trading wallet — identical in both the Node and browser runtimes.
+ *
+ * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
+ * @returns {Uint8Array(32)}
+ */
+export function deriveAgentAnchorFeePayerSeed(seed) {
+    return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-anchor-feepayer-v1'), 32);
+}
+
+/**
  * Encrypt a string value for localStorage storage.
  * Returns base64(iv || ciphertext).
  */
@@ -163,7 +249,12 @@ export function computeKeyHash(mlKemPubKey, signPubKey) {
 /**
  * Sender: encapsulate to recipient's ML-KEM-768 public key.
  * Returns a fresh (per-message) shared secret + KEM ciphertext for the recipient.
- * Perfect forward secrecy at the message level.
+ * NOTE: this is per-message key *freshness* (fresh KEM ciphertext + shared secret each
+ * message → semantic security + ciphertext unlinkability), NOT forward secrecy. Decapsulation
+ * only ever needs the recipient's long-term ML-KEM secret key (re-derived from their one seed),
+ * so seed compromise retroactively decrypts every captured past message. Real forward secrecy
+ * would require an ephemeral ratchet with per-message key deletion. See CLAUDE.md "Identity Key
+ * Security Model".
  *
  * @param {Uint8Array} recipientMlKemPubKey - 1184 bytes
  * @returns {{ kemCt: Uint8Array(1088), sharedSecret: Uint8Array(32) }}

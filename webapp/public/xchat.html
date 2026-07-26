@@ -6,19 +6,52 @@
     <title>X1 Encrypted Chat</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="stylesheet" href="styles-additions.css">
+    <!-- Self-hosted crypto — see the matching comment in index.html. Never load ML-KEM/
+         Ed25519/AES/HKDF from a third-party CDN at runtime; a compromised or MITM'd CDN
+         could otherwise silently serve backdoored crypto to every user. -->
     <script type="importmap">
     {
         "imports": {
-            "@noble/curves/ed25519": "https://esm.run/@noble/curves@1.4.0/ed25519",
-            "@noble/hashes/hkdf": "https://esm.run/@noble/hashes@1.4.0/hkdf",
-            "@noble/hashes/sha256": "https://esm.run/@noble/hashes@1.4.0/sha256",
-            "@noble/hashes/hmac": "https://esm.run/@noble/hashes@1.4.0/hmac",
-            "@noble/ciphers/aes": "https://esm.run/@noble/ciphers@0.5.3/aes",
-            "@noble/ciphers/webcrypto": "https://esm.run/@noble/ciphers@0.5.3/webcrypto",
-            "@noble/post-quantum/ml-kem.js": "https://esm.run/@noble/post-quantum@0.5.4/ml-kem.js"
+            "@noble/curves/ed25519": "/vendor/@noble/curves/ed25519.js",
+            "@noble/curves/ed25519.js": "/vendor/@noble/curves/ed25519.js",
+            "@noble/curves/abstract/edwards.js": "/vendor/@noble/curves/abstract/edwards.js",
+            "@noble/curves/abstract/montgomery.js": "/vendor/@noble/curves/abstract/montgomery.js",
+            "@noble/curves/abstract/weierstrass.js": "/vendor/@noble/curves/abstract/weierstrass.js",
+            "@noble/hashes/hkdf": "/vendor/@noble/hashes/hkdf.js",
+            "@noble/hashes/hkdf.js": "/vendor/@noble/hashes/hkdf.js",
+            "@noble/hashes/sha256": "/vendor/@noble/hashes/sha256.js",
+            "@noble/hashes/sha256.js": "/vendor/@noble/hashes/sha256.js",
+            "@noble/hashes/sha512": "/vendor/@noble/hashes/sha512.js",
+            "@noble/hashes/sha512.js": "/vendor/@noble/hashes/sha512.js",
+            "@noble/hashes/sha2.js": "/vendor/@noble/hashes/sha2.js",
+            "@noble/hashes/hmac": "/vendor/@noble/hashes/hmac.js",
+            "@noble/hashes/hmac.js": "/vendor/@noble/hashes/hmac.js",
+            "@noble/hashes/sha3": "/vendor/@noble/hashes/sha3.js",
+            "@noble/hashes/sha3.js": "/vendor/@noble/hashes/sha3.js",
+            "@noble/hashes/utils": "/vendor/@noble/hashes/utils.js",
+            "@noble/hashes/utils.js": "/vendor/@noble/hashes/utils.js",
+            "@noble/hashes/blake2s": "/vendor/@noble/hashes/blake2s.js",
+            "@noble/hashes/blake2s.js": "/vendor/@noble/hashes/blake2s.js",
+            "@noble/hashes/crypto": "/vendor/@noble/hashes/crypto.js",
+            "@noble/hashes/crypto.js": "/vendor/@noble/hashes/crypto.js",
+            "@noble/ciphers/aes": "/vendor/@noble/ciphers/aes.js",
+            "@noble/ciphers/aes.js": "/vendor/@noble/ciphers/aes.js",
+            "@noble/ciphers/webcrypto": "/vendor/@noble/ciphers/webcrypto.js",
+            "@noble/ciphers/webcrypto.js": "/vendor/@noble/ciphers/webcrypto.js",
+            "@noble/ciphers/crypto": "/vendor/@noble/ciphers/crypto.js",
+            "@noble/ciphers/crypto.js": "/vendor/@noble/ciphers/crypto.js",
+            "@noble/post-quantum/ml-kem.js": "/vendor/@noble/post-quantum/ml-kem.js"
+        },
+        "scopes": {
+            "/vendor/@noble/post-quantum/": {
+                "@noble/hashes/sha3.js": "/vendor/@noble-v2/hashes/sha3.js",
+                "@noble/hashes/utils.js": "/vendor/@noble-v2/hashes/utils.js",
+                "@noble/curves/abstract/fft.js": "/vendor/@noble-v2/curves/abstract/fft.js"
+            }
         }
     }
     </script>
+    <script src="vendor/solana-web3.iife.min.js"></script>
     <style>
         * {
             margin: 0;
@@ -1644,6 +1677,6 @@
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
-    <script type="module" src="xchat.js?v=20260331b"></script>
+    <script type="module" src="xchat.js?v=20260726b"></script>
 </body>
 </html>

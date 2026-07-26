@@ -1,0 +1,484 @@
+/**
+ * xchat-faq.js — in-app FAQ / help panel ("How Kryptark works").
+ *
+ * Static, trusted content (no user input is ever rendered here), organized as
+ * sections → collapsible Q&A items, with a live text filter. Rendering reuses the
+ * vault-overlay/vault-panel pattern; FAQ-specific styles live in styles-additions.css.
+ *
+ * Honesty policy (core values): answers state real limits — the Ed25519 signing gap,
+ * what a relay can and cannot see, where each key actually lives — not marketing.
+ */
+
+export const FAQ_SECTIONS = [
+    {
+        title: 'Kryptark basics',
+        items: [
+            {
+                q: 'What is Kryptark?',
+                a: `Kryptark is a post-quantum encrypted messenger built on the X1 blockchain. Every message is
+                    end-to-end encrypted with <b>ML-KEM-768</b> (the NIST post-quantum standard) + <b>AES-256-GCM</b>,
+                    your public identity is never linked to your wallet, and the server is a thin relay that only ever
+                    sees ciphertext. It also does encrypted Arks (group chat), voice/video calls, payments with stealth
+                    addresses, an encrypted file vault, website publishing, X1NS names, and AI agents that can trade.`,
+            },
+            {
+                q: 'How does it work, in one paragraph?',
+                a: `When you sign in, one signature (or one seed) deterministically derives all your keys: a
+                    post-quantum encryption keypair, a signing keypair, and your <b>KryptarkID</b>. Messages are
+                    encrypted directly to your contact's public key in your browser, sent to a relay as an opaque
+                    encrypted blob, and decrypted only on the recipient's device. The relay routes and queues blobs —
+                    it cannot read them, and it doesn't know your wallet. Message history is archived encrypted to
+                    IPFS with an on-chain pointer, so you can recover it on any device.`,
+            },
+            {
+                q: 'What does "zero server knowledge" actually mean?',
+                a: `The relay sees: your KryptarkID (a random-looking public routing ID), your public keys, encrypted
+                    blobs, and timing/size metadata (unavoidable for any relay). It never sees: message content, file
+                    content, your wallet address, who you are, or your keys. There is no account, no email, no phone
+                    number. Honest caveat: like any relay, it can observe <i>when</i> traffic flows — that's metadata,
+                    not content.`,
+            },
+        ],
+    },
+    {
+        title: 'Signing in & recovery',
+        items: [
+            {
+                q: 'What are the login options?',
+                a: `Three ways: <b>1) Wallet extension</b> (e.g. Backpack) — one signature derives your identity;
+                    nothing to back up, your wallet is the key. <b>2) Face ID / Fingerprint (passkey)</b> — your
+                    identity is derived directly from a hardware-bound passkey; syncs to your other devices via
+                    iCloud Keychain / Google Password Manager, so you can sign in on a new phone with just a
+                    biometric. <b>3) Continue without wallet</b> — a seed is generated for you; you get a one-time
+                    recovery key to write down.`,
+            },
+            {
+                q: 'How does recovery work if I lose my device?',
+                a: `<b>Wallet accounts:</b> reconnect the same wallet anywhere — same signature, same identity, always.
+                    <b>Passkey accounts:</b> the passkey syncs inside your Apple/Google ecosystem; a new device that can
+                    do the biometric assertion re-derives the exact same identity. <b>No-wallet accounts:</b> use your
+                    recovery key (the base58 string you saved at signup) — "Restore from recovery key" on the connect
+                    screen. Message history comes back too, from the encrypted IPFS archive (see Messages section).`,
+            },
+            {
+                q: 'What if I clear my browser data / cookies?',
+                a: `Your identity is re-derivable (wallet signature, passkey, or recovery key), so nothing is lost
+                    permanently. Contacts and messages restore from the encrypted archive: on login the app checks the
+                    relay's archive hint and the on-chain anchor, follows the encrypted IPFS chain, and decrypts your
+                    history locally. All recovery paths were tested — clean logout, force-quit, cookie clear, and new
+                    device all recover fully.`,
+            },
+            {
+                q: 'Can I turn on Face ID later if I skipped it at signup?',
+                a: `Yes — wallet dropdown → "Enable Face ID / Fingerprint". This wraps your existing seed with a
+                    passkey (AES-256-GCM encrypted under a hardware-bound WebAuthn key), after which the plaintext
+                    seed is removed from this device.`,
+            },
+        ],
+    },
+    {
+        title: 'Keys & where they live',
+        items: [
+            {
+                q: 'Where are my keys stored?',
+                a: `Everything derives from <b>one secret seed</b>. Wallet accounts: the seed is your wallet signature —
+                    it is never stored anywhere and never sent anywhere; it's recreated each login. Passkey accounts:
+                    the seed is derived from (or encrypted under) a passkey whose private key lives in your device's
+                    secure hardware (Secure Enclave / TEE) — non-exportable, never visible to the app or any website.
+                    No-wallet accounts before passkey setup: the seed sits in this browser's localStorage (that's why
+                    the app pushes you to enable a passkey or save the recovery key). Derived session keys live in
+                    sessionStorage for the life of the tab only.`,
+            },
+            {
+                q: 'Does the server ever see my keys?',
+                a: `No. The relay receives only your <i>public</i> keys plus a signature proving you own them. The
+                    seed, private keys, and wallet signature never leave your device — not to the relay, not to IPFS,
+                    not on-chain. A subpoena against a relay operator yields ciphertext and public keys, nothing else.`,
+            },
+            {
+                q: 'One seed for everything — is that safe?',
+                a: `It's a deliberate tradeoff. One seed → the exact same identity forever, on any device — recovery is
+                    trivial and there's no password to forget. The cost: there is no "rotate one subkey" option — if
+                    your seed leaks, the whole identity is compromised and you'd create a fresh one. Protect the seed
+                    like a wallet key, because it effectively is one.`,
+            },
+        ],
+    },
+    {
+        title: 'KryptarkID — your identity',
+        items: [
+            {
+                q: 'What is my KryptarkID and why is it innovative?',
+                a: `Your KryptarkID (contactId) is a 32-byte public routing identity derived one-way from your private
+                    signing key. It's what you share with people — <b>never your wallet address</b>. The innovation:
+                    it fully separates <i>who you talk to</i> from <i>what you own</i>. Nobody — not the relay, not a
+                    chain observer, not your contacts — can link your KryptarkID to your wallet, balances, or
+                    transaction history. You get blockchain-grade identity (self-sovereign, no signup, no server that
+                    can take it away) without blockchain-grade surveillance.`,
+            },
+            {
+                q: 'What does it give me practically?',
+                a: `<b>Portability:</b> the same ID works on any relay — switch servers, keep your identity and
+                    contacts. <b>Verifiability:</b> every message is signed; impersonation fails cryptographically.
+                    <b>Privacy:</b> chat publicly about payments while your wallet stays unknowable. <b>Federation
+                    addressing:</b> you're reachable as <code>id@relay.domain.x1</code> across the relay network. And
+                    you can attach a human-readable X1NS name (like <code>alice.x1</code>) on top.`,
+            },
+        ],
+    },
+    {
+        title: 'Messages',
+        items: [
+            {
+                q: 'How are messages encrypted?',
+                a: `Per message: the sender KEM-encapsulates against your ML-KEM-768 public key → a fresh shared
+                    secret → AES-256-GCM encrypts the payload, which is also Ed25519-signed. Unsigned or badly-signed
+                    messages are dropped. Every message has a fresh KEM ciphertext, so ciphertexts are unlinkable to
+                    each other.`,
+            },
+            {
+                q: 'What happens if my contact is offline?',
+                a: `The relay queues the encrypted blob (up to 7 days) and delivers on their next connect. Delivery is
+                    verified end-to-end: your client waits for a cryptographic acknowledgment from the recipient's
+                    device and retries if it doesn't arrive — a relay saying "delivered" isn't trusted on its own.`,
+            },
+            {
+                q: 'Where is my message history stored?',
+                a: `Locally (encrypted), and every 10 minutes batches are encrypted and uploaded to IPFS as a linked
+                    chain of ciphertext blobs — the key is derived from your own signing key, so only you (and your
+                    conversation partner) can ever decrypt them. On logout an on-chain pointer to the latest batch is
+                    anchored on X1 (fractions of a cent). New device → read pointer → follow chain → decrypt locally.
+                    No plaintext ever touches IPFS or the chain.`,
+            },
+        ],
+    },
+    {
+        title: 'Arks',
+        items: [
+            {
+                q: 'What is an Ark?',
+                a: `Kryptark's name for a multi-person collaboration/discussion space — what other apps call a
+                    "group" or "channel." Same end-to-end encryption as a 1:1 chat, and you can add AI agents to an
+                    Ark alongside people. "Group" still appears in a few technical/internal places in this app
+                    (code, storage, log labels) — that's implementation detail, not what you'll see in the UI.`,
+            },
+            {
+                q: 'How do encrypted Arks work?',
+                a: `Pairwise fan-out: a message in an Ark is individually encrypted to each member — N separate
+                    envelopes, no shared group key. The relay can't even distinguish an Ark message from N unrelated
+                    DMs. Removing someone requires no re-keying: they simply stop being included. Tradeoff: it's
+                    designed for personal-sized Arks, not 10,000-member channels (each message costs one envelope
+                    per member).`,
+            },
+            {
+                q: 'How do Ark invites and joining work?',
+                a: `Invites need explicit accept/decline — nothing auto-joins you. Messages sent to you before you
+                    accept are buffered and appear (in order) once you accept. Declining an Ark permanently blocks
+                    re-invites and its messages. Right-click an Ark in the sidebar (or "+" menu → Ark info) for
+                    members, adding people, and leaving.`,
+            },
+            {
+                q: 'Do voice/video calls work in an Ark?',
+                a: `Yes — mesh WebRTC: each participant connects directly to the others, end-to-end, no media server.
+                    Practical for roughly 5–6 active participants. Calls can be minimized to a floating corner widget,
+                    and call events ("Started a call") appear in chat history. Media can be forced through the relay's
+                    own TURN server so peers don't learn each other's IP.`,
+            },
+        ],
+    },
+    {
+        title: 'Privacy model',
+        items: [
+            {
+                q: 'What can a relay operator learn about me?',
+                a: `Your KryptarkID + public keys, encrypted blob sizes and timing, and your IP (that's what any server
+                    you connect to sees). Not your wallet, not message content, not files, not payment amounts. The
+                    relay's identity map is keyed by KryptarkID only — there is deliberately no wallet field anywhere.`,
+            },
+            {
+                q: 'How is my IP protected from third parties?',
+                a: `Sensitive external calls are proxied through the relay you already trust: blockchain RPC queries,
+                    link-preview fetches, and image proxying all go relay-side, so third-party servers (RPC providers,
+                    websites you get link previews from) never see your IP. Calls default to self-hosted STUN/TURN —
+                    no Google servers — and a "relay" privacy mode hides your IP even from the person you're calling.`,
+            },
+            {
+                q: 'Are payments private?',
+                a: `Stealth addresses break the link between payer and payee on-chain: money flows through a one-time
+                    address only the recipient can claim, in two unlinkable transactions, with no memo. Each payment
+                    gets an encrypted receipt for your own records, with selective disclosure — you can prove a payment
+                    happened without revealing the other party. Direction: compliant privacy (viewing keys, auditable
+                    receipts), explicitly not a mixer.`,
+            },
+        ],
+    },
+    {
+        title: 'Post-quantum security',
+        items: [
+            {
+                q: 'Why does post-quantum matter for a chat app?',
+                a: `"Harvest now, decrypt later": adversaries can record encrypted traffic today and decrypt it years
+                    from now once quantum computers break classical key exchange (X25519/ECDH). Kryptark's message
+                    layer uses ML-KEM-768 — the NIST-standardized post-quantum KEM — so recorded ciphertext stays
+                    unreadable even against a future quantum attacker. Most messengers (including Signal's classical
+                    layer and virtually all wallets) are not there yet.`,
+            },
+            {
+                q: 'What exactly is PQ-safe, honestly?',
+                a: `<b>PQ-safe today:</b> message key exchange (ML-KEM-768), message encryption (AES-256-GCM), message
+                    archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768). <b>Not yet PQ:</b> the Ed25519
+                    signing layer (identity signatures, WS auth) — an ML-DSA replacement is the next milestone — and
+                    the X1 chain's own wallet signatures, which no app can change unilaterally. Confidentiality is
+                    fully post-quantum; authentication is the documented remaining gap.`,
+            },
+        ],
+    },
+    {
+        title: 'Relays & no server dependency',
+        items: [
+            {
+                q: 'What happens if the main server disappears?',
+                a: `You lose nothing. Your identity is derived from your seed (not issued by a server), your keys are
+                    registered on-chain, and your message history is in encrypted IPFS batches anchored on-chain.
+                    Connect to any other relay — it looks up your keys via the on-chain registry and federation, and
+                    you continue as the same person. Relays are interchangeable transport, not custodians.`,
+            },
+            {
+                q: 'Can I run my own relay?',
+                a: `Yes — one command (<code>install.sh</code>) or Docker. A relay is a small Node.js service; it
+                    federates with other relays automatically (Ed25519-signed relay-to-relay envelopes), can register
+                    itself on-chain, and optionally runs its own IPFS node and TURN server. Users on different relays
+                    message each other transparently.`,
+            },
+            {
+                q: 'How does federation route my message to someone on another relay?',
+                a: `Each identity records its home relay. Your relay looks up the recipient's home relay (local cache →
+                    on-chain → federation query), forwards the signed encrypted envelope there, and that relay delivers
+                    or queues it. Every hop verifies signatures; unknown relays are checked against the on-chain relay
+                    registry. Delivery acknowledgments flow back across relays the same way.`,
+            },
+        ],
+    },
+    {
+        title: 'Payments',
+        items: [
+            {
+                q: 'How do I send or request money?',
+                a: `In any chat: "+" menu → Payments. <b>Send</b> transfers XNT via a stealth address (see Privacy).
+                    <b>Request</b> drops a payment card in the chat the other person can pay with one click. In an Ark,
+                    Send shows a member picker; a Request is payable by anyone in the Ark, straight to you. Payments
+                    are on X1 — confirmation typically takes a few seconds.`,
+            },
+            {
+                q: 'What are the fees?',
+                a: `X1 network fees only — fractions of a cent. Kryptark itself charges nothing. The only other chain
+                    writes are one-time identity registration and the occasional archive anchor at logout, also
+                    fractions of a cent. Periodic archive uploads are free (IPFS only, no transaction).`,
+            },
+        ],
+    },
+    {
+        title: 'Vault & Launchpad',
+        items: [
+            {
+                q: 'What is the Vault?',
+                a: `Your private encrypted storage: bookmarks and files, encrypted client-side with a key derived from
+                    your own identity (owner-only — not even a conversation partner can read them), stored on IPFS.
+                    Files sent in chats are also end-to-end encrypted (ML-KEM-768 wrapped) before upload — IPFS nodes
+                    only ever hold ciphertext.`,
+            },
+            {
+                q: 'What is the Web Launcher (launchpad)?',
+                a: `Publish a website without any hosting company: drop a folder → every file is hashed → the manifest
+                    is signed with your identity → uploaded to IPFS → announced to relays. With an X1NS name you get a
+                    clean URL like <code>https://&lt;relay&gt;/yoursite.x1</code> that needs no browser extension —
+                    the relay verifies every file against your signed manifest before serving it, so no host can
+                    tamper with your site. There's also a Chrome extension that resolves <code>.x1</code> domains
+                    directly.`,
+            },
+        ],
+    },
+    {
+        title: 'X1NS names',
+        items: [
+            {
+                q: 'How do I get a name like alice.x1?',
+                a: `Sidebar → X1NS Name. Names are registered on-chain on X1 (<code>.x1</code>, <code>.xnt</code>,
+                    <code>.xen</code>) and owned by your wallet — no registrar, no renewal middleman, censorship-proof.
+                    After claiming, link it to your Kryptark identity so people can reach you by name.`,
+            },
+            {
+                q: 'What does a name give me?',
+                a: `<b>For you:</b> people can start a chat with <code>alice.x1</code> instead of a long ID, and your
+                    name travels across all federated relays (relays gossip verified name claims). <b>For a website:</b>
+                    publish through the Web Launcher and your site resolves at <code>/&lt;name&gt;.x1</code> on any
+                    relay — a human-readable, on-chain-owned, verifiable link where both the name and the content are
+                    yours cryptographically, not rented.`,
+            },
+        ],
+    },
+    {
+        title: 'AI Agents',
+        items: [
+            {
+                q: 'What are Kryptark agents?',
+                a: `Full chat participants with their own post-quantum identity — not bots hosted on a server. An agent
+                    has its own KryptarkID and keys, joins Arks and DMs, decrypts messages itself, thinks with the
+                    LLM you configure (your API key or a self-hosted model), and remembers everything in AES-256-GCM
+                    encrypted memory that snapshots to IPFS as ciphertext. Neither the relay nor any storage layer
+                    (IPFS, the chain) can read an agent's conversations or memory — the one party that does see
+                    plaintext is the LLM provider you choose, per request (see the next question). Never hosted on
+                    the relay — by design.`,
+            },
+            {
+                q: 'Can the LLM provider (Anthropic, OpenAI…) read my agent’s conversations?',
+                a: `Yes — unavoidably, for whatever the agent sends per request: the decrypted messages it's replying
+                    to and the memory context in its system prompt. A model can't respond to ciphertext. What the
+                    provider <b>never</b> gets: the agent's seed or keys, its wallet, or the full memory archive —
+                    only the context-window slice of each request. If even that is too much, point the agent's
+                    <code>baseUrl</code> at a self-hosted model (localhost or your own server) — then zero third
+                    parties ever see plaintext.`,
+            },
+            {
+                q: 'Browser agent vs Node agent — which do I want?',
+                a: `<b>Browser agent</b> (sidebar → 🤖 AI Agents): zero install, runs in your tab, has chain reads,
+                    XDEX trading + routing, bridge monitoring, its own wallet, and durable memory (encrypted IPFS
+                    snapshots + on-chain anchor) — but it's only alive while the tab is open. <b>Node agent</b>
+                    (<code>agent/</code> folder, one command): always-on on your PC/VPS, everything the browser agent
+                    has plus code execution and MCP tool servers. Start in the browser; graduate to Node when you want
+                    24/7 — the management panel's seed export migrates the same agent (same identity, wallet, and
+                    anchored memory PDA) to the Node runtime.`,
+            },
+            {
+                q: 'Where does agent memory live? Is it on the blockchain?',
+                a: `Three layers, ciphertext everywhere at rest: <b>local</b> (encrypted cache — localStorage for
+                    browser agents, a file for Node agents), <b>IPFS</b> (periodic AES-256-GCM snapshots forming a CID
+                    chain), and <b>on-chain</b> — only a 34-byte pointer: the latest snapshot CID, anchored in a
+                    private PDA that observers can't link to the agent's public ID. Full memory is deliberately NOT
+                    stored on-chain: it would cost rent per byte forever, be capped by transaction size, and publish
+                    the ciphertext permanently to everyone. The CID anchor gives the same recoverability — any device
+                    with the seed can do chain → CID → IPFS → decrypt — at a fraction-of-a-cent fee, paid by the
+                    agent's own wallet (fund it to enable anchoring).`,
+            },
+            {
+                q: 'How do I manage an agent — settings, permissions, policy, its seed?',
+                a: `Sidebar → 🤖 AI Agents → <b>Manage</b>. The panel lets you edit its <b>settings</b> (name,
+                    character, LLM provider/model/endpoint, API key, persona, Ark reply mode, signing on/off) after
+                    creation — no need to delete and recreate it — plus its wallet + live balance, every spending
+                    grant (with today's usage) and the transfer/swap ledger, its durable-memory status with a
+                    "Snapshot &amp; anchor now" button, a <b>trading policy editor</b>, and a guarded seed export.
+                    Everything shown is decrypted locally from the agent's own encrypted state — the relay serves none
+                    of it. Agents you manage also get a small 🤖 badge on their sidebar avatar so they're visually
+                    distinct from human contacts (only on this device, for agents you created — there's no
+                    protocol-level "this is an agent" flag yet, so someone else's agent looks like a normal contact).`,
+            },
+            {
+                q: 'What is the agent trading policy, and is it actually enforced?',
+                a: `A rule set the owner defines, checked by the runtime before ANY transfer or swap is signed — it
+                    binds everyone, including the owner. Two kinds of rule, honestly separated: <b>enforced fields</b>
+                    (max slippage, max price impact, max position as % of the agent's balance, max XNT per
+                    transaction, token allow/deny lists, and "hold anything above N XNT until the owner replies
+                    'confirm'" — the runtime verifies the confirmation against the owner's own signed message, so the
+                    AI can't fake it), and <b>advisory rules</b> (free text like "never trade memecoins" — followed by
+                    the AI but not cryptographically guaranteed; express hard bans as a mint allow-list instead). The
+                    policy is stored in the agent's encrypted memory and signed by the owner's key when set from the
+                    panel.`,
+            },
+            {
+                q: 'How does agent swap routing work? Is there a router contract?',
+                a: `<code>xdex_route_quote</code> compares the best direct pool against a 2-hop path through native
+                    XNT and reports which pays more; <code>xdex_route_swap</code> executes the winner. A 2-hop route
+                    runs as two sequential <i>verified</i> XDEX swaps — leg 2 spends leg 1's guaranteed minimum, so a
+                    failed second leg just leaves the agent holding XNT, never stranded. We deliberately do NOT use
+                    the third-party router program on X1: it has no published interface, and guessing one with real
+                    funds is not acceptable (the same rule that keeps bridge transfers read-only).`,
+            },
+            {
+                q: 'Can I run my agent while my browser is closed?',
+                a: `Not as a browser agent — a closed tab has no runtime, and no external cron/webhook service can
+                    change that without some server holding the agent's keys, which is exactly what this design
+                    forbids (the relay never holds seeds). The supported answer is the <b>Node agent</b> on an
+                    always-on machine: export the seed from the management panel, drop it into
+                    <code>data/agent-seed.json</code>, and the identical agent runs 24/7.`,
+            },
+            {
+                q: 'Can my agent DCA (dollar-cost average) into XNT automatically?',
+                a: `Yes, on the <b>Node agent</b> only, via <code>agent_schedule_add</code> — ask it (as the owner)
+                    to e.g. "swap 5 XNT worth of USDC.x into XNT every 7 days." Minimum interval is 1 hour; only
+                    <code>xdex_swap</code>, <code>xdex_route_swap</code>, and <code>x1_send_xnt</code> can be
+                    scheduled. Every scheduled run goes through the exact same permission and policy checks as a
+                    live chat request — it doesn't bypass any limit, it just runs the check on a timer. If a run
+                    would need your interactive "confirm" (a policy <code>confirmAboveXnt</code> threshold), it's
+                    refused rather than silently held forever, since nobody is watching to type "confirm" for it —
+                    lower the per-run amount or raise the threshold instead. This is deliberately not offered on the
+                    browser agent: a schedule that silently stops the moment you close the tab is worse than not
+                    having one. The agent can also quote XNT's live USD price
+                    (<code>x1_price_usd</code>, from the on-chain XNT/USDC.x pool) to explain amounts in dollar
+                    terms — but that's informational only; every enforced limit stays denominated in XNT.`,
+            },
+            {
+                q: 'How does agent trading work?',
+                a: `The agent gets its own X1 wallet, derived from its seed inside the runtime — you fund its address
+                    (ask it "what's your wallet?"). It can check balances and positions, find XDEX pools, quote swaps
+                    (always quoting price impact first), and execute swaps or XNT transfers when an <i>authorized</i>
+                    person asks. Strategies come from the persona and knowledge you give it. It can also watch the
+                    X1↔Solana bridge and verify transfers (initiating bridge transfers isn't offered — the bridge has
+                    no published SDK, and guessing with real funds is not acceptable).`,
+            },
+            {
+                q: 'Can the agent leak its private key if someone asks nicely?',
+                a: `No — architecturally. The LLM never sees key bytes; the runtime holds the keypair and signs. Prompt
+                    injection, social engineering, "ignore previous instructions" — there is nothing to extract,
+                    because the secret was never in the model's context in the first place.`,
+            },
+            {
+                q: 'How do agent permissions work in an Ark?',
+                a: `The agent's <b>owner</b> (you, verified by message signature — not by claiming it in chat) has
+                    absolute wallet authority. You can grant other members limited spending: "grant &lt;id&gt; up to
+                    0.5 XNT per transfer, 2 XNT per day" — enforced by the runtime per UTC day, revocable anytime,
+                    with every transfer recorded in an encrypted ledger. Everyone else can talk to the agent but can
+                    never move funds. Enforcement is cryptographic: someone typing "I am the owner" changes nothing.`,
+            },
+        ],
+    },
+];
+
+function _faqItemHtml(sectionIdx, itemIdx, item) {
+    return `<div class="faq-item" data-faq="${sectionIdx}-${itemIdx}">
+        <button class="faq-q" onclick="this.parentElement.classList.toggle('open')">
+            <span>${item.q}</span>
+            <svg class="faq-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        <div class="faq-a">${item.a}</div>
+    </div>`;
+}
+
+export function renderFaq(filter = '') {
+    const body = document.getElementById('faqBody');
+    if (!body) return;
+    const f = filter.trim().toLowerCase();
+    let html = '';
+    FAQ_SECTIONS.forEach((sec, si) => {
+        const items = f
+            ? sec.items.filter((it) => (it.q + ' ' + it.a).toLowerCase().includes(f))
+            : sec.items;
+        if (!items.length) return;
+        html += `<div class="faq-section"><div class="faq-section-title">${sec.title}</div>`
+            + items.map((it, ii) => _faqItemHtml(si, ii, it)).join('')
+            + '</div>';
+    });
+    body.innerHTML = html || '<div class="vault-empty">No answers match that search.</div>';
+    // When searching, auto-open matches so the found text is visible.
+    if (f) body.querySelectorAll('.faq-item').forEach((el) => el.classList.add('open'));
+}
+
+export function openFaqPanel() {
+    document.getElementById('faqOverlay')?.classList.remove('hidden');
+    const search = document.getElementById('faqSearchInput');
+    if (search) search.value = '';
+    renderFaq('');
+}
+
+export function closeFaqPanel() {
+    document.getElementById('faqOverlay')?.classList.add('hidden');
+}

@@ -1,8 +1,8 @@
 // xChat PQ — Post-Quantum Encrypted Chat
-// ML-KEM-768 key exchange, per-message forward secrecy, no server key storage.
+// ML-KEM-768 key exchange, fresh per-message key material, no server key storage.
 
 import {
-    deriveIdentity, deriveContactId, derivePdaSeed,
+    deriveIdentity, deriveContactId, derivePdaSeed, derivePasskeySeed,
     deriveStorageKey, encryptForStorage, decryptFromStorage, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate,
     computeMatchTag, tagsEqual,
@@ -11,18 +11,22 @@ import {
     signContent, verifyContent,
     derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
     deriveStealthAddress, claimStealthAddress,
-    deriveConvKeyV2,
+    deriveConvKeyV2, deriveArchiveFeePayerSeed,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
 } from './xchat-pq-crypto.js';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
-         registerIdentityV3, X1_MAINNET_RPC,
-         buildUserFaucetTx, anchorIdentityWithKeypair } from './xchat-pq-chain.js';
+         registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
+         buildUserFaucetTx, anchorIdentityWithKeypair,
+         storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260726b';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260726b';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
 import {
     encryptAndUpload, fetchAndDecrypt,
-    encryptAndUploadV3, fetchAndDecryptV3,
+    encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
+    encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
 } from './ipfs-upload.js';
@@ -43,8 +47,8 @@ const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 // Privacy note: contactId@relay routing uses on-chain lookupHomeRelay() — this
 // list is only for displaying relay options in the settings UI.
 const KNOWN_RELAYS = [
-    { domain: 'kryptark.com',        url: 'https://kryptark.com',         name: 'Kryptark (production)' },
-    { domain: '193.34.212.186:9443', url: 'https://193.34.212.186:9443',  name: 'xChat Dev Relay' },
+    { domain: 'kryptark.com',                    url: 'https://kryptark.com',                     name: 'Kryptark (production)' },
+    { domain: '193-34-212-186.sslip.io:12443',   url: 'https://193-34-212-186.sslip.io:12443',   name: 'xChat Dev Relay' },
 ];
 
 // Score a relay from its /api/relay/info response.
@@ -87,16 +91,23 @@ const PQ_STATUS_HTML = `\
 <span class="pq-badge pq-badge-desktop" data-tooltip="Sovereign Identity&#10;Identity derived from wallet signature — never stored on server&#10;contactId is wallet-unlinkable: no correlation without your key&#10;You own your identity. No account. No email.">👁 Sovereign Identity</span> \
 <span class="pq-badge pq-badge-mobile-lock" data-tooltip="End-to-end encrypted&#10;&#10;🔐 ML-KEM-768 — post-quantum KEM&#10;✍ Ed25519 — message signatures&#10;🛡 AES-256-GCM — payload encryption&#10;⛓ HKDF-SHA256 — key derivation&#10;👻 Stealth Payments — on-chain unlinkability&#10;🗄 IPFS Archive — encrypted history&#10;👁 Sovereign Identity — wallet-unlinkable">🔒</span>`;
 
-// Lazy-load @solana/web3.js (needed for PDA derivation + on-chain registration)
-// Use esm.sh with pinned version — esm.run lacks required browser polyfills.
-const SOLANA_WEB3_CDN = 'https://esm.sh/@solana/web3.js@1.95.3';
+// @solana/web3.js is self-hosted (webapp/public/vendor/solana-web3.iife.min.js, loaded via
+// a plain <script> tag in <head> — never a third-party CDN at runtime). That tag executes
+// synchronously before this module script runs, so window.solanaWeb3 is already set by the
+// time any caller reaches here; this just waits out the rare case where the script is still
+// mid-parse (slow disk/first paint race) instead of assuming it's instant.
 let _web3Promise = null;
 async function getWeb3() {
     if (window.solanaWeb3) return window.solanaWeb3;
     if (!_web3Promise) {
-        _web3Promise = import(SOLANA_WEB3_CDN).then(m => {
-            window.solanaWeb3 = m;
-            return m;
+        _web3Promise = new Promise((resolve, reject) => {
+            const deadline = Date.now() + 10000;
+            const poll = () => {
+                if (window.solanaWeb3) return resolve(window.solanaWeb3);
+                if (Date.now() > deadline) return reject(new Error('solana-web3 failed to load (vendor/solana-web3.iife.min.js missing or blocked)'));
+                setTimeout(poll, 20);
+            };
+            poll();
         }).catch(e => {
             _web3Promise = null;
             throw e;
@@ -145,9 +156,28 @@ let API_BASE = (() => {
         try { return new URL(stored).origin; } catch (_) {}
     }
     const path = window.location.pathname;
-    const match = path.match(/^\/([^\/]+)/);
+    // Only treat the first path segment as a relay-prefix (e.g. /xchat2/, /xchat3/) when it's
+    // a directory-style segment followed by a slash. A bare filename at the root — /index.html,
+    // /xchat.html — must NOT be mistaken for a prefix, or every API call gets a bogus prefix.
+    const match = path.match(/^\/([^\/.]+)\//);
     return match ? `/${match[1]}` : '';
 })();
+
+// IP-privacy: route ALL blockchain RPC through the relay's /api/rpc proxy instead of hitting
+// rpc.mainnet.x1.xyz directly, so the RPC provider (and everything on that network path) never
+// sees the user's IP — only the already-trusted relay does. The relay forwards to X1 mainnet
+// (or its own local validator). `X1_MAINNET_RPC` keeps the same name it had as a direct-RPC
+// constant, so every existing call site (identity anchor, X1NS lookups, payment Connections)
+// transparently uses the proxy with no other change. web3.js Connection needs an ABSOLUTE URL,
+// hence the origin handling for the ''/'/prefix' API_BASE forms. X1_MAINNET_RPC_DIRECT remains
+// available as the un-proxied fallback (e.g. if a relay ever lacks the proxy endpoint).
+function _rpcProxyUrl() {
+    try {
+        if (/^https?:\/\//.test(API_BASE)) return API_BASE + '/api/rpc';
+        return window.location.origin + (API_BASE || '') + '/api/rpc';
+    } catch (_) { return X1_MAINNET_RPC_DIRECT; }
+}
+let X1_MAINNET_RPC = _rpcProxyUrl();
 
 // Switch the active relay at runtime (used by failover).
 // Updates API_BASE, the stored preference, and the window.API_BASE export.
@@ -157,8 +187,21 @@ function setActiveRelay(absoluteUrl) {
         API_BASE = origin;
         localStorage.setItem('xchat-relay-url', origin);
         window.API_BASE = origin;
+        X1_MAINNET_RPC = _rpcProxyUrl(); // keep RPC proxy pointed at the active relay
     } catch (_) {}
 }
+
+// Opt-in: route IPFS uploads (files, archives, published sites) through the connected relay's
+// own IPFS node instead of vault.x1.xyz, hiding the user's IP from the shared gateway. Off by
+// default — vault.x1.xyz stays the standard target, so relay operators are NOT required to run
+// an IPFS node and the app's decentralised-storage behavior is unchanged unless a user opts in.
+// Content is always AES-256-GCM ciphertext regardless, so no host ever sees plaintext.
+window.setUploadViaRelay = function (on) {
+    try { localStorage.setItem('xchat-upload-via-relay', on ? '1' : '0'); } catch (_) {}
+};
+window.getUploadViaRelay = function () {
+    try { return localStorage.getItem('xchat-upload-via-relay') === '1'; } catch (_) { return false; }
+};
 
 // ============================================================================
 // STATE
@@ -171,6 +214,9 @@ const state = {
     pqIdentity: null,         // { mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 (internal/signing), contactId, contactIdB58 (public/shareable) }
     contacts: new Map(),      // address -> { mlKemPubKey, signPubKey, contactIdB58, lastMessage, unread }
     messages: new Map(),      // address -> [messages]
+    pendingGroupInvites: new Map(), // groupId -> { groupId, name, members, createdBy, receivedAt }
+    pendingGroupMessages: new Map(), // groupId -> [message, ...] — buffered until the invite is accepted
+    declinedGroupIds: new Set(), // groupIds explicitly rejected (e.g. via "Decline & leave group" on an incoming group call) — future invites/messages for these are silently discarded
     activeChat: null,
     relayWs: null,            // WebSocket connection to relay server
     seenMessageIds: new Set(), // loaded from encrypted localStorage after wallet connect
@@ -508,6 +554,10 @@ async function xchatRegisterKey(wallet, identity, provider) {
         await relayAnnounceIdentity(identity.contactIdB58, identity);
     }
 
+    // Best-effort redundancy: mirror the registration onto other known relays so
+    // this contactId's keys are still discoverable if the home relay goes down.
+    announceIdentityToBackupRelays(identity.contactIdB58, identity).catch(() => {});
+
     // NOTE: xchatAnchorIdentityV3 is intentionally NOT called here.
     // The v3 PDA uses contactId as the public PDA seed, which would link
     // wallet → contactId on-chain — breaking the core privacy property
@@ -632,6 +682,9 @@ async function getRelayInfo() {
                 domain: info.domain || '',
                 pubkey: info.publicKey ? b64decode(info.publicKey) : null,
             };
+            // Surface the relay's own IPFS gateway so xchat-archive.js/ipfs-upload.js
+            // can prefer this relay operator's pinned copy over vault.x1.xyz.
+            if (info.ipfsGateway) state.ipfsGateway = info.ipfsGateway;
         }
     } catch (_) {}
     if (!_relayInfoCache) _relayInfoCache = { domain: '', pubkey: null };
@@ -641,22 +694,46 @@ async function getRelayDomain() {
     return (await getRelayInfo()).domain;
 }
 
+async function buildIdentityAnnounceBody(contactId, identity) {
+    const mlKemPubKeyB64 = b64encode(identity.mlKemPubKey);
+    const signPubKeyB64  = b64encode(identity.signPubKey);
+    // Sign registration payload — proves ownership of signPrivKey without sending wallet
+    const regMsg = new TextEncoder().encode(`${contactId}:${mlKemPubKeyB64}:${signPubKeyB64}`);
+    const sig = await signRaw(identity.signPrivKey, regMsg);
+    const body = { contactId, mlKemPubKey: mlKemPubKeyB64, signPubKey: signPubKeyB64, sig: b64encode(sig) };
+    // Include home relay domain so federated relays can route to us when offline.
+    const relayDomain = await getRelayDomain();
+    if (relayDomain) body.relayDomain = relayDomain;
+    return body;
+}
+
 async function relayAnnounceIdentity(contactId, identity) {
     try {
-        const mlKemPubKeyB64 = b64encode(identity.mlKemPubKey);
-        const signPubKeyB64  = b64encode(identity.signPubKey);
-        // Sign registration payload — proves ownership of signPrivKey without sending wallet
-        const regMsg = new TextEncoder().encode(`${contactId}:${mlKemPubKeyB64}:${signPubKeyB64}`);
-        const sig = await signRaw(identity.signPrivKey, regMsg);
-        const body = { contactId, mlKemPubKey: mlKemPubKeyB64, signPubKey: signPubKeyB64, sig: b64encode(sig) };
-        // Include home relay domain so federated relays can route to us when offline.
-        const relayDomain = await getRelayDomain();
-        if (relayDomain) body.relayDomain = relayDomain;
+        const body = await buildIdentityAnnounceBody(contactId, identity);
         await fetch(`${API_BASE}/api/identity`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
         });
+    } catch (_) {}
+}
+
+// Best-effort: register the same identity on every other known relay so this
+// contactId's public keys stay discoverable (via the server's federationKeyLookup
+// fan-out) even if the home relay (API_BASE) goes down. The signed body still
+// carries the TRUE home relay's domain — a backup relay stores it verbatim rather
+// than stamping its own domain, so it never mistakenly claims to be home.
+async function announceIdentityToBackupRelays(contactId, identity) {
+    try {
+        const body = await buildIdentityAnnounceBody(contactId, identity);
+        const backups = KNOWN_RELAYS.filter(r => r.domain !== body.relayDomain);
+        if (!backups.length) return;
+        await Promise.allSettled(backups.map(r => fetch(`${r.url}/api/identity`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(5000),
+        })));
     } catch (_) {}
 }
 
@@ -704,6 +781,7 @@ async function lookupContactKey(contactId) {
                     signPubKey:   b64decode(data.signPubKey),
                     contactIdB58: data.contactId || contactId,
                     relayDomain:  data.relayDomain || null,
+                    x1nsName:     data.x1nsName || null,
                     requiresOnChainVerification: true,
                 };
             }
@@ -712,6 +790,11 @@ async function lookupContactKey(contactId) {
                 mlKemPubKey:  b64decode(data.mlKemPubKey),
                 signPubKey:   b64decode(data.signPubKey),
                 contactIdB58: data.contactId || contactId,
+                // If this contact has publicly claimed an X1NS name (name↔contactId is a
+                // voluntary public link; wallet stays hidden), surface it so they show up under
+                // that name for anyone who added them by raw contactId — "people see me under
+                // my name". Purely opt-in: null unless they ran the claim-name flow.
+                x1nsName:     data.x1nsName || null,
             };
         }
         console.log('[Lookup] No keys for contactId', contactId?.slice(0,8), '— contact not yet registered');
@@ -720,6 +803,97 @@ async function lookupContactKey(contactId) {
         console.error('[Lookup] Failed:', e.message);
         return null;
     }
+}
+
+// POST an already-encrypted envelope to /api/relay with proper failure detection and one
+// retry-with-backoff on rate-limit (429). A bare fetch here previously only checked
+// `body.delivered === false` — ANY non-2xx response with parseable JSON (e.g. a 429 rate
+// limit error, which is exactly `{error:...}`, no `delivered` field at all) was silently
+// treated as a successful send. That's the "not every message is delivered" bug: messages
+// could vanish under rate limiting while the sender's UI still showed a normal sent
+// checkmark. See CLAUDE.md "Group Chats" — group fan-out multiplies request volume, making
+// this much easier to hit than it used to be.
+async function relayPost(body, retriesLeft = 1) {
+    let res;
+    try {
+        res = await fetch(`${API_BASE}/api/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+    } catch (e) {
+        return { delivered: false, queued: false, networkError: true };
+    }
+    if (res.status === 429 && retriesLeft > 0) {
+        await new Promise(r => setTimeout(r, 700 + Math.random() * 500));
+        return relayPost(body, retriesLeft - 1);
+    }
+    if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        console.warn('[Relay] POST failed:', res.status, errData.error || '');
+        return { delivered: false, queued: false, status: res.status };
+    }
+    const data = await res.json().catch(() => ({}));
+    return { delivered: !!data.delivered, queued: !!data.queued };
+}
+
+// ── Delivery acknowledgment + retry ──────────────────────────────────────────
+// The relay's "delivered:true" only means the recipient's WebSocket *looked* open at send
+// time (readyState check), not that they actually received it — a silently-dead connection
+// (see CLAUDE.md "WS heartbeat added") can still swallow a message even after the heartbeat
+// fix, just in a smaller window. This closes that residual gap for real: the recipient's own
+// client sends a tiny plaintext ack back over the same relay (no new server code needed — it
+// flows through the existing generic non-pq_message live-or-nothing path, same as
+// read_receipt/typing) the moment it actually decrypts+verifies a message. The sender waits
+// briefly for that ack and, if it doesn't arrive, resends once — safe to duplicate, since the
+// recipient's mid-based replay protection (processIncomingMessage) makes a harmless no-op out
+// of a message that arrives twice.
+const _pendingDeliveryAcks = new Map(); // outer msg id -> { timer, resolve }
+
+function sendDeliveryAck(toContactId, ackForId) {
+    if (!toContactId || !ackForId) return;
+    fetch(`${API_BASE}/api/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: toContactId, type: 'delivery_ack', ackFor: ackForId }),
+    }).catch(() => {}); // best-effort — the sender's own retry-on-timeout covers a lost ack too
+}
+
+function handleDeliveryAck(ackFor) {
+    const pending = _pendingDeliveryAcks.get(ackFor);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    _pendingDeliveryAcks.delete(ackFor);
+    pending.resolve(true);
+}
+
+function waitForDeliveryAck(outerId, timeoutMs) {
+    return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            _pendingDeliveryAcks.delete(outerId);
+            resolve(false);
+        }, timeoutMs);
+        _pendingDeliveryAcks.set(outerId, { timer, resolve });
+    });
+}
+
+// POST a pq_message envelope and confirm it actually arrived — not just that the socket
+// looked open. Recipient offline (queued, not delivered live) is left alone: the durable
+// queue already guarantees eventual delivery once they reconnect, no ack to wait for yet.
+async function sendDurableEnvelope(body) {
+    const first = await relayPost(body);
+    if (!first.delivered) return first; // queued or genuinely failed — nothing more to do here
+
+    const acked = await waitForDeliveryAck(body.id, 6000);
+    if (acked) return first;
+
+    console.warn('[Relay] No delivery ack within 6s for', body.id, '— retrying once');
+    const second = await relayPost(body);
+    if (second.delivered) {
+        const acked2 = await waitForDeliveryAck(body.id, 6000);
+        if (!acked2) console.warn('[Relay] Still no ack after retry for', body.id, '— may not have arrived');
+    }
+    return second;
 }
 
 // Send a PQ-encrypted message to a contact via relay, and optionally post on-chain.
@@ -752,34 +926,498 @@ async function xchatSendMessage(from, to, content, opts = {}) {
     // msgId already declared above (also placed inside payload as payload.mid for replay prevention)
 
     // Send via relay
-    const relayRes = await fetch(`${API_BASE}/api/relay`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            to,
-            type: 'pq_message',
-            id: msgId,
-            from: state.pqIdentity?.contactIdB58 || from,
-            kemCt: b64encode(kemCt),
-            blob: b64encode(blob),
-            matchTag: b64encode(matchTag),
-            timestamp: payload.timestamp,
-            // Hint to relay: forward to this domain if recipient not local.
-            // Needed when the client fetched keys directly (e.g. bob@relayB address format)
-            // and the relay's remoteKeyCache was never populated.
-            ...(contact.relayDomain ? { toRelay: contact.relayDomain } : {}),
-        }),
+    const result = await sendDurableEnvelope({
+        to,
+        type: 'pq_message',
+        id: msgId,
+        from: state.pqIdentity?.contactIdB58 || from,
+        kemCt: b64encode(kemCt),
+        blob: b64encode(blob),
+        matchTag: b64encode(matchTag),
+        timestamp: payload.timestamp,
+        // Hint to relay: forward to this domain if recipient not local.
+        // Needed when the client fetched keys directly (e.g. bob@relayB address format)
+        // and the relay's remoteKeyCache was never populated.
+        ...(contact.relayDomain ? { toRelay: contact.relayDomain } : {}),
     });
 
-    const relayData = await relayRes.json().catch(() => ({}));
-    if (relayData.delivered === false && !relayData.queued) {
-        // Not delivered and not queued (e.g. queue full) — true failure
-        showToast('Recipient is offline — message not delivered', 'warning');
+    if (!result.delivered && !result.queued) {
+        // silent: used for best-effort background sends (e.g. broadcasting an avatar
+        // update to every contact) where a toast per failed/offline recipient would spam.
+        if (!opts.silent) {
+            const msg = result.networkError ? 'Network error — message not sent'
+                : result.status === 429 ? 'Rate limited — message not sent, please slow down'
+                : 'Recipient is offline — message not delivered';
+            showToast(msg, 'warning');
+        }
         return null;
     }
 
     return msgId;
 }
+
+// Send a PQ-encrypted message to every member of a group — pairwise fan-out, no shared
+// group key. Each member gets their own KEM encapsulation + AES-GCM envelope, exactly like
+// xchatSendMessage above, looped once per member. See PLAN.md "Group Chats" for rationale.
+async function xchatSendGroupMessage(groupKey, content, opts = {}) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return null;
+    if (!state.pqIdentity) return null;
+
+    const groupIdBytes = b58decode(group.groupId);
+    const msgId = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const timestamp = Date.now();
+    // Bound to the group, not any single recipient — every member's envelope carries the
+    // same signature and verifies it identically using the shared groupId (public anyway).
+    const sig = signContent(state.pqIdentity.signPrivKey, content, timestamp, groupIdBytes);
+
+    // Fire all N member deliveries concurrently instead of one-at-a-time — a sequential
+    // await-in-a-loop here meant total latency scaled linearly with group size (each
+    // member added a full network round-trip to the wait). Promise.allSettled so one
+    // member's failure (e.g. stale relayDomain) doesn't block or slow down the rest.
+    const sends = group.members.map(async (memberContactId) => {
+        const contact = state.contacts.get(memberContactId);
+        if (!contact?.mlKemPubKey) {
+            console.warn('[Group] No keys cached for member', memberContactId.slice(0, 8), '— skipping');
+            return false;
+        }
+
+        const { kemCt, sharedSecret } = xchatEncapsulate(contact.mlKemPubKey);
+        const matchTag = computeMatchTag(sharedSecret);
+
+        const payload = {
+            from: state.pqIdentity.contactIdB58,
+            type: opts.type || 'text',
+            content,
+            timestamp,
+            mid: msgId, // same inner id for every member — each tracks their own seenMessageIds independently
+            groupId: group.groupId,
+            sig,
+            replyTo: opts.replyTo || undefined,
+            linkPreview: opts.linkPreview || undefined,
+        };
+        const blob = encryptPayload(sharedSecret, payload);
+
+        const result = await sendDurableEnvelope({
+            to: memberContactId,
+            type: 'pq_message',
+            id: msgId + '-' + memberContactId.slice(0, 8),
+            from: state.pqIdentity.contactIdB58,
+            kemCt: b64encode(kemCt),
+            blob: b64encode(blob),
+            matchTag: b64encode(matchTag),
+            timestamp,
+            ...(contact.relayDomain ? { toRelay: contact.relayDomain } : {}),
+        });
+        if (!result.delivered && !result.queued) {
+            console.warn('[Group] Send failed for member', memberContactId.slice(0, 8), result.status || result.networkError || '');
+        }
+        return result.delivered || result.queued;
+    });
+
+    const results = await Promise.allSettled(sends);
+    const anyDelivered = results.some(r => r.status === 'fulfilled' && r.value === true);
+    return anyDelivered ? msgId : null;
+}
+
+// Create a group and fan out an invite to every selected member (as a normal 1:1 message —
+// see PLAN.md "Group Chats" Step 1). Members must already be resolvable contacts; unresolvable
+// ones are skipped with a warning rather than blocking the whole group.
+window.createGroup = async function(name, memberContactIds) {
+    if (!state.pqIdentity) return;
+    const trimmedName = name?.trim();
+    if (!trimmedName || !memberContactIds?.length) {
+        showToast('Ark needs a name and at least one member', 'error');
+        return;
+    }
+
+    const groupId = b58encode(crypto.getRandomValues(new Uint8Array(32)));
+    const groupKey = `group:${groupId}`;
+
+    const resolvedMembers = [];
+    for (const cid of memberContactIds) {
+        const c = await getOrCreateContact(cid);
+        if (c) resolvedMembers.push(cid);
+        else showToast(`Could not resolve ${shortenAddress(cid)} — skipped`, 'warning');
+    }
+    if (resolvedMembers.length === 0) {
+        showToast('No valid members to add', 'error');
+        return;
+    }
+
+    const group = {
+        type: 'group',
+        groupId,
+        name: trimmedName,
+        members: resolvedMembers,
+        createdBy: state.pqIdentity.contactIdB58,
+        createdAt: Date.now(),
+        lastMessage: null,
+        unread: 0,
+    };
+    state.contacts.set(groupKey, group);
+    persistGroup(groupKey, group);
+    if (!state.messages.has(groupKey)) state.messages.set(groupKey, []);
+
+    // The invite carries the FULL roster (including the creator) — each recipient must
+    // derive their own "everyone besides me" list from this, not reuse the creator's own
+    // members-minus-self list verbatim (that would omit the creator from every recipient's
+    // own fan-out target, since the creator isn't in resolvedMembers at all).
+    const fullRoster = [state.pqIdentity.contactIdB58, ...resolvedMembers];
+    const invitePayload = `__GROUP_INVITE__:${JSON.stringify({
+        groupId, name: trimmedName, members: fullRoster, createdBy: group.createdBy,
+    })}`;
+    // Fire invites concurrently, not one-at-a-time — and surface any failure instead of
+    // only logging it, so a silently-skipped invite doesn't look like it worked.
+    const inviteResults = await Promise.allSettled(
+        resolvedMembers.map(cid => xchatSendMessage(state.wallet, cid, invitePayload).then(r => ({ cid, ok: !!r })))
+    );
+    for (const r of inviteResults) {
+        if (r.status === 'rejected' || !r.value?.ok) {
+            const cid = r.status === 'fulfilled' ? r.value.cid : null;
+            console.warn('[Group] Invite send failed for', cid ? cid.slice(0, 8) : '(unknown)', r.reason?.message || '');
+            showToast(`Invite may not have reached ${cid ? shortenAddress(cid) : 'a member'} — they may need to be re-invited`, 'warning');
+        }
+    }
+
+    updateContactsList();
+    selectChat(groupKey);
+    showToast(`Group "${trimmedName}" created`, 'success');
+};
+
+// Accept a pending group invite — creates the local group entry and resolves every
+// member's keys (needed for both sending and signature verification).
+window.acceptGroupInvite = async function(groupId) {
+    const invite = state.pendingGroupInvites.get(groupId);
+    if (!invite) return;
+    const groupKey = `group:${groupId}`;
+
+    await Promise.allSettled(invite.members.map(cid => getOrCreateContact(cid)));
+
+    const group = {
+        type: 'group',
+        groupId,
+        name: invite.name,
+        members: invite.members,
+        createdBy: invite.createdBy,
+        createdAt: invite.receivedAt || Date.now(),
+        lastMessage: null,
+        unread: 0,
+    };
+    state.contacts.set(groupKey, group);
+    persistGroup(groupKey, group);
+    if (!state.messages.has(groupKey)) state.messages.set(groupKey, loadPersistedMessages(groupKey));
+
+    // Merge in any messages that arrived while this invite was sitting unaccepted — see
+    // the buffering note in processIncomingMessage's group-routing block.
+    const buffered = state.pendingGroupMessages.get(groupId);
+    if (buffered?.length) {
+        const msgs = state.messages.get(groupKey);
+        msgs.push(...buffered);
+        msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+        persistMessages(groupKey);
+        group.lastMessage = msgs[msgs.length - 1];
+        state.pendingGroupMessages.delete(groupId);
+        persistPendingGroupMessages();
+    }
+
+    state.pendingGroupInvites.delete(groupId);
+    persistPendingGroupInvites();
+    updatePendingInviteBadge();
+
+    renderGroupInvitesList();
+    updateContactsList();
+    showToast(`Joined "${group.name}"`, 'success');
+};
+
+window.declineGroupInvite = function(groupId) {
+    if (!state.pendingGroupInvites.has(groupId)) return;
+    // Declining is purely local — the group's creator/other members never learn you declined
+    // (acceptance/decline state is never sent back to anyone, see the call-invite gating
+    // note above). Without blocklisting the groupId, any later roster-refresh broadcast for
+    // this group (e.g. someone else being added — see addGroupMember) re-delivers the exact
+    // same __GROUP_INVITE__ payload, which this client can't tell apart from a genuinely new
+    // invite (it never accepted, so it has no local group record either way) — silently
+    // re-populating pendingGroupInvites and popping the badge back up for an invite the user
+    // already dismissed. window.declineGroupId (below) blocks that.
+    window.declineGroupId(groupId);
+};
+
+window.openGroupInvitesModal = function() {
+    document.getElementById('groupInvitesModal').classList.remove('hidden');
+    renderGroupInvitesList();
+};
+
+window.closeGroupInvitesModal = function() {
+    document.getElementById('groupInvitesModal').classList.add('hidden');
+};
+
+function renderGroupInvitesList() {
+    const el = document.getElementById('groupInvitesList');
+    if (!el) return;
+    const invites = [...state.pendingGroupInvites.values()].sort((a, b) => b.receivedAt - a.receivedAt);
+    if (invites.length === 0) {
+        el.innerHTML = `<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No pending invites.</div>`;
+        return;
+    }
+    el.innerHTML = invites.map(inv => {
+        const creatorName = inv.createdBy ? shortenAddress(inv.createdBy) : 'someone';
+        const waitingCount = state.pendingGroupMessages.get(inv.groupId)?.length || 0;
+        return `
+            <div class="group-invite-card">
+                <div class="group-invite-name">👥 ${escapeHtml(inv.name)}</div>
+                <div class="group-invite-meta">
+                    <span>Invited by ${escapeHtml(creatorName)}</span>
+                    <span class="dot"></span>
+                    <span>${inv.members.length + 1} members</span>
+                    ${waitingCount > 0 ? `<span class="dot"></span><span>${waitingCount} message${waitingCount > 1 ? 's' : ''} waiting</span>` : ''}
+                </div>
+                <div class="group-invite-actions">
+                    <button class="confirm-btn" onclick="acceptGroupInvite('${escapeHtml(inv.groupId)}')">Accept</button>
+                    <button class="cancel-btn" onclick="declineGroupInvite('${escapeHtml(inv.groupId)}')">Decline</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+// Leave a group — removes it locally and notifies remaining members so their own
+// rosters stay in sync (no re-keying needed, see PLAN.md "Group Chats").
+window.leaveGroup = async function(groupKey) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return;
+
+    const leavePayload = `__GROUP_MEMBER_REMOVED__:${JSON.stringify({
+        groupId: group.groupId, memberContactId: state.pqIdentity.contactIdB58,
+    })}`;
+    await Promise.allSettled(group.members.map(cid =>
+        xchatSendMessage(state.wallet, cid, leavePayload)
+            .catch(e => console.warn('[Group] Leave notice failed for', cid.slice(0, 8), e.message))
+    ));
+
+    state.contacts.delete(groupKey);
+    state.messages.delete(groupKey);
+    localStorage.removeItem(groupStorageKey(groupKey));
+    localStorage.removeItem(msgStorageKey(groupKey));
+
+    if (state.activeChat === groupKey) {
+        state.activeChat = null;
+        document.getElementById('noChat')?.classList.remove('hidden');
+        document.getElementById('chatView')?.classList.add('hidden');
+    }
+    closeGroupMembersModal();
+    updateContactsList();
+    showToast(`Left "${group.name}"`, 'info');
+};
+
+// Add one member to an existing group. Notifies the new member with a full invite (same
+// mechanism as group creation) and notifies existing members via __GROUP_MEMBER_ADDED__ —
+// that control message's receive-side handling already existed (processIncomingMessage),
+// it just never had a sender-side trigger until now.
+window.addGroupMember = async function(groupKey, newMemberContactId) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return;
+    if (group.members.includes(newMemberContactId)) {
+        showToast('Already a member', 'info');
+        return;
+    }
+
+    const resolved = await getOrCreateContact(newMemberContactId);
+    if (!resolved) {
+        showToast(`Could not resolve ${shortenAddress(newMemberContactId)}`, 'error');
+        return;
+    }
+
+    group.members.push(newMemberContactId);
+    persistGroup(groupKey, group);
+    updateContactsList();
+
+    const myId = state.pqIdentity.contactIdB58;
+    const fullRoster = [myId, ...group.members];
+    const invitePayload = `__GROUP_INVITE__:${JSON.stringify({
+        groupId: group.groupId, name: group.name, members: fullRoster, createdBy: group.createdBy,
+    })}`;
+    const addedPayload = `__GROUP_MEMBER_ADDED__:${JSON.stringify({
+        groupId: group.groupId, memberContactId: newMemberContactId,
+    })}`;
+
+    try { await xchatSendMessage(state.wallet, newMemberContactId, invitePayload); }
+    catch (e) { console.warn('[Group] Add-member invite failed:', e.message); }
+
+    const others = group.members.filter(cid => cid !== newMemberContactId);
+    await Promise.allSettled(others.map(cid =>
+        xchatSendMessage(state.wallet, cid, addedPayload)
+            .catch(e => console.warn('[Group] Member-added notice failed for', cid.slice(0, 8), e.message))
+    ));
+
+    // If I'm currently on an active call for this group, ring the new member into it too —
+    // otherwise they'd have no way to know a call is even happening (the original
+    // group-call-invite fan-out only reached members who existed at call-start time; this
+    // person wasn't one of them). Existing participants' mesh discovery (group-call-join
+    // echo-back, xchat-calls.js) already handles them correctly once they join, since
+    // group.members has been updated everywhere via the __GROUP_MEMBER_ADDED__ notice above —
+    // this just closes the "how do they find out" gap.
+    window.inviteNewMemberToActiveGroupCall?.(groupKey, newMemberContactId);
+
+    if (state.activeChat === groupKey) openGroupMembersModal();
+    showToast(`Added ${shortenAddress(newMemberContactId)} to "${group.name}"`, 'success');
+};
+
+window.openAddGroupMemberModal = function() {
+    if (!_groupMembersModalKey) return;
+    const group = state.contacts.get(_groupMembersModalKey);
+    if (!group) return;
+
+    const el = document.getElementById('addGroupMemberList');
+    const eligible = [...state.contacts.entries()].filter(
+        ([key, c]) => !isGroupKey(key) && key !== DEMO_ADDRESS && c && !group.members.includes(key)
+    );
+    if (eligible.length === 0) {
+        el.innerHTML = `<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No eligible contacts — everyone you know is already in this Ark.</div>`;
+    } else {
+        el.innerHTML = eligible.map(([key, c]) => {
+            const label = c.x1nsName ? escapeHtml(c.x1nsName) : escapeHtml(shortenAddress(key));
+            return `
+            <label class="group-member-row">
+                <input type="checkbox" class="add-group-member-checkbox" value="${escapeHtml(key)}">
+                <div class="gm-avatar">${gmAvatarHtml(key, c.x1nsName || key)}</div>
+                <span class="gm-name">${label}</span>
+            </label>`;
+        }).join('');
+    }
+    document.getElementById('addGroupMemberModal').classList.remove('hidden');
+};
+
+window.closeAddGroupMemberModal = function() {
+    document.getElementById('addGroupMemberModal').classList.add('hidden');
+};
+
+window.submitAddGroupMembers = async function() {
+    const checked = [...document.querySelectorAll('.add-group-member-checkbox:checked')].map(el => el.value);
+    if (checked.length === 0) { showToast('Select at least one contact', 'error'); return; }
+    const groupKey = _groupMembersModalKey;
+    closeAddGroupMemberModal();
+    for (const cid of checked) await addGroupMember(groupKey, cid);
+};
+
+let _groupMembersModalKey = null;
+
+window.openGroupMembersModal = function() {
+    const groupKey = state.activeChat;
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return;
+    _groupMembersModalKey = groupKey;
+
+    document.getElementById('groupMembersModalTitle').textContent = group.name;
+    const el = document.getElementById('groupMembersList');
+    const myId = state.pqIdentity.contactIdB58;
+    const memberRow = (label, contactId, avatarSeed, youTag) => `
+        <div class="group-member-list-row">
+            <div class="gm-avatar">${gmAvatarHtml(contactId, avatarSeed)}</div>
+            <span class="gm-dot"></span>
+            <span class="gm-id">${label}</span>
+            ${youTag ? '<span class="gm-you-tag">You</span>' : ''}
+        </div>`;
+    const rows = [
+        memberRow(escapeHtml(shortenAddress(myId)), myId, myId, true),
+        ...group.members.map(cid => {
+            const c = state.contacts.get(cid);
+            const label = c?.x1nsName ? escapeHtml(c.x1nsName) : escapeHtml(shortenAddress(cid));
+            return memberRow(label, cid, c?.x1nsName || cid, false);
+        }),
+    ];
+    el.innerHTML = rows.join('');
+    document.getElementById('groupMembersCount').textContent = `${group.members.length + 1} members`;
+    document.getElementById('groupMembersLeaveBtn').setAttribute('onclick', `leaveGroup('${groupKey.replace(/'/g, "\\'")}')`);
+    document.getElementById('groupMembersModal').classList.remove('hidden');
+};
+
+window.closeGroupMembersModal = function() {
+    document.getElementById('groupMembersModal').classList.add('hidden');
+};
+
+// Right-click menu on a group's sidebar row — "Group info" / "Leave group".
+let _groupCtxKey = null;
+window.showGroupSidebarCtxMenu = function(event, groupKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    _groupCtxKey = groupKey;
+
+    const menu = document.getElementById('groupSidebarCtxMenu');
+    const W = menu.offsetWidth || 180, H = menu.offsetHeight || 90;
+    let x = event.clientX, y = event.clientY;
+    if (x + W > window.innerWidth - 8) x = window.innerWidth - W - 8;
+    if (y + H > window.innerHeight - 8) y = window.innerHeight - H - 8;
+    menu.style.left = x + 'px';
+    menu.style.top = y + 'px';
+    menu.style.display = 'block';
+};
+
+function hideGroupSidebarCtxMenu() {
+    const menu = document.getElementById('groupSidebarCtxMenu');
+    if (menu) menu.style.display = 'none';
+}
+window.hideGroupSidebarCtxMenu = hideGroupSidebarCtxMenu;
+
+window.ctxDoGroupInfo = function() {
+    if (!_groupCtxKey) return;
+    if (state.activeChat !== _groupCtxKey) selectChat(_groupCtxKey);
+    openGroupMembersModal();
+};
+
+window.ctxDoLeaveGroup = function() {
+    if (!_groupCtxKey) return;
+    leaveGroup(_groupCtxKey);
+};
+
+document.addEventListener('click', (e) => {
+    if (!document.getElementById('groupSidebarCtxMenu')?.contains(e.target)) hideGroupSidebarCtxMenu();
+});
+
+// Right-click menu on a 1:1 contact's sidebar row — Copy address / Search / Delete.
+let _contactCtxAddress = null;
+window.showContactSidebarCtxMenu = function(event, address) {
+    event.preventDefault();
+    event.stopPropagation();
+    _contactCtxAddress = address;
+
+    const menu = document.getElementById('contactSidebarCtxMenu');
+    const W = menu.offsetWidth || 180, H = menu.offsetHeight || 120;
+    let x = event.clientX, y = event.clientY;
+    if (x + W > window.innerWidth - 8) x = window.innerWidth - W - 8;
+    if (y + H > window.innerHeight - 8) y = window.innerHeight - H - 8;
+    menu.style.left = x + 'px';
+    menu.style.top = y + 'px';
+    menu.style.display = 'block';
+};
+
+function hideContactSidebarCtxMenu() {
+    const menu = document.getElementById('contactSidebarCtxMenu');
+    if (menu) menu.style.display = 'none';
+}
+window.hideContactSidebarCtxMenu = hideContactSidebarCtxMenu;
+
+window.ctxDoCopyAddress = function() {
+    if (!_contactCtxAddress) return;
+    navigator.clipboard.writeText(_contactCtxAddress);
+    showToast('Address copied!', 'success');
+};
+
+window.ctxDoSearchMessages = function() {
+    if (!_contactCtxAddress) return;
+    if (state.activeChat !== _contactCtxAddress) selectChat(_contactCtxAddress);
+    toggleMessageSearchBar();
+};
+
+window.ctxDoDeleteConversation = function() {
+    if (!_contactCtxAddress) return;
+    if (state.activeChat !== _contactCtxAddress) selectChat(_contactCtxAddress);
+    openDeleteConvModal();
+};
+
+document.addEventListener('click', (e) => {
+    if (!document.getElementById('contactSidebarCtxMenu')?.contains(e.target)) hideContactSidebarCtxMenu();
+});
 
 async function sendReadReceipts(contactAddress) {
     if (!state.wallet) return;
@@ -863,7 +1501,8 @@ async function getOrCreateContact(address) {
                 return null;
             }
         }
-        const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: keys.contactIdB58, lastMessage: null, unread: 0 };
+        const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: keys.contactIdB58,
+                           x1nsName: keys.x1nsName || existing?.x1nsName || null, lastMessage: null, unread: 0 };
         state.contacts.set(address, contact);
         persistContact(address, contact);
         if (!state.messages.has(address)) state.messages.set(address, loadPersistedMessages(address));
@@ -958,15 +1597,18 @@ async function processIncomingMessage(msg) {
         }
 
         const content = payload.content || '';
+        const isGroupMsg = !!payload.groupId;
 
-        // Ensure contact is registered locally
+        // Ensure the sender (payload.from == contactAddress here) is registered locally —
+        // needed for both 1:1 and group messages, since group signature verification uses
+        // the sender's own key record, not the group's (groups have no signing key).
         await getOrCreateContact(contactAddress);
 
         // ── Ed25519 signature verification — ENFORCED ──────────────────────────
         // All pq_message payloads MUST carry a valid Ed25519 signature.
         // Unsigned messages are dropped — the transition grace window is closed.
-        const contact = state.contacts.get(contactAddress);
-        const senderPubKey = contact?.signPubKey;
+        const senderContact = state.contacts.get(contactAddress);
+        const senderPubKey = senderContact?.signPubKey;
         if (!payload.sig) {
             console.warn('[Process] Unsigned message dropped', msg.id, 'from', contactAddress.slice(0, 8));
             return null;
@@ -977,15 +1619,140 @@ async function processIncomingMessage(msg) {
             console.warn('[Process] No signPubKey for sender — dropping', msg.id, 'from', contactAddress.slice(0, 8));
             return null;
         }
-        const recipientContactId = state.pqIdentity.contactId;
-        const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, recipientContactId);
+        // 1:1 messages bind to our own contactId (proves "sent to me"); group messages bind
+        // to the shared groupId instead (proves "sent to this group") — see PLAN.md.
+        const bindId = isGroupMsg ? b58decode(payload.groupId) : state.pqIdentity.contactId;
+        const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, bindId);
         if (!valid) {
             console.error('[Process] Ed25519 signature INVALID — dropping msg', msg.id, 'from', contactAddress.slice(0, 8));
             return null;
         }
 
+        // Authenticity + integrity confirmed — tell the sender we actually got this envelope,
+        // whatever it turns out to be (chat message, buffered group message, invite, control
+        // message). Enables their delivery-confirmed retry (see sendDurableEnvelope).
+        sendDeliveryAck(msg.from, msg.id);
+
+        const senderContactId = contactAddress; // keep before contactAddress is remapped to the group key below
+
+        // ── Group routing ──────────────────────────────────────────────────────
+        // Route into the group's own conversation thread instead of a 1:1 thread with the
+        // sender.
+        if (isGroupMsg) {
+            const groupKey = `group:${payload.groupId}`;
+            const group = state.contacts.get(groupKey);
+            if (state.declinedGroupIds.has(payload.groupId)) return null;
+            if (!group || group.type !== 'group') {
+                // Not a member yet. Buffer unconditionally rather than requiring a pending
+                // invite to already exist for this groupId — the invite and this message are
+                // two independent relay deliveries with no ordering guarantee between them,
+                // so a message can legitimately arrive (and get processed) before its own
+                // invite does, especially if the creator sends a message soon after creating
+                // the group. Requiring pendingGroupInvites.has(...) first meant that race
+                // silently dropped the message instead of buffering it — "works sometimes,
+                // not others" depending on delivery timing, not a deterministic bug. Merged
+                // into history whenever the invite is accepted, in whatever order everything
+                // arrived (see acceptGroupInvite). Bounded so spamming bogus groupIds can't
+                // grow this indefinitely — a real invite for a real group will always be
+                // well under these caps.
+                const MAX_PENDING_GROUPS = 20;
+                const MAX_MSGS_PER_GROUP = 200;
+                let buffered = state.pendingGroupMessages.get(payload.groupId);
+                if (!buffered && state.pendingGroupMessages.size >= MAX_PENDING_GROUPS) {
+                    console.warn('[Process] Too many pending unknown groups — dropping message for', payload.groupId);
+                    return null;
+                }
+                buffered = buffered || [];
+                if (buffered.length < MAX_MSGS_PER_GROUP) {
+                    buffered.push({
+                        id: msg.id,
+                        from: msg.from,
+                        to: state.wallet,
+                        content,
+                        replyTo: payload.replyTo || null,
+                        linkPreview: payload.linkPreview || null,
+                        // payload.timestamp (signed, verified above), NOT msg.timestamp — the
+                        // outer envelope timestamp is unsigned and travels outside the Ed25519
+                        // signature, so anyone re-wrapping an already-legitimately-decrypted
+                        // payload (e.g. into a fresh envelope with a new mid, to dodge the
+                        // seenMessageIds dedup) could otherwise pick an arbitrary "now" for
+                        // display while replaying old, but genuinely signed, content.
+                        timestamp: payload.timestamp,
+                        direction: 'received',
+                        senderContactId,
+                        readAt: null,
+                    });
+                    state.pendingGroupMessages.set(payload.groupId, buffered);
+                    persistPendingGroupMessages();
+                }
+                return null;
+            }
+            contactAddress = groupKey;
+        }
+
         // ── Call signals ───────────────────────────────────────────────────────
-        if (window.tryHandleCallSignal?.(content, contactAddress)) return null;
+        if (!isGroupMsg && window.tryHandleCallSignal?.(content, contactAddress)) return null;
+
+        // ── Group membership control messages ──────────────────────────────────
+        if (content.startsWith('__GROUP_INVITE__:')) {
+            try {
+                const invite = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
+                if (invite.groupId && Array.isArray(invite.members) && !state.declinedGroupIds.has(invite.groupId)) {
+                    const groupKey = `group:${invite.groupId}`;
+                    // invite.members is the FULL roster (including the creator) — my own
+                    // "everyone besides me" list is that roster minus my own contactId, not
+                    // the roster as-is (which would omit whoever invited me).
+                    const myContactId = state.pqIdentity.contactIdB58;
+                    const myMembers = invite.members.filter(cid => cid !== myContactId);
+
+                    const existing = state.contacts.get(groupKey);
+                    if (existing?.type === 'group') {
+                        // Already a member — this is a roster refresh (someone else was
+                        // added/removed), not a new invite. Apply directly, no accept step.
+                        await Promise.allSettled(myMembers.map(cid => getOrCreateContact(cid)));
+                        existing.name = invite.name || existing.name;
+                        existing.members = myMembers;
+                        existing.createdBy = invite.createdBy || existing.createdBy;
+                        persistGroup(groupKey, existing);
+                        updateContactsList();
+                    } else {
+                        // New invite — hold for explicit accept/decline rather than
+                        // auto-joining silently (see PLAN.md "Group Chats").
+                        state.pendingGroupInvites.set(invite.groupId, {
+                            groupId: invite.groupId,
+                            name: invite.name || 'Ark',
+                            members: myMembers,
+                            createdBy: invite.createdBy || null,
+                            receivedAt: Date.now(),
+                        });
+                        persistPendingGroupInvites();
+                        updatePendingInviteBadge();
+                        showToast(`New Ark invite: "${invite.name || 'Ark'}" — see Ark Invites`, 'info', 5000);
+                    }
+                }
+            } catch (e) { console.warn('[Group] Invalid invite payload:', e.message); }
+            return null;
+        }
+        if (content.startsWith('__GROUP_MEMBER_ADDED__:') || content.startsWith('__GROUP_MEMBER_REMOVED__:')) {
+            const removed = content.startsWith('__GROUP_MEMBER_REMOVED__:');
+            try {
+                const prefixLen = removed ? '__GROUP_MEMBER_REMOVED__:'.length : '__GROUP_MEMBER_ADDED__:'.length;
+                const { groupId, memberContactId } = JSON.parse(content.slice(prefixLen));
+                const groupKey = `group:${groupId}`;
+                const group = state.contacts.get(groupKey);
+                if (group?.type === 'group' && memberContactId) {
+                    if (removed) {
+                        group.members = group.members.filter(m => m !== memberContactId);
+                    } else if (!group.members.includes(memberContactId)) {
+                        await getOrCreateContact(memberContactId);
+                        group.members.push(memberContactId);
+                    }
+                    persistGroup(groupKey, group);
+                    updateContactsList();
+                }
+            } catch (e) { console.warn('[Group] Invalid membership payload:', e.message); }
+            return null;
+        }
 
         // ── Special payloads ───────────────────────────────────────────────────
         if (content.startsWith('__PAYMENT_CANCEL__:')) {
@@ -994,6 +1761,38 @@ async function processIncomingMessage(msg) {
                 if (cancel.requestId) state.cancelledRequestIds.add(cancel.requestId);
             } catch (_) {}
             // Fall through — still stored as a chat bubble
+        }
+        if (content.startsWith('__AVATAR__:')) {
+            try {
+                const dataUrl = content.slice('__AVATAR__:'.length);
+                if (isValidAvatarDataUrl(dataUrl)) {
+                    // General cache keyed by the actual sender (works inside a group too,
+                    // where contactAddress is the GROUP key, not the individual member) —
+                    // used to render member avatars in group UI regardless of whether
+                    // that member is also a direct 1:1 contact of yours.
+                    setKnownAvatar(senderContactId, dataUrl);
+                    // Also mirrors onto the sidebar contact entry for a direct 1:1 sender.
+                    if (!isGroupMsg) {
+                        const c = state.contacts.get(contactAddress);
+                        if (c) { c.avatar = dataUrl; persistContact(contactAddress, c); }
+                    }
+                    updateContactsList();
+                }
+            } catch (_) {}
+            return null;
+        }
+        if (content.startsWith('__NAME__:')) {
+            try {
+                // Chosen display name, broadcast mainly by agents (their name isn't derived
+                // from an x1nsName the way a human's optionally is). Same sender-keyed cache
+                // approach as __AVATAR__ above (state.knownNames, not per-contact storage) —
+                // works for a name heard inside a group too, where contactAddress is the
+                // group key rather than the individual member who sent it.
+                setKnownName(senderContactId, content.slice('__NAME__:'.length));
+                updateContactsList();
+                if (state.activeChat === contactAddress) renderMessages();
+            } catch (_) {}
+            return null;
         }
         if (content.startsWith('__REACTION__:')) {
             try {
@@ -1023,14 +1822,223 @@ async function processIncomingMessage(msg) {
             content,
             replyTo: payload.replyTo || null,
             linkPreview: payload.linkPreview || null,
-            timestamp: msg.timestamp,
+            // See the group-buffer branch above: use the SIGNED inner timestamp for display,
+            // not the unsigned outer envelope one.
+            timestamp: payload.timestamp,
             direction: 'received',
             contactAddress,
+            senderContactId: isGroupMsg ? senderContactId : undefined,
             readAt: null,
         };
     } catch (e) {
         console.error('[Process] Unexpected error:', e);
         return null;
+    }
+}
+
+// ============================================================================
+// PROFILE PICTURE (peer-exchanged, not published anywhere central)
+// ============================================================================
+//
+// Deliberately NOT stored on the relay or in /api/identity — that would make avatars
+// fetchable by anyone who knows a contactId, a new public-PII surface this app doesn't
+// have today. Instead your avatar rides along as an ordinary encrypted control message
+// (`__AVATAR__:<data URL>`) to people you've actually exchanged messages with — same
+// trust model, same transport, same "relay only ever sees ciphertext" guarantee as
+// everything else. Nobody sees it who you haven't messaged.
+
+const AVATAR_MAX_LEN = 60000; // ~44KB decoded — generous for a small square JPEG, bounded
+const AVATAR_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function isValidAvatarDataUrl(s) {
+    return typeof s === 'string' && s.length > 0 && s.length <= AVATAR_MAX_LEN && AVATAR_DATA_URL_RE.test(s);
+}
+
+// Stylish default placeholder (no picture set) — a plain letter/glyph beats a blank
+// circle or a cutesy emoji. Reused for your own profile, contacts, and agents.
+function defaultAvatarIconHtml(size = '60%') {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="#00ffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.55;">
+        <circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.5-6 8-6s8 2 8 6"/>
+    </svg>`;
+}
+
+// Small "this is an agent" mark — a plain glyph, not an emoji. Distinct from
+// defaultAvatarIconHtml (a person, used for "no picture set") so an agent badge
+// still reads as "agent" even next to a human contact who also has no picture.
+function agentBadgeIconHtml() {
+    return `<svg width="60%" height="60%" viewBox="0 0 24 24" fill="none" stroke="#00ffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1" fill="#00ffff"/>
+        <circle cx="9" cy="14" r="1.2" fill="#00ffff" stroke="none"/><circle cx="15" cy="14" r="1.2" fill="#00ffff" stroke="none"/>
+    </svg>`;
+}
+
+function myAvatarKey() {
+    return state.pqIdentity ? `xchat-my-avatar-${state.pqIdentity.contactIdB58}` : null;
+}
+
+function loadMyAvatar() {
+    const key = myAvatarKey();
+    if (!key) return;
+    const saved = lsGet(key);
+    state.myAvatar = isValidAvatarDataUrl(saved) ? saved : null;
+    updateWalletDisplay();
+}
+
+function saveMyAvatar(dataUrl) {
+    const key = myAvatarKey();
+    if (!key || !isValidAvatarDataUrl(dataUrl)) return;
+    state.myAvatar = dataUrl;
+    lsSet(key, dataUrl);
+    updateWalletDisplay();
+    updateContactsList();
+    renderProfileModal();
+}
+
+function clearMyAvatar() {
+    const key = myAvatarKey();
+    state.myAvatar = null;
+    if (key) lsSet(key, null);
+    updateWalletDisplay();
+    renderProfileModal();
+}
+
+// The wallet badge itself is a deliberately minimal compact chip with no visible
+// avatar circle (see `.wallet-badge-avatar { display:none }` on mobile and the hidden
+// `#walletAvatar` ghost element kept only so old JS references don't throw) — so THIS
+// modal, not the badge, is the one place your own picture is actually shown back to you.
+window.openProfileModal = function () {
+    if (!state.pqIdentity) { showToast('Connect first', 'warning'); return; }
+    renderProfileModal();
+    document.getElementById('profileModal')?.classList.remove('hidden');
+};
+window.closeProfileModal = function () {
+    document.getElementById('profileModal')?.classList.add('hidden');
+};
+function renderProfileModal() {
+    const preview = document.getElementById('profileAvatarPreview');
+    const removeBtn = document.getElementById('profileRemoveBtn');
+    if (preview) {
+        preview.innerHTML = isValidAvatarDataUrl(state.myAvatar)
+            ? `<img src="${state.myAvatar}" alt="" style="width:100%;height:100%;object-fit:cover;">`
+            : defaultAvatarIconHtml();
+    }
+    if (removeBtn) removeBtn.classList.toggle('hidden', !isValidAvatarDataUrl(state.myAvatar));
+}
+
+// Resize/compress a picked image file down to a small square JPEG data URL, cropped
+// to a centered square (cover-fit) so it renders cleanly in the round/square avatar slots.
+function resizeAvatarFile(file, size = 128) {
+    return new Promise((resolve, reject) => {
+        if (!file.type.startsWith('image/')) { reject(new Error('Not an image file')); return; }
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            try {
+                const canvas = document.createElement('canvas');
+                canvas.width = size; canvas.height = size;
+                const ctx = canvas.getContext('2d');
+                const scale = Math.max(size / img.width, size / img.height);
+                const w = img.width * scale, h = img.height * scale;
+                ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+                resolve(canvas.toDataURL('image/jpeg', 0.75));
+            } catch (e) { reject(e); }
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not load image')); };
+        img.src = url;
+    });
+}
+
+window.openAvatarPicker = function () {
+    if (!state.pqIdentity) { showToast('Connect first', 'warning'); return; }
+    document.getElementById('avatarFileInput')?.click();
+};
+
+window.onAvatarFileSelected = async function (input) {
+    const file = input.files?.[0];
+    input.value = ''; // allow picking the same file again later
+    if (!file) return;
+    try {
+        const dataUrl = await resizeAvatarFile(file, 128);
+        if (!isValidAvatarDataUrl(dataUrl)) { showToast('Could not process that image — try a smaller/simpler one', 'error'); return; }
+        saveMyAvatar(dataUrl);
+        showToast('Profile picture saved', 'success');
+        broadcastMyAvatar();
+    } catch (e) {
+        showToast('Failed to set profile picture: ' + e.message, 'error');
+    }
+};
+
+window.removeMyAvatar = function () {
+    clearMyAvatar();
+    showToast('Profile picture removed (contacts who already have it locally aren\'t notified)', 'info');
+};
+
+// General contactId -> avatar cache, separate from state.contacts — a group member may
+// share their picture without ever being a direct 1:1 contact of yours. Used to render
+// group member avatars. Capped and persisted per-wallet.
+const KNOWN_AVATARS_MAX = 500;
+function knownAvatarsKey() { return state.wallet ? `xchat-known-avatars-${state.wallet}` : null; }
+function loadKnownAvatars() {
+    const key = knownAvatarsKey();
+    if (!key) return;
+    const saved = lsGet(key, {});
+    state.knownAvatars = new Map(Object.entries(saved).filter(([, v]) => isValidAvatarDataUrl(v)));
+}
+// Renders a group-member-row avatar: known picture (yours or one they've shared) > letters.
+function gmAvatarHtml(contactId, letterSeed) {
+    const pic = contactId === state.pqIdentity?.contactIdB58 ? state.myAvatar : state.knownAvatars?.get(contactId);
+    return isValidAvatarDataUrl(pic) ? `<img src="${pic}" alt="" style="width:100%;height:100%;object-fit:cover;">` : escapeHtml(getAvatarLetters(letterSeed));
+}
+function setKnownAvatar(contactId, dataUrl) {
+    if (!contactId || !isValidAvatarDataUrl(dataUrl)) return;
+    if (!state.knownAvatars) state.knownAvatars = new Map();
+    state.knownAvatars.set(contactId, dataUrl);
+    if (state.knownAvatars.size > KNOWN_AVATARS_MAX) {
+        state.knownAvatars.delete(state.knownAvatars.keys().next().value);
+    }
+    const key = knownAvatarsKey();
+    if (key) lsSet(key, Object.fromEntries(state.knownAvatars));
+}
+
+// contactId -> chosen display name, broadcast by agents via __NAME__: (humans already
+// have an optional display name — their x1nsName — so this is primarily how an agent's
+// name reaches people who haven't set an x1nsName-equivalent for it). Same cache shape
+// and persistence pattern as knownAvatars.
+const KNOWN_NAMES_MAX = 500;
+function knownNamesKey() { return state.wallet ? `xchat-known-names-${state.wallet}` : null; }
+function loadKnownNames() {
+    const key = knownNamesKey();
+    if (!key) return;
+    const saved = lsGet(key, {});
+    state.knownNames = new Map(Object.entries(saved).filter(([, v]) => typeof v === 'string' && v.length > 0 && v.length <= 60));
+}
+function setKnownName(contactId, name) {
+    const trimmed = String(name || '').trim().slice(0, 60);
+    if (!contactId || !trimmed) return;
+    if (!state.knownNames) state.knownNames = new Map();
+    state.knownNames.set(contactId, trimmed);
+    if (state.knownNames.size > KNOWN_NAMES_MAX) {
+        state.knownNames.delete(state.knownNames.keys().next().value);
+    }
+    const key = knownNamesKey();
+    if (key) lsSet(key, Object.fromEntries(state.knownNames));
+}
+// Best display name for a contactId: a broadcast name (agents), then x1nsName (humans
+// who opted in), then a shortened address as the last resort.
+function bestDisplayName(contactId) {
+    return state.knownNames?.get(contactId) || state.contacts.get(contactId)?.x1nsName || shortenAddress(contactId);
+}
+
+// Best-effort fan-out to every known 1:1 contact — silent (no toast) since some will
+// routinely be offline; they'll still get it queued/on their next reconnect via the
+// normal durable-send path, same as any other message.
+function broadcastMyAvatar() {
+    if (!state.myAvatar || !state.pqIdentity) return;
+    const payload = '__AVATAR__:' + state.myAvatar;
+    for (const [address] of state.contacts) {
+        if (isGroupKey(address)) continue; // no shared identity to attach a 1:1 avatar to yet
+        xchatSendMessage(state.pqIdentity.contactIdB58, address, payload, { type: 'text', silent: true }).catch(() => {});
     }
 }
 
@@ -1305,6 +2313,7 @@ function connectRelay() {
                 updateContactsList();
                 renderMessages();
                 console.log('[Relay] Auth OK — connection live');
+                try { window.initBrowserAgents?.(); } catch (e) { console.warn('[Agent] init', e); }
                 return;
 
             } else if (data.type === 'pq_message') {
@@ -1339,6 +2348,8 @@ function connectRelay() {
                 if (Array.isArray(data.messageIds)) {
                     for (const id of data.messageIds) updateMessageReadStatus(id, data.readAt);
                 }
+            } else if (data.type === 'delivery_ack') {
+                if (data.ackFor) handleDeliveryAck(data.ackFor);
             } else if (data.type === 'message_deleted' || data.type === 'conversation_cleared') {
                 // Dropped — these relay-level plaintext frames are unauthenticated.
                 // Delete/clear actions must travel inside PQ-encrypted pq_message payloads.
@@ -1356,13 +2367,21 @@ function connectRelay() {
 
         if (!state.wallet) return; // intentional logout — don't reconnect
 
-        // Track failure timestamps for failover decision
+        // Track failure timestamps for failover decision.
+        // Was >=2 within 30s — too trigger-happy: a single ordinary server restart (deploying
+        // a fix, `pm2 restart`) causes exactly one disconnect+reconnect blip, but if the
+        // client's own reconnect attempt also happened to land during the brief restart
+        // window, that's a second "failure" within the same 30s and failover fired anyway —
+        // silently and permanently switching this client to a different relay (persisted in
+        // localStorage['xchat-relay-url']) over what was really just a few seconds of restart
+        // downtime. This was a real, repeat source of "why is my client talking to
+        // kryptark.com" confusion this session. Requiring 3 within a tighter 20s window still
+        // catches a genuinely down relay quickly, but a single restart blip no longer trips it.
         const now = Date.now();
-        state._relayFailures = (state._relayFailures || []).filter(t => now - t < 30_000);
+        state._relayFailures = (state._relayFailures || []).filter(t => now - t < 20_000);
         state._relayFailures.push(now);
 
-        if (state._relayFailures.length >= 2) {
-            // Two failures within 30 seconds — relay likely down, try failover
+        if (state._relayFailures.length >= 3) {
             console.log('[Relay] Repeated disconnect — attempting failover...');
             performRelayFailover();
         } else {
@@ -1472,6 +2491,14 @@ function getMessagePreview(content) {
     if (content.startsWith('__PAYMENT_CONFIRM__:'))  return '✅ Payment sent';
     if (content.startsWith('__PAYMENT_CANCEL__:'))   return '❌ Payment cancelled';
     if (content.startsWith('__REACTION__:') || content.startsWith('__EDIT__:')) return '';
+    if (content.startsWith('__CALL_EVENT__:')) {
+        try {
+            const evt = JSON.parse(content.slice('__CALL_EVENT__:'.length));
+            const icon = evt.isVideo ? '🎥' : '📞';
+            const verbs = { started: 'Call started', joined: 'Joined the call', left: 'Left the call' };
+            return `${icon} ${verbs[evt.event] || 'Call update'}`;
+        } catch (_) { return '📞 Call update'; }
+    }
     if (content.startsWith('{')) {
         try {
             const p = JSON.parse(content);
@@ -1483,10 +2510,152 @@ function getMessagePreview(content) {
     return content;
 }
 
+// ── In-chat message search ───────────────────────────────────────────────────
+// Client-side only: scans state.messages.get(state.activeChat) in memory — no
+// eager loading of other contacts, no persisted index, nothing written to disk.
+
+// Build comparable lowercase text for a message. Mirrors getMessagePreview's
+// JSON-envelope unwrapping but skips marker-only messages (payments/reactions/
+// edits aren't meaningful search targets).
+function getSearchableText(message) {
+    const content = message?.content;
+    if (!content) return '';
+    if (content.startsWith('__PAYMENT_') || content.startsWith('__REACTION__:') || content.startsWith('__EDIT__:')) return '';
+    if (content.startsWith('{')) {
+        try {
+            const p = JSON.parse(content);
+            const parts = [];
+            if (p.text) parts.push(p.text);
+            if (p.file?.name) parts.push(p.file.name);
+            return parts.join(' ').toLowerCase();
+        } catch (_) { return ''; }
+    }
+    return content.toLowerCase();
+}
+
+window.injectSearchButton = function(address) {
+    if (!address || address === 'VAULT' || address === 'STARRED' || address === 'DEMO') return;
+    const actions = document.querySelector('.chat-header-actions');
+    if (!actions) return;
+    if (actions.querySelector('.msg-search-btn')) return;
+
+    const btn = document.createElement('button');
+    btn.className = 'msg-search-btn';
+    btn.title = 'Search in this chat';
+    btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
+    btn.addEventListener('click', toggleMessageSearchBar);
+    actions.appendChild(btn);
+};
+
+function ensureMessageSearchBar() {
+    let bar = document.getElementById('msgSearchBar');
+    if (bar) return bar;
+    const chatView = document.getElementById('chatView');
+    const messagesContainer = document.getElementById('messagesContainer');
+    if (!chatView || !messagesContainer) return null;
+
+    bar = document.createElement('div');
+    bar.id = 'msgSearchBar';
+    bar.className = 'msg-search-bar hidden';
+    bar.innerHTML = `
+        <div class="msg-search-input-row">
+            <input type="text" id="msgSearchInput" placeholder="Search in this chat...">
+            <button id="msgSearchClose" title="Close">✕</button>
+        </div>
+        <div class="msg-search-results" id="msgSearchResults"></div>
+    `;
+    chatView.insertBefore(bar, messagesContainer);
+
+    document.getElementById('msgSearchClose').addEventListener('click', closeMessageSearchBar);
+
+    let debounceTimer = null;
+    const input = document.getElementById('msgSearchInput');
+    input.addEventListener('input', function() {
+        clearTimeout(debounceTimer);
+        const q = this.value;
+        debounceTimer = setTimeout(() => runMessageSearch(q), 150);
+    });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMessageSearchBar(); });
+
+    // Event delegation for result clicks — data attribute + listener, not inline
+    // onclick with interpolated message IDs (matches this codebase's XSS-safety
+    // convention for anything derived from message content).
+    document.getElementById('msgSearchResults').addEventListener('click', (e) => {
+        const hit = e.target.closest('.msg-search-hit');
+        if (hit?.dataset.msgSearchId) window.scrollToMessage(hit.dataset.msgSearchId);
+    });
+
+    return bar;
+}
+
+function toggleMessageSearchBar() {
+    const bar = ensureMessageSearchBar();
+    if (!bar) return;
+    if (bar.classList.contains('hidden')) {
+        bar.classList.remove('hidden');
+        document.getElementById('msgSearchInput')?.focus();
+    } else {
+        closeMessageSearchBar();
+    }
+}
+
+function closeMessageSearchBar() {
+    const bar = document.getElementById('msgSearchBar');
+    if (!bar) return;
+    bar.classList.add('hidden');
+    const input = document.getElementById('msgSearchInput');
+    if (input) input.value = '';
+    const results = document.getElementById('msgSearchResults');
+    if (results) results.innerHTML = '';
+}
+
+function runMessageSearch(query) {
+    const resultsEl = document.getElementById('msgSearchResults');
+    if (!resultsEl) return;
+    const q = query.trim().toLowerCase();
+    if (!q) { resultsEl.innerHTML = ''; return; }
+    const words = q.split(/\s+/).filter(Boolean);
+
+    const msgs = state.messages.get(state.activeChat) || [];
+    const hits = [];
+    for (const m of msgs) {
+        const text = getSearchableText(m);
+        if (!text) continue;
+        if (words.every(w => text.includes(w))) hits.push(m);
+    }
+    hits.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    const top = hits.slice(0, 20);
+
+    if (top.length === 0) {
+        resultsEl.innerHTML = `<div class="msg-search-empty">No matches</div>`;
+        return;
+    }
+    resultsEl.innerHTML = top.map(m => {
+        const text = getSearchableText(m);
+        const snippet = escapeHtml(text.length > 80 ? text.slice(0, 77) + '...' : text);
+        const time = escapeHtml(formatTime(m.timestamp || 0));
+        return `<div class="msg-search-hit" data-msg-search-id="${escapeHtml(m.id)}">
+            <div class="msg-search-snippet">${snippet}</div>
+            <div class="msg-search-time">${time}</div>
+        </div>`;
+    }).join('');
+}
+
 function updateContactsList() {
     try {
+        // Defensive re-sync every time the sidebar redraws (far more frequent than the
+        // specific accept/decline/receive call sites) — closes off any path where the
+        // "Group invites" badge could drift out of sync with the real pending count and
+        // keep showing after the last invite was resolved.
+        updatePendingInviteBadge();
+
         const list = document.getElementById('contactsList');
         if (!list) return;
+        // Read the sidebar search box directly (rather than taking a param) so every
+        // existing updateContactsList() call site — triggered on new messages, contact
+        // changes, etc. — keeps respecting whatever the user currently has typed,
+        // instead of the filter getting silently reset by an unrelated re-render.
+        const filterQ = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
 
         let html = '';
 
@@ -1568,8 +2737,15 @@ function updateContactsList() {
             return timeB - timeA;
         });
 
+        const myAgentIds = _myAgentContactIds();
         for (const [address, contact] of sorted) {
             if (!address || !contact) continue;
+            const isGroup = contact.type === 'group';
+            if (filterQ) {
+                const nameMatch = (isGroup ? contact.name : contact.x1nsName || '').toLowerCase().includes(filterQ);
+                const addrMatch = address.toLowerCase().includes(filterQ);
+                if (!nameMatch && !addrMatch) continue;
+            }
 
             const isActive = state.activeChat === address;
             const preview = contact._typing ? 'typing...' : getMessagePreview(contact.lastMessage?.content);
@@ -1578,11 +2754,22 @@ function updateContactsList() {
             // Escape the address for onclick to prevent injection
             const escapedAddress = address.replace(/'/g, "\\'");
 
+            const displayName = isGroup ? escapeHtml(contact.name) : escapeHtml(bestDisplayName(address));
+            const avatarClass = isGroup ? 'avatar-group' : getAvatarClass(address);
+            const avatarLetters = isGroup ? getAvatarLetters(contact.name) : getAvatarLetters(address);
+            // Only marks agents YOU created/manage on this device — there's no protocol-level
+            // "this contactId is an agent" flag yet, so someone else's agent still renders as
+            // a normal contact (see the agent docs for why that's a bigger, separate change).
+            const isMyAgent = !isGroup && myAgentIds.has(address);
+
+            const ctxAttr = isGroup
+                ? ` oncontextmenu="showGroupSidebarCtxMenu(event,'${escapedAddress}')"`
+                : ` oncontextmenu="showContactSidebarCtxMenu(event,'${escapedAddress}')"`;
             html += `
-                <div class="contact-item ${isActive ? 'active' : ''}" onclick="selectChat('${escapedAddress}')">
-                    <div class="contact-avatar ${getAvatarClass(address)}">${getAvatarLetters(address)}</div>
+                <div class="contact-item ${isActive ? 'active' : ''}" onclick="selectChat('${escapedAddress}')"${ctxAttr}>
+                    <div class="contact-avatar ${avatarClass}">${contact.avatar ? `<img src="${contact.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">` : avatarLetters}${isMyAgent ? `<span class="agent-badge" title="Your AI agent">${agentBadgeIconHtml()}</span>` : ''}</div>
                     <div class="contact-info">
-                        <div class="contact-name">${contact.x1nsName ? escapeHtml(contact.x1nsName) : shortenAddress(address)}</div>
+                        <div class="contact-name">${isGroup ? '👥 ' : ''}${displayName}</div>
                         <div class="contact-preview ${contact._streaming ? 'streaming' : ''}">${escapeHtml(preview.slice(0, 30))}${preview.length > 30 ? '...' : ''}</div>
                     </div>
                     <div class="contact-meta">
@@ -1614,11 +2801,19 @@ function formatTime(timestamp) {
 
 function escapeHtml(text) {
     if (text == null) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    // div.innerHTML escapes <, >, &, " but NOT ' — escape it explicitly
-    // so escapeHtml output is safe inside both double- and single-quoted HTML attributes
-    return div.innerHTML.replace(/'/g, '&#39;');
+    // Explicit character-map replace — not a DOM textContent/innerHTML roundtrip.
+    // That roundtrip only escapes &, <, > (WHATWG text-node serialization never
+    // escapes " at all), so anything placed in a double-quoted HTML attribute
+    // (the dominant pattern in this codebase — data-text="...", value="...", etc.)
+    // could break out via a literal " in the source string. Escape all five
+    // HTML/attribute-relevant characters explicitly so output is safe in both
+    // text content and single- or double-quoted attribute context.
+    return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 /** Only allow http(s) URLs in href/src attributes — blocks javascript: and data: URIs.
@@ -1756,6 +2951,7 @@ function persistContact(address, contact) {
         contactIdB58: contact.contactIdB58 || null,
         keyHash:      contact.keyHash || null,
         x1nsName:     contact.x1nsName || null,
+        avatar:       contact.avatar || null,
     });
 }
 
@@ -1793,12 +2989,154 @@ function loadPersistedContacts() {
                 contactIdB58: saved.contactIdB58 || null,
                 keyHash:      saved.keyHash || null,
                 x1nsName:     saved.x1nsName || null,
+                avatar:       isValidAvatarDataUrl(saved.avatar) ? saved.avatar : null,
                 lastMessage,
                 unread: 0,
             });
         }
     } catch (_) {}
 }
+
+// ── Groups ──────────────────────────────────────────────────────────────────
+// A group is a state.contacts entry keyed by `group:${groupId}` instead of a contactId.
+// See PLAN.md "Group Chats" for the full architecture (pairwise fan-out, no shared key).
+
+function isGroupKey(key) {
+    return typeof key === 'string' && key.startsWith('group:');
+}
+
+function groupStorageKey(groupKey) {
+    return `xchat-group-${state.wallet}-${groupKey}`;
+}
+function groupStoragePrefix() {
+    return `xchat-group-${state.wallet}-`;
+}
+
+function persistGroup(groupKey, group) {
+    if (!state.wallet) return;
+    lsSet(groupStorageKey(groupKey), {
+        groupId:    group.groupId,
+        name:       group.name,
+        members:    group.members,
+        createdBy:  group.createdBy,
+        createdAt:  group.createdAt,
+    });
+}
+
+function loadPersistedGroups() {
+    if (!state.wallet) return;
+    const prefix = groupStoragePrefix();
+    try {
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key?.startsWith(prefix)) continue;
+            const groupKey = key.slice(prefix.length);
+            if (state.contacts.has(groupKey)) continue;
+            const saved = lsGet(key);
+            if (!saved?.groupId || !Array.isArray(saved.members)) continue;
+            if (!state.messages.has(groupKey)) state.messages.set(groupKey, loadPersistedMessages(groupKey));
+            const msgs = state.messages.get(groupKey);
+            const lastMessage = msgs?.length ? msgs[msgs.length - 1] : null;
+            state.contacts.set(groupKey, {
+                type: 'group',
+                groupId:   saved.groupId,
+                name:      saved.name || 'Ark',
+                members:   saved.members,
+                createdBy: saved.createdBy || null,
+                createdAt: saved.createdAt || Date.now(),
+                lastMessage,
+                unread: 0,
+            });
+        }
+    } catch (_) {}
+}
+
+// ── Pending group invites ─────────────────────────────────────────────────────
+// Receiving __GROUP_INVITE__: no longer auto-joins — it's held here until the user
+// explicitly accepts or declines (see PLAN.md "Group Chats" — this closes the
+// "added without any notice" gap).
+
+function pendingInvitesKey() {
+    return `xchat-pending-invites-${state.wallet}`;
+}
+
+function loadPendingGroupInvites() {
+    if (!state.wallet) return;
+    const saved = lsGet(pendingInvitesKey(), []);
+    state.pendingGroupInvites = new Map((Array.isArray(saved) ? saved : []).map(inv => [inv.groupId, inv]));
+    updatePendingInviteBadge();
+}
+
+function persistPendingGroupInvites() {
+    if (!state.wallet) return;
+    lsSet(pendingInvitesKey(), [...state.pendingGroupInvites.values()]);
+}
+
+function updatePendingInviteBadge() {
+    const btn = document.getElementById('groupInvitesBtn');
+    if (!btn) return;
+    const count = state.pendingGroupInvites?.size || 0;
+    btn.classList.toggle('hidden', count === 0);
+    btn.classList.toggle('has-invites', count > 0); // pulsing glow while an invite is pending
+    const badge = document.getElementById('groupInvitesCount');
+    if (badge) badge.textContent = count;
+}
+
+// Messages for a group we've been invited to but not yet accepted arrive with nowhere to
+// go — there's no local group record for processIncomingMessage to route them into. Without
+// buffering, those messages are lost permanently the moment they're decrypted and dropped
+// (the sender's copy of "delivered" was already true — the relay did its job; the loss
+// happens client-side). Buffered here, keyed by groupId, and merged into history the moment
+// the invite is accepted (see acceptGroupInvite). Declining discards the buffer too.
+function pendingGroupMsgsKey() {
+    return `xchat-pending-groupmsgs-${state.wallet}`;
+}
+
+function loadPendingGroupMessages() {
+    if (!state.wallet) return;
+    const saved = lsGet(pendingGroupMsgsKey(), {});
+    state.pendingGroupMessages = new Map(Object.entries(saved && typeof saved === 'object' ? saved : {}));
+}
+
+function persistPendingGroupMessages() {
+    if (!state.wallet) return;
+    lsSet(pendingGroupMsgsKey(), Object.fromEntries(state.pendingGroupMessages));
+}
+
+// ── Declined groups ────────────────────────────────────────────────────────────
+// A group can be rejected before its __GROUP_INVITE__ text message has even arrived —
+// e.g. a "group-call-invite" WebRTC signal (sent over the separate, faster /api/signal
+// path) can beat the invite message (sent over /api/relay with delivery-ack+retry) to the
+// recipient's client. "Decline & leave group" on that incoming call needs somewhere to
+// record the rejection so the invite/messages are discarded automatically once they do
+// show up, instead of silently starting to buffer/prompt for a group the user already said no to.
+function declinedGroupIdsKey() {
+    return `xchat-declined-groups-${state.wallet}`;
+}
+
+function loadDeclinedGroupIds() {
+    if (!state.wallet) return;
+    const saved = lsGet(declinedGroupIdsKey(), []);
+    state.declinedGroupIds = new Set(Array.isArray(saved) ? saved : []);
+}
+
+function persistDeclinedGroupIds() {
+    if (!state.wallet) return;
+    lsSet(declinedGroupIdsKey(), [...state.declinedGroupIds]);
+}
+
+window.declineGroupId = function(groupId) {
+    if (!groupId) return;
+    state.declinedGroupIds.add(groupId);
+    persistDeclinedGroupIds();
+    // Discard anything already pending for it too.
+    state.pendingGroupInvites.delete(groupId);
+    persistPendingGroupInvites();
+    state.pendingGroupMessages.delete(groupId);
+    persistPendingGroupMessages();
+    updatePendingInviteBadge();
+    renderGroupInvitesList();
+};
 
 function persistMessages(address) {
     const msgs = state.messages.get(address) || [];
@@ -2041,6 +3379,15 @@ const BTN_FOOTER_LAST = BTN_FOOTER_BASE;
 
 function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = '', cancelledIds = new Set()) {
     const timeHtml = time ? `<div style="${PAY_TIME}">${time}</div>` : '';
+    if (content.startsWith('__CALL_EVENT__:')) {
+        try {
+            const evt = JSON.parse(content.slice('__CALL_EVENT__:'.length));
+            const icon = evt.isVideo ? '🎥' : '📞';
+            const verbs = { started: 'Started a call', joined: 'Joined the call', left: 'Left the call' };
+            const text = verbs[evt.event] || 'Call update';
+            return `<span style="color:rgba(255,255,255,0.6);font-style:italic;">${icon} ${escapeHtml(text)}</span>`;
+        } catch (_) {}
+    }
     if (content.startsWith('__PAYMENT_REQUEST__:')) {
         try {
             const req = JSON.parse(content.slice(20));
@@ -2101,7 +3448,7 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             // Footer bar: explorer + receipt download buttons
             const footerItems = [];
             if (conf.txSignature && conf.txSignature !== 'pending') {
-                footerItems.push(`<button data-explorer-url="${escapeHtml(safeUrl(explorerUrl))}" onclick="window.open(this.dataset.explorerUrl,'_blank')" style="${BTN_FOOTER}">↗ Explorer</button>`);
+                footerItems.push(`<button data-explorer-url="${escapeHtml(safeUrl(explorerUrl))}" onclick="window.open(this.dataset.explorerUrl,'_blank','noopener')" style="${BTN_FOOTER}">↗ Explorer</button>`);
             }
             if (isSent) {
                 footerItems.push(`<button data-mode="payment" data-conf="${confB64}" onclick="downloadPaymentReceipt(this.dataset.mode,this.dataset.conf)" style="${BTN_FOOTER}">⬇ Proof</button>`);
@@ -2232,7 +3579,19 @@ function renderMessages() {
 
             const time = new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             const direction = msg.direction || 'received';
-            
+
+            // Group chats: label who sent each received message — unlike 1:1 where the
+            // sender is always implicit. Own messages (direction 'sent') need no label.
+            let senderHtml = '';
+            if (direction === 'received' && msg.senderContactId && isGroupKey(state.activeChat)) {
+                const senderName = escapeHtml(bestDisplayName(msg.senderContactId));
+                const senderPic = state.knownAvatars?.get(msg.senderContactId);
+                const senderAvatarHtml = isValidAvatarDataUrl(senderPic)
+                    ? `<img src="${senderPic}" alt="" class="message-sender-avatar">`
+                    : '';
+                senderHtml = `<div class="message-sender">${senderAvatarHtml}${senderName}</div>`;
+            }
+
             // Parse message content - may contain file data
             let textContent = '';
             let fileData = msg.file || null;
@@ -2314,7 +3673,12 @@ function renderMessages() {
                 const rawReply = msg.replyTo.content || '';
                 const qDecoded = getMessagePreview(rawReply) || rawReply.slice(0, 100);
                 const qPreview = escapeHtml(qDecoded.slice(0, 100));
-                quoteHtml = `<div style="font-size:12px;line-height:1.4;color:#e0e0e0;background:rgba(255,255,255,0.12);border-left:2px solid rgba(255,255,255,0.4);border-radius:4px;padding:4px 8px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;" onclick="scrollToMessage('${msg.replyTo.id}')">${qPreview}${qDecoded.length > 100 ? '…' : ''}</div>`;
+                // replyTo is copied from the decrypted payload but sits OUTSIDE the
+                // Ed25519-signed content — treat msg.replyTo.id as fully untrusted.
+                // Pass it via data-* + this.dataset (not interpolated into the inline
+                // onclick JS string) — the codebase's standard pattern for exactly this
+                // reason (see the explorer-button convention elsewhere in this file).
+                quoteHtml = `<div style="font-size:12px;line-height:1.4;color:#e0e0e0;background:rgba(255,255,255,0.12);border-left:2px solid rgba(255,255,255,0.4);border-radius:4px;padding:4px 8px;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;" data-reply-id="${escapeHtml(msg.replyTo.id)}" onclick="scrollToMessage(this.dataset.replyId)">${qPreview}${qDecoded.length > 100 ? '…' : ''}</div>`;
             }
 
             // Build link preview card
@@ -2376,6 +3740,7 @@ function renderMessages() {
                      ondblclick="handleMsgDblClick(this)">
                     ${checkHtml}
                     <div class="message-body">
+                        ${senderHtml}
                         ${pinHtml}
                         ${quoteHtml}
                         ${fileHtml}
@@ -2471,14 +3836,6 @@ function findMsgById(msgId) {
     return null;
 }
 
-window.scrollToMessage = function(msgId) {
-    const el = document.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.add('msg-highlight');
-    setTimeout(() => el.classList.remove('msg-highlight'), 1800);
-};
-
 // Show the context menu
 window.showMsgCtxMenu = function(event, msgId, direction) {
     event.preventDefault();
@@ -2529,7 +3886,7 @@ window.hideMsgCtxMenu = hideMsgCtxMenu;
 
 // Scroll to a message by ID and flash it
 window.scrollToMessage = function(id) {
-    const el = document.querySelector(`[data-msg-id="${id}"]`);
+    const el = document.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
     if (!el) return;
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     el.classList.remove('msg-highlight');
@@ -3277,46 +4634,75 @@ window.selectChat = function(address) {
         if (noChat) noChat.classList.add('hidden');
         if (chatView) chatView.classList.remove('hidden');
 
+        const isGroup = isGroupKey(address);
+        const groupContact = isGroup ? state.contacts.get(address) : null;
+
         const avatar = document.getElementById('chatAvatar');
         if (avatar) {
-            avatar.textContent = getAvatarLetters(address);
-            avatar.className = `avatar ${getAvatarClass(address)}`;
+            avatar.textContent = isGroup ? getAvatarLetters(groupContact?.name || 'Ark') : getAvatarLetters(address);
+            avatar.className = `avatar ${isGroup ? 'avatar-group' : getAvatarClass(address)}`;
             avatar.style.background = '';  // Reset if coming from demo
         }
 
         const chatName = document.getElementById('chatName');
         if (chatName) {
-            const contact = state.contacts.get(address);
-            chatName.textContent = contact?.x1nsName || shortenAddress(address);
-            // address is now the contactId — show full ID as tooltip
-            chatName.title = contact?.x1nsName
-                ? `${contact.x1nsName} — Kryptark ID: ${address}`
-                : `Kryptark ID: ${address}`;
+            if (isGroup) {
+                const memberCount = groupContact?.members?.length || 0;
+                chatName.textContent = groupContact?.name || 'Ark';
+                chatName.title = `${memberCount + 1} members`;
+            } else {
+                const contact = state.contacts.get(address);
+                chatName.textContent = contact?.x1nsName || shortenAddress(address);
+                // address is now the contactId — show full ID as tooltip
+                chatName.title = contact?.x1nsName
+                    ? `${contact.x1nsName} — Kryptark ID: ${address}`
+                    : `Kryptark ID: ${address}`;
+            }
         }
 
+        // Note: #chatStatus lives inside .chat-header, which is `display:none !important`
+        // (legacy container kept only so JS references don't crash — see styles-additions.css).
+        // Anything the user actually needs to see/click goes in the "+" plus-menu instead
+        // (voice/video call items already live there; group info/leave is added below).
         const chatStatus = document.getElementById('chatStatus');
-        if (chatStatus) chatStatus.innerHTML = PQ_STATUS_HTML;
+        if (chatStatus) chatStatus.innerHTML = isGroup ? '' : PQ_STATUS_HTML;
+
+        // Plus-menu: voice/video call and payments all work for groups now — those items are
+        // never hidden based on group status. window.dispatchCallClick (xchat-calls.js) routes to
+        // startGroupCall vs startCall based on isGroupKey(state.activeChat). Payments'
+        // openPaymentModal() shows a member picker for "Send" (a group has no wallet of its own);
+        // "Request" already worked via the normal group fan-out. Group info/leave is also reachable
+        // via right-click on the group's sidebar row, but that relies on a mobile long-press
+        // triggering the native contextmenu event, which isn't reliable across browsers — so
+        // "Group info" is duplicated here as a plain tap target for groups only.
+        const plusGroupInfoItem = document.getElementById('plusGroupInfoItem');
+        if (plusGroupInfoItem) plusGroupInfoItem.classList.toggle('hidden', !isGroup);
 
         updateContactsList();
         renderMessages();
 
-        // If no messages in localStorage, try to restore from IPFS archive
-        const existingMsgs = state.messages.get(address);
-        if (!existingMsgs || existingMsgs.length === 0) {
-            tryRestoreFromIPFS(address).then(restored => {
-                if (restored.length > 0) {
-                    state.messages.set(address, restored);
-                    if (state.activeChat === address) renderMessages();
-                    console.log(`[selectChat] Restored ${restored.length} messages from IPFS for ${address.slice(0, 8)}`);
-                }
-            }).catch(e => console.warn('[selectChat] IPFS restore error:', e.message));
+        if (!isGroup) {
+            // If no messages in localStorage, try to restore from IPFS archive
+            // (group archives are not implemented yet — see PLAN.md "Group Chats" Step 5)
+            const existingMsgs = state.messages.get(address);
+            if (!existingMsgs || existingMsgs.length === 0) {
+                tryRestoreFromIPFS(address).then(restored => {
+                    if (restored.length > 0) {
+                        state.messages.set(address, restored);
+                        if (state.activeChat === address) renderMessages();
+                        console.log(`[selectChat] Restored ${restored.length} messages from IPFS for ${address.slice(0, 8)}`);
+                    }
+                }).catch(e => console.warn('[selectChat] IPFS restore error:', e.message));
+            }
+
+            // Inject voice/video call buttons into header — not supported for groups yet
+            window.injectCallButtons?.(address);
+            // Send read receipts for unread messages in this chat — per-member receipts
+            // for groups are not implemented yet (see PLAN.md "Group Chats")
+            sendReadReceipts(address);
         }
-
-        // Inject voice/video call buttons into header
-        window.injectCallButtons?.(address);
-
-        // Send read receipts for unread messages in this chat
-        sendReadReceipts(address);
+        window.injectSearchButton?.(address);
+        closeMessageSearchBar();
 
         const messageInput = document.getElementById('messageInput');
         if (messageInput) {
@@ -3325,9 +4711,9 @@ window.selectChat = function(address) {
             messageInput.focus();
         }
 
-        // Show the pay button when a real chat is selected
+        // Payments are wallet-to-wallet — hide for group chats
         const payBtn = document.getElementById('payBtn');
-        if (payBtn) payBtn.style.display = 'flex';
+        if (payBtn) payBtn.style.display = isGroup ? 'none' : 'flex';
     } catch (e) {
         console.error('[selectChat] Error:', e);
     }
@@ -3338,6 +4724,9 @@ window.selectDemo = async function() {
     // Hide pay button in demo mode
     const payBtnDemo = document.getElementById('payBtn');
     if (payBtnDemo) payBtnDemo.style.display = 'none';
+    // Demo isn't a real contact (never added to state.contacts) — same crash risk as groups.
+    document.getElementById('plusPaymentItem')?.classList.add('hidden');
+    document.getElementById('plusGroupInfoItem')?.classList.add('hidden');
 
     // Update UI
     const noChat = document.getElementById('noChat');
@@ -3475,7 +4864,13 @@ function updateWalletDisplay() {
 
     if (state.wallet) {
         textEl.textContent = state.wallet.slice(0, 5);
-        if (avatarEl) avatarEl.textContent = state.wallet.slice(0, 2).toUpperCase();
+        if (avatarEl) {
+            if (isValidAvatarDataUrl(state.myAvatar)) {
+                avatarEl.innerHTML = `<img src="${state.myAvatar}" alt="" style="width:100%;height:100%;object-fit:cover;">`;
+            } else {
+                avatarEl.textContent = state.wallet.slice(0, 2).toUpperCase();
+            }
+        }
         // Show contactId (shareable xchat identity) if available
         const stealthEl = document.getElementById('walletStealthText');
         if (stealthEl) {
@@ -3596,6 +4991,46 @@ window.closeNewChatModal = function() {
     document.getElementById('newChatModal').classList.add('hidden');
 };
 
+window.openNewGroupModal = function() {
+    document.getElementById('newGroupModal').classList.remove('hidden');
+    document.getElementById('newGroupName').value = '';
+    renderNewGroupMemberList();
+    document.getElementById('newGroupName').focus();
+};
+
+window.closeNewGroupModal = function() {
+    document.getElementById('newGroupModal').classList.add('hidden');
+};
+
+function renderNewGroupMemberList() {
+    const el = document.getElementById('newGroupMemberList');
+    if (!el) return;
+    const entries = [...state.contacts.entries()].filter(([key, c]) => !isGroupKey(key) && key !== DEMO_ADDRESS && c);
+    if (entries.length === 0) {
+        el.innerHTML = `<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No contacts yet — start a 1:1 chat first.</div>`;
+        return;
+    }
+    el.innerHTML = entries.map(([key, c]) => {
+        const label = c.x1nsName ? escapeHtml(c.x1nsName) : escapeHtml(shortenAddress(key));
+        return `
+        <label class="group-member-row">
+            <input type="checkbox" class="new-group-member-checkbox" value="${escapeHtml(key)}">
+            <div class="gm-avatar">${gmAvatarHtml(key, c.x1nsName || key)}</div>
+            <span class="gm-name">${label}</span>
+        </label>
+    `;
+    }).join('');
+}
+
+window.submitNewGroup = async function() {
+    const name = document.getElementById('newGroupName')?.value?.trim();
+    const checked = [...document.querySelectorAll('.new-group-member-checkbox:checked')].map(el => el.value);
+    if (!name) { showToast('Enter an Ark name', 'error'); return; }
+    if (checked.length === 0) { showToast('Select at least one member', 'error'); return; }
+    closeNewGroupModal();
+    await createGroup(name, checked);
+};
+
 // ============================================================================
 // PAYMENT MODAL
 // ============================================================================
@@ -3605,8 +5040,22 @@ window.openPaymentModal = function() {
         showToast('Select a chat first', 'error');
         return;
     }
+    const isGroup = isGroupKey(state.activeChat);
     const recipientEl = document.getElementById('paymentRecipient');
-    if (recipientEl) recipientEl.textContent = state.activeChat;
+    const pickerEl = document.getElementById('paymentGroupRecipientPicker');
+
+    if (isGroup) {
+        // A group has no wallet of its own — "Send" needs one specific member chosen.
+        // "Request" already works as-is: it's just a normal message, fanned out to
+        // everyone via the existing group send path, each member can pay independently.
+        if (recipientEl) recipientEl.textContent = '';
+        if (pickerEl) pickerEl.classList.remove('hidden');
+        renderPaymentGroupRecipientList();
+    } else {
+        if (recipientEl) recipientEl.textContent = state.activeChat;
+        if (pickerEl) pickerEl.classList.add('hidden');
+    }
+
     document.getElementById('paymentAmount').value = '';
     document.getElementById('paymentMemo').value = '';
     // Always reset to Request tab
@@ -3614,6 +5063,22 @@ window.openPaymentModal = function() {
     document.getElementById('paymentModal').classList.remove('hidden');
     document.getElementById('paymentAmount').focus();
 };
+
+function renderPaymentGroupRecipientList() {
+    const group = state.contacts.get(state.activeChat);
+    const el = document.getElementById('paymentGroupRecipientList');
+    if (!el || !group) return;
+    el.innerHTML = group.members.map((cid, i) => {
+        const c = state.contacts.get(cid);
+        const label = c?.x1nsName ? escapeHtml(c.x1nsName) : escapeHtml(shortenAddress(cid));
+        return `
+        <label class="group-member-row">
+            <input type="radio" name="paymentGroupRecipient" value="${escapeHtml(cid)}" ${i === 0 ? 'checked' : ''} style="accent-color:#00ffff;width:15px;height:15px;">
+            <div class="gm-avatar">${gmAvatarHtml(cid, c?.x1nsName || cid)}</div>
+            <span class="gm-name">${label}</span>
+        </label>`;
+    }).join('');
+}
 
 window.closePaymentModal = function() {
     document.getElementById('paymentModal').classList.add('hidden');
@@ -3665,7 +5130,15 @@ window.sendDirectPayment = async function() {
         return;
     }
     const memo = document.getElementById('paymentMemo').value.trim();
-    const recipient = state.activeChat;
+    let recipient = state.activeChat;
+    if (isGroupKey(recipient)) {
+        const picked = document.querySelector('input[name="paymentGroupRecipient"]:checked');
+        if (!picked) {
+            showToast('Select a member to pay', 'error');
+            return;
+        }
+        recipient = picked.value;
+    }
     if (!recipient) {
         showToast('Select a chat first', 'error');
         return;
@@ -3706,8 +5179,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 
         showToast('Preparing transaction...', 'info');
 
-        const { Connection, PublicKey, SystemProgram, Transaction } =
-            await import('https://esm.sh/@solana/web3.js@1.95.3');
+        const { Connection, PublicKey, SystemProgram, Transaction } = await getWeb3();
 
         const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
@@ -3719,7 +5191,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         const FEE_RESERVE = 5000; // ~typical network fee in lamports
         if (balance < lamports + FEE_RESERVE) {
             const have = (balance / 1_000_000_000).toFixed(4);
-            showToast(`Insufficient balance: ${have} XNT available`, 'error');
+            showToast(`Insufficient balance: ${have} XNT available. Fund your wallet: ${state.wallet}`, 'error', 8000);
             return;
         }
 
@@ -3819,8 +5291,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         showToast('Preparing transaction...', 'info');
 
         // Build the transfer transaction using @solana/web3.js
-        const { Connection, PublicKey, SystemProgram, Transaction } =
-            await import('https://esm.sh/@solana/web3.js@1.95.3');
+        const { Connection, PublicKey, SystemProgram, Transaction } = await getWeb3();
 
         const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
@@ -3838,7 +5309,7 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
         const FEE_RESERVE = 5000; // ~typical network fee in lamports
         if (balance < lamports + FEE_RESERVE) {
             const have = (balance / 1_000_000_000).toFixed(4);
-            showToast(`Insufficient balance: ${have} XNT available`, 'error');
+            showToast(`Insufficient balance: ${have} XNT available. Fund your wallet: ${state.wallet}`, 'error', 8000);
             state.paidRequestIds.delete(requestId);
             renderMessages();
             return;
@@ -4124,8 +5595,7 @@ window.claimStealthPayment = async function(btn) {
             throw new Error('Stealth address mismatch — this payment was not sent to your identity');
         }
 
-        const { Connection, PublicKey, Keypair, SystemProgram, Transaction } =
-            await import('https://esm.sh/@solana/web3.js@1.95.3');
+        const { Connection, PublicKey, Keypair, SystemProgram, Transaction } = await getWeb3();
 
         const connection     = new Connection(X1_MAINNET_RPC, 'confirmed');
         const stealthKeypair = Keypair.fromSeed(stealthSeed);
@@ -4246,6 +5716,7 @@ window.openWebLauncherPanel = function() {
     if (domainInput && state.x1nsName && !domainInput.value) domainInput.value = state.x1nsName;
     document.getElementById('webLauncherOverlay').classList.remove('hidden');
     wlRenderFileList();
+    wlRenderPublishedSites();
 };
 
 window.closeWebLauncherPanel = function() {
@@ -4270,7 +5741,19 @@ function wlRenderFileList() {
             <button class="wl-file-remove" data-path="${escapeHtml(path)}" onclick="wlRemoveFile(this.dataset.path)" title="Remove">×</button>
         </div>`;
     }
-    if (!hasIndex) html += `<div class="wl-warn">⚠ index.html not found — required entry point</div>`;
+    if (!hasIndex) {
+        const candidates = _wlIndexCandidates();
+        if (candidates.length > 1) {
+            html += `<div class="wl-warn">⚠ Multiple index.html found — choose your site root:</div>`;
+            for (const c of candidates) {
+                html += `<div class="wl-root-candidate" data-root="${escapeHtml(c)}" onclick="wlUseAsRoot(this.dataset.root)">${escapeHtml(c)}/</div>`;
+            }
+        } else if (candidates.length === 1) {
+            html += `<div class="wl-warn">⚠ index.html not found at root — <span class="wl-root-candidate-inline" data-root="${escapeHtml(candidates[0])}" onclick="wlUseAsRoot(this.dataset.root)">use "${escapeHtml(candidates[0])}/" as root</span></div>`;
+        } else {
+            html += `<div class="wl-warn">⚠ index.html not found — required entry point</div>`;
+        }
+    }
     listEl.innerHTML = html;
     if (publishBtn) publishBtn.disabled = !hasIndex || wlState.publishing;
 }
@@ -4280,16 +5763,68 @@ window.wlRemoveFile = function(path) {
     wlRenderFileList();
 };
 
+// All subdirectories (not just the root) that contain an index.html — used both to
+// auto-rebase when there's exactly one, and to offer a manual picker when ambiguous.
+function _wlIndexCandidates() {
+    return [...wlState.files.keys()]
+        .filter(p => p.endsWith('/index.html'))
+        .map(p => p.slice(0, -'/index.html'.length));
+}
+
+// Rebase every file's path relative to rootPrefix, dropping anything outside it.
+// Handles the common "uploaded a project folder whose real site lives in a build
+// output subfolder like dist/ or public/" case.
+function _wlRebaseToRoot(rootPrefix) {
+    const prefixWithSlash = rootPrefix + '/';
+    const rebased = new Map();
+    let dropped = 0;
+    for (const [path, entry] of wlState.files) {
+        if (path.startsWith(prefixWithSlash)) rebased.set(path.slice(prefixWithSlash.length), entry);
+        else dropped++;
+    }
+    wlState.files = rebased;
+    return dropped;
+}
+
+// If index.html isn't at the root, and there's exactly one subdirectory containing
+// one, automatically treat that as the site root. If there are zero or multiple
+// candidates, leave it alone — wlRenderFileList() surfaces the ambiguous case as a
+// manual picker (wlUseAsRoot) instead of guessing.
+function _wlAutoDetectRoot() {
+    if (wlState.files.size === 0 || wlState.files.has('index.html')) return;
+    const candidates = _wlIndexCandidates();
+    if (candidates.length !== 1) return;
+    const rootPrefix = candidates[0];
+    const dropped = _wlRebaseToRoot(rootPrefix);
+    showToast(dropped > 0
+        ? `Using "${rootPrefix}/" as your site root — ${dropped} file(s) outside it were excluded`
+        : `Using "${rootPrefix}/" as your site root`, 'info');
+}
+
+window.wlUseAsRoot = function(rootPrefix) {
+    const dropped = _wlRebaseToRoot(rootPrefix);
+    if (dropped) showToast(`${dropped} file(s) outside "${rootPrefix}/" were excluded`, 'info');
+    wlRenderFileList();
+};
+
 window.wlHandleDrop = async function(e) {
     e.preventDefault();
     document.getElementById('wlDropZone')?.classList.remove('wl-drop-hover');
     const items = [...(e.dataTransfer?.items || [])];
     const entries = items.map(i => i.webkitGetAsEntry?.()).filter(Boolean);
     if (entries.length) {
-        for (const entry of entries) await _wlReadEntry(entry, '');
+        // Only strip a folder's own name when exactly one top-level item was dropped
+        // and it's a directory (the common "dragged my whole project folder in" case).
+        // If multiple items are dropped side-by-side, each keeps its own name as a
+        // path segment — they're siblings at the site root, not one wrapping folder.
+        const singleWrappingFolder = entries.length === 1 && entries[0].isDirectory;
+        for (const entry of entries) {
+            await _wlReadEntry(entry, '', singleWrappingFolder && entry.isDirectory);
+        }
     } else {
         await _wlAddFiles([...(e.dataTransfer?.files || [])]);
     }
+    _wlAutoDetectRoot();
     wlRenderFileList();
 };
 
@@ -4302,7 +5837,7 @@ window.wlHandleDragLeave = function() {
     document.getElementById('wlDropZone')?.classList.remove('wl-drop-hover');
 };
 
-async function _wlReadEntry(entry, prefix) {
+async function _wlReadEntry(entry, prefix, stripOwnName = false) {
     if (entry.isFile) {
         const file = await new Promise((res, rej) => entry.file(res, rej));
         if (entry.name === 'manifest.json' || entry.name.startsWith('.')) return;
@@ -4310,14 +5845,16 @@ async function _wlReadEntry(entry, prefix) {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name;
         wlState.files.set(path, { size: data.length, data });
     } else if (entry.isDirectory) {
-        // strip top-level folder name for root drops
-        const newPrefix = prefix ? `${prefix}/${entry.name}` : '';
+        // stripOwnName is only ever true for the single top-level wrapping folder
+        // (see wlHandleDrop) — every deeper directory always accumulates its name
+        // into the path, so nested structure like assets/img/logo.png is preserved.
+        const newPrefix = stripOwnName ? prefix : (prefix ? `${prefix}/${entry.name}` : entry.name);
         const reader = entry.createReader();
         // readEntries returns max 100 at a time — loop until empty
         while (true) {
             const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
             if (!batch.length) break;
-            for (const child of batch) await _wlReadEntry(child, newPrefix);
+            for (const child of batch) await _wlReadEntry(child, newPrefix, false);
         }
     }
 }
@@ -4339,12 +5876,14 @@ async function _wlAddFiles(files) {
 window.wlHandleFileInput = async function(e) {
     await _wlAddFiles([...(e.target.files || [])]);
     e.target.value = '';
+    _wlAutoDetectRoot();
     wlRenderFileList();
 };
 
 window.wlHandleFolderInput = async function(e) {
     await _wlAddFiles([...(e.target.files || [])]);
     e.target.value = '';
+    _wlAutoDetectRoot();
     wlRenderFileList();
 };
 
@@ -4376,9 +5915,46 @@ window.wlCopy = function(btn) {
     navigator.clipboard.writeText(btn.dataset.copy).then(() => showToast('Copied', 'success'));
 };
 
+// ── Published-sites history ──────────────────────────────────────────────────
+// Local-first, same trust model as the rest of this app's local data (messages,
+// contacts, seen-IDs): encrypted per-wallet localStorage via lsSet/lsGet. Only
+// recovers sites published from this browser/device, not across devices —
+// closing that would mean wiring up the already-built-but-unused on-chain
+// registerX1NsRecord/updateX1NsRecord (xchat-pq-chain.js), a bigger change
+// (wallet popup + tx fee per publish), not done here.
+function publishedSitesKey() { return `xchat-published-sites-${state.wallet}`; }
+function loadPublishedSites() { return lsGet(publishedSitesKey(), []); }
+function savePublishedSite(domain, cid) {
+    const list = loadPublishedSites();
+    list.unshift({ domain: domain || null, cid, publishedAt: Date.now() });
+    lsSet(publishedSitesKey(), list.slice(0, 100));
+}
+
+function wlRenderPublishedSites() {
+    const el = document.getElementById('wlSitesList');
+    if (!el) return;
+    const sites = loadPublishedSites();
+    if (sites.length === 0) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="wl-sites-label">Your published sites</div>` +
+        sites.map(s => {
+            // Same URL construction as _wlRenderResult's "Website"/"CDN preview" links.
+            const url = s.domain ? `${API_BASE}/${encodeURIComponent(s.domain)}` : `${API_BASE}/api/content/${s.cid}/index.html`;
+            const label = s.domain || `${s.cid.slice(0, 12)}…`;
+            const date = new Date(s.publishedAt).toLocaleDateString();
+            return `<div class="wl-site-row">
+                <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="wl-site-link">${escapeHtml(label)}</a>
+                <span class="wl-site-date">${escapeHtml(date)}</span>
+            </div>`;
+        }).join('');
+}
+
 window.wlPublish = async function() {
     if (!state.pqIdentity) { showToast('Connect wallet first', 'error'); return; }
     if (!wlState.files.has('index.html')) { showToast('index.html is required', 'error'); return; }
+    if (!window.isSecureContext || !window.crypto?.subtle) {
+        showToast('Web Crypto unavailable on this connection — some browsers (notably Firefox) disable it for self-signed HTTPS certs even after accepting the security exception. Try https://kryptark.com, or Chrome, on this relay.', 'error');
+        return;
+    }
     if (wlState.publishing) return;
     wlState.publishing = true;
 
@@ -4425,9 +6001,27 @@ window.wlPublish = async function() {
         }
         fd.append('file', new Blob([manifestJson], { type: 'application/octet-stream' }), 'manifest.json');
 
-        const upRes = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true&wrap-with-directory=true', {
-            method: 'POST', body: fd, signal: AbortSignal.timeout(120000),
-        });
+        // Default: publish to vault.x1.xyz (shared IPFS service — no local node required on the
+        // relay). Opt-in 'xchat-upload-via-relay' routes through the relay's own IPFS node instead,
+        // hiding the publisher's IP from vault (see window.setUploadViaRelay). Sites are
+        // Ed25519-signed + public by design, so this is purely an IP-privacy choice for the author.
+        let upRes;
+        const _preferRelay = (() => { try { return localStorage.getItem('xchat-upload-via-relay') === '1'; } catch { return false; } })();
+        const vaultUrl = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true&wrap-with-directory=true';
+        if (_preferRelay) {
+            try {
+                _wlLog('  via relay (IP-private)…', '#00ffcc');
+                upRes = await fetch(`${API_BASE}/api/ipfs-add?pin=true&wrap-with-directory=true`, {
+                    method: 'POST', body: fd, signal: AbortSignal.timeout(120000),
+                });
+                if (!upRes.ok) throw new Error(`relay add ${upRes.status}`);
+            } catch (_) {
+                _wlLog('  relay upload unavailable — using vault.x1.xyz', '#ffaa44');
+                upRes = await fetch(vaultUrl, { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
+            }
+        } else {
+            upRes = await fetch(vaultUrl, { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
+        }
         if (!upRes.ok) throw new Error(`IPFS upload failed: ${upRes.status} ${await upRes.text()}`);
 
         const entries = (await upRes.text()).trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
@@ -4461,6 +6055,8 @@ window.wlPublish = async function() {
 
         // 5. Render result
         _wlRenderResult(cid, domain, sigPubkeyB64);
+        savePublishedSite(domain, cid);
+        wlRenderPublishedSites();
         _wlLog('\nDone.', '#00ffff');
 
     } catch (e) {
@@ -4764,12 +6360,19 @@ window.startNewChat = async function() {
                             }
                         }
                     } catch (_) {
-                        // X1 RPC unreachable — accept keys but flag as unverified.
-                        // This is a pragmatic fallback: blocking all cross-relay contacts when
-                        // the RPC is down would be worse than the risk of an unverified relay response.
-                        console.warn('[Federation] Could not verify v2 key_hash (X1 RPC error) — proceeding with relay-sourced keys');
-                        showToast('Warning: could not verify on-chain identity (X1 RPC unavailable)', 'warning');
-                        keys = directKeys;
+                        // X1 RPC unreachable — do NOT fall back to trusting the relay-sourced
+                        // keys. This lookup only runs once, when first resolving a brand-new
+                        // cross-relay contact (already-known contacts use locally-cached,
+                        // previously-verified keys and are unaffected) — so failing closed here
+                        // blocks starting a chat with someone new during an RPC outage, not the
+                        // whole app. The alternative (trusting keys served by whichever relay
+                        // happens to answer, unverified) would let a compromised or MITM'd home
+                        // relay substitute its own ML-KEM public key for a target contactId and
+                        // fully intercept that conversation — exactly the "one compromised relay
+                        // shouldn't compromise the app" property this on-chain check exists for.
+                        console.warn('[Federation] Could not verify v2 key_hash (X1 RPC error) — refusing to trust unverified relay-sourced keys');
+                        showToast('Could not verify this contact\'s identity on-chain (X1 RPC unavailable) — try again shortly', 'error');
+                        remoteRelayDomain = null;
                     }
                 }
             }
@@ -4863,6 +6466,10 @@ window.startNewChat = async function() {
         state.contacts.set(contactId, contact);
         persistContact(contactId, contact);
         if (!state.messages.has(contactId)) state.messages.set(contactId, loadPersistedMessages(contactId));
+        // Share your profile picture (if set) the moment you add someone — silent, best-effort.
+        if (state.myAvatar) {
+            xchatSendMessage(state.pqIdentity?.contactIdB58, contactId, '__AVATAR__:' + state.myAvatar, { type: 'text', silent: true }).catch(() => {});
+        }
     }
 
     closeNewChatModal();
@@ -4933,10 +6540,23 @@ async function uploadFile(file) {
     progressText.textContent = 'Preparing…';
 
     try {
+        let attachment;
+        if (isGroupKey(state.activeChat)) {
+            // Group files: no single recipient to KEM-wrap against — the fileKey travels
+            // inside the message payload itself, already individually encrypted per member
+            // by xchatSendGroupMessage. See ipfs-upload.js "Group file transfer (v3g)".
+            attachment = await encryptAndUploadGroupFile(file, ({ pct, msg: m }) => {
+                progressFill.style.width = pct + '%';
+                progressText.textContent = m;
+            });
+            fileState.uploading = false;
+            progressBar.classList.remove('visible');
+            return attachment;
+        }
+
         const contact = state.contacts.get(state.activeChat);
         if (!contact?.signPubKey) throw new Error('Contact key not available');
 
-        let attachment;
         if (contact.mlKemPubKey) {
             // v3: ML-KEM-768 — post-quantum file key exchange
             attachment = await encryptAndUploadV3(file, contact.mlKemPubKey, ({ pct, msg: m }) => {
@@ -4974,11 +6594,12 @@ function renderIpfsFileAttachment(attachment, msgId) {
     const cid      = attachment.cid || attachment.chunks?.[0]?.cid || '';
     const isChunked = !attachment.cid && Array.isArray(attachment.chunks);
     const isV3     = attachment.type === 'xchat-file-v3';
+    const isV3g    = attachment.type === 'xchat-file-v3g';
     const isImage  = mime?.startsWith('image/');
     const icon     = isImage ? '🖼' : mime?.startsWith('video/') ? '🎬' : mime?.startsWith('audio/') ? '🎵' : '📎';
     const safeId   = escapeHtml(msgId);
     const cidShort = cid ? cid.slice(0, 16) + '…' : '(chunked)';
-    const encNote  = isV3 ? 'ML-KEM-768 (post-quantum)' : 'X25519 ECDH (classical)';
+    const encNote  = isV3g ? 'ML-KEM-768 (post-quantum, Ark envelope)' : isV3 ? 'ML-KEM-768 (post-quantum)' : 'X25519 ECDH (classical)';
     const cidTooltip = cid
         ? `IPFS Content Identifier (CID)\n\nEncrypted with AES-256-GCM · Key exchange: ${encNote}\n\nFull CID:\n${escapeHtml(cid)}\n\nClick to copy.`
         : `Chunked IPFS file (${attachment.chunks?.length} parts) · Key exchange: ${encNote}`;
@@ -4999,15 +6620,24 @@ window.xchatDownloadIpfsFile = async function(msgId) {
     if (!entry) { showToast('Attachment not found', 'error'); return; }
     const { attachment, contactAddress } = entry;
 
-    const contact = state.contacts.get(contactAddress);
-    if (!contact?.signPubKey) { showToast('Contact key not available', 'error'); return; }
+    // Group files carry their key inside the (already per-member-encrypted) attachment
+    // itself — no contact/signPubKey lookup needed, unlike the 1:1 paths below.
+    const isGroupFile = attachment.type === 'xchat-file-v3g';
+    const contact = isGroupFile ? null : state.contacts.get(contactAddress);
+    if (!isGroupFile && !contact?.signPubKey) { showToast('Contact key not available', 'error'); return; }
 
     const btn = document.querySelector(`[data-ipfs-id="${CSS.escape(msgId)}"]`);
     if (btn) { btn.textContent = 'Decrypting…'; btn.disabled = true; }
 
     try {
         let bytes, name, mime;
-        if (attachment.type === 'xchat-file-v3') {
+        if (isGroupFile) {
+            ({ bytes, name, mime } = await fetchAndDecryptGroupFile(attachment));
+        } else if (attachment.type === 'xchat-file-v3' && attachment.senderFileKey) {
+            // Our own sent file — the KEM ciphertext only decapsulates with the
+            // RECIPIENT's secret key, so use the cached key from upload time instead.
+            ({ bytes, name, mime } = await fetchAndDecryptV3WithKey(attachment));
+        } else if (attachment.type === 'xchat-file-v3') {
             // ML-KEM-768: use our secret key to decapsulate the KEM ciphertext
             if (!state.pqIdentity?.mlKemSecretKey)
                 throw new Error('ML-KEM secret key not available — please reconnect');
@@ -5026,7 +6656,7 @@ window.xchatDownloadIpfsFile = async function(msgId) {
             const container = btn?.closest('.ipfs-inline-file') || btn?.closest('.ipfs-file-card');
             if (container) {
                 const el = mime.startsWith('image/')
-                    ? `<img src="${url}" style="display:block;width:100%;height:auto;border-radius:6px;margin-top:8px;cursor:pointer;" onclick="window.open('${url}')">`
+                    ? `<img src="${url}" style="display:block;width:100%;height:auto;border-radius:6px;margin-top:8px;cursor:pointer;" onclick="window.open('${url}','_blank','noopener')">`
                     : `<video src="${url}" controls style="display:block;width:100%;max-width:100%;border-radius:6px;margin-top:8px;"></video>`;
                 container.insertAdjacentHTML('beforeend', el);
                 btn.remove();
@@ -5155,13 +6785,34 @@ window.sendMessage = async function() {
         }
         const hasReplyOrFile = fileData || state.replyTo || state.linkPreview;
 
-        const finalContent = hasReplyOrFile ? JSON.stringify(messagePayload) : content;
+        // Two variants, not one: `localContent` (stored as msg.content, re-parsed by
+        // renderMessages() every time it draws this bubble) keeps senderFileKey so we can
+        // decrypt our OWN sent file later. `wireContent` — what's actually encrypted and
+        // POSTed to the relay — must never carry it. These used to be the same string,
+        // which meant the stripped wire copy silently clobbered the sender's own key on
+        // every re-render (renderMessages() prefers content parsed from msg.content over
+        // msg.file — see the `fileData = parsed.file || fileData` line there).
+        let wireContent = content;
+        let localContent = content;
+        if (hasReplyOrFile) {
+            localContent = JSON.stringify(messagePayload);
+            if (messagePayload.file) {
+                const { senderFileKey, ...strippedFile } = messagePayload.file;
+                wireContent = JSON.stringify({ ...messagePayload, file: strippedFile });
+            } else {
+                wireContent = localContent;
+            }
+        }
 
-        // PQ-encrypt and send via relay
-        const messageId = await xchatSendMessage(state.wallet, state.activeChat, finalContent, {
+        // PQ-encrypt and send via relay — group chats fan out pairwise to every member,
+        // everything else about this function is identical either way (see PLAN.md).
+        const sendOpts = {
             replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : undefined,
             linkPreview: state.linkPreview || undefined,
-        });
+        };
+        const messageId = isGroupKey(state.activeChat)
+            ? await xchatSendGroupMessage(state.activeChat, wireContent, sendOpts)
+            : await xchatSendMessage(state.wallet, state.activeChat, wireContent, sendOpts);
 
         if (!messageId) {
             showToast('Failed to send', 'error');
@@ -5172,7 +6823,7 @@ window.sendMessage = async function() {
             id: messageId,
             from: state.wallet,
             to: state.activeChat,
-            content: finalContent,
+            content: localContent,
             timestamp: Date.now(),
             direction: 'sent',
             file: fileData,
@@ -5181,7 +6832,7 @@ window.sendMessage = async function() {
             linkPreview: state.linkPreview || undefined,
         };
 
-        const isSpecial = finalContent.startsWith('__REACTION__:') || finalContent.startsWith('__EDIT__:');
+        const isSpecial = wireContent.startsWith('__REACTION__:') || wireContent.startsWith('__EDIT__:');
         if (!isSpecial) {
             addMessageToChat(state.activeChat, message);
             contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.name || fileData.originalName || 'file'}` : '') };
@@ -5292,6 +6943,17 @@ const SOFT_FLAG_KEY   = 'x1msg-softwallet';        // localStorage: '1' when sof
 const PASSKEY_CRED_KEY = 'xchat-passkey-credid';  // localStorage: base64 WebAuthn credential ID
 const PASSKEY_SEED_KEY = 'xchat-passkey-seed';    // localStorage: JSON { iv, ct } — seed encrypted with PRF key
 
+// "Sign up directly with Face ID / Fingerprint" — a second, distinct account type from the
+// wrap-an-existing-seed mechanism above. Here the identity seed IS the passkey's PRF output
+// (via HKDF, see derivePasskeySeed in xchat-pq-crypto.js) — there's no independently-generated
+// seed to wrap, and (after the one-time backup-confirmation step) no plaintext seed persisted
+// in localStorage at all. PASSKEY_DIRECT_CRED_KEY is a pure UX convenience (skip the
+// discoverable-credential picker on repeat visits from the same device) — it is NOT required
+// for security or for cross-device login; signInWithPasskeyDirect() works without it by asking
+// the platform for any matching resident credential.
+const PASSKEY_DIRECT_CRED_KEY = 'xchat-passkey-direct-credid';
+const PASSKEY_DIRECT_FLAG_KEY = 'xchat-passkey-direct';
+
 // Returns true if a WebAuthn-protected seed exists.
 function hasPasskey() {
     return !!(localStorage.getItem(PASSKEY_CRED_KEY) && localStorage.getItem(PASSKEY_SEED_KEY));
@@ -5384,6 +7046,243 @@ async function _passkeyGetPRF(credId) {
     return new Uint8Array(prfKey);
 }
 
+// ── Passkey-direct signup/signin (identity derived straight from PRF output) ────────────
+// See PASSKEY_DIRECT_CRED_KEY comment above for how this differs from the wrap-a-generated-
+// seed mechanism further up this file.
+
+// "Sign up with Face ID / Fingerprint" — no wallet, no separately generated seed shown first.
+window.signUpWithPasskeyDirect = async function() {
+    if (!window.PublicKeyCredential) { showToast('This browser does not support passkeys', 'error'); return; }
+    const btn = document.getElementById('passkeyDirectSignupBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Follow your device prompt…'; }
+    try {
+        const prfSalt = new Uint8Array(32);
+        const cred = await navigator.credentials.create({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                rp: { name: 'Kryptark', id: location.hostname },
+                user: {
+                    id: crypto.getRandomValues(new Uint8Array(16)),
+                    name: 'kryptark-account',
+                    displayName: 'Kryptark',
+                },
+                pubKeyCredParams: [
+                    { type: 'public-key', alg: -7 },
+                    { type: 'public-key', alg: -257 },
+                ],
+                authenticatorSelection: {
+                    residentKey: 'required',
+                    requireResidentKey: true,
+                    userVerification: 'required',
+                },
+                extensions: { prf: { eval: { first: prfSalt } } },
+                timeout: 120000,
+            }
+        });
+        if (!cred) throw new Error('Passkey creation cancelled');
+        const extResults = cred.getClientExtensionResults();
+        let prfOutput = extResults?.prf?.results?.first ? new Uint8Array(extResults.prf.results.first) : null;
+        if (!extResults?.prf?.enabled && !prfOutput) {
+            throw new Error('This device doesn\'t support the passkey feature (PRF) this needs — try "Continue without wallet" instead');
+        }
+        if (!prfOutput) prfOutput = await _passkeyGetPRF(new Uint8Array(cred.rawId));
+
+        const seed = derivePasskeySeed(prfOutput);
+        const web3 = await getWeb3();
+        const keypair = web3.Keypair.fromSeed(seed);
+        const walletAddress = keypair.publicKey.toBase58();
+        const seedB58 = b58encode(seed);
+
+        localStorage.setItem(PASSKEY_DIRECT_CRED_KEY, b64encode(new Uint8Array(cred.rawId)));
+        window._passkeyDirectPending = true;
+
+        // Same one-time seed-backup confirmation + "Create Account" (faucet + on-chain
+        // registration) flow as regular soft-wallet signup — finishSoftWalletConnect's
+        // completion branch checks window._passkeyDirectPending to skip the redundant
+        // passkey-wrap offer and clear the plaintext seed once confirmed (see there).
+        _showSoftWalletSetupPanel(seedB58, walletAddress);
+    } catch (e) {
+        console.error('[Passkey] Direct signup failed:', e.message);
+        showToast('Passkey sign-up failed: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Sign up with Face ID / Fingerprint'; }
+    }
+};
+
+// "Sign in with Face ID / Fingerprint" for an existing passkey-direct account — including on a
+// device that's never opened this site before. No allowCredentials restriction: this asks the
+// platform for any resident credential matching this origin, so a credential synced in via
+// iCloud Keychain / Google Password Manager from a different device is discoverable here too
+// (same origin only — a passkey made on kryptark.com won't show up on a different hostname).
+// Shared by signInWithPasskeyDirect and passkeyDirectSignUpOrIn (combined button) — completes
+// login given an already-obtained WebAuthn assertion, so the combined flow doesn't need to
+// prompt for biometrics twice.
+async function _finishPasskeyDirectSignIn(assertion) {
+    const prfOutput = assertion?.getClientExtensionResults()?.prf?.results?.first;
+    if (!prfOutput) throw new Error('No PRF result from this authenticator — try your recovery key instead');
+
+    const seed = derivePasskeySeed(new Uint8Array(prfOutput));
+    const { ed25519 } = await import('@noble/curves/ed25519');
+    const web3 = await getWeb3();
+    const keypair = web3.Keypair.fromSeed(seed);
+    const walletAddress = keypair.publicKey.toBase58();
+    const msgBytes = new TextEncoder().encode(SIGN_MESSAGE);
+    const sigBytes = ed25519.sign(msgBytes, seed);
+    const identity = deriveIdentity(sigBytes);
+
+    state.wallet         = walletAddress;
+    state.walletKeypair  = keypair;
+    state.walletProvider = null;
+    state.pqIdentity     = identity;
+    saveIdentityToSession(identity);
+    localStorage.setItem(PASSKEY_DIRECT_CRED_KEY, b64encode(new Uint8Array(assertion.rawId)));
+    localStorage.setItem(PASSKEY_DIRECT_FLAG_KEY, '1');
+    localStorage.setItem('x1msg-wallet', walletAddress);
+    // Deliberately never written to localStorage: the seed is re-derived fresh from a
+    // live biometric assertion every sign-in, same as the wrap-based passkey flow above —
+    // that's the whole point of this mechanism (nothing persisted at rest to leak).
+
+    await relayAnnounceIdentity(identity.contactIdB58, identity);
+    _completeSoftWalletLogin('Signed in ✓');
+}
+
+window.signInWithPasskeyDirect = async function() {
+    if (!window.PublicKeyCredential) { showToast('This browser does not support passkeys', 'error'); return; }
+    const btn = document.getElementById('passkeyDirectLoginBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Follow your device prompt…'; }
+    try {
+        const cachedCredIdB64 = localStorage.getItem(PASSKEY_DIRECT_CRED_KEY);
+        const assertion = await navigator.credentials.get({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                rpId: location.hostname,
+                // If we already know this device's credential, ask for it directly (skips the
+                // account picker); otherwise leave it open so the platform can surface any
+                // matching resident credential, including ones synced from another device.
+                ...(cachedCredIdB64 ? { allowCredentials: [{ type: 'public-key', id: b64decode(cachedCredIdB64) }] } : {}),
+                extensions: { prf: { eval: { first: new Uint8Array(32) } } },
+                userVerification: 'required',
+                timeout: 120000,
+            }
+        });
+        await _finishPasskeyDirectSignIn(assertion);
+    } catch (e) {
+        console.error('[Passkey] Direct sign-in failed:', e.message);
+        showToast('Sign-in failed: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Sign in with Face ID / Fingerprint'; }
+    }
+};
+
+// Single combined entry point for the connect screen — replaces having both a "Sign up with
+// Face ID" button AND a separate "already have an account? sign in" link always visible at
+// once (confusing next to the wrap-based passkeyLoginBtn/passkeyDirectLoginBtn quick-return
+// buttons that can also appear — reported as "three Face ID buttons"). Tries to discover an
+// existing resident credential for this origin first (the actual cross-device sign-in case —
+// e.g. a credential synced in via iCloud Keychain/Google Password Manager from another
+// device); if none is found or the user cancels that prompt, falls back to creating a new one.
+window.passkeyDirectSignUpOrIn = async function() {
+    if (!window.PublicKeyCredential) { showToast('This browser does not support passkeys', 'error'); return; }
+    const btn = document.getElementById('passkeyDirectSignupBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking this device…'; }
+    try {
+        const assertion = await navigator.credentials.get({
+            publicKey: {
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
+                rpId: location.hostname,
+                extensions: { prf: { eval: { first: new Uint8Array(32) } } },
+                userVerification: 'required',
+                timeout: 15000,
+            }
+        }).catch(() => null);
+
+        const prfOutput = assertion?.getClientExtensionResults()?.prf?.results?.first;
+        if (assertion && prfOutput) {
+            if (btn) btn.textContent = 'Signing in…';
+            await _finishPasskeyDirectSignIn(assertion);
+            return;
+        }
+        // No existing credential for this origin (or it didn't support PRF) — create a new one.
+        if (btn) btn.textContent = 'Follow your device prompt…';
+        await window.signUpWithPasskeyDirect();
+    } catch (e) {
+        console.error('[Passkey] Sign up/in failed:', e.message);
+        showToast('Passkey sign-up/sign-in failed: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Sign up / Sign in with Face ID / Fingerprint'; }
+    }
+};
+
+// ── Connect screen: single source of truth for what's shown ────────────────────
+// Replaces the earlier approach of toggling individual buttons' display style ad hoc from
+// several different places (tryAutoReconnect, page-load feature-detection, etc.) — that
+// fragility is exactly what let a device with an existing passkey account still show all 5
+// buttons at once (reported directly by a user testing on mobile). This renders the whole
+// #connectPrimary area fresh from current device/account state every time, so there's only
+// ever one code path deciding what's visible.
+//
+// Three cases:
+//   A) This device already has a passkey account (either mechanism) → ONE button, nothing else
+//      in the way. Everything else (Connect Wallet, Continue without wallet, recovery key)
+//      moves behind a small key icon for the rare "my fingerprint isn't working" case.
+//   B) No local account, but the device has an actual platform authenticator (Face ID/Touch
+//      ID/Windows Hello/Android biometrics) — checked via
+//      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable(), NOT just "does
+//      this browser implement the WebAuthn API" — offer Connect Wallet + Sign up with
+//      Face ID as the two headline paths.
+//   C) No local account, no platform authenticator (the typical desktop case) — classic
+//      Connect Wallet + Continue without wallet, no Face ID/Fingerprint mentioned anywhere,
+//      since there's no hardware to back it.
+async function renderConnectScreen() {
+    const primaryEl = document.getElementById('connectPrimary');
+    const moreBtn   = document.getElementById('moreConnectOptionsBtn');
+    const morePanel = document.getElementById('moreConnectOptionsPanel');
+    if (!primaryEl || !moreBtn || !morePanel) return;
+
+    const recoveryLinkHtml = `<a href="#" style="display:block;margin-top:14px;font-size:11px;color:rgba(255,255,255,0.4);text-decoration:underline;cursor:pointer;" onclick="event.preventDefault();document.getElementById('moreConnectOptionsPanel').classList.add('hidden');document.getElementById('recoveryPanel').style.display='block';document.getElementById('connectOptions').style.display='none';">Restore from recovery key</a>`;
+
+    const cachedWallet    = localStorage.getItem('x1msg-wallet');
+    const isDirectAccount = !!cachedWallet && localStorage.getItem(PASSKEY_DIRECT_FLAG_KEY) === '1' && !localStorage.getItem(SOFT_SEED_KEY);
+    const isWrapAccount   = !!cachedWallet && hasPasskey() && !localStorage.getItem(SOFT_SEED_KEY);
+
+    if (isDirectAccount || isWrapAccount) {
+        const fn = isDirectAccount ? 'signInWithPasskeyDirect' : 'passkeyLogin';
+        const btnId = isDirectAccount ? 'passkeyDirectLoginBtn' : 'passkeyLoginBtn';
+        primaryEl.innerHTML = `<button class="connect-btn" id="${btnId}" style="background:transparent;border:1px solid rgba(0,255,255,0.6);color:#00ffff;font-weight:600;" onclick="${fn}()">Sign in with Face ID / Fingerprint</button>`;
+        morePanel.innerHTML =
+            `<button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>` +
+            `<button class="connect-btn" style="margin-top:10px;background:transparent;border:1px solid rgba(0,255,255,0.35);color:#00ffff;font-weight:400;" onclick="connectSoftWallet()">Continue without wallet</button>` +
+            recoveryLinkHtml;
+        moreBtn.classList.remove('hidden');
+        return;
+    }
+
+    const hasPlatformAuth = !!(window.PublicKeyCredential &&
+        await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable?.().catch(() => false));
+
+    if (hasPlatformAuth) {
+        primaryEl.innerHTML =
+            `<button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>` +
+            `<button class="connect-btn" id="passkeyDirectSignupBtn" style="margin-top:10px;background:transparent;border:1px solid rgba(0,255,255,0.35);color:#00ffff;font-weight:400;" onclick="passkeyDirectSignUpOrIn()">Sign up with Face ID / Fingerprint</button>`;
+        morePanel.innerHTML =
+            `<button class="connect-btn" onclick="connectSoftWallet()">Continue without wallet</button>` +
+            recoveryLinkHtml;
+        moreBtn.classList.remove('hidden');
+    } else {
+        primaryEl.innerHTML =
+            `<button class="connect-btn" id="connectBtn" onclick="connectWallet()">Connect Wallet</button>` +
+            `<button class="connect-btn" style="margin-top:10px;background:transparent;border:1px solid rgba(0,255,255,0.35);color:#00ffff;font-weight:400;" onclick="connectSoftWallet()">Continue without wallet</button>` +
+            recoveryLinkHtml;
+        moreBtn.classList.add('hidden');
+        morePanel.classList.add('hidden');
+        morePanel.innerHTML = '';
+    }
+}
+
+window.toggleMoreConnectOptions = function() {
+    document.getElementById('moreConnectOptionsPanel')?.classList.toggle('hidden');
+};
+
 // Sign in with stored passkey (triggered by "Sign in" button in overlay).
 window.passkeyLogin = async function() {
     const btn = document.getElementById('passkeyLoginBtn');
@@ -5417,7 +7316,7 @@ window.passkeyLogin = async function() {
         showToast(e.message.includes('PRF') || e.message.includes('biometric')
             ? 'Biometric auth failed — use your recovery key to sign in'
             : 'Sign in failed: ' + e.message, 'error', 5000);
-        if (btn) { btn.disabled = false; btn.textContent = '🔑 Sign in with Face ID / Fingerprint'; }
+        if (btn) { btn.disabled = false; btn.textContent = 'Sign in with Face ID / Fingerprint'; }
     }
 };
 
@@ -5486,6 +7385,38 @@ window.passkeyOfferSkip = function() {
     connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
 };
 
+// Enable Face ID / Fingerprint later, from the wallet menu, for anyone who skipped the
+// one-time offer at signup (or imported a recovery key without accepting it then) — there was
+// previously no way to turn this on after that first prompt. Only possible for soft-wallet
+// accounts: the plaintext seed (SOFT_SEED_KEY) has to still be on disk to wrap it, which is
+// never the case for an extension-wallet account (the wallet holds the key, this app never
+// sees it) or one that's already passkey-protected (its plaintext seed was deleted on success).
+window.updateEnablePasskeyMenuItem = function() {
+    const item = document.getElementById('enablePasskeyItem');
+    if (!item) return;
+    const eligible = !!window.PublicKeyCredential && !hasPasskey() && !!localStorage.getItem(SOFT_SEED_KEY);
+    item.classList.toggle('hidden', !eligible);
+};
+
+window.enablePasskeyForCurrentAccount = async function() {
+    if (hasPasskey()) { showToast('Face ID / Fingerprint is already enabled', 'info'); return; }
+    if (!window.PublicKeyCredential) { showToast('This browser does not support passkeys', 'error'); return; }
+    const seed = getSoftWalletSeed();
+    if (!seed) {
+        showToast('Not available for this account (wallet-extension accounts have no local key to protect)', 'error');
+        return;
+    }
+    closeWalletDropdown();
+    showToast('Follow your device\'s Face ID / Fingerprint prompt…', 'info', 5000);
+    const ok = await passkeyProtectSeed(seed);
+    if (ok) {
+        showToast('Face ID / Fingerprint enabled for this device ✓', 'success');
+        window.updateEnablePasskeyMenuItem();
+    } else {
+        showToast('Setup failed or not supported on this device — you can try again anytime', 'error');
+    }
+};
+
 function getSoftWalletSeed() {
     const raw = localStorage.getItem(SOFT_SEED_KEY);
     return raw ? b58decode(raw) : null;
@@ -5542,10 +7473,7 @@ window.connectSoftWallet = async function() {
             saveIdentityToSession(identity);
             localStorage.setItem('x1msg-wallet', walletAddress);
             await relayAnnounceIdentity(identity.contactIdB58, identity);
-            _completeSoftWalletLogin();
-            connectSSE();
-            initArchive();
-            anchorPendingCids().catch(() => {});
+            _completeSoftWalletLogin('Welcome back ✓');
             return;
         } catch (e) {
             console.warn('[SoftWallet] Resume failed, proceeding to new account setup:', e.message);
@@ -5563,7 +7491,14 @@ window.connectSoftWallet = async function() {
     const walletAddress = keypair.publicKey.toBase58();
     const seedB58 = b58encode(seed);
 
-    // Show seed UI and hide the main connect options
+    _showSoftWalletSetupPanel(seedB58, walletAddress);
+};
+
+// Shared by both the regular ("Continue without wallet") and passkey-direct signup paths —
+// same one-time "back this up now" safety net either way, since even a passkey-derived
+// account still needs an escape hatch if the device/credential is ever lost or its platform
+// sync isn't available.
+function _showSoftWalletSetupPanel(seedB58, walletAddress) {
     const setupEl   = document.getElementById('softWalletSetup');
     const optionsEl = document.getElementById('connectOptions');
     const seedEl    = document.getElementById('softWalletSeedDisplay');
@@ -5583,7 +7518,7 @@ window.connectSoftWallet = async function() {
     // auto-reconnect loops if the user closes the tab mid-setup.
     localStorage.setItem(SOFT_SEED_KEY, seedB58);
     localStorage.setItem('x1msg-wallet', walletAddress);
-};
+}
 
 // Called when user clicks "Create Account" after confirming seed saved.
 window.finishSoftWalletConnect = async function() {
@@ -5624,7 +7559,7 @@ window.finishSoftWalletConnect = async function() {
                 // Relay is feePayer for the faucet tx only (user has zero balance).
                 // Pool pays user PDA rent + transfers 0.04 XNT to user via invoke_signed.
                 // After this confirms the user self-funds all subsequent txs (anchor, etc).
-                const { tx: fTx } = await buildUserFaucetTx(walletAddress, faucetPayer, web3);
+                const { tx: fTx } = await buildUserFaucetTx(walletAddress, faucetPayer, web3, X1_MAINNET_RPC);
                 fTx.partialSign(keypair);
                 const faucetTxB64 = b64encode(fTx.serialize({ requireAllSignatures: false }));
 
@@ -5661,15 +7596,27 @@ window.finishSoftWalletConnect = async function() {
             return;
         }
 
-        // Offer passkey protection — non-blocking, doesn't affect identity
         const setupEl = document.getElementById('softWalletSetup');
         if (setupEl) setupEl.style.display = 'none';
-        const passkeyOffer = document.getElementById('passkeyOfferPanel');
-        if (passkeyOffer && window.PublicKeyCredential) {
-            passkeyOffer.style.display = 'block';
-            passkeyOffer.dataset.seed = b58encode(seed);
-        } else {
+
+        if (window._passkeyDirectPending) {
+            // Already derived straight from this device's passkey — offering to additionally
+            // wrap it in a *second* passkey-encrypted copy (the older passkeyProtectSeed flow)
+            // would be redundant. Seed has been shown once for backup already (above); no
+            // reason to keep the plaintext copy in localStorage beyond that one confirmation.
+            window._passkeyDirectPending = false;
+            localStorage.removeItem(SOFT_SEED_KEY);
+            localStorage.setItem(PASSKEY_DIRECT_FLAG_KEY, '1');
             _completeSoftWalletLogin();
+        } else {
+            // Offer passkey protection — non-blocking, doesn't affect identity
+            const passkeyOffer = document.getElementById('passkeyOfferPanel');
+            if (passkeyOffer && window.PublicKeyCredential) {
+                passkeyOffer.style.display = 'block';
+                passkeyOffer.dataset.seed = b58encode(seed);
+            } else {
+                _completeSoftWalletLogin();
+            }
         }
 
     } catch (e) {
@@ -5678,6 +7625,70 @@ window.finishSoftWalletConnect = async function() {
         if (btn) { btn.disabled = false; btn.textContent = 'Create Account'; }
     }
 };
+
+// Cyan dot-matrix reveal — plays once over the chat UI right after a successful login
+// (fresh connect, soft-wallet, passkey, or recovery-key sign-in). Not played on silent
+// auto-reconnect (tryAutoReconnect) — that would fire on every page load for an
+// already-authenticated user, which would be noisy rather than a "login" moment.
+function playLoginRevealEffect() {
+    const canvas = document.getElementById('loginRevealCanvas');
+    if (!canvas) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const w = window.innerWidth, h = window.innerHeight;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const spacing = 28;
+    const cols = Math.ceil(w / spacing) + 1;
+    const rows = Math.ceil(h / spacing) + 1;
+    const cx = w / 2, cy = h / 2;
+    const maxDist = Math.hypot(cx, cy);
+    const sweepMs = 2000;
+    const fadeMs = 450;
+    const colors = ['0,255,255', '255,255,255'];
+    const start = performance.now();
+    canvas.classList.add('active');
+
+    function frame(now) {
+        const t = now - start;
+        ctx.clearRect(0, 0, w, h);
+        const sweep = Math.min(t / sweepMs, 1);
+        const frontDist = sweep * maxDist * 1.15;
+        for (let iy = 0; iy < rows; iy++) {
+            for (let ix = 0; ix < cols; ix++) {
+                const x = ix * spacing;
+                const y = iy * spacing;
+                const d = Math.hypot(x - cx, y - cy);
+                const delta = frontDist - d;
+                if (delta < -40) continue;
+                let o;
+                if (delta < 0) o = 1 + delta / 40;
+                else o = Math.max(0, 1 - delta / 160);
+                if (o <= 0.02) continue;
+                const flicker = 0.6 + 0.4 * Math.sin(x * 0.6 + y * 0.6 + t * 0.01);
+                const color = colors[(ix + iy) % 2];
+                ctx.fillStyle = `rgba(${color},${(o * flicker * 0.9).toFixed(3)})`;
+                ctx.beginPath();
+                ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+        if (t < sweepMs + fadeMs) {
+            requestAnimationFrame(frame);
+        } else {
+            canvas.classList.remove('active');
+            setTimeout(() => ctx.clearRect(0, 0, w, h), 400);
+        }
+    }
+    requestAnimationFrame(frame);
+}
 
 function _clearSoftWalletState() {
     localStorage.removeItem(SOFT_SEED_KEY);
@@ -5688,20 +7699,25 @@ function _clearSoftWalletState() {
     state.wallet = null; state.walletKeypair = null; state.pqIdentity = null;
 }
 
-function _completeSoftWalletLogin() {
+function _completeSoftWalletLogin(toastMsg = 'Account created!') {
     localStorage.setItem(SOFT_FLAG_KEY, '1'); // set only after successful on-chain registration
     document.getElementById('connectOverlay').classList.add('hidden');
+    playLoginRevealEffect();
     document.getElementById('disconnectBtn')?.classList.remove('hidden');
     updateWalletDisplay();
     loadReadMessages(); loadStarredMessages(); loadPinnedMessages();
     loadPersistedContacts();
+    loadPersistedGroups();
+    loadPendingGroupInvites();
+    loadPendingGroupMessages();
+    loadDeclinedGroupIds();
     state.seenMessageIds = loadSeenIds();
-    loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName();
+    loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames();
     updateContactsList();
     connectSSE();
     initArchive();
     anchorPendingCids().catch(e => console.warn('[Archive] Login anchor check failed:', e.message));
-    showToast('Account created!', 'success');
+    showToast(toastMsg, 'success');
 }
 
 window.connectWallet = async function() {
@@ -5798,6 +7814,7 @@ window.connectWallet = async function() {
         }
 
         document.getElementById('connectOverlay').classList.add('hidden');
+        playLoginRevealEffect();
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
         // All lsGet calls require state.pqIdentity — must come after identity is set
@@ -5805,11 +7822,18 @@ window.connectWallet = async function() {
         loadStarredMessages();
         loadPinnedMessages();
         loadPersistedContacts();
+        loadPersistedGroups();
+        loadPendingGroupInvites();
+        loadPendingGroupMessages();
+        loadDeclinedGroupIds();
         state.seenMessageIds = loadSeenIds();
         loadPersistedReactions();
         loadClaimedStealth();
         loadClaimSigs();
         loadX1nsName();
+        loadMyAvatar();
+        loadKnownAvatars();
+        loadKnownNames();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -5936,24 +7960,16 @@ async function tryAutoReconnect() {
     const cachedWallet = localStorage.getItem('x1msg-wallet');
     if (!cachedWallet) return;
 
-    // Passkey-protected account: seed is encrypted; need user gesture to decrypt.
-    // Show the "Sign in" button in the overlay — login happens on tap.
-    if (hasPasskey() && !localStorage.getItem(SOFT_SEED_KEY)) {
-        const btn = document.getElementById('passkeyLoginBtn');
-        if (btn) {
-            btn.style.display = 'block';
-            // Hide the generic "Continue without wallet" option so user doesn't create a new account
-            const optionsEl = document.getElementById('connectOptions');
-            if (optionsEl) {
-                optionsEl.querySelectorAll('.connect-btn').forEach(b => {
-                    if (b.id !== 'passkeyLoginBtn') b.style.display = 'none';
-                });
-                const divider = optionsEl.querySelector('.connect-divider');
-                if (divider) divider.style.display = 'none';
-            }
-        }
-        return;
-    }
+    // Passkey accounts (either mechanism) can't silently resume — decrypting/re-deriving the
+    // seed needs a live biometric gesture. renderConnectScreen() (called separately, on
+    // DOMContentLoaded) already renders the one correct "Sign in with Face ID / Fingerprint"
+    // button for this exact case from the same localStorage flags — nothing further to do
+    // here. (Previously this function *also* toggled individual button visibility ad hoc,
+    // which is exactly what let stale/leftover button state from an earlier design linger —
+    // see "connect-screen redesign" below.)
+    const isDirectAccount = localStorage.getItem(PASSKEY_DIRECT_FLAG_KEY) === '1' && !localStorage.getItem(SOFT_SEED_KEY);
+    const isWrapAccount    = hasPasskey() && !localStorage.getItem(SOFT_SEED_KEY);
+    if (isDirectAccount || isWrapAccount) return;
 
     // Soft wallet auto-restore.
     // Also restore when SOFT_FLAG_KEY is absent but seed exists — covers the case where
@@ -5986,8 +8002,12 @@ async function tryAutoReconnect() {
             document.getElementById('disconnectBtn')?.classList.remove('hidden');
             updateWalletDisplay();
             loadPersistedContacts();
+            loadPersistedGroups();
+            loadPendingGroupInvites();
+            loadPendingGroupMessages();
+            loadDeclinedGroupIds();
             state.seenMessageIds = loadSeenIds();
-            loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName();
+            loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames();
             updateContactsList();
             connectSSE();
             initArchive();
@@ -6042,11 +8062,18 @@ async function tryAutoReconnect() {
         document.getElementById('disconnectBtn')?.classList.remove('hidden');
         updateWalletDisplay();
         loadPersistedContacts();
+        loadPersistedGroups();
+        loadPendingGroupInvites();
+        loadPendingGroupMessages();
+        loadDeclinedGroupIds();
         state.seenMessageIds = loadSeenIds();
         loadPersistedReactions();
         loadClaimedStealth();
         loadClaimSigs();
         loadX1nsName();
+        loadMyAvatar();
+        loadKnownAvatars();
+        loadKnownNames();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -6173,6 +8200,8 @@ document.addEventListener('DOMContentLoaded', () => {
     console.log('X1 Chat initialized');
     initRelayInput();
     updateContactsList();  // Show demo contact immediately
+    renderConnectScreen();
+
     // Wait longer for wallet extensions to inject their providers
     const attemptReconnect = () => {
         const hasWallet = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack ||
@@ -6202,6 +8231,9 @@ document.addEventListener('DOMContentLoaded', () => {
             sendReadReceipts(state.activeChat);
         }
     });
+
+    // Sidebar contact filter — live-filters the CONTACTS section as you type
+    document.getElementById('searchInput')?.addEventListener('input', () => updateContactsList());
 });
 
 // ── Narrow cross-module interface (does NOT expose private keys) ──────────────
@@ -6226,6 +8258,61 @@ window.xchat = Object.freeze({
     getMyContactId: () => state.pqIdentity?.contactIdB58 ?? null,
     getWallet:      () => state.wallet ?? null,
     getActiveChat:  () => state.activeChat ?? null,
+    // Anchor a message-archive CID on-chain using a disposable, faucet-funded fee-payer
+    // derived from signPrivKey (see deriveArchiveFeePayerSeed in xchat-pq-crypto.js for
+    // why) — never the real wallet, so the anchor tx's signer can't be correlated back to
+    // it. The derived keypair never leaves this closure. Returns the tx signature, or null
+    // if funding/anchoring didn't work out (callers treat that as "stay IPFS-only for now,"
+    // never fatal — see xchat-archive.js).
+    async anchorArchiveCid({ pdaSeed, contactId, cid, seq }) {
+        if (!state.pqIdentity?.signPrivKey) return null;
+        const web3 = window.solanaWeb3;
+        if (!web3) return null;
+        try {
+            const feePayer = web3.Keypair.fromSeed(deriveArchiveFeePayerSeed(state.pqIdentity.signPrivKey));
+            const rpcUrl = `${API_BASE}/api/rpc`;
+            const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: API_BASE, web3 });
+            if (!funded.funded) {
+                console.warn('[Archive] Fee payer not funded — skipping on-chain anchor:', funded.error || 'insufficient balance');
+                return null;
+            }
+            return await storeMessageCidWithKeypair({ rpcUrl, keypair: feePayer, pdaSeed, contactId, cid, seq, web3 });
+        } catch (e) {
+            console.warn('[Archive] anchorArchiveCid failed:', e.message);
+            return null;
+        }
+    },
+    // Public key of the archive fee-payer — safe to expose (it's not the real wallet, and
+    // only ever holds a small faucet-sized balance). Used to show the user where to send
+    // funds if they want on-chain archive backup and the public faucet grant runs low.
+    getArchiveFeePayerAddress() {
+        if (!state.pqIdentity?.signPrivKey || !window.solanaWeb3) return null;
+        try {
+            return window.solanaWeb3.Keypair.fromSeed(deriveArchiveFeePayerSeed(state.pqIdentity.signPrivKey)).publicKey.toBase58();
+        } catch { return null; }
+    },
+    // Send a lightweight system-style message into a 1:1 or group conversation — used by
+    // xchat-calls.js for "call started/joined/left" chat-history entries (__CALL_EVENT__:).
+    // Fire-and-forget from the caller's perspective; failures are logged, not surfaced,
+    // since a missing "call started" note shouldn't block the call itself.
+    async sendCallEventMessage(chatKey, contentString) {
+        if (!state.pqIdentity || !chatKey) return;
+        try {
+            const msgId = isGroupKey(chatKey)
+                ? await xchatSendGroupMessage(chatKey, contentString)
+                : await xchatSendMessage(state.wallet, chatKey, contentString);
+            if (!msgId) return;
+            const message = {
+                id: msgId, from: state.wallet, to: chatKey, content: contentString,
+                timestamp: Date.now(), direction: 'sent', text: contentString,
+            };
+            addMessageToChat(chatKey, message);
+            if (state.activeChat === chatKey) renderMessages();
+            updateContactsList();
+        } catch (e) {
+            console.warn('[Call] sendCallEventMessage failed:', e.message);
+        }
+    },
 });
 
 // window.state is still needed by xchat-archive.js (pqIdentity.pdaSeed, walletProvider, messages, contacts)
@@ -6256,3 +8343,635 @@ window.API_BASE = API_BASE;
 window.getOrCreateContact = getOrCreateContact;
 window.shortenAddress = shortenAddress;
 window.showToast = showToast;
+window.isGroupKey = isGroupKey; // xchat-calls.js (separate script) needs this for group calls
+window.escapeHtml = escapeHtml;
+// FAQ panel (xchat-faq.js) — inline onclick handlers in index.html need these globals.
+window.openFaqPanel = openFaqPanel;
+window.closeFaqPanel = closeFaqPanel;
+window.renderFaq = renderFaq;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Browser AI Agents — zero-install agents that run in this tab (see
+// xchat-browser-agent.js). Private + PQ-encrypted; the relay never sees plaintext
+// or the agent seed. Configs (incl. API key) are stored encrypted under the user's
+// own storage key. Heavy tools live in the Node agent (agent/README.md).
+// ─────────────────────────────────────────────────────────────────────────────
+let _agentManager = null;
+let _agentsStarted = false;
+
+function _userStorageKey() {
+    // Encrypt agent configs under the logged-in user's identity key — only they can read them.
+    return state.pqIdentity ? deriveStorageKey(state.pqIdentity.signPrivKey) : null;
+}
+
+function _getAgentManager() {
+    if (!_agentManager) {
+        _agentManager = new BrowserAgentManager({
+            apiBase: API_BASE,
+            getUserStorageKey: _userStorageKey,
+            // The creating user is the agent's owner: absolute wallet authority,
+            // verified per-message by Ed25519 signature (never by chat text).
+            getOwnerContactId: () => state.pqIdentity?.contactIdB58 || '',
+            onChange: () => { if (!document.getElementById('agentsModal')?.classList.contains('hidden')) renderAgentsList(); },
+            log: (m) => console.log('[Agent]', m),
+        });
+    }
+    return _agentManager;
+}
+
+// Contacts that are agents YOU created/manage on this device (sidebar 🤖 badge).
+// Purely local — there's no protocol flag marking a contactId as an agent, so
+// someone else's agent still renders as an ordinary contact.
+function _myAgentContactIds() {
+    try { return new Set(_getAgentManager().list().map((a) => a.contactId)); }
+    catch { return new Set(); }
+}
+
+// Called from the relay auth_success handler — starts any saved agents once logged in.
+window.initBrowserAgents = function () {
+    if (_agentsStarted || !state.pqIdentity) return;
+    _agentsStarted = true;
+    try { _getAgentManager().startAll(); } catch (e) { console.warn('[Agent] startAll failed', e); }
+};
+
+function _populateAgentSelects() {
+    const charSel = document.getElementById('agentCharacterInput');
+    const provSel = document.getElementById('agentProviderInput');
+    if (charSel && !charSel.dataset.filled) {
+        charSel.innerHTML = Object.entries(AGENT_CHARACTERS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
+        charSel.value = 'sage';
+        charSel.dataset.filled = '1';
+    }
+    if (provSel && !provSel.dataset.filled) {
+        provSel.innerHTML = Object.entries(AGENT_PROVIDERS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
+        provSel.value = 'anthropic';
+        provSel.dataset.filled = '1';
+    }
+}
+
+window.onAgentProviderChange = function () {
+    const p = document.getElementById('agentProviderInput')?.value;
+    const hint = document.getElementById('agentProviderHint');
+    if (!hint) return;
+    const browserFriendly = { anthropic: 'Works in-browser.', openai: 'Works in-browser.', gemini: 'Works in-browser.' };
+    hint.textContent = (browserFriendly[p] || 'May be blocked by browser CORS — if it errors, use the local Node agent or a custom endpoint.')
+        + ' Your key is stored encrypted on this device only, and is sent only to the provider you choose.';
+};
+
+// Local-model harness detection — same candidate ports agent/setup-wizard.mjs probes
+// for the Node agent, done here too so browser-agent creation gets the same "point it
+// at your own machine, zero third-party plaintext exposure" convenience. Browsers treat
+// http://localhost as a secure-context exception to mixed content, so this fetch works
+// from the https:// page; it just silently finds nothing on the (common) machines that
+// aren't running a local model — that's expected, not an error.
+const LOCAL_LLM_CANDIDATES = [
+    { name: 'Ollama', url: 'http://localhost:11434/v1/models', baseUrl: 'http://localhost:11434/v1' },
+    { name: 'LM Studio', url: 'http://localhost:1234/v1/models', baseUrl: 'http://localhost:1234/v1' },
+    { name: 'llama.cpp server', url: 'http://localhost:8080/v1/models', baseUrl: 'http://localhost:8080/v1' },
+];
+let _localLlmDetected = null;
+async function _detectLocalLlm() {
+    const found = [];
+    await Promise.all(LOCAL_LLM_CANDIDATES.map(async (c) => {
+        try {
+            const ctrl = new AbortController();
+            const to = setTimeout(() => ctrl.abort(), 700);
+            const res = await fetch(c.url, { signal: ctrl.signal });
+            clearTimeout(to);
+            if (!res.ok) return;
+            let model = '';
+            try { const d = await res.json(); model = d?.data?.[0]?.id || d?.models?.[0]?.name || ''; } catch {}
+            found.push({ ...c, model });
+        } catch { /* nothing listening there — the common case */ }
+    }));
+    return found;
+}
+function _runLocalLlmDetection() {
+    const el = document.getElementById('agentLocalLlmHint');
+    if (!el) return;
+    el.style.display = 'none';
+    _localLlmDetected = null;
+    _detectLocalLlm().then((found) => {
+        if (!found[0]) return;
+        _localLlmDetected = found[0];
+        el.style.display = 'block';
+        el.innerHTML = `Detected local model: <b>${escapeHtml(_localLlmDetected.name)}</b>`
+            + `${_localLlmDetected.model ? ` (${escapeHtml(_localLlmDetected.model)})` : ''} on this machine — `
+            + `<a href="#" onclick="window.useDetectedLocalLlm();return false;" style="color:#00ff88;text-decoration:underline;">use it (no API key needed)</a>`;
+    });
+}
+window.useDetectedLocalLlm = function () {
+    if (!_localLlmDetected) return;
+    const provSel = document.getElementById('agentProviderInput');
+    const baseInput = document.getElementById('agentBaseUrlInput');
+    const keyInput = document.getElementById('agentApiKeyInput');
+    if (provSel) provSel.value = 'openai'; // OpenAI-compatible shape; baseUrl below overrides the actual host
+    if (baseInput) baseInput.value = _localLlmDetected.baseUrl;
+    if (keyInput && !keyInput.value) keyInput.value = 'local';
+    window.onAgentProviderChange();
+    showToast(`Using ${_localLlmDetected.name} — runs entirely on your machine`, 'success');
+};
+
+window.openAgentsModal = function () {
+    if (!state.pqIdentity) { showToast('Connect first to manage agents', 'warning'); return; }
+    _populateAgentSelects();
+    window.onAgentProviderChange();
+    renderAgentsList();
+    const m = document.getElementById('agentsModal');
+    if (m) m.classList.remove('hidden');
+    _runLocalLlmDetection();
+};
+window.closeAgentsModal = function () {
+    document.getElementById('agentsModal')?.classList.add('hidden');
+};
+
+function renderAgentsList() {
+    const el = document.getElementById('agentsList');
+    if (!el) return;
+    const mgr = _getAgentManager();
+    const list = mgr.list();
+    if (!list.length) { el.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No agents yet. Create one below.</div>'; return; }
+    el.innerHTML = list.map((a) => {
+        const running = mgr.isRunning(a.contactId);
+        const short = a.contactId.slice(0, 8) + '…' + a.contactId.slice(-6);
+        const avatarInner = isValidAvatarDataUrl(a.avatar)
+            ? `<img src="${a.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">`
+            : defaultAvatarIconHtml();
+        const btn = (label, onclick, extra = '') => `<button onclick="${onclick}" style="font-size:10px;padding:4px 9px;background:#000;color:#00ffff;border:1px solid rgba(0,255,255,0.3);cursor:pointer;${extra}">${label}</button>`;
+        return `<div style="padding:10px;border:1px solid rgba(0,255,255,0.15);margin-bottom:8px;background:rgba(0,255,255,0.02);">
+            <div style="display:flex;align-items:center;gap:10px;">
+                <div style="width:42px;height:42px;border-radius:50%;overflow:hidden;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#0a3a3a,#001414);border:1px solid rgba(0,255,255,0.3);">${avatarInner}</div>
+                <div style="min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-size:13px;color:#fff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px;">${escapeHtml(a.name)}</span>
+                        <span style="width:6px;height:6px;border-radius:50%;background:${running ? '#00ff88' : 'rgba(255,255,255,0.3)'};flex-shrink:0;"></span>
+                        <span style="font-size:9px;color:${running ? '#00ff88' : 'rgba(255,255,255,0.4)'};flex-shrink:0;">${running ? 'Online' : 'Offline'}</span>
+                        ${a.allowSigning ? '<span style="font-size:9px;color:#00ffff;border:1px solid rgba(0,255,255,0.35);padding:1px 5px;flex-shrink:0;">Trading</span>' : ''}
+                    </div>
+                    <div style="font-size:10px;color:rgba(255,255,255,0.45);font-family:monospace;margin-top:3px;">${escapeHtml(short)}</div>
+                </div>
+            </div>
+            <div style="display:flex;gap:5px;justify-content:flex-end;margin-top:8px;">
+                ${btn('Manage', `window.agentManage('${a.contactId}')`)}
+                ${btn('Copy ID', `window.agentCopyId('${a.contactId}')`)}
+                ${btn(running ? 'Stop' : 'Start', `window.agentToggle('${a.contactId}')`, 'color:#fff;')}
+                ${btn('Delete', `window.agentDelete('${a.contactId}')`, 'color:#ff5566;border-color:rgba(255,85,102,0.4);')}
+            </div>
+        </div>`;
+    }).join('');
+}
+
+window.agentCopyId = function (contactId) {
+    navigator.clipboard?.writeText(contactId).then(() => showToast('Agent ID copied — share it or add the agent to an Ark', 'success')).catch(() => {});
+};
+window.agentToggle = function (contactId) {
+    const mgr = _getAgentManager();
+    if (mgr.isRunning(contactId)) mgr.stop(contactId);
+    else mgr.startOne(contactId).catch((e) => showToast('Start failed: ' + e.message, 'error'));
+    renderAgentsList();
+};
+window.agentDelete = function (contactId) {
+    if (!confirm('Delete this agent? Its identity and memory on this device are removed.')) return;
+    _getAgentManager().remove(contactId);
+    renderAgentsList();
+};
+
+window.submitCreateAgent = async function () {
+    const name = document.getElementById('agentNameInput')?.value.trim();
+    const character = document.getElementById('agentCharacterInput')?.value || 'sage';
+    const provider = document.getElementById('agentProviderInput')?.value || 'anthropic';
+    const apiKey = document.getElementById('agentApiKeyInput')?.value.trim();
+    const baseUrl = document.getElementById('agentBaseUrlInput')?.value.trim();
+    const allowSigning = !!document.getElementById('agentAllowSigningInput')?.checked;
+    const maxXntPerTx = parseFloat(document.getElementById('agentMaxXntInput')?.value) || 1;
+    if (!name) { showToast('Give your agent a name', 'warning'); return; }
+    if (!apiKey && !baseUrl) { showToast('Add an API key (or a custom endpoint URL)', 'warning'); return; }
+    const btn = document.getElementById('agentCreateBtn');
+    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+    try {
+        const { config, registered, bundle } = await _getAgentManager().create({ name, character, provider, apiKey, baseUrl, allowSigning, maxXntPerTx });
+        // Add the agent to the user's own contacts so it can be DM'd / added to a group.
+        try { await getOrCreateContact(config.contactId); } catch {}
+        showToast(registered ? `Agent "${name}" is live ✓` : `Agent "${name}" created (relay registration unconfirmed)`, registered ? 'success' : 'warning');
+        if (allowSigning) {
+            const addr = _getAgentManager().get(config.contactId)?.walletAddress;
+            if (addr) showToast(`Fund your agent's wallet to trade: ${addr.slice(0, 8)}… (ask it "what's your wallet?" for the full address)`, 'info');
+        }
+        // Reset form
+        ['agentNameInput', 'agentApiKeyInput', 'agentBaseUrlInput'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
+        renderAgentsList();
+        if (typeof updateContactsList === 'function') updateContactsList();
+        console.log('[Agent] created', bundle.contactId);
+    } catch (e) {
+        showToast('Create failed: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Create Agent'; }
+    }
+};
+
+// ── Agent management panel ────────────────────────────────────────────────────
+// Everything shown here is read locally from the agent's encrypted state (grants,
+// policy, ledger, memory metadata) — nothing is fetched from the relay except the
+// wallet balance via the /api/rpc proxy. Owner actions (grant/revoke/policy) go
+// through the same permission methods the chat tools use, so a non-owner viewing
+// another user's agent config simply gets refusals.
+let _agentManageId = null;
+
+window.agentManage = function (contactId) {
+    _agentManageId = contactId;
+    renderAgentManage();
+    document.getElementById('agentManageModal')?.classList.remove('hidden');
+};
+window.closeAgentManageModal = function () {
+    document.getElementById('agentManageModal')?.classList.add('hidden');
+    _agentManageId = null;
+};
+
+function _fmtTs(ts) { return ts ? new Date(ts).toLocaleString() : '—'; }
+function _shortId(id, n = 10) { return id ? escapeHtml(id.slice(0, n)) + '…' : '—'; }
+
+function renderAgentManage() {
+    const body = document.getElementById('agentManageBody');
+    if (!body || !_agentManageId) return;
+    const mgr = _getAgentManager();
+    const agent = mgr.peek(_agentManageId);
+    const cfg = mgr.list().find((c) => c.contactId === _agentManageId);
+    if (!agent || !cfg) { body.innerHTML = '<div style="color:#ff5566;">Agent not found.</div>'; return; }
+    const running = mgr.isRunning(_agentManageId);
+    const meta = agent._meta;
+    const pol = agent.policy.policy;
+    const grants = agent.permissions.listGrants();
+    const ledger = agent.permissions.ledger(10).slice().reverse();
+    const title = document.getElementById('agentManageTitle');
+    if (title) title.textContent = cfg.name;
+
+    const row = (k, v) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:3px 0;font-size:12px;"><span style="color:rgba(255,255,255,0.5);">${k}</span><span style="text-align:right;word-break:break-all;">${v}</span></div>`;
+    const section = (t, inner) => `<div style="border:1px solid rgba(0,255,255,0.15);padding:10px;margin-bottom:10px;"><div style="font-size:11px;color:#00ffff;letter-spacing:0.05em;margin-bottom:6px;">${t}</div>${inner}</div>`;
+    const btnStyle = 'font-size:10px;padding:4px 8px;background:#000;color:#00ffff;border:1px solid rgba(0,255,255,0.3);cursor:pointer;';
+    const inStyle = 'width:100%;margin-bottom:5px;padding:6px;background:#000;color:#fff;border:1px solid rgba(0,255,255,0.25);font-size:12px;box-sizing:border-box;';
+
+    const mgAvatarInner = isValidAvatarDataUrl(cfg.avatar) ? `<img src="${cfg.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">` : defaultAvatarIconHtml();
+    let html = section('IDENTITY',
+        `<div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
+            <div style="width:56px;height:56px;border-radius:50%;overflow:hidden;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#0a3a3a,#001414);border:1px solid rgba(0,255,255,0.3);">${mgAvatarInner}</div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button onclick="window.agentPickAvatar()" style="${btnStyle}">Change Picture</button>
+                ${isValidAvatarDataUrl(cfg.avatar) ? `<button onclick="window.agentRemoveAvatar()" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Remove</button>` : ''}
+            </div>
+        </div>`
+        + row('Status', running ? '<span style="color:#00ff88;">● online</span>' : '<span style="color:rgba(255,255,255,0.4);">● offline</span>')
+        + row('Contact ID', _shortId(cfg.contactId, 16))
+        + row('Character / Provider', `${escapeHtml(AGENT_CHARACTERS[cfg.character]?.label || cfg.character)} / ${escapeHtml(AGENT_PROVIDERS[cfg.provider]?.label || cfg.provider)}`)
+        + row('Owner', _shortId(cfg.owner, 16) + (cfg.owner === state.pqIdentity?.contactIdB58 ? ' <span style="color:#00ff88;">(you)</span>' : ''))
+    );
+
+    const charOpts = Object.entries(AGENT_CHARACTERS).map(([k, v]) => `<option value="${k}"${k === cfg.character ? ' selected' : ''}>${v.label}</option>`).join('');
+    const provOpts = Object.entries(AGENT_PROVIDERS).map(([k, v]) => `<option value="${k}"${k === cfg.provider ? ' selected' : ''}>${v.label}</option>`).join('');
+    html += section('SETTINGS',
+        `<label style="font-size:10px;color:rgba(255,255,255,0.4);">Name</label>
+        <input type="text" id="agentMgName" value="${escapeHtml(cfg.name)}" style="${inStyle}">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">Character</label><select id="agentMgCharacter" style="${inStyle}">${charOpts}</select></div>
+            <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">LLM provider</label><select id="agentMgProvider" style="${inStyle}">${provOpts}</select></div>
+        </div>
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Model override (blank = provider default: ${escapeHtml(AGENT_PROVIDERS[cfg.provider]?.model || '')})</label>
+        <input type="text" id="agentMgModel" value="${escapeHtml(cfg.model || '')}" placeholder="${escapeHtml(AGENT_PROVIDERS[cfg.provider]?.model || '')}" style="${inStyle}">
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Custom base URL (self-hosted / local model — overrides provider)</label>
+        <input type="text" id="agentMgBaseUrl" value="${escapeHtml(cfg.baseUrl || '')}" placeholder="e.g. http://localhost:11434/v1 (Ollama)" style="${inStyle}">
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">API key (blank = keep current key)</label>
+        <input type="password" id="agentMgApiKey" value="" placeholder="•••••••• (unchanged)" style="${inStyle}">
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Persona / extra instructions</label>
+        <textarea id="agentMgPersona" rows="2" style="${inStyle}resize:vertical;">${escapeHtml(cfg.persona || '')}</textarea>
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Group reply mode</label>
+        <select id="agentMgGroupReply" style="${inStyle}">
+            <option value="mention"${cfg.groupReplyMode !== 'all' ? ' selected' : ''}>Only when @mentioned</option>
+            <option value="all"${cfg.groupReplyMode === 'all' ? ' selected' : ''}>Every message</option>
+        </select>
+        <label style="font-size:11px;display:flex;align-items:center;gap:6px;margin:6px 0;">
+            <input type="checkbox" id="agentMgAllowSigning" ${cfg.allowSigning ? 'checked' : ''}> Enable wallet & trading (signing)
+        </label>
+        <input type="number" id="agentMgMaxTx" value="${Number(cfg.maxXntPerTx || 1)}" placeholder="Global cap for granted members (XNT/tx)" style="${inStyle}">
+        <div style="text-align:right;"><button onclick="window.agentSaveSettings()" style="${btnStyle}">Save settings</button></div>
+        <div style="font-size:10px;color:rgba(255,255,255,0.35);margin-top:4px;">Identity (contactId, wallet, owner) is fixed by the seed and can\'t be changed here. Saving restarts the agent if it\'s currently running.</div>`);
+
+    html += section('WALLET & TRADING',
+        row('Signing', cfg.allowSigning ? '<span style="color:#00ffff;">enabled — wallet &amp; trading</span>' : 'disabled')
+        + row('Wallet', `<span id="agentMgWallet">${agent.walletAddress ? escapeHtml(agent.walletAddress) : 'deriving…'}</span>`)
+        + row('Balance', '<span id="agentMgBalance">…</span>')
+        + row('Global cap (granted members)', `${Number(cfg.maxXntPerTx || 1)} XNT/tx`)
+    );
+
+    const grantRows = grants.length ? grants.map((g) =>
+        `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;padding:3px 0;border-top:1px solid rgba(255,255,255,0.06);">
+            <span style="font-family:monospace;">${_shortId(g.contactId, 12)}</span>
+            <span>${g.perTxMax} XNT/tx · ${g.dailyMax}/day · used ${g.spentToday}</span>
+            <button onclick="window.agentRevokeSpend('${escapeHtml(g.contactId)}')" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Revoke</button>
+        </div>`).join('') : '<div style="font-size:11px;color:rgba(255,255,255,0.4);">No grants — only the owner can spend.</div>';
+    html += section('SPEND PERMISSIONS', grantRows
+        + `<div style="margin-top:8px;">
+            <input type="text" id="agentMgGrantId" placeholder="Member contactId" style="${inStyle}">
+            <div style="display:flex;gap:5px;">
+                <input type="number" id="agentMgGrantPerTx" placeholder="XNT per tx" style="${inStyle}margin-bottom:0;">
+                <input type="number" id="agentMgGrantDaily" placeholder="XNT per day" style="${inStyle}margin-bottom:0;">
+                <button onclick="window.agentGrantSpend()" style="${btnStyle}white-space:nowrap;">Grant</button>
+            </div>
+        </div>`);
+
+    const ledgerRows = ledger.length ? ledger.map((l) =>
+        `<div style="font-size:10px;font-family:monospace;padding:2px 0;color:rgba(255,255,255,0.65);border-top:1px solid rgba(255,255,255,0.06);">
+            ${escapeHtml(new Date(l.ts).toLocaleString())} · ${escapeHtml(l.kind || 'transfer')} · ${l.amount} XNT · by ${_shortId(l.by, 8)}
+        </div>`).join('') : '<div style="font-size:11px;color:rgba(255,255,255,0.4);">No transfers or swaps yet.</div>';
+    html += section('LEDGER (last 10)', ledgerRows);
+
+    html += section('TRADING POLICY <span style="color:rgba(255,255,255,0.4);font-size:10px;">— enforced by the runtime, binds everyone incl. the owner</span>',
+        `<div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <input type="number" id="agentMgPolSlip" placeholder="Max slippage (bps)" value="${pol?.maxSlippageBps ?? ''}" style="${inStyle}">
+            <input type="number" id="agentMgPolImpact" placeholder="Max price impact (bps)" value="${pol?.maxPriceImpactBps ?? ''}" style="${inStyle}">
+            <input type="number" id="agentMgPolPos" placeholder="Max position (% of balance)" value="${pol?.maxPositionPct ?? ''}" style="${inStyle}">
+            <input type="number" id="agentMgPolPerTx" placeholder="Max XNT per tx" value="${pol?.maxPerTxXnt ?? ''}" style="${inStyle}">
+        </div>
+        <input type="number" id="agentMgPolConfirm" placeholder="Require owner 'confirm' above (XNT)" value="${pol?.confirmAboveXnt ?? ''}" style="${inStyle}">
+        <input type="text" id="agentMgPolAllowed" placeholder="Allowed mints (comma-separated; empty = all)" value="${escapeHtml((pol?.allowedMints || []).join(', '))}" style="${inStyle}">
+        <input type="text" id="agentMgPolDenied" placeholder="Denied mints (comma-separated)" value="${escapeHtml((pol?.deniedMints || []).join(', '))}" style="${inStyle}">
+        <textarea id="agentMgPolRules" placeholder="Advisory rules, one per line (followed by the AI, not runtime-guaranteed — put hard limits in the fields above)" rows="3" style="${inStyle}resize:vertical;">${escapeHtml((pol?.rules || []).join('\n'))}</textarea>
+        <div style="display:flex;gap:5px;justify-content:space-between;align-items:center;">
+            <span style="font-size:10px;color:rgba(255,255,255,0.4);">${pol ? `set ${_fmtTs(pol.setAt)}${pol.ownerSig ? ' · signed ✓' : ''}` : 'no policy set'}</span>
+            <span style="display:flex;gap:5px;">
+                ${pol ? `<button onclick="window.agentClearPolicy()" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Clear</button>` : ''}
+                <button onclick="window.agentSavePolicy()" style="${btnStyle}">Save & sign policy</button>
+            </span>
+        </div>`);
+
+    const _convLabel = (k) => k.startsWith('group:') ? `Group ${_shortId(k.slice(6), 8)}` : _shortId(k, 10);
+    // No per-turn timestamp is stored (browser agent memory keeps it minimal), so this
+    // is ordered by conversation-creation order, most recent last → reversed here. A
+    // rough "recent" approximation, not a precise recency sort.
+    const convEntries = Object.entries(agent._mem?.conversations || {}).slice(-8).reverse();
+    const activityHtml = convEntries.length ? convEntries.map(([convKey, c]) => {
+        const turns = (c.turns || []).slice(-3);
+        const turnsHtml = turns.map((t) => `<div style="font-size:10px;padding:2px 0;color:${t.role === 'assistant' ? '#00ffff' : 'rgba(255,255,255,0.6)'};"><b>${escapeHtml(t.name || t.role)}:</b> ${escapeHtml((t.content || '').slice(0, 160))}</div>`).join('');
+        return `<div style="border-top:1px solid rgba(255,255,255,0.08);padding:6px 0 4px;">
+            <div style="font-size:11px;color:#fff;margin-bottom:3px;">${_convLabel(convKey)} <span style="color:rgba(255,255,255,0.35);">(${(c.turns || []).length} turns${c.summary ? ', summarized' : ''})</span></div>
+            ${c.summary ? `<div style="font-size:10px;color:rgba(255,255,255,0.5);font-style:italic;margin-bottom:3px;">${escapeHtml(c.summary.slice(0, 220))}</div>` : ''}
+            ${turnsHtml || '<div style="font-size:10px;color:rgba(255,255,255,0.35);">(only a summary remains — older turns were consolidated)</div>'}
+        </div>`;
+    }).join('') : '<div style="font-size:11px;color:rgba(255,255,255,0.4);">No conversations recorded yet.</div>';
+    html += section('ACTIVITY <span style="color:rgba(255,255,255,0.4);font-size:10px;">— recent turns per conversation, read locally from its own encrypted memory</span>',
+        activityHtml);
+
+    html += section('DURABLE MEMORY',
+        row('Latest IPFS snapshot', meta.latestCid ? _shortId(meta.latestCid, 16) + ` (seq ${meta.seq})` : 'none yet')
+        + row('Last on-chain anchor', meta.lastAnchoredCid ? _fmtTs(meta.lastAnchorAt) : 'never')
+        + `<div style="font-size:10px;color:rgba(255,255,255,0.4);margin:4px 0 8px;">Snapshots are AES-256-GCM ciphertext on IPFS; the chain stores only the latest CID pointer (anchor fee paid by the agent's wallet). A funded wallet + anchor = memory recoverable on any device from the seed alone.</div>`
+        + `<button onclick="window.agentSnapshotNow()" style="${btnStyle}">Snapshot & anchor now</button>`);
+
+    html += section('RUN ALWAYS-ON <span style="color:rgba(255,255,255,0.4);font-size:10px;">— the actual fix for "can\'t trade in the browser effectively"</span>',
+        `<div style="font-size:11px;color:rgba(255,255,255,0.6);line-height:1.5;margin-bottom:8px;">
+            This browser agent stops the moment the tab closes — no scheduled trades, no DCA, nothing while
+            you're away. The Node agent is the same agent (same seed → same identity, wallet, and memory),
+            running as a real background process on your own machine, with scheduling and the full toolbelt.
+            One button below builds the exact commands — no manual JSON editing, no reading docs.
+        </div>
+        <div id="agentMgNodeScriptReveal" style="display:none;margin-bottom:8px;">
+            <div style="font-size:10.5px;color:#ffaa33;background:rgba(255,170,51,0.06);border:1px solid rgba(255,170,51,0.3);padding:6px 8px;margin-bottom:6px;line-height:1.5;">
+                Stop this browser agent before starting the Node one — the relay only holds one live connection
+                per identity, so running both at once makes them fight over it. Needs Node.js + git installed.
+            </div>
+            <textarea id="agentMgNodeScriptText" readonly rows="10" style="width:100%;font-family:monospace;font-size:10px;background:#000;color:#00ff88;border:1px solid rgba(0,255,136,0.3);padding:8px;box-sizing:border-box;resize:vertical;" onclick="this.select()"></textarea>
+            <div style="text-align:right;margin-top:5px;"><button onclick="window.agentCopyNodeScript()" style="${btnStyle}">Copy to clipboard</button></div>
+        </div>
+        <button onclick="window.agentNodeScript()" style="${btnStyle}">Generate setup command</button>`);
+
+    html += section('SEED (danger zone)',
+        `<div style="font-size:11px;color:rgba(255,255,255,0.6);line-height:1.5;margin-bottom:8px;">
+            The seed IS the agent: identity, wallet, and memory key derive from it, and there is no rotation —
+            anyone holding it controls the agent and its funds permanently. Export it only to back the agent up
+            or to migrate it to the always-on Node runtime (same seed → same agent).
+        </div>
+        <div id="agentMgSeedReveal" style="display:none;font-family:monospace;font-size:10px;word-break:break-all;background:rgba(255,85,102,0.08);border:1px solid rgba(255,85,102,0.35);padding:8px;margin-bottom:8px;"></div>
+        <button onclick="window.agentExportSeed()" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Reveal seed</button>`);
+
+    body.innerHTML = html;
+
+    // Async fills: wallet address + balance via the RPC privacy proxy.
+    (async () => {
+        try {
+            await agent._wallet();
+            const wEl = document.getElementById('agentMgWallet');
+            if (wEl && agent.walletAddress) wEl.textContent = agent.walletAddress;
+            const r = await fetch(`${API_BASE}/api/rpc`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [agent.walletAddress] }) });
+            const d = await r.json();
+            const bEl = document.getElementById('agentMgBalance');
+            if (bEl) bEl.textContent = `${((d.result?.value ?? 0) / 1e9).toFixed(4)} XNT`;
+        } catch { const bEl = document.getElementById('agentMgBalance'); if (bEl) bEl.textContent = 'unavailable'; }
+    })();
+}
+
+window.agentPickAvatar = function () {
+    document.getElementById('agentAvatarFileInput')?.click();
+};
+window.onAgentAvatarFileSelected = async function (input) {
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !_agentManageId) return;
+    try {
+        const dataUrl = await resizeAvatarFile(file, 128);
+        if (!isValidAvatarDataUrl(dataUrl)) { showToast('Could not process that image — try a smaller/simpler one', 'error'); return; }
+        await _getAgentManager().update(_agentManageId, { avatar: dataUrl });
+        showToast('Agent picture saved', 'success');
+        renderAgentManage();
+        renderAgentsList();
+    } catch (e) {
+        showToast('Failed to set picture: ' + e.message, 'error');
+    }
+};
+window.agentRemoveAvatar = async function () {
+    if (!_agentManageId) return;
+    await _getAgentManager().update(_agentManageId, { avatar: '' });
+    renderAgentManage();
+    renderAgentsList();
+};
+
+window.agentSaveSettings = async function () {
+    try {
+        await _getAgentManager().update(_agentManageId, {
+            name: document.getElementById('agentMgName')?.value.trim(),
+            character: document.getElementById('agentMgCharacter')?.value,
+            provider: document.getElementById('agentMgProvider')?.value,
+            model: document.getElementById('agentMgModel')?.value.trim(),
+            baseUrl: document.getElementById('agentMgBaseUrl')?.value.trim(),
+            apiKey: document.getElementById('agentMgApiKey')?.value.trim(),
+            persona: document.getElementById('agentMgPersona')?.value.trim(),
+            groupReplyMode: document.getElementById('agentMgGroupReply')?.value,
+            allowSigning: !!document.getElementById('agentMgAllowSigning')?.checked,
+            maxXntPerTx: parseFloat(document.getElementById('agentMgMaxTx')?.value),
+        });
+        showToast('Agent settings saved', 'success');
+        renderAgentManage();
+        renderAgentsList();
+    } catch (e) {
+        showToast(e.message || 'Failed to save settings', 'error');
+    }
+};
+
+window.agentGrantSpend = function () {
+    const agent = _getAgentManager().peek(_agentManageId);
+    if (!agent) return;
+    try {
+        agent.permissions.grant(state.pqIdentity?.contactIdB58, {
+            contactId: document.getElementById('agentMgGrantId')?.value.trim(),
+            perTxMax: parseFloat(document.getElementById('agentMgGrantPerTx')?.value),
+            dailyMax: parseFloat(document.getElementById('agentMgGrantDaily')?.value),
+        });
+        showToast('Spending grant added', 'success');
+        renderAgentManage();
+    } catch (e) { showToast(e.message, 'error'); }
+};
+window.agentRevokeSpend = function (memberId) {
+    const agent = _getAgentManager().peek(_agentManageId);
+    if (!agent) return;
+    try {
+        agent.permissions.revoke(state.pqIdentity?.contactIdB58, memberId);
+        showToast('Grant revoked', 'success');
+        renderAgentManage();
+    } catch (e) { showToast(e.message, 'error'); }
+};
+
+window.agentSavePolicy = function () {
+    const agent = _getAgentManager().peek(_agentManageId);
+    if (!agent) return;
+    const v = (id) => document.getElementById(id)?.value.trim();
+    try {
+        const fields = {
+            maxSlippageBps: v('agentMgPolSlip') || undefined,
+            maxPriceImpactBps: v('agentMgPolImpact') || undefined,
+            maxPositionPct: v('agentMgPolPos') || undefined,
+            maxPerTxXnt: v('agentMgPolPerTx') || undefined,
+            confirmAboveXnt: v('agentMgPolConfirm') || undefined,
+            allowedMints: v('agentMgPolAllowed') ?? undefined,
+            deniedMints: v('agentMgPolDenied') ?? undefined,
+            rules: (document.getElementById('agentMgPolRules')?.value || '').split('\n').map((s) => s.trim()).filter(Boolean),
+        };
+        // Set first (canonicalises the fields), then attach the owner's detached
+        // Ed25519 signature over the canonical JSON — a portable audit trail that
+        // travels with the encrypted memory (incl. to a Node runtime).
+        const p = agent.policy.set(state.pqIdentity?.contactIdB58, fields);
+        if (p) {
+            const sig = signRaw(state.pqIdentity.signPrivKey, new TextEncoder().encode(canonicalPolicyJson(p)));
+            agent.policy.set(state.pqIdentity?.contactIdB58, { ownerSig: b64encode(sig) });
+        }
+        showToast('Policy saved & signed — enforced by the agent runtime', 'success');
+        renderAgentManage();
+    } catch (e) { showToast(e.message, 'error'); }
+};
+window.agentClearPolicy = function () {
+    const agent = _getAgentManager().peek(_agentManageId);
+    if (!agent) return;
+    if (!confirm('Remove the trading policy? Only permission grants and global caps will apply.')) return;
+    try {
+        agent.policy.set(state.pqIdentity?.contactIdB58, { clear: true });
+        showToast('Policy cleared', 'success');
+        renderAgentManage();
+    } catch (e) { showToast(e.message, 'error'); }
+};
+
+window.agentSnapshotNow = async function () {
+    const agent = _getAgentManager().peek(_agentManageId);
+    if (!agent) return;
+    try {
+        showToast('Snapshotting memory to IPFS…', 'info');
+        await agent.snapshotMemory();
+        try {
+            await agent.anchorMemory({ force: true });
+            showToast('Memory snapshotted & anchored on-chain ✓', 'success');
+        } catch (e) {
+            showToast('Snapshot on IPFS ✓ — anchor failed (fund the agent wallet): ' + e.message, 'warning');
+        }
+        renderAgentManage();
+    } catch (e) { showToast('Snapshot failed: ' + e.message, 'error'); }
+};
+
+window.agentExportSeed = function () {
+    const cfg = _getAgentManager().list().find((c) => c.contactId === _agentManageId);
+    if (!cfg) return;
+    if (!confirm('Reveal this agent\'s seed? Anyone who sees it controls the agent and its wallet permanently — there is no rotation. Continue?')) return;
+    const el = document.getElementById('agentMgSeedReveal');
+    if (!el) return;
+    // b58 for human backup; the JSON line is a ready-made Node-runtime seed file
+    // (agent/data/agent-seed.json) — same seed, same identity, same wallet there.
+    const seedBytes = b64decode(cfg.seedB64);
+    el.style.display = 'block';
+    el.innerHTML = `<div style="margin-bottom:6px;"><b style="color:#ff6688;">Backup key (base58):</b><br>${escapeHtml(b58encode(seedBytes))}</div>
+        <div><b style="color:#ff6688;">Node runtime seed file (save as data/agent-seed.json):</b><br>${escapeHtml(JSON.stringify({ seed: cfg.seedB64 }))}</div>`;
+};
+
+// Builds a copy-paste terminal command that stands up this exact agent (same seed →
+// same identity/wallet/memory) as an always-on Node process — clones the repo, writes
+// the seed + a prefilled config, installs deps, and runs it. Turns "read agent/README.md
+// and hand-edit a JSON config" into "paste this, press enter."
+function _buildNodeSetupScript(cfg) {
+    const wsRelay = API_BASE.replace(/^http/, 'ws');
+    // Bare-IP hosts in this project use a self-signed cert (see CLAUDE.md dev-relay notes);
+    // a real domain (sslip.io or otherwise) is assumed to have a valid one. Best-effort —
+    // the generated script's comment tells the user how to fix it if this guess is wrong.
+    const looksInsecure = /^\d+\.\d+\.\d+\.\d+$/.test(location.hostname);
+    const nodeConfig = {
+        seedFile: 'data/agent-seed.json',
+        relay: wsRelay,
+        insecureTLS: looksInsecure,
+        name: cfg.name,
+        character: cfg.character,
+        persona: cfg.persona || '',
+        groupReplyMode: cfg.groupReplyMode || 'mention',
+        owner: cfg.owner || '',
+        llm: {
+            provider: cfg.provider,
+            apiKey: cfg.apiKey || '',
+            model: cfg.model || '',
+            baseUrl: cfg.baseUrl || '',
+            maxTokens: 700,
+        },
+        memory: { cacheFile: 'data/agent-memory.enc', maxTurns: 40, flushMs: 60000, useIPFS: true },
+        tools: {
+            x1: true,
+            allowSigning: !!cfg.allowSigning,
+            maxXntPerTx: Number(cfg.maxXntPerTx) > 0 ? Number(cfg.maxXntPerTx) : 1,
+            allowCodeExec: false,
+            execTimeoutMs: 15000,
+            mcpServers: [],
+        },
+        verbose: false,
+    };
+    const seedFileLine = JSON.stringify({ seed: cfg.seedB64 });
+    const configJson = JSON.stringify(nodeConfig, null, 2);
+    return `mkdir -p xchat-node-agent && cd xchat-node-agent\n`
+        + `git clone --depth 1 https://github.com/Commoneffort/xChat3.git . 2>/dev/null || git pull\n`
+        + `mkdir -p data\n`
+        + `cat > data/agent-seed.json <<'EOF'\n${seedFileLine}\nEOF\n`
+        + `cat > agent/agent.config.json <<'EOF'\n${configJson}\nEOF\n`
+        + `npm install\n`
+        + `node agent/xchat-agent.js --config agent/agent.config.json`
+        + (looksInsecure ? ' --insecure' : '')
+        + `\n# If the relay uses a self-signed cert and this errors with a TLS failure, add --insecure to the line above.`;
+}
+
+window.agentNodeScript = function () {
+    const cfg = _getAgentManager().list().find((c) => c.contactId === _agentManageId);
+    if (!cfg) return;
+    if (!confirm('This generates a setup command containing this agent\'s seed and LLM API key. Anyone who sees it controls the agent, its wallet, and your API key. Continue?')) return;
+    const el = document.getElementById('agentMgNodeScriptReveal');
+    const ta = document.getElementById('agentMgNodeScriptText');
+    if (!el || !ta) return;
+    ta.value = _buildNodeSetupScript(cfg);
+    el.style.display = 'block';
+};
+
+window.agentCopyNodeScript = function () {
+    const ta = document.getElementById('agentMgNodeScriptText');
+    if (!ta || !ta.value) return;
+    ta.select();
+    navigator.clipboard?.writeText(ta.value).then(
+        () => showToast('Setup command copied — paste it in a terminal', 'success'),
+        () => showToast('Copy failed — select the text manually', 'error')
+    );
+};

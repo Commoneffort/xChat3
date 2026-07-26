@@ -24,14 +24,31 @@
 import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js';
 // deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
-import { storeMessageCid, lookupMessageArchive } from './xchat-pq-chain.js';
+// On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs
+// with a disposable, faucet-funded fee-payer derived from signPrivKey — never the real
+// wallet — so the anchor transaction's signer can't be correlated back to it even though
+// pdaSeed itself must appear in the transaction's instruction data. See
+// deriveArchiveFeePayerSeed's doc comment in xchat-pq-crypto.js for the full rationale.
+import { lookupMessageArchive } from './xchat-pq-chain.js';
 
 const IPFS_ADD_URL  = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true';
-const IPFS_CAT_URL  = 'https://vault.x1.xyz/ipfs/api/v0/cat?arg=';
 const ARCHIVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const BATCH_MSG_THRESHOLD  = 50;             // also archive if batch reaches 50 msgs
 
 let _archiveTimer = null;
+let _feePayerWarned = false;
+
+// Once per session: tell the user their archive fee-payer address ran out of funds (or the
+// one-time public faucet claim didn't go through) so they know exactly what to top up.
+// Not fatal — archiving stays IPFS-only until it's funded.
+function warnFeePayerUnfunded() {
+    if (_feePayerWarned) return;
+    _feePayerWarned = true;
+    const addr = window.xchat?.getArchiveFeePayerAddress?.();
+    if (addr && window.showToast) {
+        window.showToast(`On-chain archive backup needs funding — send a small amount of XNT to ${addr}`, 'warning', 8000);
+    }
+}
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -56,10 +73,20 @@ export async function anchorPendingCids() {
     const state = window.state;
     if (!state?.pqIdentity || !state?.wallet) return;
     const web3 = window.solanaWeb3;
-    if (!web3 || !state.walletProvider) return;
+    if (!web3) return;
 
-    const archState = loadArchiveState();
-    const contactIds = Object.keys(archState);
+    let archState = loadArchiveState();
+    let contactIds = Object.keys(archState);
+
+    // Fallback: localStorage was wiped (cookie clear / new device) without a prior
+    // clean logout, so there's nothing local to anchor from. Ask the relay for the
+    // last hint posted after each periodic archive upload — this can't recover
+    // anything the relay never saw, but it closes the gap between the last clean
+    // logout anchor and the last periodic archive on a fresh device.
+    if (contactIds.length === 0 && state.contacts?.size) {
+        archState = await fetchArchiveHintsFromRelay([...state.contacts.keys()]);
+        contactIds = Object.keys(archState);
+    }
     if (contactIds.length === 0) return;
 
     let anchored = 0;
@@ -68,27 +95,25 @@ export async function anchorPendingCids() {
         if (!local?.lastCid || !local?.seq) continue;
 
         try {
-            // Check what's currently on-chain
+            // Check what's currently on-chain (via the relay's RPC privacy proxy — never
+            // a direct call to a third-party RPC, which would expose the user's IP to it)
             const onChain = await lookupMessageArchive(
                 state.pqIdentity.pdaSeed,
                 b58decode(contactId),
-                'https://rpc.mainnet.x1.xyz',
+                `${window.API_BASE || ''}/api/rpc`,
                 web3
             );
 
             // Only anchor if local seq is ahead of on-chain
             if (onChain && onChain.seq >= local.seq) continue;
 
-            await storeMessageCid({
-                rpcUrl:        'https://rpc.mainnet.x1.xyz',
-                wallet:        state.walletProvider,
-                walletAddress: state.wallet,
-                pdaSeed:       state.pqIdentity.pdaSeed,
-                contactId:     b58decode(contactId),
-                cid:           local.lastCid,
-                seq:           local.seq,
-                web3,
+            const sig = await window.xchat.anchorArchiveCid({
+                pdaSeed:   state.pqIdentity.pdaSeed,
+                contactId: b58decode(contactId),
+                cid:       local.lastCid,
+                seq:       local.seq,
             });
+            if (!sig) { console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)} (fee payer unfunded?)`); warnFeePayerUnfunded(); continue; }
             console.log(`[Archive] Anchored pending CID on login: seq=${local.seq} for ${contactId.slice(0, 8)}`);
             anchored++;
         } catch (e) {
@@ -96,6 +121,27 @@ export async function anchorPendingCids() {
         }
     }
     if (anchored > 0) console.log(`[Archive] Anchored ${anchored} pending CID(s) on login`);
+}
+
+// Query the relay-backed archive hint for each given contactId (best-effort, parallel).
+// Returns a partial archive-state-shaped object: { [contactId]: { seq, lastCid } }.
+async function fetchArchiveHintsFromRelay(contactIds) {
+    const from = window.state?.pqIdentity?.contactIdB58;
+    if (!from) return {};
+    const result = {};
+    await Promise.allSettled(contactIds.map(async (contactId) => {
+        try {
+            const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${encodeURIComponent(from)}/${encodeURIComponent(contactId)}`);
+            if (!res.ok) return;
+            const hint = await res.json();
+            if (hint?.cid && typeof hint.seq === 'number') {
+                result[contactId] = { seq: hint.seq, lastCid: hint.cid };
+            }
+        } catch (_) {}
+    }));
+    if (Object.keys(result).length > 0)
+        console.log(`[Archive] Recovered ${Object.keys(result).length} archive hint(s) from relay`);
+    return result;
 }
 
 /**
@@ -186,25 +232,28 @@ export async function archiveConversation(contactId, opts = {}) {
     const encrypted = encryptBatch(convKey, batchObj);
     const cid = await uploadToIPFS(encrypted);
     console.log(`[Archive] Uploaded batch seq=${seq} for ${contactId.slice(0, 8)} → ${cid}`);
+    pinToRelay(cid);
 
-    // Anchor on-chain only when explicitly requested (e.g. clean logout)
-    // Periodic/threshold archives skip this to avoid wallet popup spam
+    // Anchor on-chain only when explicitly requested (e.g. clean logout) — periodic/
+    // threshold archives stay IPFS-only regardless, purely to bound how often an anchor tx
+    // fires, not for privacy reasons (the fee payer is the disposable, unlinked one below,
+    // not the real wallet — no wallet popup either way).
     if (opts.anchorOnChain) {
         const web3 = window.solanaWeb3;
-        if (!web3 || !state.walletProvider) {
+        if (!web3) {
             console.warn('[Archive] web3 not available — skipping on-chain anchor');
         } else {
-            await storeMessageCid({
-                rpcUrl:        'https://rpc.mainnet.x1.xyz',
-                wallet:        state.walletProvider,
-                walletAddress: state.wallet,
-                pdaSeed:       state.pqIdentity.pdaSeed,
-                contactId:     b58decode(contactId),
-                cid,
-                seq,
-                web3,
+            const sig = await window.xchat.anchorArchiveCid({
+                pdaSeed:   state.pqIdentity.pdaSeed,
+                contactId: b58decode(contactId),
+                cid, seq,
             });
-            console.log(`[Archive] Anchored on-chain: seq=${seq} cid=${cid}`);
+            if (sig) {
+                console.log(`[Archive] Anchored on-chain: seq=${seq} cid=${cid}`);
+            } else {
+                console.warn(`[Archive] Could not anchor seq=${seq} on-chain (fee payer unfunded?) — stays IPFS-only for now`);
+                warnFeePayerUnfunded();
+            }
         }
     } else {
         console.log(`[Archive] IPFS-only batch seq=${seq} (on-chain anchor deferred to logout)`);
@@ -217,7 +266,31 @@ export async function archiveConversation(contactId, opts = {}) {
         lastArchivedIdx:  conv.lastArchivedIdx + newMsgs.length,
     };
     saveArchiveState(archState);
+    postArchiveHint(contactId, cid, seq);
     return true;
+}
+
+// Best-effort: tell the relay the latest CID for this conversation so a fresh
+// device (or a cookie clear) can recover it via fetchArchiveHintsFromRelay() even
+// if this batch is never anchored on-chain via a clean logout. Fire-and-forget —
+// failure here must never block archiving.
+// contactId here is the CONVERSATION PARTNER's contactId (the map key/lookup target), not
+// the poster's own — the signature must be over BOTH identities and verified against the
+// POSTER's own key (from), never the partner's, or every legitimate post 401s (two different
+// people never share a signing key). See fetchArchiveHintsFromRelay's matching (from,
+// contactId) GET path below.
+async function postArchiveHint(contactId, cid, seq) {
+    try {
+        const from = window.state?.pqIdentity?.contactIdB58;
+        if (!from) return;
+        const msg = new TextEncoder().encode(`archive-hint:${from}:${contactId}:${cid}:${seq}`);
+        const sig = b64encode(await window.xchat.signNonce(msg));
+        await fetch(`${window.API_BASE || ''}/api/archive-hint`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from, contactId, cid, seq, sig }),
+        });
+    } catch (_) {}
 }
 
 /**
@@ -303,11 +376,11 @@ export async function tryRestoreFromIPFS(contactId) {
     for (const batch of batches) {
         for (const m of (batch.msgs || [])) {
             msgs.push({
-                id:      m.id,
-                time:    m.ts,
-                content: m.content,
-                type:    m.type || 'text',
-                isSent:  m.sent,
+                id:        m.id,
+                timestamp: m.ts,
+                content:   m.content,
+                type:      m.type || 'text',
+                direction: m.sent ? 'sent' : 'received',
                 ...(m.replyTo ? { replyTo: m.replyTo } : {}),
             });
         }
@@ -328,27 +401,77 @@ export async function tryRestoreFromIPFS(contactId) {
 
 // ── IPFS helpers ──────────────────────────────────────────────────────────────
 
-async function uploadToIPFS(encryptedBytes) {
-    const form = new FormData();
-    form.append('file', new Blob([encryptedBytes], { type: 'application/octet-stream' }));
+// Fallback gateway list for reads — vault.x1.xyz is still the sole upload target
+// (replacing that is a bigger change, deferred), but if it's ever unreachable,
+// reads can still succeed via a public gateway or the connected relay's own
+// pinned copy (prepended at runtime by getRelayInfo(), see xchat.js).
+const IPFS_GATEWAYS = ['https://vault.x1.xyz', 'https://ipfs.io', 'https://dweb.link'];
+
+function _currentGateways() {
+    const relayGw = window.state?.ipfsGateway;
+    return relayGw && !IPFS_GATEWAYS.includes(relayGw) ? [relayGw, ...IPFS_GATEWAYS] : IPFS_GATEWAYS;
+}
+
+// Best-effort: ask the connected relay to pin a CID we just uploaded to vault.x1.xyz.
+// Fire-and-forget — a relay with no local IPFS daemon just no-ops.
+function pinToRelay(cid) {
+    fetch(`${window.API_BASE || ''}/api/pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cid }),
+    }).catch(() => {});
+}
+
+// Default upload target is vault.x1.xyz (shared IPFS service; no local node required on the
+// relay). Opt-in 'xchat-upload-via-relay'=1 routes the (already AES-256-GCM-encrypted) archive
+// batch through the relay's own IPFS node instead, hiding the user's IP from vault. Ciphertext
+// only — no host ever sees plaintext either way.
+async function _archiveAddViaRelay(form) {
+    const res = await fetch(`${window.API_BASE || ''}/api/ipfs-add?pin=true`, { method: 'POST', body: form });
+    if (!res.ok) throw new Error(`relay add ${res.status}`);
+    const last = (await res.text()).trim().split('\n').filter(Boolean).pop();
+    const json = JSON.parse(last);
+    if (!json.Hash) throw new Error('relay add response missing Hash');
+    return json.Hash;
+}
+async function _archiveAddViaVault(form) {
     const res = await fetch(IPFS_ADD_URL, { method: 'POST', body: form });
     if (!res.ok) throw new Error(`IPFS upload failed: ${res.status}`);
     const json = await res.json();
     if (!json.Hash) throw new Error('IPFS response missing Hash');
     return json.Hash; // CIDv0 string "Qm..."
 }
+async function uploadToIPFS(encryptedBytes) {
+    const form = new FormData();
+    form.append('file', new Blob([encryptedBytes], { type: 'application/octet-stream' }));
+    let preferRelay = false;
+    try { preferRelay = localStorage.getItem('xchat-upload-via-relay') === '1'; } catch (_) {}
+    if (preferRelay) {
+        try { return await _archiveAddViaRelay(form); }
+        catch (_) { return await _archiveAddViaVault(form); }
+    }
+    return await _archiveAddViaVault(form);
+}
 
 async function fetchFromIPFS(cid) {
     const MAX_ARCHIVE_BYTES = 10 * 1024 * 1024; // 10 MB guard — prevents OOM from malicious/corrupt CIDs
-    const res = await fetch(IPFS_CAT_URL + encodeURIComponent(cid), { method: 'POST' });
-    if (!res.ok) throw new Error(`IPFS fetch failed: ${res.status} for ${cid}`);
-    const cl = res.headers.get('content-length');
-    if (cl && parseInt(cl, 10) > MAX_ARCHIVE_BYTES)
-        throw new Error(`IPFS blob too large: ${cl} bytes (max ${MAX_ARCHIVE_BYTES})`);
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_ARCHIVE_BYTES)
-        throw new Error(`IPFS blob too large: ${buf.byteLength} bytes (max ${MAX_ARCHIVE_BYTES})`);
-    return new Uint8Array(buf);
+    let lastErr;
+    for (const gateway of _currentGateways()) {
+        try {
+            const res = await fetch(`${gateway}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
+            if (!res.ok) throw new Error(`IPFS fetch failed: ${res.status} for ${cid}`);
+            const cl = res.headers.get('content-length');
+            if (cl && parseInt(cl, 10) > MAX_ARCHIVE_BYTES)
+                throw new Error(`IPFS blob too large: ${cl} bytes (max ${MAX_ARCHIVE_BYTES})`);
+            const buf = await res.arrayBuffer();
+            if (buf.byteLength > MAX_ARCHIVE_BYTES)
+                throw new Error(`IPFS blob too large: ${buf.byteLength} bytes (max ${MAX_ARCHIVE_BYTES})`);
+            return new Uint8Array(buf);
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw lastErr || new Error(`IPFS fetch failed for ${cid}`);
 }
 
 // ── Archive state (encrypted localStorage) ────────────────────────────────────

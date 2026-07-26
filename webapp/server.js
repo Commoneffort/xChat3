@@ -24,9 +24,37 @@ const TLS_KEY  = process.env.TLS_KEY  || '/tmp/xchat-key.pem';
 
 // ─── Agent registry config ────────────────────────────────────────────────────
 const AGENT_REGISTRY_FILE  = join(__dirname, '..', 'data', 'agents.json');
+
+// ─── Agent billing (XNT payment gate) ─────────────────────────────────────────
+// The payment RAIL for value-added agent services. IMPORTANT: this meters/charges
+// only for services the RELAY actually provides (currently: OPTIONAL hosted inference
+// via /api/agent/llm) — never for a user's own browser/Node agent running on their own
+// key, which the relay can't and shouldn't bill. Charging is OFF by default
+// (AGENT_BILLING_ENABLED=false, price 0): the rail exists and the meter runs, but nothing
+// is charged until the operator turns it on. See CLAUDE.md "Agent billing".
+const AGENT_BILLING_FILE      = join(__dirname, '..', 'data', 'agent-billing.json');
+const AGENT_BILLING_ENABLED   = process.env.AGENT_BILLING_ENABLED === 'true';         // default OFF — don't charge yet
+const AGENT_TREASURY          = process.env.AGENT_TREASURY || '';                     // XNT top-ups are paid here
+const AGENT_PRICE_PER_REQUEST = parseFloat(process.env.AGENT_PRICE_PER_REQUEST || '0') || 0; // XNT per hosted-LLM request
+const AGENT_HOSTED_LLM_URL    = (process.env.AGENT_HOSTED_LLM_URL || '').replace(/\/$/, ''); // OUR model endpoint (a SEPARATE box, never this relay)
+const AGENT_HOSTED_LLM_KEY    = process.env.AGENT_HOSTED_LLM_KEY || '';
+const AGENT_HOSTED_LLM_MODEL  = process.env.AGENT_HOSTED_LLM_MODEL || 'gpt-4o-mini';
 const AIRDROP_PROGRAM_ID   = process.env.AIRDROP_PROGRAM_ID  || '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
 const X1_MAINNET_RPC         = process.env.X1_MAINNET_RPC      || 'https://rpc.mainnet.x1.xyz';
 const X1_MAINNET_RPC_PUB     = process.env.X1_MAINNET_RPC      || 'https://rpc.mainnet.x1.xyz';
+// RPC_UPSTREAM: upstream node for the /api/rpc privacy proxy. Defaults to the public RPC.
+// Set to a local validator (e.g. http://localhost:8899) for zero rate-limits and to keep
+// clients' RPC queries entirely inside the operator's own infrastructure.
+const RPC_UPSTREAM           = (process.env.RPC_UPSTREAM || '').replace(/\/$/, '');
+// For BACKEND-ONLY RPC calls (never echoed to a client — faucet claims, identity PDA
+// verification, X1NS lookups, agent billing top-ups): prefer the operator's own validator
+// when configured, same as the client-facing /api/rpc proxy already does. Without this,
+// these calls hit the public RPC directly and inherit ITS rate limit independently of
+// RPC_UPSTREAM ever being set — this is what caused a real "Faucet transaction failed"
+// (public RPC 429 on getLatestBlockhash) even on a relay with a local validator running.
+// Never use this for anything returned in a public response (e.g. the /.well-known
+// manifest's identity_program.rpc) — external callers can't reach a private RPC_UPSTREAM.
+const X1_MAINNET_RPC_INTERNAL = RPC_UPSTREAM || X1_MAINNET_RPC_PUB;
 const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // mainnet
 const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
 // Official X1NS — SPL Name Service (mainnet)
@@ -74,6 +102,17 @@ const IPFS_GATEWAY_CDN = process.env.IPFS_GATEWAY || 'https://vault.x1.xyz';
 // locally — the relay becomes a real IPFS node, not just a disk cache.
 // If unset, all IPFS reads/writes go through IPFS_GATEWAY_CDN (vault.x1.xyz).
 const IPFS_API_URL     = (process.env.IPFS_API_URL || '').replace(/\/$/, '');
+
+// ─── TURN (coturn) config ──────────────────────────────────────────────────────
+// TURN_SECRET: shared secret with the coturn `use-auth-secret` static-auth-secret
+// config. Used to mint short-lived REST-API-style credentials (coturn's standard
+// ephemeral-credential mechanism) so calls can relay through this server's coturn
+// instance when direct/STUN connectivity fails (symmetric NAT). Unset = no TURN
+// server configured; calls fall back to STUN-only (may fail behind symmetric NAT).
+const TURN_SECRET  = process.env.TURN_SECRET || '';
+const TURN_DOMAIN  = process.env.TURN_DOMAIN || (process.env.RELAY_DOMAIN || '').split(':')[0];
+const TURN_PORT    = parseInt(process.env.TURN_PORT || '3478', 10);
+const TURN_TTL_SEC = 86400; // 24 hours
 // IDENTITY_SNAPSHOT_ENABLED: opt-in feature. When true, publishes a periodic
 // snapshot of {contactId, keyHash} pairs to IPFS for trustless verification.
 // Disabled by default — publishing bulk user data to public IPFS is a meaningful
@@ -206,12 +245,26 @@ async function atomicWrite(filePath, data) {
     await renameAsync(tmp, filePath);
 }
 
+// Persistence writes are whole-file JSON rewrites (O(n) in store size). Under a registration
+// burst (many users joining at once — the "many users" scaling case) the old setImmediate cadence
+// triggered one full rewrite per change. This debounce collapses all changes in a short window
+// into a single flush. Atomic-write + dirty-flag correctness is unchanged; only the cadence is
+// coalesced. Bounded crash-loss window = PERSIST_DEBOUNCE_MS (a lost identity just re-registers on
+// next connect; the queue is best-effort with a 7-day TTL + IPFS archive recovery). This is a
+// stopgap for moderate scale — the real fix for large stores is SQLite (see SCALABILITY.md).
+const PERSIST_DEBOUNCE_MS = parseInt(process.env.PERSIST_DEBOUNCE_MS || '', 10) || 750;
+const _flushTimers = new Map();
+function scheduleFlush(key, flushFn) {
+    if (_flushTimers.has(key)) return; // a flush is already pending for this store
+    _flushTimers.set(key, setTimeout(() => { _flushTimers.delete(key); flushFn(); }, PERSIST_DEBOUNCE_MS));
+}
+
 let _identitiesDirty = false;
 let _identitiesSaving = false;
 function saveIdentities() {
     _identitiesDirty = true;
     if (_identitiesSaving) return;
-    setImmediate(_flushIdentities);
+    scheduleFlush('identities', _flushIdentities);
 }
 async function _flushIdentities() {
     if (_identitiesSaving) return;
@@ -225,7 +278,7 @@ async function _flushIdentities() {
         _identitiesDirty = true;
     } finally {
         _identitiesSaving = false;
-        if (_identitiesDirty) setImmediate(_flushIdentities);
+        if (_identitiesDirty) scheduleFlush('identities', _flushIdentities);
     }
 }
 
@@ -269,6 +322,33 @@ async function _flushAgents() {
 const agentMap = loadAgents();
 console.log(`[Agents] Loaded ${agentMap.size} agent declarations`);
 
+// ─── Agent billing ledger ─────────────────────────────────────────────────────
+function loadBilling() {
+    try {
+        if (existsSync(AGENT_BILLING_FILE)) {
+            const raw = JSON.parse(readFileSync(AGENT_BILLING_FILE, 'utf8'));
+            return new Map(Object.entries(raw));
+        }
+    } catch (e) { console.warn('[Billing] load failed:', e.message); }
+    return new Map();
+}
+const agentBilling = loadBilling();   // account(base58) -> { credits, spent, requests, redeemed:[txSig...], updatedAt }
+let _billingDirty = false, _billingSaving = false;
+function saveBilling() { _billingDirty = true; if (_billingSaving) return; scheduleFlush('billing', _flushBilling); }
+async function _flushBilling() {
+    if (_billingSaving) return;
+    _billingDirty = false; _billingSaving = true;
+    try { mkdirSync(join(__dirname, '..', 'data'), { recursive: true }); await atomicWrite(AGENT_BILLING_FILE, JSON.stringify(Object.fromEntries(agentBilling))); }
+    catch (e) { console.warn('[Billing] save failed:', e.message); _billingDirty = true; }
+    finally { _billingSaving = false; if (_billingDirty) scheduleFlush('billing', _flushBilling); }
+}
+function billingAccount(a) {
+    let x = agentBilling.get(a);
+    if (!x) { x = { credits: 0, spent: 0, requests: 0, redeemed: [], updatedAt: Date.now() }; agentBilling.set(a, x); }
+    return x;
+}
+console.log(`[Billing] charging ${AGENT_BILLING_ENABLED ? 'ENABLED @ ' + AGENT_PRICE_PER_REQUEST + ' XNT/req' : 'OFF (metering only, no charge)'}; hosted model ${AGENT_HOSTED_LLM_URL ? 'configured' : 'not configured'}`);
+
 // ─── Persistent queue store ───────────────────────────────────────────────────
 
 const QUEUE_FILE = join(__dirname, '..', 'data', 'queue.json');
@@ -290,7 +370,7 @@ let _queueSaving = false;
 function saveQueues() {
     _queueDirty = true;
     if (_queueSaving) return;
-    setImmediate(_flushQueues);
+    scheduleFlush('queue', _flushQueues);
 }
 async function _flushQueues() {
     if (_queueSaving) return;
@@ -306,7 +386,7 @@ async function _flushQueues() {
         _queueDirty = true;
     } finally {
         _queueSaving = false;
-        if (_queueDirty) setImmediate(_flushQueues);
+        if (_queueDirty) scheduleFlush('queue', _flushQueues);
     }
 }
 
@@ -361,6 +441,61 @@ async function _flushNames() {
 }
 
 const namesMap = loadNames();
+
+// Relay-backed archive CID hint — closes the cross-device message recovery gap.
+// Clean logout always anchors the latest CID on-chain, so recovery from any device
+// already works for that path (see xchat-archive.js). The gap is the periodic
+// (every 10 min) IPFS-only archive batch: if localStorage is wiped (cookie clear,
+// new device) before a clean logout ever anchors it, there's nothing pointing to
+// that batch. Clients POST the CID here right after every IPFS upload so
+// anchorPendingCids() has a fallback source when localStorage is empty.
+//
+// Trust model: relay sees only contactId + a CID (a hash) + a sequence counter —
+// never message content (still AES-256-GCM encrypted, key never leaves the client)
+// and never who the conversation is with. Ed25519-signed so nobody but the owner
+// can overwrite their own hint.
+const ARCHIVE_HINTS_FILE = join(__dirname, '..', 'data', 'archive-hints.json');
+
+function loadArchiveHints() {
+    try {
+        if (existsSync(ARCHIVE_HINTS_FILE)) {
+            const raw = JSON.parse(readFileSync(ARCHIVE_HINTS_FILE, 'utf8'));
+            const map = new Map();
+            for (const [contactId, entry] of Object.entries(raw)) {
+                if (typeof contactId === 'string' && entry?.cid && typeof entry.seq === 'number')
+                    map.set(contactId, { cid: entry.cid, seq: entry.seq, ts: entry.ts || 0 });
+            }
+            if (map.size > 0) console.log(`[ArchiveHints] Loaded ${map.size} archive hint(s)`);
+            return map;
+        }
+    } catch (e) { console.warn('[ArchiveHints] Failed to load archive-hints.json:', e.message); }
+    return new Map();
+}
+
+let _archiveHintsDirty = false;
+let _archiveHintsSaving = false;
+function saveArchiveHints() {
+    _archiveHintsDirty = true;
+    if (_archiveHintsSaving) return;
+    setImmediate(_flushArchiveHints);
+}
+async function _flushArchiveHints() {
+    if (_archiveHintsSaving) return;
+    _archiveHintsDirty = false;
+    _archiveHintsSaving = true;
+    try {
+        mkdirSync(join(__dirname, '..', 'data'), { recursive: true });
+        await atomicWrite(ARCHIVE_HINTS_FILE, JSON.stringify(Object.fromEntries(archiveHintMap), null, 2));
+    } catch (e) {
+        console.warn('[ArchiveHints] Failed to save archive-hints.json:', e.message);
+        _archiveHintsDirty = true;
+    } finally {
+        _archiveHintsSaving = false;
+        if (_archiveHintsDirty) setImmediate(_flushArchiveHints);
+    }
+}
+
+const archiveHintMap = loadArchiveHints();
 
 const SITES_FILE = join(__dirname, '..', 'data', 'sites.json');
 
@@ -454,7 +589,7 @@ async function fetchX1nsOwner(name) {
             method:  'getAccountInfo',
             params:  [nameAccount.toBase58(), { encoding: 'base64', commitment: 'confirmed' }],
         }));
-        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_PUB, {
+        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
             method: 'POST', reqBody: rpcBody,
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             timeout: 8000,
@@ -640,10 +775,22 @@ async function federationKeyLookup(contactId) {
         const results = await Promise.allSettled(
             activePeerDomains.map(async (domain) => {
                 const url = `https://${domain}/api/identity/contact/${encodeURIComponent(contactId)}`;
+                // rejectUnauthorized:false is required for legitimate self-signed dev relays —
+                // that's why the response itself must carry an Ed25519 signature (below),
+                // verified independent of TLS, rather than TLS being the only integrity check.
                 const { body, statusCode } = await proxyFetch(url, { timeout: 5000, rejectUnauthorized: false });
                 if (statusCode !== 200) throw new Error(`${domain}: HTTP ${statusCode}`);
                 const data = JSON.parse(body.toString('utf8'));
                 if (!data.mlKemPubKey || !data.signPubKey) throw new Error(`${domain}: no keys`);
+                if (!data.relaySig) throw new Error(`${domain}: response not relay-signed`);
+                // Verify against the domain's OWN on-chain/TOFU-resolved pubkey — never the
+                // self-reported relaySigner field, which an attacker could forge just as
+                // easily as the rest of an unsigned response.
+                const peerPubkey = await fetchRelayPubkey(domain).catch(() => null);
+                if (!peerPubkey) throw new Error(`${domain}: could not resolve relay pubkey to verify response`);
+                const sigInput = buildIdentityContactSigningInput(contactId, data.mlKemPubKey, data.signPubKey, data.relayDomain || domain);
+                const sigOk = verifyEd25519(peerPubkey, sigInput, Buffer.from(data.relaySig, 'base64'));
+                if (!sigOk) throw new Error(`${domain}: invalid relay signature on identity response`);
                 return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: data.relayDomain || domain };
             })
         );
@@ -678,9 +825,30 @@ async function gossipNameClaim(name, contactId) {
         .filter(([, p]) => p.lastSeen && Date.now() - p.lastSeen < 15 * 60 * 1000)
         .map(([d]) => d);
     if (!activePeers.length) return;
-    const payload = JSON.stringify({ name, contactId, from_relay: RELAY_DOMAIN, claimedAt: Date.now() });
+
+    const claimedAt = Date.now();
+    const nameBytes  = Buffer.from(name, 'utf8');
+    let contactIdBytes;
+    try { contactIdBytes = b58decodeServer(contactId); } catch { return; }
+    if (contactIdBytes.length !== 32) return;
+    const senderPubkey = relayIdentity.publicKey;
+
     for (const domain of activePeers) {
         try {
+            // Signed the same way as forwardToRemoteRelay()/api/relay/inbound: fetch a
+            // one-time nonce from the peer, then bind name+contactId+claimedAt+timestamp
+            // into an Ed25519 signature so the peer can verify this really came from us.
+            const nonce     = await getOrFetchNonce(domain);
+            const timestamp = Math.floor(Date.now() / 1000);
+            const sigInput  = buildNameSyncSigningInput(nonce, nameBytes, contactIdBytes, claimedAt, timestamp);
+            const sig       = signWithRelayKey(sigInput);
+            const payload = JSON.stringify({
+                name, contactId, from_relay: RELAY_DOMAIN, claimedAt,
+                nonce:         nonce.toString('base64'),
+                sender_pubkey: senderPubkey.toString('base64'),
+                timestamp,
+                relay_sig:     sig.toString('base64'),
+            });
             await proxyFetch(`https://${domain}/api/relay/name-sync`, {
                 method: 'POST', reqBody: payload, timeout: 5000, rejectUnauthorized: false,
                 headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
@@ -693,6 +861,13 @@ async function gossipNameClaim(name, contactId) {
 // Offline message queue — keyed by contactId only
 const MSG_QUEUE_MAX = 200;
 const MSG_QUEUE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
+// Hard cap on the number of DISTINCT contactId keys in msgQueueByContact — MSG_QUEUE_MAX
+// only bounds messages per key, not the number of keys. Without this, an attacker could
+// queue for an unbounded number of fabricated (never-registered) contactIds — each a cheap
+// unauthenticated POST /api/relay — growing the in-memory Map and the persisted queue.json
+// without bound and blocking the event loop on every debounced full-Map JSON.stringify.
+const MAX_QUEUE_CONTACTS = parseInt(process.env.MAX_QUEUE_CONTACTS || '50000', 10);
+const CONTACT_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const { byContact: _qByContact } = loadQueues();
 const msgQueueByContact = _qByContact;
 console.log(`[Queue] Loaded ${msgQueueByContact.size} contact queue(s) from disk`);
@@ -964,12 +1139,16 @@ app.use((req, res, next) => {
     // Content-Security-Policy
     // 'unsafe-inline' for script-src is required for the inline importmap (no external importmap standard yet).
     // connect-src locks data exfiltration to known origins only.
+    // script-src deliberately does NOT allow any third-party CDN — every cryptographic
+    // primitive (ML-KEM, Ed25519, AES, HKDF, @solana/web3.js) is self-hosted under
+    // webapp/public/vendor/ specifically so a compromised or MITM'd CDN can never serve
+    // substituted crypto code; CSP is the enforcement backstop for that guarantee.
     res.setHeader('Content-Security-Policy', [
         "default-src 'none'",
-        "script-src 'self' 'unsafe-inline' https://esm.run https://cdn.jsdelivr.net https://esm.sh",
+        "script-src 'self' 'unsafe-inline'",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "connect-src 'self' https: wss: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz https://cdn.jsdelivr.net",
+        "connect-src 'self' https: wss: https://rpc.mainnet.x1.xyz wss://rpc.mainnet.x1.xyz https://vault.x1.xyz",
         "img-src 'self' data: blob: https:",
         "media-src blob:",
         "frame-ancestors 'none'",
@@ -1055,6 +1234,9 @@ if (!RELAY_MODE) {
     app.use('/xchat2', express.static(join(__dirname, 'public'), staticOpts));
     if (UPSTREAM_FRONTEND_URL) {
         app.get(['/', '/index.html'], (req, res) => res.redirect(302, UPSTREAM_FRONTEND_URL));
+    } else {
+        // Landing page lives at home.html; the app itself stays reachable at /index.html.
+        app.get('/', (req, res) => res.sendFile(join(__dirname, 'public', 'home.html')));
     }
     app.use(express.static(join(__dirname, 'public'), staticOpts));
 } else {
@@ -1107,7 +1289,7 @@ async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
             method: 'getAccountInfo',
             params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
         }));
-        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_PUB, {
+        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
             method: 'POST',
             reqBody: rpcBody,
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -1178,14 +1360,23 @@ app.post('/api/identity', async (req, res) => {
     // On-chain anchor verification — ensures the contactId + keys are anchored in a PDA
     // on X1 before we accept them as authoritative. Prevents agents or clients from
     // self-registering arbitrary keys without completing the on-chain registration step.
-    // Skipped for key-refresh calls (same contactId + same signPubKey already in identityMap)
-    // because the PDA was verified at initial registration.
-    if (REQUIRE_ONCHAIN_REGISTRATION && mlKemPubKey && !existing) {
+    // Skipped only for refreshes of an entry that was ITSELF already on-chain-verified
+    // (existing.onchainVerified === true) — not merely "any existing entry" (an earlier
+    // version keyed the skip off `!existing` alone, which let a caller register without
+    // mlKemPubKey first — skipping the check because mlKemPubKey was falsy — then
+    // re-register the same contactId WITH mlKemPubKey, skipping the check again because
+    // `existing` was now truthy despite the PDA never having actually been checked).
+    let onchainVerified = existing?.onchainVerified || false;
+    if (REQUIRE_ONCHAIN_REGISTRATION && !onchainVerified) {
+        if (!mlKemPubKey) {
+            return res.status(403).json({ error: 'Identity not anchored on-chain. Call xchatRegisterKey() first to create your PDA on X1.' });
+        }
         const verified = await verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey);
         if (!verified) {
             console.warn(`[Identity] Rejected ${contactId.slice(0,8)}... — no confirmed PDA on X1 (REQUIRE_ONCHAIN_REGISTRATION=true)`);
             return res.status(403).json({ error: 'Identity not anchored on-chain. Call xchatRegisterKey() first to create your PDA on X1.' });
         }
+        onchainVerified = true;
     }
     // Hard cap: prevent unbounded identityMap growth (memory exhaustion / event-loop block on serialisation)
     if (!existing && identityMap.size >= MAX_IDENTITIES) {
@@ -1201,6 +1392,7 @@ app.post('/api/identity', async (req, res) => {
         mlKemPubKey: mlKemPubKey || null,
         signPubKey,
         relayDomain: storedRelay,
+        onchainVerified,
     });
     console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${storedRelay ? ` relay:${storedRelay}` : ''}`);
     saveIdentities();
@@ -1261,6 +1453,71 @@ app.post('/api/identity/update', (req, res) => {
     saveIdentities();
     console.log(`[Identity] Updated relayDomain for ${contactId.slice(0,8)}... → ${relayDomain}`);
     res.json({ ok: true });
+});
+
+// POST /api/archive-hint — record the latest IPFS archive CID for a conversation.
+// Called fire-and-forget by the client after every periodic archive upload, so a
+// fresh device (or a cookie clear) that has nothing in localStorage can still find
+// the latest not-yet-anchored batch instead of only recovering back to the last
+// clean-logout on-chain anchor. See archiveHintMap comment above for the trust model.
+//
+// Body: { from, contactId, cid, seq, sig }
+//   from      = the POSTER's own contactId (whose key the signature is verified against)
+//   contactId = the conversation PARTNER's contactId (the lookup key) — never the same
+//               person as `from`, and critically NOT whose key verifies the signature.
+//   sig = Ed25519Sign(fromsignPrivKey, `archive-hint:${from}:${contactId}:${cid}:${seq}`)
+// Keyed by the (from, contactId) PAIR, not bare contactId — two different people both
+// archiving a conversation with the same third party must not collide on one map slot.
+app.post('/api/archive-hint', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { from, contactId, cid, seq, sig } = req.body || {};
+
+    if (!from || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(from))
+        return res.status(400).json({ error: 'Invalid from' });
+    if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
+        return res.status(400).json({ error: 'Invalid contactId' });
+    if (!cid || typeof cid !== 'string' || !/^[a-zA-Z0-9]{46,62}$/.test(cid))
+        return res.status(400).json({ error: 'Invalid CID' });
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1)
+        return res.status(400).json({ error: 'Invalid seq' });
+    if (!sig || typeof sig !== 'string') return res.status(400).json({ error: 'Missing sig' });
+
+    // Verified against the POSTER's own key (from), never the conversation partner's.
+    const identity = identityMap.get(from);
+    if (!identity?.signPubKey) return res.status(404).json({ error: 'from contactId not registered on this relay' });
+
+    const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
+    const sigBuf      = Buffer.from(sig, 'base64');
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    const msg = Buffer.from(`archive-hint:${from}:${contactId}:${cid}:${seq}`, 'utf8');
+    if (!verifyEd25519(signPubBuf, msg, sigBuf))
+        return res.status(401).json({ error: 'Invalid signature' });
+
+    // Only accept if it advances the sequence — prevents a stale/replayed hint
+    // from clobbering a newer one.
+    const hintKey = `${from}:${contactId}`;
+    const existing = archiveHintMap.get(hintKey);
+    if (existing && existing.seq >= seq) return res.json({ ok: true, skipped: true });
+
+    archiveHintMap.set(hintKey, { cid, seq, ts: Date.now() });
+    saveArchiveHints();
+    res.json({ ok: true });
+});
+
+// GET /api/archive-hint/:from/:contactId — fetch the latest archive hint the caller (from)
+// posted for a conversation with contactId. No auth beyond knowing both IDs — the CID isn't
+// sensitive (content stays AES-256-GCM encrypted client-side), and only the true poster (or
+// someone they told) would know to ask for it by this exact pair.
+app.get('/api/archive-hint/:from/:contactId', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { from, contactId } = req.params;
+    if (!from || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(from))
+        return res.status(400).json({ error: 'Invalid from' });
+    if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
+        return res.status(400).json({ error: 'Invalid contactId' });
+    const hint = archiveHintMap.get(`${from}:${contactId}`);
+    if (!hint) return res.status(404).json({ error: 'No hint' });
+    res.json(hint);
 });
 
 // POST /api/identity/claim-name — link an X1NS domain name to a xchat contactId.
@@ -1393,13 +1650,15 @@ app.get('/api/identity/resolve-name/:name', async (req, res) => {
 
 // POST /api/relay/name-sync — receive a name claim gossiped from a peer relay.
 // Called by gossipNameClaim() on the originating relay after a successful claim-name.
-// Security: only accepted from known active peers (or BOOTSTRAP_RELAY_DOMAINS).
-//   X1NS ownership was verified by the originating relay (which ran the full claim-name flow).
-//   Client-side PDA key_hash verification is the safety net — all peer-sourced entries
+// Security: signed with the same nonce + Ed25519 envelope scheme as /api/relay/inbound
+//   (buildNameSyncSigningInput + fetchRelayPubkey, on-chain-rooted). A peer cannot forge
+//   from_relay because the signature is bound to a pubkey verified against the on-chain
+//   relay PDA for that domain.
+//   Client-side PDA key_hash verification is a second safety net — all peer-sourced entries
 //   carry source:'remote' so the client always runs the on-chain check before trusting keys.
 //   Local claims are authoritative and are never overwritten by peer data.
-app.post('/api/relay/name-sync', (req, res) => {
-    const { name, contactId, from_relay, claimedAt } = req.body || {};
+app.post('/api/relay/name-sync', async (req, res) => {
+    const { name, contactId, from_relay, claimedAt, nonce, sender_pubkey, timestamp, relay_sig } = req.body || {};
 
     if (!name || typeof name !== 'string' || name.length > 64
         || !/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name.toLowerCase()))
@@ -1413,20 +1672,60 @@ app.post('/api/relay/name-sync', (req, res) => {
         return res.status(400).json({ error: 'Invalid from_relay' });
     try { if (isPrivateUrl(`https://${from_relay}/`)) return res.status(403).json({ error: 'Forbidden relay domain' }); }
     catch { return res.status(400).json({ error: 'Invalid relay domain' }); }
+    if (!nonce || !sender_pubkey || timestamp === undefined || !relay_sig)
+        return res.status(400).json({ error: 'Missing signing envelope fields' });
 
     // Rate limit per source domain (not per IP — relay traffic funnels through one IP)
     if (!nameSyncRateLimit(from_relay)) return res.status(429).json({ error: 'Rate limit exceeded' });
 
-    // Only accept from peers that are actively gossiping with us (proven recent two-way contact).
-    // NOTE: from_relay is caller-supplied and not cryptographically authenticated here —
-    // a caller knowing a valid peer domain string can pass this check. The safety nets are:
-    //   1. existing locally-claimed entries are never overwritten (!existing.peerSource guard)
-    //   2. client-side PDA key_hash check rejects any keys that don't match on-chain record
-    // Full relay signing (nonce+sig like /api/relay/inbound) should be added in a future hardening pass.
-    const peer = relayPeers.get(from_relay);
-    const isKnownPeer = (peer && peer.lastSeen && Date.now() - peer.lastSeen < 30 * 60 * 1000)
-        || BOOTSTRAP_RELAY_DOMAINS.includes(from_relay);
-    if (!isKnownPeer) return res.status(403).json({ error: 'Unknown peer relay' });
+    // Clock-skew window: ±60s, same as /api/relay/inbound.
+    if (typeof timestamp !== 'number' || !Number.isInteger(timestamp)
+        || Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 60) {
+        return res.status(400).json({ error: 'Timestamp out of range — check relay clock sync' });
+    }
+
+    // Nonce: must have been issued by us, still within the ~60s window, and not yet consumed.
+    if (!nonceConsume(nonce)) return res.status(403).json({ error: 'Invalid or expired nonce' });
+
+    const claimedPubkeyBuf = Buffer.from(sender_pubkey, 'base64');
+    if (claimedPubkeyBuf.length !== 32) return res.status(400).json({ error: 'sender_pubkey must be 32 bytes' });
+
+    // Domain-binding: sender_pubkey must match the on-chain-rooted key for from_relay —
+    // same re-attribution defense used by /api/relay/inbound.
+    let peerPubkey;
+    try {
+        peerPubkey = await fetchRelayPubkey(from_relay);
+    } catch (e) {
+        console.warn(`[X1NS] Could not fetch pubkey for ${from_relay}:`, e.message);
+        return res.status(403).json({ error: 'Cannot verify relay identity' });
+    }
+    if (!claimedPubkeyBuf.equals(peerPubkey)) {
+        console.warn(`[X1NS] sender_pubkey mismatch for ${from_relay} — possible re-attribution attempt`);
+        return res.status(403).json({ error: 'sender_pubkey does not match registered relay key' });
+    }
+
+    const sigBuf   = Buffer.from(relay_sig, 'base64');
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid signature format' });
+    const nonceBuf = Buffer.from(nonce, 'base64');
+
+    let contactIdBytes;
+    try {
+        contactIdBytes = b58decodeServer(contactId);
+        if (contactIdBytes.length !== 32) throw new Error('bad length');
+    } catch {
+        return res.status(400).json({ error: 'Cannot decode contactId' });
+    }
+
+    let sigInput;
+    try {
+        sigInput = buildNameSyncSigningInput(nonceBuf, Buffer.from(name, 'utf8'), contactIdBytes, claimedAt, timestamp);
+    } catch (e) {
+        return res.status(400).json({ error: 'Cannot build signing input: ' + e.message });
+    }
+    if (!verifyEd25519(peerPubkey, sigInput, sigBuf)) {
+        console.warn(`[X1NS] Bad relay sig from ${from_relay} for name:${name}`);
+        return res.status(403).json({ error: 'Invalid relay signature' });
+    }
 
     const normName = name.toLowerCase();
 
@@ -1469,6 +1768,17 @@ app.get('/api/x1ns/available/:name', async (req, res) => {
 // On local miss: fans out to KNOWN_RELAY_DOMAINS concurrently (federation key discovery).
 // The relayDomain field in the response tells the client (and delivery path) which relay
 // is authoritative for this contact.
+// Build the signing input for a relay's own vouched-for identity-contact response — signed
+// with the RELAY's key (not the identity's own), proving "this relay itself stored these
+// keys for this contactId," independent of TLS. See federationKeyLookup for why this
+// matters: that lookup previously trusted a plain unsigned JSON body over a connection with
+// TLS cert verification deliberately relaxed (to support legitimate self-signed dev relays),
+// which made it MITM-able in a way none of the other federation endpoints are (they're all
+// protected by an Ed25519-signed envelope, not TLS).
+function buildIdentityContactSigningInput(contactId, mlKemPubKey, signPubKey, relayDomain) {
+    return Buffer.from(`identity-contact-v1:${contactId}:${mlKemPubKey}:${signPubKey}:${relayDomain || ''}`, 'utf8');
+}
+
 app.get('/api/identity/contact/:contactId', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 120)) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(req.params.contactId)) {
@@ -1477,8 +1787,12 @@ app.get('/api/identity/contact/:contactId', async (req, res) => {
     const cid   = req.params.contactId;
     const entry = identityMap.get(cid);
     if (entry) {
+        const relaySig = entry.mlKemPubKey && entry.signPubKey
+            ? signWithRelayKey(buildIdentityContactSigningInput(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain)).toString('base64')
+            : null;
         return res.json({ contactId: cid, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey,
-                          relayDomain: entry.relayDomain || null, x1nsName: entry.x1nsName || null });
+                          relayDomain: entry.relayDomain || null, x1nsName: entry.x1nsName || null,
+                          relaySig, relaySigner: relayIdentity.publicKey.toString('base64') });
     }
     // Local miss — ask federation peers.
     // NOTE: keys from remote relays are NOT on-chain verified here.
@@ -1502,8 +1816,14 @@ setInterval(() => {
     for (const [id, f] of fileStore) if (f.expires < now) fileStore.delete(id);
 }, 5 * 60 * 1000);
 
-app.post('/api/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
-    if (!apiRateLimit(getClientIp(req), 20)) return res.status(429).json({ error: 'Rate limit exceeded' });
+// Rate-limit BEFORE express.raw() buffers the body — checking inside the handler (after the
+// body-parsing middleware already ran) means an attacker still forces the full up-to-50MB
+// buffer allocation on every request regardless of the limit, since express runs route
+// middleware in registration order before the handler itself executes.
+app.post('/api/upload',
+    (req, res, next) => apiRateLimit(getClientIp(req), 20) ? next() : res.status(429).json({ error: 'Rate limit exceeded' }),
+    express.raw({ type: '*/*', limit: '50mb' }),
+    (req, res) => {
     // Enforce total in-memory cap
     let totalMB = 0;
     for (const f of fileStore.values()) totalMB += f.data.length / (1024 * 1024);
@@ -1524,7 +1844,10 @@ app.post('/api/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) 
 const size         = req.body.length;
     const fileId       = Date.now().toString(36) + Math.random().toString(36).slice(2);
     fileStore.set(fileId, { data: req.body, mime, originalName, expires: Date.now() + FILE_TTL_MS });
-    console.log(`[File] Stored ${fileId} ${originalName} (${size} bytes)`);
+    // Strip control characters (incl. newlines) before logging — an unsanitized
+    // user-supplied filename could otherwise forge adjacent log lines.
+    const logSafeName = originalName.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200);
+    console.log(`[File] Stored ${fileId} ${logSafeName} (${size} bytes)`);
     res.json({ fileId, originalName, mimeType: mime, size, url: `/api/download/${fileId}` });
 });
 
@@ -1634,6 +1957,119 @@ app.get('/api/agents/:contactId', (req, res) => {
     res.json(agent);
 });
 
+// ─── Agent billing (XNT payment gate) ─────────────────────────────────────────
+// Rail for paid, relay-provided agent services. Charging is OFF by default — the meter
+// runs but nothing is deducted until AGENT_BILLING_ENABLED=true. See CLAUDE.md.
+
+const B58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+// GET /api/agent/pricing — what (if anything) costs, and whether hosted inference exists.
+app.get('/api/agent/pricing', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    res.json({
+        billingEnabled:      AGENT_BILLING_ENABLED,
+        currency:            'XNT',
+        pricePerRequest:     AGENT_PRICE_PER_REQUEST,
+        treasury:            AGENT_TREASURY || null,
+        hostedModelAvailable: !!AGENT_HOSTED_LLM_URL,
+        note: AGENT_BILLING_ENABLED
+            ? 'Charging is enabled for relay-provided hosted inference.'
+            : 'Charging is OFF. Bring-your-own-key agents are always free; this rail only ever bills for optional relay-hosted inference.',
+    });
+});
+
+// GET /api/agent/balance/:account — credit balance + usage for an account (base58 id/wallet).
+app.get('/api/agent/balance/:account', (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const acct = req.params.account;
+    if (!B58_RE.test(acct)) return res.status(400).json({ error: 'Invalid account' });
+    const a = agentBilling.get(acct) || { credits: 0, spent: 0, requests: 0 };
+    res.json({ account: acct, credits: a.credits, spent: a.spent, requests: a.requests });
+});
+
+// POST /api/agent/topup — { account, txSig } : verify an on-chain XNT transfer to the
+// treasury and credit the account. Idempotent per txSig (can't double-redeem).
+app.post('/api/agent/topup', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!AGENT_TREASURY) return res.status(503).json({ error: 'Top-ups not configured (no treasury set)' });
+    const { account, txSig } = req.body || {};
+    if (!B58_RE.test(account || '')) return res.status(400).json({ error: 'Invalid account' });
+    if (typeof txSig !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(txSig)) return res.status(400).json({ error: 'Invalid txSig' });
+    if (billingAccount(account).redeemed.includes(txSig)) return res.status(409).json({ error: 'Transaction already redeemed' });
+
+    try {
+        const conn = new Connection(X1_MAINNET_RPC_INTERNAL, 'confirmed');
+        const tx = await conn.getTransaction(txSig, { maxSupportedTransactionVersion: 0 });
+        if (!tx || tx.meta?.err) return res.status(400).json({ error: 'Transaction not found or failed' });
+        // Sum the lamports credited to the treasury in this tx.
+        const keys = tx.transaction.message.getAccountKeys ? tx.transaction.message.getAccountKeys().staticAccountKeys : tx.transaction.message.accountKeys;
+        const idx = keys.findIndex(k => k.toBase58() === AGENT_TREASURY);
+        if (idx < 0) return res.status(400).json({ error: 'Transaction does not pay the treasury' });
+        const delta = (tx.meta.postBalances[idx] - tx.meta.preBalances[idx]);
+        if (delta <= 0) return res.status(400).json({ error: 'No XNT received by treasury in this transaction' });
+        const xnt = delta / 1e9;
+
+        const acct = billingAccount(account);
+        acct.credits += xnt;
+        acct.redeemed.push(txSig);
+        if (acct.redeemed.length > 500) acct.redeemed = acct.redeemed.slice(-500);
+        acct.updatedAt = Date.now();
+        saveBilling();
+        res.json({ ok: true, account, credited: xnt, credits: acct.credits });
+    } catch (e) {
+        console.warn('[Billing] topup verify failed:', e.message);
+        res.status(502).json({ error: 'Could not verify transaction' });
+    }
+});
+
+// POST /api/agent/llm — OPTIONAL relay-hosted inference (the one thing this rail bills for).
+// This is the "use OUR model, no key needed" convenience — and the ONLY place charging can
+// legitimately apply, because it's a service the relay provides. The model runs on a SEPARATE
+// box (AGENT_HOSTED_LLM_URL), never on this relay. 503 until an operator configures one.
+app.post('/api/agent/llm', express.json({ limit: '256kb' }), async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!AGENT_HOSTED_LLM_URL) return res.status(503).json({ error: 'Hosted inference is not enabled on this relay. Use your own provider key, or the local Node agent.' });
+    const { account, messages, system, temperature, max_tokens, model } = req.body || {};
+    if (!B58_RE.test(account || '')) return res.status(400).json({ error: 'Invalid account' });
+    if (!Array.isArray(messages)) return res.status(400).json({ error: 'messages required' });
+
+    const acct = billingAccount(account);
+    // Billing gate — only when explicitly enabled AND a price is set.
+    if (AGENT_BILLING_ENABLED && AGENT_PRICE_PER_REQUEST > 0 && acct.credits < AGENT_PRICE_PER_REQUEST) {
+        return res.status(402).json({ error: 'Insufficient credits', needTopUp: true, pricePerRequest: AGENT_PRICE_PER_REQUEST, credits: acct.credits });
+    }
+
+    try {
+        const url = /\/chat\/completions$/.test(AGENT_HOSTED_LLM_URL) ? AGENT_HOSTED_LLM_URL : AGENT_HOSTED_LLM_URL + '/chat/completions';
+        const reqBody = Buffer.from(JSON.stringify({
+            model: model || AGENT_HOSTED_LLM_MODEL,
+            max_tokens: Math.min(max_tokens || 700, 2000),
+            temperature: typeof temperature === 'number' ? temperature : 0.6,
+            messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
+        }));
+        // Hosted model is operator-configured, not user-supplied → direct request (like the RPC upstream).
+        const headers = { 'Content-Type': 'application/json' };
+        if (AGENT_HOSTED_LLM_KEY) headers['Authorization'] = `Bearer ${AGENT_HOSTED_LLM_KEY}`;
+        const { statusCode, body } = isPrivateUrl(AGENT_HOSTED_LLM_URL)
+            ? await ipfsDaemonPost(url, { body: reqBody, headers, timeout: 60000 })
+            : await proxyFetch(url, { method: 'POST', reqBody, headers, timeout: 60000, maxBytes: 512 * 1024 });
+        if (statusCode < 200 || statusCode >= 300) return res.status(502).json({ error: `hosted model ${statusCode}` });
+
+        // Meter the successful request (charge only if enabled).
+        acct.requests += 1;
+        if (AGENT_BILLING_ENABLED && AGENT_PRICE_PER_REQUEST > 0) { acct.credits -= AGENT_PRICE_PER_REQUEST; acct.spent += AGENT_PRICE_PER_REQUEST; }
+        acct.updatedAt = Date.now();
+        saveBilling();
+
+        const data = JSON.parse(body.toString('utf8'));
+        const text = data.choices?.[0]?.message?.content || '';
+        res.json({ text, charged: AGENT_BILLING_ENABLED ? AGENT_PRICE_PER_REQUEST : 0, credits: acct.credits });
+    } catch (e) {
+        console.warn('[Billing] hosted llm failed:', e.message);
+        res.status(502).json({ error: 'Hosted inference failed' });
+    }
+});
+
 // ─── User Faucet — soft-wallet onboarding ─────────────────────────────────────
 
 // Rate limit: max 3 claims per IP per day, tracked separately from general API limits.
@@ -1682,7 +2118,7 @@ app.post('/api/faucet/claim', async (req, res) => {
         if (faucetTx.feePayer?.toBase58() !== expectedPayer)
             return res.status(400).json({ error: 'faucetTx feePayer mismatch' });
 
-        const mainnetConn = new Connection(X1_MAINNET_RPC_PUB, 'confirmed');
+        const mainnetConn = new Connection(X1_MAINNET_RPC_INTERNAL, 'confirmed');
         // Fetch a fresh blockhash BEFORE signing so the relay co-signs a valid, current tx.
         // Prevents clients from submitting stale/expired blockhashes to waste relay co-signs.
         const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
@@ -1713,8 +2149,12 @@ app.post('/api/faucet/claim', async (req, res) => {
         res.json({ ok: true, faucetTxSig });
 
     } catch (e) {
+        // Log the real error server-side only — e.message here can originate from
+        // @solana/web3.js (simulation logs, program error labels, RPC connectivity
+        // details) and shouldn't be echoed to the client, unlike most other catch blocks
+        // in this file which already return a generic message for the same reason.
         console.error('[Faucet] claim error:', e.message);
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Faucet transaction failed' });
     }
 });
 
@@ -1723,6 +2163,7 @@ app.post('/api/faucet/claim', async (req, res) => {
 // GET /.well-known/xchat-agent.json — machine-readable onboarding for AI agents.
 // Advertises endpoints, required crypto, airdrop program address, and quickstart steps.
 app.get('/.well-known/xchat-agent.json', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     // PUBLIC_URL must be set by the operator when behind a reverse proxy.
     // Fallback: use req.headers.host (already validated by the HTTP layer) + TLS detection.
     // X-Forwarded-Host is NOT trusted here — it is attacker-controlled and could redirect
@@ -1806,9 +2247,14 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
 
 // ─── Per-IP rate limiters ─────────────────────────────────────────────────────
 
-// General API rate map (relay, bookmarks, etc.)
+// General API rate map (relay, bookmarks, etc.). Configurable via env — group chats'
+// pairwise fan-out means one group message now fires N concurrent /api/relay calls from
+// the same sender IP, on top of the ~23 other endpoints sharing this same budget, so the
+// old fixed 120/min default was too easy to exhaust during normal group use (NAT users
+// sharing an IP make this worse — see also INBOUND_RATE_LIMIT's federation counterpart).
+const API_RATE_LIMIT_PER_MIN = parseInt(process.env.API_RATE_LIMIT_PER_MIN || '', 10) || 400;
 const apiRateMap = new Map();
-function apiRateLimit(ip, limitPerMin = 120) {
+function apiRateLimit(ip, limitPerMin = API_RATE_LIMIT_PER_MIN) {
     const now = Date.now();
     let e = apiRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; apiRateMap.set(ip, e); }
@@ -1838,7 +2284,15 @@ function nameSyncRateLimit(domain, limitPerMin = 30) {
     e.count++;
     return e.count <= limitPerMin;
 }
-function signalRateLimit(ip, limitPerMin = 30) {
+// WebRTC is bursty: a single video call emits an offer/answer plus 10–30+ ICE candidates PER
+// SIDE (host + server-reflexive + relay, audio + video), and group calls multiply that by the
+// number of peers. The old 30/min cap was routinely exceeded mid-negotiation, and because
+// sendSignal (xchat-calls.js) is fire-and-forget it never saw the 429 — dropped candidates/answers
+// silently broke the connection ("the other user isn't getting the confirmation, then they
+// disconnect; sometimes it works"). /api/signal is Ed25519-authenticated (caller must own the
+// 'from' contactId), so a high limit is safe. Configurable via SIGNAL_RATE_LIMIT_PER_MIN.
+const SIGNAL_RATE_LIMIT_PER_MIN = parseInt(process.env.SIGNAL_RATE_LIMIT_PER_MIN || '', 10) || 400;
+function signalRateLimit(ip, limitPerMin = SIGNAL_RATE_LIMIT_PER_MIN) {
     const now = Date.now();
     let e = signalRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; signalRateMap.set(ip, e); }
@@ -1993,6 +2447,30 @@ function buildRelaySigningInput(nonceBuf, blobHash, senderPubkey, to, hop, times
     const hopBuf = Buffer.alloc(1); hopBuf.writeUInt8(hop & 0xff);
     const tsBuf  = Buffer.alloc(4); tsBuf.writeUInt32BE(timestamp >>> 0);
     return Buffer.concat([verBuf, nonceBuf, blobHash, senderPubkey, lenBuf, toBytes, hopBuf, tsBuf]);
+}
+
+// Build the canonical signing input for X1NS name-sync gossip (relay-to-relay).
+// Same tamper-binding approach as buildRelaySigningInput: every field a peer could
+// forge (name, contactId, claim time) is bound into the signature along with a
+// fresh nonce + timestamp for replay protection.
+//
+// Layout — concatenated bytes, passed directly to Ed25519 sign/verify:
+//   version    [ 1 byte ] — XCFP_VERSION
+//   nonce      [32 bytes] — random challenge issued by the receiving relay
+//   name_len   [ 1 byte ] — byte length of the name (max 64)
+//   name_bytes [N bytes ] — X1NS name, UTF-8 (e.g. "alice.x1")
+//   contactId  [32 bytes] — raw contactId bytes (base58-decoded)
+//   claimed_at [ 8 bytes] — u64 big-endian Unix ms
+//   timestamp  [ 4 bytes] — u32 big-endian Unix seconds
+function buildNameSyncSigningInput(nonceBuf, nameBytes, contactIdBytes, claimedAt, timestamp) {
+    if (nonceBuf.length !== 32)      throw new Error('nonce must be 32 bytes');
+    if (contactIdBytes.length !== 32) throw new Error('contactId must be 32 bytes');
+    if (nameBytes.length > 64)       throw new Error('name too long for signing envelope');
+    const verBuf   = Buffer.alloc(1); verBuf.writeUInt8(XCFP_VERSION);
+    const lenBuf   = Buffer.alloc(1); lenBuf.writeUInt8(nameBytes.length);
+    const claimBuf = Buffer.alloc(8); claimBuf.writeBigUInt64BE(BigInt(Math.floor(claimedAt) || 0));
+    const tsBuf    = Buffer.alloc(4); tsBuf.writeUInt32BE(timestamp >>> 0);
+    return Buffer.concat([verBuf, nonceBuf, lenBuf, nameBytes, contactIdBytes, claimBuf, tsBuf]);
 }
 
 // Build the canonical signing input for site-announce / replicated-notice envelopes.
@@ -2387,6 +2865,13 @@ app.post('/api/relay', async (req, res) => {
     if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { to, toRelay: _toRelayHint, ...payload } = req.body; // toRelay is a routing hint only — strip before forwarding
     if (!to) return res.status(400).json({ error: 'Missing to' });
+    // Unlike /api/relay/inbound, this endpoint requires no sender authentication at all —
+    // without a format check, an attacker can queue pq_message payloads for an unbounded
+    // number of fabricated (never-registered) contactIds, growing msgQueueByContact/queue.json
+    // without bound (see MAX_QUEUE_CONTACTS below for the matching key-count cap).
+    if (typeof to !== 'string' || !CONTACT_ID_RE.test(to)) {
+        return res.status(400).json({ error: 'Invalid to field' });
+    }
 
     const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1 /* OPEN */) {
@@ -2397,11 +2882,16 @@ app.post('/api/relay', async (req, res) => {
         return res.json({ ok: true, delivered: true });
     }
 
-    if (payload.type === 'pq_message') {
+    if (payload.type === 'pq_message' || payload.type === 'delivery_ack') {
         // Check if recipient is on a remote relay — forward instead of queuing.
         // remoteKeyCache holds entries for contacts discovered via federation lookup.
         // toRelay hint: client includes this when it fetched keys directly (e.g. bob@relay format),
         // bypassing server-side federation lookup, so remoteKeyCache may be empty.
+        // delivery_ack rides the same federation path as pq_message — without this, an ack
+        // for a cross-relay message could never reach the original sender at all (it isn't
+        // pq_message, so it wouldn't otherwise get a federation lookup), making the sender's
+        // ack-timeout retry (see xchat.js sendDurableEnvelope) fire on every single cross-relay
+        // send even when delivery actually succeeded fine.
         const identity  = identityMap.get(to) || remoteKeyCache.get(to);
         // toRelayHint is only trusted if it matches a known/cached relay — prevents SSRF where
         // an attacker-supplied domain causes the relay to make outbound requests to arbitrary hosts.
@@ -2427,11 +2917,19 @@ app.post('/api/relay', async (req, res) => {
         if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
             const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
             if (forwarded) return res.json({ ok: true, delivered: true, forwarded: true });
-            console.warn(`[Federation] Forward to ${homeRelay} failed, queuing locally`);
+            console.warn(`[Federation] Forward to ${homeRelay} failed${payload.type === 'pq_message' ? ', queuing locally' : ''}`);
+        }
+
+        if (payload.type !== 'pq_message') {
+            // Acks aren't durable — no local queue fallback. A lost ack isn't catastrophic:
+            // the sender's own ack-timeout retry already covers it, no need to also queue.
+            return res.json({ ok: true, delivered: false, queued: false });
         }
 
         const queue = msgQueueByContact.get(to) || [];
-        if (queue.length < MSG_QUEUE_MAX) {
+        if (!msgQueueByContact.has(to) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
+            console.warn(`[Queue] At capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping for cid:${to.slice(0,8)}...`);
+        } else if (queue.length < MSG_QUEUE_MAX) {
             queue.push({ ...payload, queuedAt: Date.now() });
             msgQueueByContact.set(to, queue);
             saveQueues();
@@ -3639,7 +4137,7 @@ app.get('/x1dns/:domain', async (req, res) => {
     // Prevent third-party site scripts from accessing the relay's own origin cookies/API.
     // allow-same-origin is intentionally omitted — the hosted page runs in a null origin,
     // so fetch('/api/...') from inline scripts will be cross-origin and blocked by CORS.
-    res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox");
+    res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");
     res.send(html);
 });
 
@@ -3674,6 +4172,13 @@ app.get('/x1dns/:domain/*', async (req, res) => {
             res.setHeader('Content-Type',  getMime(filepath));
             res.setHeader('Cache-Control', 'public, max-age=86400');
             res.setHeader('X-CDN-Cache',   'HIT-VERIFIED');
+            // Same sandbox as the bare-domain route above — MUST be applied to every file in
+            // a hosted site, not just the root. Without it, any sub-page (or even index.html
+            // reached with an explicit filename) renders at the real relay origin instead of
+            // an opaque one, with full access to localStorage (including the plaintext
+            // soft-wallet seed pre-passkey) and the ability to call /api/* as the visitor —
+            // reachable via nothing but publishing a site and sharing a link.
+            res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");
             return res.send(data);
         } catch (_) { /* fall through */ }
     }
@@ -3709,6 +4214,9 @@ app.get('/x1dns/:domain/*', async (req, res) => {
 
     res.setHeader('Content-Type',  getMime(filepath));
     res.setHeader('Cache-Control', 'public, max-age=3600');
+    // See the identical comment on the CDN-cache-hit branch above — every response from this
+    // route needs the sandbox, not just the bare-domain route.
+    res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");
     res.send(fileData);
 });
 
@@ -3717,6 +4225,7 @@ app.get('/x1dns/:domain/*', async (req, res) => {
 // /x1-bootstrap/* serves resolver static assets (resolver.js, service-worker.js, etc.)
 
 app.get('/x1/:domain', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const bootstrapIndex = join(__dirname, '..', 'x1-bootstrap', 'index.html');
     if (existsSync(bootstrapIndex)) return res.sendFile(bootstrapIndex);
     res.status(404).send('x1-bootstrap not found');
@@ -3754,7 +4263,56 @@ app.get('/api/relay/info', (req, res) => {
         cacheHitRate:           totalRequests > 0 ? Math.round(cacheHits / totalRequests * 1000) / 1000 : null,
         gossipAnnouncementsSeen,
         faucetPayer: faucetPayerKeypair ? faucetPayerKeypair.publicKey.toBase58() : null,
+        ipfsGateway: IPFS_GATEWAY_CDN,
     });
+});
+
+// POST /api/pin — re-pin a client-uploaded CID (message archive batch or file) to this
+// relay's local IPFS daemon. No auth required — CIDs are public/content-addressed by
+// design, and pinning someone else's CID costs only disk, not trust. No-op (but still
+// 200) if this relay doesn't run a local daemon (IPFS_API_URL unset).
+app.post('/api/pin', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { cid } = req.body || {};
+    if (!cid || typeof cid !== 'string' || !/^[a-zA-Z0-9]{46,62}$/.test(cid)) {
+        return res.status(400).json({ error: 'Invalid CID' });
+    }
+    if (!IPFS_API_URL) return res.json({ ok: true, pinned: false, reason: 'no local IPFS daemon' });
+    ipfsDaemonPost(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`)
+        .catch(() => {}); // fire-and-forget — pin failure is non-fatal
+    res.json({ ok: true, pinned: true });
+});
+
+// POST /api/ipfs-add — relay-proxied IPFS upload (IP-privacy).
+// Streams a client's multipart upload to the relay's LOCAL Kubo daemon instead of the client
+// POSTing straight to vault.x1.xyz — so the client's IP is never exposed to the IPFS gateway.
+// Content stays E2E-encrypted client-side before it ever reaches here (messages, files, archives
+// are AES-256-GCM'd; the relay only ever sees ciphertext), so this adds no plaintext exposure —
+// it only removes a third-party IP leak. Returns Kubo's native ndjson add response unchanged, so
+// clients parse it exactly as they did the vault.x1.xyz response.
+// Only `pin` and `wrap-with-directory` query params are forwarded (allowlist). No-op (503) if the
+// relay has no local daemon, so the client falls back to its direct upload path.
+// Rate-limit BEFORE express.raw() buffers the body — same reasoning as /api/upload above.
+app.post('/api/ipfs-add',
+    (req, res, next) => apiRateLimit(getClientIp(req), 30) ? next() : res.status(429).json({ error: 'Rate limit exceeded' }),
+    express.raw({ type: '*/*', limit: '60mb' }),
+    async (req, res) => {
+    if (!IPFS_API_URL) return res.status(503).json({ error: 'no local IPFS daemon' });
+    const ct = req.headers['content-type'] || '';
+    if (!/^multipart\/form-data/i.test(ct)) return res.status(400).json({ error: 'expected multipart/form-data' });
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: 'empty body' });
+    const q = new URLSearchParams();
+    q.set('pin', req.query.pin === 'false' ? 'false' : 'true');
+    if (req.query['wrap-with-directory'] === 'true') q.set('wrap-with-directory', 'true');
+    try {
+        const { statusCode, body } = await ipfsDaemonPost(
+            `${IPFS_API_URL}/api/v0/add?${q.toString()}`,
+            { body: req.body, headers: { 'Content-Type': ct }, timeout: 120000 }
+        );
+        res.status(statusCode).type('application/x-ndjson').send(body);
+    } catch (e) {
+        res.status(502).json({ error: 'IPFS add failed' });
+    }
 });
 
 // GET /api/relay/stats — accounting counters for relay reward hooks + monitoring.
@@ -3997,13 +4555,23 @@ app.post('/api/relay/inbound', async (req, res) => {
         return res.status(403).json({ error: 'Invalid relay signature' });
     }
 
-    // Parse blob — must be a valid pq_message
+    // Parse blob — must be a valid pq_message, delivery_ack, or call_signal.
+    // delivery_ack was added to forwardToRemoteRelay's outbound side (see /api/relay above)
+    // so an ack for a cross-relay message could find its way back to the original sender —
+    // but this inbound accept-list was never updated to match, so every single delivery_ack
+    // forwarded here was rejected with a 400 (visible as "[Federation] Forward to X returned
+    // 400" in the sender relay's logs), which silently broke the ack round-trip for every
+    // cross-relay conversation: the sender's own ack-timeout retry logic in
+    // sendDurableEnvelope (xchat.js) would fire on every message even when delivery itself
+    // had actually succeeded fine. call_signal is new here too — see /api/signal above, which
+    // previously had no federation forwarding at all, so a call to/from someone on a
+    // different relay never reached them, silently, with no error surfaced anywhere.
     let payload;
     try {
         payload = JSON.parse(Buffer.from(blob, 'base64').toString('utf8'));
     } catch { return res.status(400).json({ error: 'Invalid blob encoding' }); }
-    if (payload.type !== 'pq_message') {
-        return res.status(400).json({ error: 'Only pq_message type accepted on inbound' });
+    if (payload.type !== 'pq_message' && payload.type !== 'delivery_ack' && payload.type !== 'call_signal') {
+        return res.status(400).json({ error: 'Only pq_message, delivery_ack, or call_signal accepted on inbound' });
     }
 
     // Deliver or queue — same logic as /api/relay but no further forwarding (hop already counted)
@@ -4014,7 +4582,19 @@ app.post('/api/relay/inbound', async (req, res) => {
         return res.json({ ok: true, delivered: true });
     }
 
+    if (payload.type !== 'pq_message') {
+        // Neither acks nor call signals are durable — same as /api/relay/api/signal, no local
+        // queue fallback. A lost ack isn't catastrophic (sender's retry covers it); a stale
+        // call invite/ICE candidate arriving minutes later would be actively wrong, not just late.
+        console.log(`[Federation] Recipient offline for ${payload.type}, dropping (not queued): cid:${to.slice(0,8)}...`);
+        return res.json({ ok: true, delivered: false, queued: false });
+    }
+
     const queue = msgQueueByContact.get(to) || [];
+    if (!msgQueueByContact.has(to) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
+        console.warn(`[Federation] Queue at capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping inbound for cid:${to.slice(0,8)}...`);
+        return res.json({ ok: true, delivered: false, queued: false });
+    }
     if (queue.length < MSG_QUEUE_MAX) {
         queue.push({ ...payload, queuedAt: Date.now() });
         msgQueueByContact.set(to, queue);
@@ -4027,11 +4607,42 @@ app.post('/api/relay/inbound', async (req, res) => {
     res.json({ ok: true, delivered: false, queued: false });
 });
 
+// GET /api/turn-credentials — issue short-lived TURN credentials for WebRTC calls.
+// Uses coturn's standard REST API ephemeral-credential scheme (the same mechanism
+// coturn's own turnserver.conf `use-auth-secret` expects): the username embeds an
+// expiry timestamp, and the password is an HMAC-SHA1 of that username under the
+// secret shared with coturn (TURN_SECRET). No per-user identity is embedded —
+// call signaling is already authenticated separately (see /api/signal below).
+//
+// Self-hosting our own TURN server (instead of a third-party TURN provider) keeps
+// call-relay traffic off of a service the user doesn't control, matching this
+// project's decentralization/privacy stance the same way self-hosted STUN would.
+//
+// Returns { urls: [] } (no error) if TURN_SECRET isn't configured — calls just
+// fall back to STUN-only, same as before this endpoint existed.
+app.get('/api/turn-credentials', (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    if (!TURN_SECRET || !TURN_DOMAIN) return res.json({ urls: [] });
+
+    const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_SEC}:xchat`;
+    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+
+    res.json({
+        urls: [
+            `turn:${TURN_DOMAIN}:${TURN_PORT}?transport=udp`,
+            `turn:${TURN_DOMAIN}:${TURN_PORT}?transport=tcp`,
+        ],
+        username,
+        credential,
+        ttl: TURN_TTL_SEC,
+    });
+});
+
 // ─── Call signaling — Ed25519 authenticated ────────────────────────────────────
 // Caller must prove ownership of 'from' contactId to prevent signal spoofing,
 // forged call invitations, and unauthenticated STUN IP extraction from recipients.
 
-app.post('/api/signal', (req, res) => {
+app.post('/api/signal', async (req, res) => {
     if (!signalRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { from, to, signal, sig, timestamp } = req.body;
     if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
@@ -4053,17 +4664,104 @@ app.post('/api/signal', (req, res) => {
     if (!verifyEd25519(pubBuf, message, sigBuf)) return res.status(401).json({ error: 'Signal signature invalid' });
 
     const ws = wsClientsByContact.get(to);
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'call_signal', from, signal }));
-    res.json({ ok: true });
+    if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'call_signal', from, signal }));
+        return res.json({ ok: true, delivered: true });
+    }
+
+    // Recipient isn't connected to this relay — was previously a silent no-op (still returned
+    // ok:true even though the signal was just dropped on the floor), which is exactly why a
+    // call to/from someone on a different relay rang, or connected, for neither party: unlike
+    // /api/relay, this endpoint had no federation-forwarding logic at all. Mirrors /api/relay's
+    // own home-relay lookup (identityMap/remoteKeyCache, fresh federationKeyLookup if stale)
+    // and forwards via the same /api/relay/inbound channel used for pq_message/delivery_ack —
+    // call_signal is now a third accepted type there (see above), delivered with the exact
+    // same { type:'call_signal', from, signal } shape a local delivery already used, so no
+    // client-side change was needed to receive it. Not queued if the recipient relay's client
+    // is also offline there — a stale call invite arriving minutes later would be actively
+    // wrong, not just late (same reasoning as why delivery_ack itself isn't durably queued).
+    const identity = identityMap.get(to) || remoteKeyCache.get(to);
+    let homeRelay = identity?.relayDomain;
+    if ((!homeRelay || homeRelay === RELAY_DOMAIN) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
+        const remote = await federationKeyLookup(to);
+        if (remote?.relayDomain && remote.relayDomain !== RELAY_DOMAIN) {
+            homeRelay = remote.relayDomain;
+            if (identity) identity.relayDomain = remote.relayDomain;
+        }
+    }
+    if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
+        const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal }, 1);
+        return res.json({ ok: true, delivered: forwarded });
+    }
+    res.json({ ok: true, delivered: false });
 });
 
 // ─── Privacy proxy ────────────────────────────────────────────────────────────
 
-function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0, rejectUnauthorized = true, maxBytes = 0 } = {}) {
-    if (_depth > 5) return Promise.reject(new Error('too many redirects'));
-    if (isPrivateUrl(url)) return Promise.reject(new Error('forbidden'));
+// Classify a *resolved* IP address (v4 or v6) as private/internal. Unlike isPrivateUrl,
+// which only pattern-matches the hostname string, this inspects an actual IP returned by
+// DNS resolution — the only reliable way to stop SSRF via a public hostname whose A/AAAA
+// record points at loopback, link-local (cloud metadata 169.254.169.254), RFC-1918, CGNAT,
+// or IPv6 ULA. Fail closed: any address we can't confidently classify as public is rejected.
+function isPrivateIp(ip) {
+    if (typeof ip !== 'string') return true;
+    let addr = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]; // strip brackets + IPv6 zone id
+    const v4mapped = addr.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (v4mapped) addr = v4mapped[1];
+    if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(addr)) {
+        const p = addr.split('.').map(Number);
+        if (p.some(o => !Number.isInteger(o) || o < 0 || o > 255)) return true;
+        const [a, b] = p;
+        if (a === 0)                         return true; // 0.0.0.0/8 "this host"
+        if (a === 10)                        return true; // RFC-1918
+        if (a === 127)                       return true; // loopback
+        if (a === 169 && b === 254)          return true; // link-local + cloud metadata
+        if (a === 172 && b >= 16 && b <= 31) return true; // RFC-1918
+        if (a === 192 && b === 168)          return true; // RFC-1918
+        if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+        if (a === 192 && b === 0)            return true; // 192.0.0.0/24 IETF protocol assignments
+        if (a >= 224)                        return true; // multicast + reserved (224.0.0.0+)
+        return false;
+    }
+    if (addr.includes(':')) {
+        if (addr === '::1' || addr === '::')  return true; // loopback / unspecified
+        if (addr.startsWith('fe80'))          return true; // link-local
+        if (addr.startsWith('fec0'))          return true; // deprecated site-local
+        if (/^f[cd][0-9a-f]{2}:/.test(addr))  return true; // unique-local fc00::/7
+        if (/^::(?:\d|$)/.test(addr))         return true; // ::/96-ish embedded IPv4 / unspecified
+        return false;
+    }
+    return true; // not an IP literal we understand → deny
+}
+
+// Resolve a hostname to a single public IP, rejecting if the name is unresolvable or ANY
+// resolved address is private/internal. Returns { address, family } to pin the socket to,
+// so the subsequent connect can't be re-resolved to a different (private) IP — closing the
+// DNS-rebinding TOCTOU between this check and the actual connection.
+async function resolvePublicIp(hostname) {
+    let results;
+    try {
+        results = await dns.lookup(hostname, { all: true, verbatim: true });
+    } catch {
+        throw new Error('DNS resolution failed');
+    }
+    if (!results.length) throw new Error('DNS resolution empty');
+    for (const r of results) {
+        if (isPrivateIp(r.address)) throw new Error('forbidden');
+    }
+    return { address: results[0].address, family: results[0].family };
+}
+
+async function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBody = null, _depth = 0, rejectUnauthorized = true, maxBytes = 0 } = {}) {
+    if (_depth > 5) throw new Error('too many redirects');
+    if (isPrivateUrl(url)) throw new Error('forbidden');
+    const parsed = new URL(url);
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('forbidden protocol');
+    // Resolve + validate the hostname's real IPs, then pin the connection to a vetted address.
+    // This is what actually stops SSRF via a public hostname that resolves to a private IP
+    // (the isPrivateUrl string check above cannot see resolved addresses).
+    const pinned = await resolvePublicIp(parsed.hostname);
     return new Promise((resolve, reject) => {
-        const parsed = new URL(url);
         const mod = parsed.protocol === 'https:' ? httpsModule : http;
         const opts = {
             hostname: parsed.hostname,
@@ -4072,6 +4770,16 @@ function proxyFetch(url, { timeout = 10000, headers = {}, method = 'GET', reqBod
             method,
             headers: { 'User-Agent': 'Mozilla/5.0 (compatible; xChat-Privacy-Proxy/1.0)', ...headers },
             timeout,
+            // Pin the socket to the pre-validated IP so the OS resolver can't hand us a
+            // different (private) address at connect time. TLS cert validation + SNI still
+            // use parsed.hostname (unchanged), so certificate checks are unaffected.
+            servername: parsed.hostname,
+            // Honor both lookup callback forms: Node's Happy-Eyeballs (autoSelectFamily,
+            // default-on in Node 20+) calls with { all: true } and expects an array;
+            // the classic path expects (err, address, family).
+            lookup: (_h, o, cb) => (o && o.all)
+                ? cb(null, [{ address: pinned.address, family: pinned.family }])
+                : cb(null, pinned.address, pinned.family),
             // Federation calls between relays may use self-signed certs; identity is
             // verified via Ed25519 challenge-response, not TLS chain-of-trust.
             rejectUnauthorized,
@@ -4137,6 +4845,80 @@ function isPrivateUrl(url) {
         return false;
     } catch { return true; }
 }
+
+// ─── Relay-proxied JSON-RPC (IP-privacy) ───────────────────────────────────────
+// POST /api/rpc — forward a read/broadcast JSON-RPC call to X1 mainnet on the client's
+// behalf so the client's IP is never exposed to the RPC provider. Only the relay's IP
+// reaches rpc.mainnet.x1.xyz. The relay is already trusted (it relays the user's traffic
+// and sees their IP by connection); this endpoint moves the *RPC provider* out of the
+// user's IP-exposure surface, which is one of the biggest remaining passive-dedanonymisation
+// leaks (the chain is public regardless, but linking an on-chain query/broadcast to a
+// source IP is exactly what this prevents).
+//
+// Method allowlist: only the calls the client legitimately makes (account/identity/name
+// lookups + payment send/confirm). No admin/subscription/config methods are forwarded.
+// Batch requests are supported (web3.js uses them); every element must be allowlisted.
+const RPC_ALLOWED_METHODS = new Set([
+    'getAccountInfo', 'getMultipleAccounts', 'getBalance', 'getLatestBlockhash',
+    'isBlockhashValid', 'getSignatureStatuses', 'getSignatureStatus', 'sendTransaction',
+    'simulateTransaction', 'getFeeForMessage', 'getMinimumBalanceForRentExemption',
+    'getSlot', 'getBlockHeight', 'getEpochInfo', 'getVersion', 'getGenesisHash',
+    'getTransaction', 'getSignaturesForAddress', 'getTokenAccountBalance',
+    'getTokenAccountsByOwner', 'getRecentPrioritizationFees',
+    'getProgramAccounts', // constrained below: must carry a dataSize filter
+]);
+// getProgramAccounts without a dataSize filter can scan a program's entire account
+// space (huge responses, heavy upstream load). Agents use it for XDEX pool discovery
+// (dataSize 637) — require a bounded dataSize filter on every call.
+function isAllowedProgramAccountsCall(c) {
+    const cfg = c.params?.[1];
+    const filters = Array.isArray(cfg?.filters) ? cfg.filters : [];
+    return filters.some((f) => Number.isFinite(f?.dataSize) && f.dataSize > 0 && f.dataSize <= 4096);
+}
+const rpcProxyRateMap = new Map();
+function rpcProxyRateLimit(ip) {
+    const now = Date.now();
+    let e = rpcProxyRateMap.get(ip);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; rpcProxyRateMap.set(ip, e); }
+    e.count++;
+    return e.count <= 600; // generous — payment polling + lookups are chatty
+}
+app.post('/api/rpc', async (req, res) => {
+    if (!rpcProxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const body = req.body;
+    const calls = Array.isArray(body) ? body : [body];
+    if (!calls.length || calls.length > 20) return res.status(400).json({ error: 'Invalid batch size' });
+    for (const c of calls) {
+        if (!c || typeof c !== 'object' || typeof c.method !== 'string' || !RPC_ALLOWED_METHODS.has(c.method)) {
+            return res.status(403).json({ error: `Method not allowed: ${c?.method}` });
+        }
+        if (c.method === 'getProgramAccounts' && !isAllowedProgramAccountsCall(c)) {
+            return res.status(403).json({ error: 'getProgramAccounts requires a dataSize filter (max 4096)' });
+        }
+    }
+    try {
+        const reqBody = Buffer.from(JSON.stringify(body));
+        const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+        let statusCode, respBody;
+        // RPC_UPSTREAM lets the operator point at their own validator (e.g. http://localhost:8899).
+        // A local node means zero provider rate-limits AND the strongest privacy — the RPC query
+        // never leaves the operator's own infrastructure. When it's a private/loopback address we
+        // use a direct request (bypassing the SSRF guard, exactly like ipfsDaemonPost for the local
+        // IPFS daemon) because RPC_UPSTREAM is operator-configured, never user-supplied.
+        if (RPC_UPSTREAM && isPrivateUrl(RPC_UPSTREAM)) {
+            const r = await ipfsDaemonPost(RPC_UPSTREAM, { body: reqBody, headers, timeout: 15000 });
+            statusCode = r.statusCode; respBody = r.body;
+        } else {
+            const r = await proxyFetch(RPC_UPSTREAM || X1_MAINNET_RPC_PUB, {
+                method: 'POST', reqBody, headers, timeout: 15000, maxBytes: 4 * 1024 * 1024,
+            });
+            statusCode = r.statusCode; respBody = r.body;
+        }
+        res.status(statusCode).type('application/json').send(respBody);
+    } catch (e) {
+        res.status(502).json({ error: 'RPC upstream failed' });
+    }
+});
 
 const TRACKING_PARAMS = ['utm_source','utm_medium','utm_campaign','utm_term','utm_content',
     'fbclid','gclid','gclsrc','dclid','msclkid','twclid','mc_eid','ml_subscriber',
@@ -4278,8 +5060,47 @@ const pendingChallenges = new Map();
 const wsConnectionsByIp = new Map(); // ip → count
 const WS_MAX_PER_IP = 20;
 
+// Legitimate client→server WS traffic is essentially just the one auth_response frame at
+// connection time — actual message content goes through POST /api/relay, not over the WS
+// itself. There is no reason for a real client to send more than a handful of frames/sec
+// after that, so this budget is deliberately tight; anything beyond it is abuse. Without
+// maxPayload, the ws v8 default is 100MB per frame — enough for one authenticated (real,
+// registered) client to force repeated large JSON.parse calls on the event loop
+// indefinitely, a CPU/GC DoS distinct from the connection-count limit below (which only
+// caps concurrent connections, not throughput on one already-open socket).
+const WS_MAX_PAYLOAD_BYTES = 262144; // 256KB — generous for a pq_message envelope, far below abuse territory
+const WS_MSG_RATE_LIMIT = 20;
+const WS_MSG_RATE_WINDOW_MS = 10000;
+
 function attachWss(server) {
-    const wss = new WebSocketServer({ server, path: '/ws' });
+    const wss = new WebSocketServer({ server, path: '/ws', maxPayload: WS_MAX_PAYLOAD_BYTES });
+
+    // Liveness heartbeat — without this, a silently-dropped connection (WiFi drop, laptop
+    // sleep, mobile network handoff: no clean TCP FIN/RST) can sit in wsClientsByContact
+    // indefinitely with readyState still reporting OPEN. /api/relay only queues a message
+    // when readyState !== OPEN, so a "live" entry pointing at a dead socket means the relay
+    // fires ws.send() into the void, reports delivered:true to the sender, and the message
+    // is never queued as a fallback — a silent, permanent loss on the recipient's end. This
+    // is the standard ws heartbeat pattern: ping everyone every 10s, terminate anyone that
+    // didn't pong since the last check (their 'close' handler then cleans up
+    // wsClientsByContact normally, same as any other disconnect). 10s (not the more common
+    // 30s) because detection needs a full grace cycle before terminating to avoid false
+    // positives on a transient blip — so the actual worst-case undetected-dead window is
+    // ~2x this interval. 30s would mean up to 60s of messages silently vanishing into a
+    // dead socket; 10s bounds that to ~20s. This narrows the window, it doesn't close it —
+    // true zero-loss delivery would need an application-level client ack + retry, a bigger
+    // protocol change than a timing tweak, not implemented here.
+    wss.on('connection', (ws) => { ws.isAlive = true; });
+    wss.on('connection', (ws) => { ws.on('pong', () => { ws.isAlive = true; }); });
+    const heartbeatInterval = setInterval(() => {
+        wss.clients.forEach((ws) => {
+            if (ws.isAlive === false) { ws.terminate(); return; }
+            ws.isAlive = false;
+            ws.ping();
+        });
+    }, 10000);
+    wss.on('close', () => clearInterval(heartbeatInterval));
+
     wss.on('connection', (ws, req) => {
         const params    = new URL(req.url, 'http://x').searchParams;
         const contactId = params.get('contactId');
@@ -4364,7 +5185,17 @@ function attachWss(server) {
             ws.send(JSON.stringify({ type: 'auth_challenge', nonce: nonce.toString('base64') }));
             console.log(`[WS] Challenge sent: ${logKey}...`);
 
+            let _wsMsgCount = 0, _wsMsgWindowStart = Date.now();
             ws.on('message', (raw) => {
+                // Per-connection message-rate limit — see WS_MAX_PAYLOAD_BYTES comment above
+                // for why this is deliberately tight. Checked before JSON.parse so an abusive
+                // client can't force repeated parse work by staying just under the cap.
+                const now = Date.now();
+                if (now - _wsMsgWindowStart > WS_MSG_RATE_WINDOW_MS) { _wsMsgWindowStart = now; _wsMsgCount = 0; }
+                if (++_wsMsgCount > WS_MSG_RATE_LIMIT) {
+                    ws.close(1008, 'Message rate limit exceeded');
+                    return;
+                }
                 try {
                     const msg = JSON.parse(raw);
                     if (msg.type !== 'auth_response') return;

@@ -2,7 +2,19 @@
 // Triggered by /pay <amount> [memo] in the message box
 // Payment flow: parse command → confirm modal → wallet transfer → encrypted xchat-pay-v1 message
 
-const X1_RPC = 'https://rpc.mainnet.x1.xyz';
+// IP-privacy: route RPC through the active relay's /api/rpc proxy (same as xchat.js) so the
+// user's IP is never exposed to the RPC provider. Computed at call time from window.API_BASE
+// (set by xchat.js) so it tracks relay failover; falls back to direct RPC if unavailable.
+function _payRpcUrl() {
+    try {
+        const base = window.API_BASE;
+        if (typeof base === 'string') {
+            if (/^https?:\/\//.test(base)) return base + '/api/rpc';
+            return window.location.origin + (base || '') + '/api/rpc';
+        }
+    } catch (_) {}
+    return 'https://rpc.mainnet.x1.xyz';
+}
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
 // ─── Message type tag ───────────────────────────────────────────────────────
@@ -40,16 +52,17 @@ export function buildPayPayload({ amount, memo, txSignature, fromWallet, toWalle
 export async function sendXNT({ provider, keypair, fromWallet, toWallet, amountXnt }) {
     if (!provider && !keypair) throw new Error('sendXNT: provide either provider (wallet adapter) or keypair (agent mode)');
 
-    // Dynamic import — CDN for browser, npm package fallback for Node agents
+    // Self-hosted in the browser (vendor/solana-web3.iife.min.js, loaded via a <script> tag
+    // — never a third-party CDN at runtime); real npm package fallback for a Node caller.
     let web3;
-    try {
-        web3 = await import('https://esm.sh/@solana/web3.js@1.95.3');
-    } catch {
+    if (typeof window !== 'undefined' && window.solanaWeb3) {
+        web3 = window.solanaWeb3;
+    } else {
         web3 = await import('@solana/web3.js');
     }
     const { Connection, PublicKey, SystemProgram, Transaction } = web3;
 
-    const connection = new Connection(X1_RPC, 'confirmed');
+    const connection = new Connection(_payRpcUrl(), 'confirmed');
 
     const fromPubkey = new PublicKey(fromWallet);
     const toPubkey   = new PublicKey(toWallet);
@@ -74,8 +87,21 @@ export async function sendXNT({ provider, keypair, fromWallet, toWallet, amountX
         signature = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     }
 
-    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
-    return signature;
+    // HTTP-polling confirmation (not ws confirmTransaction): RPC now flows through the relay's
+    // /api/rpc HTTP privacy proxy which has no ws pubsub endpoint. Polling uses getSignatureStatus
+    // + getBlockHeight (both HTTP) so confirmation works through the proxy and never leaks IP.
+    const _start = Date.now();
+    while (Date.now() - _start < 90000) {
+        const { value } = await connection.getSignatureStatus(signature, { searchTransactionHistory: true });
+        if (value) {
+            if (value.err) throw new Error('Payment failed on-chain: ' + JSON.stringify(value.err));
+            if (value.confirmationStatus === 'confirmed' || value.confirmationStatus === 'finalized') return signature;
+        }
+        const h = await connection.getBlockHeight('confirmed').catch(() => 0);
+        if (h > lastValidBlockHeight) throw new Error('Payment tx expired (block height exceeded) — please retry');
+        await new Promise(r => setTimeout(r, 2000));
+    }
+    throw new Error('Payment confirmation timed out');
 }
 
 // ─── Payment confirmation modal ──────────────────────────────────────────────

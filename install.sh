@@ -97,21 +97,30 @@ if [[ ! -f certs/cert.pem ]] || [[ ! -f certs/key.pem ]]; then
     info "Tip: certbot certonly --standalone -d yourdomain.com"
 fi
 
-# ── Generate relay identity keypair ──────────────────────────────────────────
-banner "Generating relay identity keypair..."
-if [[ -f data/relay-identity.json ]]; then
-    ok "data/relay-identity.json already exists — skipping"
+# ── Relay identity ────────────────────────────────────────────────────────────
+# No action needed here — the relay generates its own Ed25519 identity keypair
+# automatically on first start and saves it to data/relay-identity.json. There
+# is no environment variable for this; the file itself IS the key. Back it up
+# if you ever want to move this relay to a new server without changing identity.
+
+# ── Faucet payer keypair ──────────────────────────────────────────────────────
+# Separate from the relay identity above. Sponsors the tiny XNT fee new users
+# need for their first identity anchor transaction. Optional but recommended —
+# without it, new-user onboarding on this relay requires an external faucet.
+banner "Generating faucet payer keypair..."
+if [[ -f data/faucet-payer.json ]]; then
+    ok "data/faucet-payer.json already exists — skipping"
 else
     node -e "
 const {Keypair}=require('@solana/web3.js');
 const kp=Keypair.generate();
-require('fs').writeFileSync('data/relay-identity.json', JSON.stringify(Array.from(kp.secretKey)));
-console.log('Relay pubkey:', kp.publicKey.toBase58());
+require('fs').writeFileSync('data/faucet-payer.json', JSON.stringify(Array.from(kp.secretKey)));
+console.log('Faucet payer pubkey:', kp.publicKey.toBase58());
 "
-    ok "Relay identity keypair generated: data/relay-identity.json (keep secret, never commit)"
-    info "Fund the faucet payer address with 0.1+ XNT on X1 mainnet for new-user onboarding"
-    [[ "$OS" != "macos" ]] && chown "$SERVICE_USER":"$SERVICE_USER" data/relay-identity.json 2>/dev/null || true
-    chmod 600 data/relay-identity.json
+    ok "Faucet payer keypair generated: data/faucet-payer.json (keep secret, never commit)"
+    info "Fund this address with 0.1+ XNT on X1 mainnet before new users onboard"
+    [[ "$OS" != "macos" ]] && chown "$SERVICE_USER":"$SERVICE_USER" data/faucet-payer.json 2>/dev/null || true
+    chmod 600 data/faucet-payer.json
 fi
 
 # ── Detect public IP ──────────────────────────────────────────────────────────
@@ -161,12 +170,12 @@ INBOUND_RATE_LIMIT=6000
 # Run as relay-only (no chat web UI). Remove or set false to serve the app too.
 RELAY_MODE=true
 
-# ── Relay identity keypair (REQUIRED) ──────────────────────────────────────
-# 64-byte Ed25519 keypair — identifies this relay for federation and faucet co-signing.
-# Auto-generated to data/relay-identity.json during install; loaded here at runtime.
-# DO NOT share or commit this value. Fund the corresponding address with 0.1+ XNT.
-RELAY_IDENTITY_KEYPAIR=$(cat data/relay-identity.json 2>/dev/null || echo "REPLACE_ME")
-FAUCET_PAYER_KEYPAIR=$(cat data/relay-identity.json 2>/dev/null || echo "REPLACE_ME")
+# Relay identity is automatic — data/relay-identity.json, generated on first
+# start. Nothing to set here; see the comment above.
+
+# Faucet payer keypair — sponsors new-user onboarding fees. Fund this address
+# with 0.1+ XNT on X1 mainnet. DO NOT share or commit this value.
+FAUCET_PAYER_KEYPAIR=$(cat data/faucet-payer.json 2>/dev/null || echo "REPLACE_ME")
 
 # Optional — uncomment to enable:
 # IPFS_API_URL=http://localhost:5001       # pin CDN content to local IPFS daemon
@@ -243,8 +252,8 @@ echo "  Logs         : journalctl -u xchat-relay -f"
 echo ""
 echo "  ── Next steps ─────────────────────────────────────────────────────────"
 echo "  1. Edit relay.env — set RELAY_DOMAIN and PUBLIC_URL if behind a proxy"
-echo "     RELAY_IDENTITY_KEYPAIR is pre-set from data/relay-identity.json."
-echo "     Fund the relay address on X1 mainnet with 0.1+ XNT (faucet payer)."
+echo "     Fund the faucet payer address (printed above) with 0.1+ XNT on X1 mainnet."
+echo "     The relay's own identity is separate and fully automatic — nothing to set."
 echo "  2. Restart:  systemctl restart xchat-relay"
 echo "  3. Verify:   curl -sk https://${DOMAIN}:${HTTPS_PORT}/api/relay/info"
 echo "  4. Register on-chain (optional but recommended):"

@@ -1,0 +1,52 @@
+{
+  "_comment": "Copy to agent.config.json and edit. CLI flags and env vars override these. The seed file is the ONLY secret — back it up, guard it; it IS the agent.",
+
+  "seedFile": "data/agent-seed.json",
+  "relay": "wss://kryptark.com",
+
+  "name": "Sage",
+  "character": "sage",
+  "persona": "You help the X1 community. You love explaining post-quantum crypto simply.",
+  "groupReplyMode": "mention",
+
+  "owner": "",
+  "_ownerNote": "YOUR contactId (base58). The owner has absolute wallet authority — uncapped spending, and only the owner can grant/revoke other members' spending limits (just ask the agent in chat: 'grant <contactId> up to 2 XNT per tx, 10 XNT per day'). Verified per-message via Ed25519 signatures, so nobody can impersonate the owner by talking. Empty = spending disabled for everyone.",
+
+  "llm": {
+    "provider": "anthropic",
+    "apiKey": "",
+    "_apiKeyNote": "Leave empty to read from AGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY) env.",
+    "_providers": "anthropic | openai | grok | glm | qwen | kimi | gemini | default. All but anthropic are OpenAI-compatible. Just set provider + your key for that vendor; baseUrl/model default per provider.",
+    "model": "",
+    "_modelNote": "Optional. Defaults: anthropic=claude-sonnet-5, openai=gpt-4o-mini, grok=grok-2-latest, glm=glm-4-plus, qwen=qwen-plus, kimi=moonshot-v1-8k, gemini=gemini-2.0-flash.",
+    "baseUrl": "",
+    "_baseUrlNote": "Optional override. Point any provider at http://localhost:… for a self-hosted model (zero third-party plaintext exposure). Required for provider 'default'.",
+    "maxTokens": 700
+  },
+
+  "memory": {
+    "cacheFile": "data/agent-memory.enc",
+    "maxTurns": 40,
+    "flushMs": 60000,
+    "useIPFS": true,
+    "_useIPFSNote": "Snapshots encrypted memory to the relay's local IPFS node as CIPHERTEXT. If the relay has no IPFS node it silently stays in the encrypted local cache.",
+    "anchorOnChain": true,
+    "_anchorOnChainNote": "On by default. Anchors the latest memory CID on-chain (as a CID pointer only, still ciphertext) so a new host can restore memory purely from the chain. Paid by a disposable fee-payer derived from the agent's seed and funded via the public user-faucet program — never the agent's own trading wallet — so the anchor transactions can't be correlated back to a known, funded address. Set to false to disable entirely."
+  },
+
+  "tools": {
+    "_note": "Tools run IN THIS PROCESS (the user's machine), never on the relay. X1 reads are on by default; signing + code exec + MCP are opt-in.",
+    "x1": true,
+    "allowSigning": false,
+    "_allowSigningNote": "Enables x1_send_xnt AND xdex_swap (XDEX trading) from the agent's OWN wallet (derived from the seed — the LLM never sees the key; the runtime signs). Requires `owner` to be set. The startup log prints the wallet address to fund.",
+    "maxXntPerTx": 1,
+    "_maxXntPerTxNote": "Global per-transfer ceiling for GRANTED members (on top of their individual grant limits). The owner is uncapped.",
+    "allowCodeExec": false,
+    "_allowCodeExecNote": "Enables run_code (javascript/python/bash) locally, with a timeout and a clean env (can't read secrets). For untrusted use, run the whole agent in a container.",
+    "execTimeoutMs": 15000,
+    "mcpServers": [],
+    "_mcpServersNote": "Plug in any MCP tool servers, spawned locally with a MINIMAL environment (PATH/HOME/LANG only, not the agent's full env — an MCP server is a third-party package running with the agent's own process privileges, so it never automatically sees AGENT_API_KEY/etc.). If a server needs its own secrets/env vars, add them explicitly via its own `env` object. Example: [{\"name\":\"fs\",\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/some/dir\"],\"env\":{\"SOME_VAR\":\"value\"}}]"
+  },
+
+  "verbose": false
+}

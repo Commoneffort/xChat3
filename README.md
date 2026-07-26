@@ -1,6 +1,6 @@
 # Kryptark — Post-Quantum Encrypted Chat on X1
 
-End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — then disappears from the picture.
+End-to-end encrypted messaging with post-quantum cryptography, running on the X1 blockchain. No account, no phone number, no server knowledge. Your wallet signs once to derive your keys — it keeps paying and signing on-chain actions after that, but it's never linked to your chat identity.
 
 **Live app:** https://kryptark.com
 
@@ -129,9 +129,10 @@ Users without the X1 wallet extension can create an account using a **soft walle
 
 ### Passkey protection (WebAuthn PRF)
 
-When a user opts into passkey protection, the seed is encrypted with a deterministic AES-256-GCM key derived from a WebAuthn PRF (Pseudo-Random Function) extension. The PRF output is hardware-bound to the device's secure enclave (Touch ID, Face ID, Windows Hello, Android fingerprint).
+When a user opts into passkey protection, the seed is encrypted with a deterministic AES-256-GCM key derived from a WebAuthn PRF (Pseudo-Random Function) extension. The PRF output is hardware-bound to the device's secure enclave (Touch ID, Face ID, Windows Hello, Android fingerprint) — the encryption key itself is never stored anywhere; it's re-derived fresh from a biometric-gated WebAuthn assertion every time you sign in. Only the AES ciphertext and a credential ID sit in localStorage, both useless without that hardware present.
 
-- On Chrome 116+ and Safari 17+, passkeys sync via **iCloud Keychain** (Apple) or **Google Password Manager** (Android) — same account on all devices in the ecosystem
+- On Chrome 116+ and Safari 17+, passkeys sync via **iCloud Keychain** (Apple) or **Google Password Manager** (Android) — same account on all devices in the ecosystem. Note this means a synced passkey isn't strictly bound to one physical Secure Enclave chip anymore — it's protected by Apple's/Google's own end-to-end sync encryption instead, though it's still never exposed to Kryptark or any website.
+- **Passkeys are scoped to the exact domain they were created on** (WebAuthn `rp.id`). A passkey made on `kryptark.com` will not work on a different relay's own domain/IP — sign in there with your recovery key instead, then (optionally) set up a passkey for that origin too.
 - Cross-ecosystem recovery (Apple → Android) requires the **recovery key** exported at account creation
 - E2E encryption and privacy model are unaffected — only the at-rest seed storage is passkey-protected
 
@@ -141,36 +142,48 @@ At account creation, a **recovery key** is generated. Users should save it. On a
 - Apple / Google passkey sync: sign in with Face ID / Touch ID automatically
 - Recovery key import: paste the recovery key in the "Restore" field at login
 
+**Security notes:**
+- The recovery key never leaves your browser as plaintext — it's used locally to derive your keys and sign a registration message; only public keys and that signature are ever sent to a relay.
+- Everything about your account (encryption keys, signing keys, recovery) is deterministically derived from this one key. That's what makes recovery simple, but it also means **there is no way to rotate a compromised key** — if it leaks, the fix is a brand-new account, not a password change.
+- The recovery key currently has no built-in typo/corruption check (unlike a 12-word backup phrase with a checksum word). Double-check it after copying, before you rely on it.
+
 ---
 
 ## Run your own relay
 
-Anyone can run a relay. Relays automatically federate — messages route between relays transparently.
+Anyone can run a relay. Relays automatically federate — messages route between relays transparently. No blockchain node, no special hardware — one small VM (or your own machine) is enough.
 
-### Option 1 — One-command installer (Linux, recommended)
+### Option 1 — One-liner (Linux, recommended)
 
 ```bash
 curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo bash
 ```
 
-This will:
-- Install Node.js 20
-- Clone the repo to `/opt/xchat-relay`
-- Generate a self-signed TLS certificate
-- Create a `relay.env` config file
-- Install and start a `systemd` service
+That's the whole install. It:
+- Installs Node.js 20 (Debian/Ubuntu, Alpine, Fedora, or macOS via Homebrew — auto-detected)
+- Clones the repo to `/opt/xchat-relay`
+- Generates a self-signed TLS certificate and a faucet payer keypair
+- Writes a working `relay.env` (auto-detects your public IP)
+- Installs and starts a `systemd` service, opens the firewall port (if `ufw` is present)
 
-After install, edit `/opt/xchat-relay/relay.env`:
+Your relay is generating its own Ed25519 identity automatically the moment it starts — nothing to configure for that part. There are exactly two things you should edit afterward:
+
+```bash
+nano /opt/xchat-relay/relay.env
+```
 
 ```bash
 RELAY_DOMAIN=yourserver.example.com:9443   # bare domain:port, no https://
 PUBLIC_URL=https://yourserver.example.com  # full HTTPS URL (set if behind nginx/Caddy)
 ```
 
-Then restart:
+Then restart and verify:
 ```bash
 systemctl restart xchat-relay
+curl -sk https://yourserver.example.com:9443/api/relay/info
 ```
+
+You should see a JSON response with your relay's domain, public key, and a `faucetPayer` address — fund that address with 0.1+ XNT on X1 mainnet so new users can onboard.
 
 ---
 
@@ -212,11 +225,12 @@ KNOWN_RELAYS=kryptark.com                # bootstrap peer — gossip discovers t
 EXTRA_ORIGINS=https://kryptark.com       # allow cross-origin from known relays
 REQUIRE_ONCHAIN_REGISTRATION=true        # enforce on-chain PDA for new identities
 
-# Relay keypair — required for federation identity and faucet co-signing
+# Faucet payer — sponsors new-user onboarding fees. Optional but recommended.
 # Generate: node -e "const {Keypair}=require('@solana/web3.js'); console.log(JSON.stringify(Array.from(Keypair.generate().secretKey)))"
-RELAY_IDENTITY_KEYPAIR=[1,2,3,...,64]   # 64-byte JSON array, no quotes
-FAUCET_PAYER_KEYPAIR=[1,2,3,...,64]     # fund this address with ~0.1 XNT for new-user onboarding
+FAUCET_PAYER_KEYPAIR=[1,2,3,...,64]     # 64-byte JSON array, no quotes — fund this address with ~0.1 XNT
 ```
+
+> The relay's own identity is separate from the faucet payer and needs no config at all — it's an Ed25519 keypair the relay generates itself on first start and saves to `data/relay-identity.json`. Back that file up if you ever move the relay to a new machine and want to keep the same identity.
 
 ```bash
 # 4. Restart
@@ -379,7 +393,7 @@ EXTRA_ORIGINS: '....,https://newrelay.com',
 ```
 Then on each existing relay: `cd /opt/xchat-relay && pm2 restart ecosystem.config.cjs --update-env`
 
-**2. Add to the UI relay picker in `webapp/public/xchat.js` line 44:**
+**2. Add to the UI relay picker in `webapp/public/xchat.js`, the `KNOWN_RELAYS` array near the top of the file:**
 ```js
 { domain: 'newrelay.com', url: 'https://newrelay.com', name: 'Relay Display Name' },
 ```
@@ -423,7 +437,7 @@ node tools/loadtest.js --test ws-throughput --relay https://yourserver:9443 --cl
 node tools/loadtest.js --test federation --relay https://relay1.example.com --relay2 https://relay2.example.com --clients 5 --messages 20
 ```
 
-> **Note:** Per-IP rate limits (120/min for relay, 10/min for identity) will dominate single-machine tests. Run from separate IPs for realistic throughput numbers. Set `INBOUND_RATE_LIMIT=6000` on both relays before running the federation test.
+> **Note:** Per-IP rate limits (400/min general API — `API_RATE_LIMIT_PER_MIN` — including `/api/relay`; 20/min for `/api/identity`) will dominate single-machine tests. Run from separate IPs for realistic throughput numbers. Set `INBOUND_RATE_LIMIT=6000` on both relays before running the federation test.
 
 ---
 
@@ -449,8 +463,8 @@ git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
 | contactId → keys | Yes | `data/identities.json` — public keys only; atomic writes, zero corruption risk |
 | Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 verified |
 | Message queue | Yes | `data/queue.json` — ciphertext blobs, 7-day TTL |
-| Relay identity keypair | Yes | `RELAY_IDENTITY_KEYPAIR` env var or `data/relay-identity.json` — **keep secret, gitignored** |
-| Faucet payer keypair | Yes | `FAUCET_PAYER_KEYPAIR` env var — co-signs new-user XNT airdrops; fund with ~0.1 XNT |
+| Relay identity keypair | Yes | `data/relay-identity.json` — self-generated on first start, no env var; **keep secret, gitignored** |
+| Faucet payer keypair | Yes (if set) | `FAUCET_PAYER_KEYPAIR` env var — co-signs new-user XNT airdrops; fund with ~0.1 XNT |
 | IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap (configurable) |
 
 ---
@@ -475,9 +489,12 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `REQUIRE_ONCHAIN_REGISTRATION` | No | true | Require a confirmed on-chain PDA before accepting new identity registrations. Prevents self-registration without the on-chain anchor step. Set `false` on dev/test relays |
 | `IPFS_API_URL` | No | — | Local IPFS daemon RPC (e.g. `http://localhost:5001`). When set, CDN content is pinned locally and snapshots upload to the daemon |
 | `RELAY_MODE` | No | false | Pure relay, no web UI |
+| `UI_ONLY` | No | false | Opposite of `RELAY_MODE` — serves the chat web UI only, no relay WebSocket/API |
 | `UPSTREAM_FRONTEND_URL` | No | — | When set (e.g. `https://kryptark.com`), relay redirects `/` and `/index.html` here instead of serving local UI. Set this on all non-canonical relays to ensure users always get the verified Kryptark frontend. |
-| `RELAY_IDENTITY_KEYPAIR` | Recommended | — | 64-byte JSON array (raw, no quotes). Identifies relay for federation + on-chain registry. Generated by `xchat-relay-register.js --keygen` |
 | `FAUCET_PAYER_KEYPAIR` | Recommended | — | 64-byte JSON array. Co-signs new-user XNT airdrop txs. Fund the corresponding address with ~0.1 XNT |
+| `RPC_UPSTREAM` | No | public X1 RPC | Upstream node for the client-facing `/api/rpc` privacy proxy. Point at your own validator (e.g. `http://localhost:8899`) to keep RPC queries off third-party infra entirely |
+| `API_RATE_LIMIT_PER_MIN` | No | 400 | Per-IP rate limit across identity/relay/vault endpoints. Group chats fan out one `/api/relay` call per member per message from the same sender IP — raise this if active group users see 429s |
+| `TURN_SECRET` / `TURN_DOMAIN` / `TURN_PORT` | No | — / RELAY_DOMAIN's host / 3478 | Self-hosted coturn credentials for calls. Without it, calls fall back to public STUN only (works, but leaks IPs to Google and can fail behind symmetric NAT) |
 | `AIRDROP_PROGRAM_ID` | No | `9zkypzF...` | Agent airdrop program on X1 mainnet |
 | `X1_MAINNET_RPC` | No | `https://rpc.mainnet.x1.xyz` | RPC for on-chain identity verification and agent airdrop |
 | `IPFS_CACHE_MAX_BYTES` | No | 10 GB | Max IPFS CDN cache size |
@@ -495,8 +512,8 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - New identity registrations require a confirmed on-chain PDA (`xchat-id-v2` program) — relay verifies `key_hash = SHA-256(mlKemPub ∥ signPub)` against the PDA before accepting keys
 - Port 4000 (internal HTTP) bound to localhost only
-- See `SECURITY-AUDIT-2026-04-02.md` for the latest full red-team audit (3 CRITs + 7 HIGHs all fixed; supply-chain, SSRF, path traversal, OOM)
-- Previous audits: 2026-03-31 (mainnet migration), -03-27, -03-20, -03-19, -03-16, -03-14, -03-11, -03-08, -03-07
+- Current security status, audit findings, and fixes are tracked in [`CLAUDE.md`](CLAUDE.md) (search "Security") — kept up to date as the living record, more current than any single dated snapshot below
+- Dated point-in-time audits: `SECURITY-AUDIT-2026-04-02.md` (3 CRITs + 7 HIGHs, all fixed; supply-chain, SSRF, path traversal, OOM) and earlier: -03-31 (mainnet migration), -03-27, -03-20, -03-19, -03-16, -03-14, -03-11, -03-08, -03-07
 
 ---
 
@@ -506,5 +523,5 @@ See [`CLAUDE.md`](CLAUDE.md) for full architecture, crypto details, UI conventio
 
 **On-chain programs:**
 - Identity + message archive (**X1 mainnet**): `F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8`
-- Relay registry + X1NS (X1 testnet, mainnet pending): `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
+- Relay registry + X1NS (**X1 mainnet**): `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8`
 - Agent airdrop (X1 mainnet): `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR`

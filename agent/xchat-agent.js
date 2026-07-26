@@ -1,0 +1,804 @@
+#!/usr/bin/env node
+/**
+ * xchat-agent.js — Autonomous, self-custodial AI agent for xChat groups.
+ *
+ * The agent is a first-class xChat participant with its own post-quantum identity,
+ * its own encrypted memory, a "soul" (character), and a heartbeat. It:
+ *   1. Connects to ANY relay over WebSocket and completes Ed25519 challenge-response auth.
+ *   2. Decapsulates incoming ML-KEM-768 messages IN-PROCESS with its own secret key —
+ *      the relay only ever relays ciphertext and can never read the conversation.
+ *   3. Runs a provider-agnostic LLM loop (the owner's API key) to generate replies.
+ *   4. Replies with the same wire-format the browser client uses (1:1 or group fan-out),
+ *      so members see it as a normal encrypted message.
+ *   5. Remembers people and conversations in layered memory that is AES-256-GCM encrypted
+ *      under a seed-derived key and snapshotted to IPFS as CIPHERTEXT — never plaintext on
+ *      any server. A subpoena on one host yields an opaque blob.
+ *   6. Beats a heartbeat: periodic memory flush + liveness ping + reconnect with backoff.
+ *
+ * Portability: everything is derived from one 32-byte seed. Copy the seed file to any
+ * host, point --relay anywhere, and the same agent — same identity, same memory (via the
+ * IPFS CID chain) — reappears. No dependence on this exact server.
+ *
+ * Usage:
+ *   node xchat-agent.js --keygen [--relay wss://relay.example]       # create identity + register
+ *   node xchat-agent.js --config agent/agent.config.json            # run
+ *
+ * Config precedence: CLI flags > env > config file. See agent.config.example.json.
+ */
+
+import WebSocket from 'ws';
+import { readFileSync, existsSync } from 'fs';
+import { ed25519 } from '@noble/curves/ed25519';
+
+import {
+    xchatEncapsulate, xchatDecapsulate,
+    computeMatchTag, tagsEqual,
+    encryptPayload, decryptPayload,
+    signContent, verifyContent,
+    b58decode, b64encode, b64decode,
+} from '../webapp/public/xchat-pq-crypto.js';
+
+import { deriveAgentIdentity, loadOrCreateSeed, registerAgentIdentity } from './agent-identity.js';
+import { httpRequest } from './agent-http.js';
+import { AgentMemory } from './agent-memory.js';
+import { AgentLLM, consolidateMemory } from './agent-llm.js';
+import { resolveSoul, composeSystemPrompt, CHARACTERS, DEFAULT_CHARACTER } from './agent-soul.js';
+import { ToolRegistry } from './agent-tools.js';
+import { AgentPermissions, buildPermissionTools } from './agent-permissions.js';
+import { AgentPolicy, buildPolicyTools } from './agent-policy.js';
+import { AgentSchedule, buildScheduleTools } from './agent-schedule.js';
+import { anchorMemoryCid, lookupMemoryAnchor } from './agent-anchor.js';
+import { buildX1Tools } from './tools-x1.js';
+import { buildXdexTools } from './tools-xdex.js';
+import { buildBridgeTools } from './tools-bridge.js';
+import { buildWebTools } from './tools-web.js';
+import { buildExecTools } from './tools-exec.js';
+import { connectMcpServers } from './tools-mcp.js';
+
+// ── CLI / config ────────────────────────────────────────────────────────────────
+const args    = process.argv.slice(2);
+const getArg  = (f) => { const i = args.indexOf(f); return i !== -1 ? args[i + 1] : null; };
+const hasFlag = (f) => args.includes(f);
+
+const configPath = getArg('--config') || 'agent/agent.config.json';
+let fileCfg = {};
+if (existsSync(configPath)) {
+    try { fileCfg = JSON.parse(readFileSync(configPath, 'utf8')); }
+    catch (e) { console.error(`Cannot parse ${configPath}: ${e.message}`); process.exit(1); }
+}
+
+const cfg = {
+    seedFile:   getArg('--seed')  || fileCfg.seedFile  || 'data/agent-seed.json',
+    relay:      getArg('--relay') || fileCfg.relay     || process.env.AGENT_RELAY || 'wss://kryptark.com',
+    name:       getArg('--name')  || fileCfg.name      || 'Agent',
+    // The agent's OWNER: the contactId with absolute authority (spending, granting
+    // other members limited spending). Verified per-message via Ed25519 signatures.
+    // Without an owner, wallet spending is disabled for everyone (fail closed).
+    owner:      getArg('--owner') || fileCfg.owner || process.env.AGENT_OWNER || '',
+    character:  getArg('--character') || fileCfg.character || DEFAULT_CHARACTER,
+    persona:    fileCfg.persona || '',
+    groupReplyMode: fileCfg.groupReplyMode || 'mention',   // 'mention' | 'all'
+    llm: {
+        provider:  getArg('--provider') || fileCfg.llm?.provider || process.env.AGENT_LLM_PROVIDER || 'anthropic',
+        apiKey:    fileCfg.llm?.apiKey || process.env.AGENT_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || '',
+        model:     fileCfg.llm?.model || process.env.AGENT_LLM_MODEL || '',
+        baseUrl:   fileCfg.llm?.baseUrl || process.env.AGENT_LLM_URL || process.env.AGENT_DEFAULT_LLM_URL || '',
+        maxTokens: fileCfg.llm?.maxTokens || 700,
+    },
+    memory: {
+        cacheFile: fileCfg.memory?.cacheFile || 'data/agent-memory.enc',
+        maxTurns:  fileCfg.memory?.maxTurns || 40,
+        flushMs:   fileCfg.memory?.flushMs || 60000,      // heartbeat memory flush interval
+        useIPFS:   fileCfg.memory?.useIPFS !== false,     // snapshot to relay IPFS if available
+        // Anchor the latest memory CID on-chain (xchat_pq_v2 MessageArchive PDA) so a new
+        // host with nothing local can restore memory purely from the chain. On by default
+        // whenever useIPFS is (there's nothing to anchor otherwise). Paid by a disposable
+        // fee-payer derived from anchorFeePayerSeed and funded via the public user-faucet
+        // program — NEVER the agent's trading wallet, which is deliberately publicly
+        // disclosed for funding and would otherwise link every anchor transaction (and thus
+        // every conversation this agent has ever anchored) back to one known address. Set
+        // memory.anchorOnChain: false to disable entirely if desired.
+        anchorOnChain:     fileCfg.memory?.anchorOnChain !== false && fileCfg.memory?.useIPFS !== false,
+        anchorMinIntervalMs: fileCfg.memory?.anchorMinIntervalMs || 3600000, // ≤1 anchor tx/hour
+    },
+    tools: {
+        x1:            fileCfg.tools?.x1 !== false,                 // X1 read tools: on by default
+        allowSigning:  !!fileCfg.tools?.allowSigning,              // XNT transfers from agent wallet: opt-in
+        maxXntPerTx:   fileCfg.tools?.maxXntPerTx || 1,            // safety cap per transfer
+        allowCodeExec: !!fileCfg.tools?.allowCodeExec,             // local sandboxed code exec: opt-in
+        execTimeoutMs: fileCfg.tools?.execTimeoutMs || 15000,
+        mcpServers:    Array.isArray(fileCfg.tools?.mcpServers) ? fileCfg.tools.mcpServers : [],
+    },
+    // Accept self-signed relay certs (dev / self-hosted relays only). Off by default so
+    // production (valid cert, e.g. kryptark.com) verifies TLS. LLM calls ALWAYS verify.
+    insecureTLS: hasFlag('--insecure') || !!fileCfg.insecureTLS,
+    verbose: hasFlag('--verbose') || !!fileCfg.verbose,
+};
+
+const doKeygen = hasFlag('--keygen');
+
+// ── URL helpers ───────────────────────────────────────────────────────────────
+function toApiBase(relay) {
+    return relay.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://').replace(/\/ws.*$/, '').replace(/\/$/, '');
+}
+function toWsUrl(relay, contactId) {
+    let base = relay.replace(/^https:\/\//, 'wss://').replace(/^http:\/\//, 'ws://').replace(/\/ws(\?.*)?$/, '');
+    return `${base}/ws?contactId=${encodeURIComponent(contactId)}`;
+}
+function toRelayDomain(relay) {
+    return relay.replace(/^wss?:\/\//, '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+}
+
+const API_BASE     = toApiBase(cfg.relay);
+const RELAY_DOMAIN = toRelayDomain(cfg.relay);
+
+// ── Boot identity ───────────────────────────────────────────────────────────────
+const { seed } = loadOrCreateSeed(cfg.seedFile, doKeygen);
+const id = deriveAgentIdentity(seed);
+
+console.log('╔══════════════════════════════════════════════════════════════');
+console.log(`║ xChat Agent "${cfg.name}"  (${CHARACTERS[cfg.character]?.label || cfg.character})`);
+console.log(`║ contactId : ${id.contactIdB58}`);
+console.log(`║ relay     : ${cfg.relay}`);
+console.log('╚══════════════════════════════════════════════════════════════');
+
+if (doKeygen) {
+    console.log('[Keygen] Registering identity on relay...');
+    const ok = await registerAgentIdentity(id, API_BASE, RELAY_DOMAIN, { insecure: cfg.insecureTLS });
+    console.log(ok ? '[Keygen] ✓ Registered.' : '[Keygen] ⚠ Registration not confirmed (relay may require on-chain registration).');
+    console.log(`[Keygen] Seed saved to ${cfg.seedFile} — this file IS the agent. Back it up; guard it.`);
+    console.log('[Keygen] Share this contactId so people can add the agent to a group:');
+    console.log('');
+    console.log(`  ${id.contactIdB58}`);
+    console.log('');
+    console.log('Full contact bundle (contactId + keys):');
+    console.log(JSON.stringify({ contactId: id.contactIdB58, mlKemPubKey: id.mlKemPubKeyB64, signPubKey: id.signPubKeyB64 }));
+    {
+        const { Keypair } = await import('@solana/web3.js');
+        console.log('');
+        console.log(`Agent wallet (fund this address with XNT for on-chain actions):`);
+        console.log(`  ${Keypair.fromSeed(id.walletSeed.slice(0, 32)).publicKey.toBase58()}`);
+        console.log('');
+        console.log('To enable spending, set in the config:');
+        console.log('  "owner": "<YOUR contactId>"        ← absolute authority (you)');
+        console.log('  "tools": { "allowSigning": true }  ← then ask the agent to grant others limits');
+    }
+    process.exit(0);
+}
+
+// ── Wire up brain, soul, memory ───────────────────────────────────────────────
+const llm  = new AgentLLM(cfg.llm);
+if (!llm.configured) {
+    console.error(`[Agent] No LLM configured. Set an API key (AGENT_API_KEY) or llm.apiKey in ${configPath},`);
+    console.error(`[Agent] or provider "default" with a baseUrl. Provider: "${cfg.llm.provider}".`);
+    process.exit(1);
+}
+const soul = resolveSoul({ name: cfg.name, character: cfg.character, persona: cfg.persona });
+
+// IPFS uploader/fetcher — ciphertext in, CID out. Uses the relay's local Kubo via
+// /api/ipfs-add if it has one; otherwise memory stays in the encrypted local cache.
+async function ipfsUpload(bytes) {
+    if (!cfg.memory.useIPFS) return null;
+    const boundary = '----xchatAgentMem' + Math.random().toString(36).slice(2);
+    const pre = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="mem"\r\n`
+        + `Content-Type: application/octet-stream\r\n\r\n`);
+    const post = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const body = Buffer.concat([pre, Buffer.from(bytes), post]);
+    const res = await httpRequest(`${API_BASE}/api/ipfs-add?pin=true`, {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}`, 'Content-Length': body.length },
+        body, insecure: cfg.insecureTLS, timeout: 120000,
+    });
+    if (!res.ok) throw new Error(`ipfs-add ${res.status}`);
+    const last = res.text().trim().split('\n').filter(Boolean).pop();
+    const hash = last ? JSON.parse(last).Hash : null;
+    if (!hash) throw new Error('no CID in ipfs-add response');
+    return hash;
+}
+async function ipfsFetch(cid) {
+    const res = await httpRequest(`${API_BASE}/api/content/${encodeURIComponent(cid)}`, { insecure: cfg.insecureTLS });
+    if (!res.ok) throw new Error(`content ${res.status}`);
+    return new Uint8Array(res.buffer);
+}
+
+const memory = new AgentMemory(id, {
+    cacheFile:  cfg.memory.cacheFile,
+    maxTurns:   cfg.memory.maxTurns,
+    ipfsUpload: cfg.memory.useIPFS ? ipfsUpload : null,
+    ipfsFetch,
+});
+let restored = memory.load();
+if (restored) {
+    console.log('[Memory] Restored from encrypted local cache.');
+} else if (cfg.memory.anchorOnChain) {
+    // New host, no local cache → recover via the on-chain anchor: chain → CID → IPFS →
+    // decrypt with our seed. This is what makes memory survive the loss of the original
+    // machine with nothing but the seed file.
+    try {
+        const anchor = await lookupMemoryAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, anchorSeed: id.anchorSeed, contactId: id.contactId });
+        if (anchor?.cid) {
+            restored = await memory.restoreFromIPFS(anchor.cid);
+            if (restored) console.log(`[Memory] Restored from on-chain anchor (seq ${anchor.seq}, CID ${anchor.cid.slice(0, 12)}…).`);
+        }
+    } catch (e) { console.warn('[Memory] on-chain anchor lookup failed:', e.message); }
+}
+if (!restored) console.log('[Memory] Fresh memory.');
+
+// ── Permissions: owner + per-member spend grants, persisted encrypted in memory ──
+const permissions = new AgentPermissions({ owner: cfg.owner, memory });
+if (cfg.tools.allowSigning && !cfg.owner) {
+    console.warn('[Perms] ⚠ signing is enabled but no `owner` is configured — spending is REFUSED for everyone.');
+    console.warn('[Perms]   Set "owner": "<your contactId>" in the config (or --owner) to enable it.');
+} else if (cfg.owner) {
+    console.log(`[Perms] owner: ${cfg.owner.slice(0, 12)}… (absolute); others spend only via owner grants`);
+}
+
+// ── Owner policy: runtime-enforced trading rules, persisted encrypted in memory ──
+const policy = new AgentPolicy({ memory, permissions });
+if (policy.policy) console.log('[Policy] owner policy loaded:', canonicalPreview(policy.policy));
+function canonicalPreview(p) {
+    return Object.entries(p).filter(([k]) => !['v', 'setBy', 'setAt', 'ownerSig'].includes(k))
+        .map(([k, v]) => `${k}=${Array.isArray(v) ? v.length + ' items' : v}`).join(' ');
+}
+
+// ── Scheduled recurring actions (owner-only; e.g. periodic DCA) ──────────────────
+// Node-only capability — see agent-schedule.js header for why the browser agent
+// deliberately doesn't offer this (it stops the moment the tab closes).
+const schedule = new AgentSchedule({ memory, permissions });
+if (schedule.list().filter((t) => t.active).length) {
+    console.log(`[Schedule] ${schedule.list().filter((t) => t.active).length} active scheduled task(s) restored`);
+}
+
+// ── Toolbelt (all runs in THIS process — on the user's machine, never the relay) ──
+const registry = new ToolRegistry();
+if (cfg.tools.x1) {
+    registry.registerMany(buildX1Tools({
+        apiBase: API_BASE, insecure: cfg.insecureTLS, walletSeed: id.walletSeed,
+        allowSigning: cfg.tools.allowSigning, maxXntPerTx: cfg.tools.maxXntPerTx,
+        permissions, policy,
+    }));
+    registry.registerMany(buildXdexTools({
+        apiBase: API_BASE, insecure: cfg.insecureTLS, walletSeed: id.walletSeed,
+        allowSigning: cfg.tools.allowSigning, maxXntPerTx: cfg.tools.maxXntPerTx,
+        permissions, policy,
+    }));
+    registry.registerMany(buildBridgeTools({ apiBase: API_BASE, insecure: cfg.insecureTLS }));
+    registry.registerMany(buildWebTools({ apiBase: API_BASE, insecure: cfg.insecureTLS, identity: id, permissions }));
+    if (cfg.tools.allowSigning) {
+        registry.registerMany(buildPermissionTools(permissions));
+        registry.registerMany(buildPolicyTools(policy, () => registry));
+        registry.registerMany(buildScheduleTools(schedule));
+    }
+}
+registry.registerMany(buildExecTools({ allowCodeExec: cfg.tools.allowCodeExec, timeoutMs: cfg.tools.execTimeoutMs, permissions }));
+let mcpClients = [];
+if (cfg.tools.mcpServers.length) {
+    const { tools, clients } = await connectMcpServers(cfg.tools.mcpServers);
+    registry.registerMany(tools);
+    mcpClients = clients;
+}
+console.log(`[Tools] ${registry.size} available: ${registry.names().join(', ') || '(none)'}`);
+
+// The agent's own fundable wallet address (public). Derived from the seed in-process;
+// the private key never enters LLM context and has no disclosure path from chat.
+const { Keypair } = await import('@solana/web3.js');
+const agentWalletAddress = Keypair.fromSeed(id.walletSeed.slice(0, 32)).publicKey.toBase58();
+console.log(`[Wallet] agent address: ${agentWalletAddress} (fund this for on-chain actions)`);
+if (cfg.tools.allowSigning) {
+    console.log(`[Wallet] signing ENABLED — owner uncapped, granted members ≤ ${cfg.tools.maxXntPerTx} XNT/tx + their grant limits`);
+}
+
+// ── Contact key cache (recipients we encrypt replies to) ────────────────────────
+const contactKeys = new Map(); // contactId -> { mlKemPubKey:Uint8Array, signPubKey:Uint8Array, relayDomain }
+async function getContactKeys(contactId) {
+    if (contactKeys.has(contactId)) return contactKeys.get(contactId);
+    try {
+        const res = await httpRequest(`${API_BASE}/api/identity/contact/${encodeURIComponent(contactId)}`, { insecure: cfg.insecureTLS });
+        const data = res.json();
+        if (data.mlKemPubKey && data.signPubKey) {
+            const rec = {
+                mlKemPubKey: b64decode(data.mlKemPubKey),
+                signPubKey:  b64decode(data.signPubKey),
+                relayDomain: data.relayDomain || null,
+                x1nsName:    data.x1nsName || null,
+            };
+            contactKeys.set(contactId, rec);
+            return rec;
+        }
+    } catch (e) {
+        if (cfg.verbose) console.warn('[Keys] lookup failed for', contactId.slice(0, 8), e.message);
+    }
+    return null;
+}
+
+// ── Replay protection + reply state ─────────────────────────────────────────────
+const seenMids = new Set();
+const lastReplyAt = new Map(); // convKey -> ts (per-conversation cooldown, anti-loop)
+const REPLY_COOLDOWN_MS = 1500;
+
+// Agent-to-agent loop guard: nothing stops two auto-replying agents (e.g. both added to
+// the same group, or two users' agents ending up in a 1:1) from replying to each other
+// forever — the cooldown above only rate-limits how FAST that happens, not whether it
+// happens. Track consecutive replies to the SAME counterpart with no one else speaking in
+// between; pause (but keep listening/recording) once the streak gets long. A real gap
+// resets it, so a normal chatty conversation partner is never permanently silenced.
+const replyStreak = new Map(); // `${convKey}|${senderContactId}` -> { count, lastAt }
+const MAX_REPLY_STREAK = 4;
+const STREAK_RESET_MS = 5 * 60 * 1000;
+
+// Messages for a group whose roster we don't know yet — see the buffering check in
+// handlePqMessage and the flush in handleGroupInvite.
+const pendingGroupMsgs = new Map(); // groupId -> [{from, name, content, timestamp}]
+const _pendingAcks = new Map(); // outer id -> resolve
+
+function newMsgId() { return Date.now().toString(36) + Math.random().toString(36).slice(2); }
+
+function sendDeliveryAck(toContactId, ackForId) {
+    if (!toContactId || !ackForId) return;
+    const body = JSON.stringify({ to: toContactId, type: 'delivery_ack', ackFor: ackForId });
+    httpRequest(`${API_BASE}/api/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        body, insecure: cfg.insecureTLS,
+    }).catch(() => {});
+}
+
+// Durable send: post the envelope, and if the socket looked open, wait briefly for the
+// recipient's delivery ack; resend once if it doesn't come. Mirrors the browser client's
+// sendDurableEnvelope so the agent is as reliable as a human sender.
+async function relayPost(body) {
+    try {
+        const payload = JSON.stringify(body);
+        const res = await httpRequest(`${API_BASE}/api/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+            body: payload, insecure: cfg.insecureTLS,
+        });
+        if (!res.ok) return { delivered: false, queued: false, status: res.status };
+        const d = res.json();
+        return { delivered: !!d.delivered, queued: !!d.queued };
+    } catch {
+        return { delivered: false, queued: false, networkError: true };
+    }
+}
+function waitForAck(id, ms) {
+    return new Promise((resolve) => {
+        const t = setTimeout(() => { _pendingAcks.delete(id); resolve(false); }, ms);
+        _pendingAcks.set(id, () => { clearTimeout(t); _pendingAcks.delete(id); resolve(true); });
+    });
+}
+async function sendDurable(body) {
+    const first = await relayPost(body);
+    if (!first.delivered) return first;
+    if (await waitForAck(body.id, 6000)) return first;
+    if (cfg.verbose) console.warn('[Send] no ack for', body.id, '— retrying once');
+    return relayPost(body);
+}
+
+// Encrypt + send one message to one recipient (used for both 1:1 and each group member).
+async function sendTo(recipientContactId, content, { groupId } = {}) {
+    const keys = await getContactKeys(recipientContactId);
+    if (!keys) { console.warn('[Send] no keys for', recipientContactId.slice(0, 8)); return false; }
+
+    const { kemCt, sharedSecret } = xchatEncapsulate(keys.mlKemPubKey);
+    const matchTag  = computeMatchTag(sharedSecret);
+    const timestamp = Date.now();
+    const mid       = newMsgId();
+
+    // Signature binding: group → groupId bytes; 1:1 → recipient's contactId bytes
+    const bindId = groupId ? b58decode(groupId) : b58decode(recipientContactId);
+    const sig    = signContent(id.signPrivKey, content, timestamp, bindId);
+
+    const payload = {
+        from: id.contactIdB58, type: 'text', content, timestamp, mid,
+        ...(groupId ? { groupId } : {}), sig,
+    };
+    const blob = encryptPayload(sharedSecret, payload);
+
+    const envId = groupId ? `${mid}-${recipientContactId.slice(0, 8)}` : mid;
+    const result = await sendDurable({
+        to: recipientContactId, type: 'pq_message', id: envId,
+        from: id.contactIdB58,
+        kemCt: b64encode(kemCt), blob: b64encode(blob), matchTag: b64encode(matchTag),
+        timestamp,
+        ...(keys.relayDomain ? { toRelay: keys.relayDomain } : {}),
+    });
+    return result.delivered || result.queued;
+}
+
+// Reply to a conversation: 1:1 → the sender; group → fan out to every member but self.
+async function reply(convKey, content, { groupId, senderContactId } = {}) {
+    if (groupId) {
+        const g = memory.getGroup(groupId);
+        const members = (g?.members || []).filter((m) => m !== id.contactIdB58);
+        await Promise.allSettled(members.map((m) => sendTo(m, content, { groupId })));
+    } else {
+        await sendTo(senderContactId, content, {});
+    }
+}
+
+// ── Name broadcast (no avatar concept on the Node agent yet — name only) ─────────
+// The Node agent has no x1nsName, so without this it shows as a raw contactId in a
+// group member's "who sent this" label and in the sidebar. __NAME__: is the same
+// control-message convention the browser agent and humans' x1nsName resolve through
+// (xchat.js's state.knownNames) — no new receive-side handling needed anywhere.
+async function sendProfileTo(contactId, groupId = null) {
+    await sendTo(contactId, `__NAME__:${cfg.name.slice(0, 60)}`, groupId ? { groupId } : {});
+}
+async function broadcastProfile() {
+    const targets = new Set(Object.keys(memory.state.conversations || {}).filter((k) => !k.startsWith('group:')));
+    if (cfg.owner) targets.add(cfg.owner);
+    await Promise.allSettled([...targets].map((cid) => sendProfileTo(cid)));
+    for (const [groupId, g] of Object.entries(memory.state.groups || {})) {
+        const members = (g?.members || []).filter((m) => m !== id.contactIdB58);
+        await Promise.allSettled(members.map((m) => sendProfileTo(m, groupId)));
+    }
+}
+async function introduceTo(convKey) {
+    if (convKey.startsWith('group:')) {
+        const groupId = convKey.slice(6);
+        const g = memory.getGroup(groupId);
+        const members = (g?.members || []).filter((m) => m !== id.contactIdB58);
+        await Promise.allSettled(members.map((m) => sendProfileTo(m, groupId)));
+    } else {
+        await sendProfileTo(convKey);
+    }
+}
+
+// ── Should the agent respond to this message? ───────────────────────────────────
+function shouldRespond(content, isGroup) {
+    if (!content) return false;
+    if (content.startsWith('__')) return false;    // control markers (invites, reactions, payments…)
+    if (!isGroup) return true;                      // always answer a direct 1:1
+    if (cfg.groupReplyMode === 'all') return true;
+    // 'mention' mode: respond only when addressed by name / contactId / @mention
+    const c = content.toLowerCase();
+    return c.includes(cfg.name.toLowerCase())
+        || c.includes(id.contactIdB58.toLowerCase())
+        || c.includes('@agent')
+        || c.includes('@' + cfg.name.toLowerCase());
+}
+
+// ── Core message handler ─────────────────────────────────────────────────────────
+async function handlePqMessage(msg) {
+    // Decapsulate with OUR secret key — done here, in the agent, never on the relay.
+    let sharedSecret;
+    try {
+        const kemCt = b64decode(msg.kemCt);
+        sharedSecret = xchatDecapsulate(kemCt, id.mlKemSecretKey);
+        const expected = computeMatchTag(sharedSecret);
+        if (!tagsEqual(expected, b64decode(msg.matchTag))) return; // not for us
+    } catch { return; }
+
+    let payload;
+    try { payload = decryptPayload(sharedSecret, b64decode(msg.blob)); }
+    catch { return; }
+
+    const senderContactId = payload.from;
+    if (!senderContactId || senderContactId === id.contactIdB58) return; // ignore our own echoes
+
+    // Inner replay protection (mid is inside the authenticated blob)
+    if (payload.mid) {
+        if (seenMids.has(payload.mid)) return;
+        seenMids.add(payload.mid);
+        if (seenMids.size > 5000) seenMids.delete(seenMids.values().next().value);
+    }
+
+    // Verify Ed25519 signature — fail closed, exactly like the browser client.
+    const senderKeys = await getContactKeys(senderContactId);
+    if (!senderKeys?.signPubKey || !payload.sig) return;
+    const isGroup = !!payload.groupId;
+    const bindId  = isGroup ? b58decode(payload.groupId) : id.contactId;
+    if (!verifyContent(senderKeys.signPubKey, payload.sig, payload.content || '', payload.timestamp, bindId)) {
+        console.warn('[Recv] signature invalid — dropping from', senderContactId.slice(0, 8));
+        return;
+    }
+
+    // Authentic — ack it so the sender's durable-retry is satisfied.
+    sendDeliveryAck(msg.from, msg.id);
+
+    const content = payload.content || '';
+
+    // Control messages — membership management, not conversation.
+    if (content.startsWith('__GROUP_INVITE__:')) return handleGroupInvite(content, senderContactId);
+    if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return handleMemberChange(content, false);
+    if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return handleMemberChange(content, true);
+    if (content.startsWith('__')) return; // reactions/edits/payments/call events — ignore for now
+
+    const convKey     = isGroup ? `group:${payload.groupId}` : senderContactId;
+    const senderName  = senderKeys.x1nsName || (memory.getProfile(senderContactId)?.name) || senderContactId.slice(0, 8);
+    memory.noteProfile(senderContactId, { name: senderName });
+
+    // Roster not known yet for this group (the __GROUP_INVITE__ control message hasn't
+    // arrived/been processed — no ordering guarantee between the two relay deliveries).
+    // Buffer rather than let reply()'s fan-out silently send to zero people (memory.
+    // getGroup would be null/empty-members → an attempted reply that reaches nobody,
+    // indistinguishable from the agent just not talking). Replayed once the invite lands.
+    if (isGroup && !(memory.getGroup(payload.groupId)?.members?.length)) {
+        const buf = pendingGroupMsgs.get(payload.groupId) || [];
+        buf.push({ from: senderContactId, name: senderName, content, timestamp: payload.timestamp });
+        if (buf.length > 50) buf.shift();
+        pendingGroupMsgs.set(payload.groupId, buf);
+        if (pendingGroupMsgs.size > 20) pendingGroupMsgs.delete(pendingGroupMsgs.keys().next().value);
+        return;
+    }
+
+    // A conversation partner met after this session's one-shot broadcastProfile() (fired
+    // on connect) would otherwise never learn the agent's name — it has no x1nsName, so
+    // without this it shows as a raw contactId in a group member's "who sent this" label
+    // and in the sidebar. Introduce ourselves the moment we start hearing from them.
+    if (!memory.state.conversations?.[convKey]) {
+        introduceTo(convKey).catch((e) => { if (cfg.verbose) console.warn('[Profile] introduce error', e.message); });
+    }
+
+    // Always record what we heard, even if we won't reply — memory is passive listening too.
+    // isOwner tag threads through to consolidateMemory's authority check (see agent-memory.js).
+    memory.recordTurn(convKey, 'user', senderName, content, permissions.isOwner(senderContactId));
+
+    if (!shouldRespond(content, isGroup)) { memory.saveLocal(); return; }
+
+    // Anti-loop cooldown per conversation.
+    const now = Date.now();
+    if (now - (lastReplyAt.get(convKey) || 0) < REPLY_COOLDOWN_MS) return;
+    lastReplyAt.set(convKey, now);
+
+    await respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId: payload.groupId, content });
+}
+
+// Extracted from handlePqMessage so the pre-invite buffer flush (below) can generate the
+// same kind of reply once a group's roster becomes known, not just live incoming messages.
+async function respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId, content }) {
+    // Agent-to-agent loop guard (see replyStreak declaration above).
+    const streakKey = `${convKey}|${senderContactId}`;
+    const streak = replyStreak.get(streakKey);
+    if (streak && Date.now() - streak.lastAt < STREAK_RESET_MS) {
+        if (streak.count >= MAX_REPLY_STREAK) {
+            if (cfg.verbose) console.warn(`[Loop guard] pausing replies to ${senderContactId.slice(0, 8)} in ${convKey} — ${streak.count} consecutive turns, no one else has spoken`);
+            memory.saveLocal();
+            return;
+        }
+    } else if (streak) {
+        replyStreak.delete(streakKey); // long gap since the last exchange — treat as a fresh conversation
+    }
+
+    // Build context from memory + soul, call the LLM.
+    // toolCtx carries the Ed25519-VERIFIED sender of this turn into every tool call —
+    // permission-gated tools (spending, grants) enforce against it, not the prompt.
+    const senderIsOwner = permissions.isOwner(senderContactId);
+    // messageContent: the Ed25519-VERIFIED text of the triggering message — the
+    // confirm-above-threshold flow checks it for the word "confirm" so the model
+    // can't fabricate an owner confirmation.
+    const toolCtx = { senderContactId, senderName, isOwner: senderIsOwner, groupId: groupId || null, messageContent: content };
+    const memCtx = memory.getContext(convKey);
+    const system = composeSystemPrompt(soul, {
+        summary: memCtx.summary, longTerm: memCtx.longTerm, contextLabel: memCtx.contextLabel,
+    }, {
+        ownerContactId: cfg.owner || null,
+        ownerName: cfg.owner ? (memory.getProfile(cfg.owner)?.name || null) : null,
+        senderContactId, senderName, senderIsOwner,
+        senderPermissions: cfg.tools.allowSigning ? permissions.promptSummary(senderContactId) : null,
+        policySummary: cfg.tools.allowSigning ? policy.promptSummary() : null,
+        scheduleSummary: cfg.tools.allowSigning ? schedule.promptSummary() : null,
+        walletAddress: agentWalletAddress,
+        signingEnabled: cfg.tools.allowSigning,
+    });
+    const messages = memCtx.recentTurns.map((t) => ({
+        role: t.role === 'assistant' ? 'assistant' : 'user',
+        content: t.role === 'assistant' ? t.content : `${t.name}: ${t.content}`,
+    }));
+
+    let answer;
+    try {
+        answer = await llm.chat({ system, messages, temperature: soul.temperature, registry, toolCtx });
+    } catch (e) {
+        console.error('[LLM]', e.message);
+        return;
+    }
+    if (!answer) return;
+
+    console.log(`[${isGroup ? 'group ' + groupId.slice(0, 6) : senderName}] ${senderName}: ${content.slice(0, 80)}`);
+    console.log(`  ↳ ${answer.slice(0, 120)}`);
+
+    memory.recordTurn(convKey, 'assistant', cfg.name, answer);
+    await reply(convKey, answer, { groupId, senderContactId });
+    replyStreak.set(streakKey, { count: (replyStreak.get(streakKey)?.count || 0) + 1, lastAt: Date.now() });
+
+    // Consolidate long-term memory when the ring overflows (rolling summary + durable facts).
+    if (memory.needsSummary(convKey)) {
+        const { summary, facts } = await consolidateMemory(llm, {
+            priorSummary: memCtx.summary,
+            overflowTurns: memory.overflowTurns(convKey),
+            contextLabel: memCtx.contextLabel,
+        });
+        memory.setSummary(convKey, summary);
+        memory.addLongTerm(convKey, facts);
+        memory.trim(convKey);
+    }
+    memory.saveLocal();
+}
+
+// ── Group membership control handlers ────────────────────────────────────────────
+function handleGroupInvite(content, fromContactId) {
+    try {
+        const invite = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
+        if (!invite.groupId || !Array.isArray(invite.members)) return;
+        memory.setGroup(invite.groupId, { name: invite.name || '', members: invite.members });
+        console.log(`[Group] Joined "${invite.name || invite.groupId.slice(0, 8)}" `
+            + `(${invite.members.length} members, invited by ${fromContactId.slice(0, 8)})`);
+        memory.saveLocal();
+        flushPendingGroupMsgs(invite.groupId).catch((e) => { if (cfg.verbose) console.warn('[Group] flush pending msgs error:', e.message); });
+    } catch (e) { if (cfg.verbose) console.warn('[Group] bad invite:', e.message); }
+}
+
+/** Catch up on messages that arrived before we knew this group's roster. Only the LAST
+ *  one actually generates a reply (replying to every buffered message would be spammy);
+ *  all of them are still recorded to memory. */
+async function flushPendingGroupMsgs(groupId) {
+    const buf = pendingGroupMsgs.get(groupId);
+    if (!buf || !buf.length) return;
+    pendingGroupMsgs.delete(groupId);
+    const convKey = `group:${groupId}`;
+    for (const m of buf) memory.recordTurn(convKey, 'user', m.name, m.content, permissions.isOwner(m.from));
+    const last = buf[buf.length - 1];
+    if (!shouldRespond(last.content, true)) { memory.saveLocal(); return; }
+    const now = Date.now();
+    if (now - (lastReplyAt.get(convKey) || 0) < REPLY_COOLDOWN_MS) { memory.saveLocal(); return; }
+    lastReplyAt.set(convKey, now);
+    await respondInConversation({ convKey, senderContactId: last.from, senderName: last.name, isGroup: true, groupId, content: last.content });
+    console.log(`[Group] caught up on ${buf.length} buffered message(s) in ${groupId.slice(0, 6)}`);
+}
+function handleMemberChange(content, removed) {
+    try {
+        const marker = removed ? '__GROUP_MEMBER_REMOVED__:' : '__GROUP_MEMBER_ADDED__:';
+        const info = JSON.parse(content.slice(marker.length));
+        if (!info.groupId || !info.memberContactId) return;
+        if (removed) memory.removeGroupMember(info.groupId, info.memberContactId);
+        else         memory.addGroupMember(info.groupId, info.memberContactId);
+        memory.saveLocal();
+    } catch { /* ignore malformed */ }
+}
+
+// ── WebSocket connection (heartbeat) ─────────────────────────────────────────────
+let reconnectDelay = 2000;
+let profileSentThisSession = false;
+function connect() {
+    // Verify TLS by default; only accept self-signed on an explicitly-insecure dev relay.
+    const ws = new WebSocket(toWsUrl(cfg.relay, id.contactIdB58), { rejectUnauthorized: !cfg.insecureTLS });
+
+    ws.on('open', () => { reconnectDelay = 2000; if (cfg.verbose) console.log('[WS] open'); });
+
+    ws.on('message', (data) => {
+        let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+        switch (msg.type) {
+            case 'auth_challenge': {
+                // WS auth signs the raw 32-byte nonce with the Ed25519 signing key.
+                const nonce = b64decode(msg.nonce);
+                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(ed25519.sign(nonce, id.signPrivKey)) }));
+                break;
+            }
+            case 'auth_success':
+                console.log('[WS] ✓ authenticated — listening for messages\n');
+                if (!profileSentThisSession) {
+                    profileSentThisSession = true;
+                    broadcastProfile().catch((e) => { if (cfg.verbose) console.warn('[Profile] broadcast error', e.message); });
+                }
+                break;
+            case 'pq_message':
+                handlePqMessage(msg).catch((e) => console.error('[Handler]', e.message));
+                break;
+            case 'delivery_ack': {
+                const r = _pendingAcks.get(msg.ackFor);
+                if (r) r();
+                break;
+            }
+            default: break; // typing / read_receipt / call_signal — ignored by the agent
+        }
+    });
+
+    ws.on('close', (code, reason) => {
+        const r = reason?.toString() || '';
+        if (code === 1008 && /Unknown contactId/i.test(r)) {
+            console.error('[WS] agent not registered on this relay. Run with --keygen once, or register its keys.');
+            process.exit(1);
+        }
+        console.log(`[WS] closed (${code}) — reconnecting in ${reconnectDelay / 1000}s`);
+        setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+    });
+
+    ws.on('error', (e) => { if (cfg.verbose) console.error('[WS] error', e.message); });
+
+    const ping = setInterval(() => { if (ws.readyState === WebSocket.OPEN) ws.ping(); }, 25000);
+    ws.on('close', () => clearInterval(ping));
+}
+
+// ── On-chain anchor of the latest memory CID (agent wallet pays; rate-limited) ───
+let lastAnchoredCid = null;
+let lastAnchorAt = 0;
+let anchorUnfundedWarned = false;
+async function maybeAnchorMemory({ force = false } = {}) {
+    if (!cfg.memory.anchorOnChain) return;
+    const cid = memory.latestCid();
+    if (!cid || cid === lastAnchoredCid) return;
+    if (!force && Date.now() - lastAnchorAt < cfg.memory.anchorMinIntervalMs) return;
+    try {
+        const sig = await anchorMemoryCid({
+            apiBase: API_BASE, insecure: cfg.insecureTLS,
+            anchorFeePayerSeed: id.anchorFeePayerSeed, anchorSeed: id.anchorSeed, contactId: id.contactId,
+            cid, seq: memory.state.seq,
+        });
+        lastAnchoredCid = cid;
+        lastAnchorAt = Date.now();
+        console.log(`[Memory] anchored CID on-chain (seq ${memory.state.seq}): ${sig.slice(0, 20)}…`);
+    } catch (e) {
+        // Most common cause: the anchor fee-payer has no XNT (the public faucet claim
+        // failed, or ran dry) — anchor is best-effort, IPFS + local cache remain the
+        // durable layers. Warn once, not every hour; tell the owner directly since nobody
+        // is watching this process's console for a headless deployment.
+        if (!anchorUnfundedWarned) {
+            console.warn('[Memory] on-chain anchor failed:', e.message);
+            anchorUnfundedWarned = true;
+            if (cfg.owner) {
+                sendTo(cfg.owner, `On-chain memory backup needs funding: ${e.message}`).catch(() => {});
+            }
+        }
+    }
+}
+
+// ── Scheduled recurring actions: dispatch due tasks through the SAME tool-call ───
+// path a live chat message uses (permissions + policy apply identically — see
+// agent-schedule.js header). Runs on its own tick, independent of memory.dirty.
+async function runDueSchedules() {
+    const due = schedule.dueTasks();
+    for (const t of due) {
+        // Mark in-flight BEFORE dispatch, synchronously, so a concurrent heartbeat tick
+        // (this task's own send+confirm-poll can take up to ~60s — the same order of
+        // magnitude as the tick interval) can't observe it as due again and double-dispatch
+        // a second real signed transaction. See dueTasks()'s doc comment in agent-schedule.js.
+        schedule.startRun(t.id);
+        const ctx = { senderContactId: cfg.owner, senderName: 'scheduler', isOwner: true, scheduled: true, messageContent: '' };
+        let ok = false, resultText = '';
+        try {
+            const result = await registry.call(t.tool, t.args, ctx);
+            ok = true;
+            resultText = typeof result === 'string' ? result : JSON.stringify(result);
+            console.log(`[Schedule] "${t.label || t.id}" (${t.tool}) ran ✓`);
+        } catch (e) {
+            resultText = e.message;
+            console.warn(`[Schedule] "${t.label || t.id}" (${t.tool}) failed: ${e.message}`);
+        }
+        schedule.markRun(t.id, { ok, result: resultText });
+        if (cfg.owner) {
+            const line = ok
+                ? `⏱ Scheduled action "${t.label || t.tool}" ran: ${resultText.slice(0, 300)}`
+                : `⏱ Scheduled action "${t.label || t.tool}" FAILED: ${resultText.slice(0, 300)}`;
+            sendTo(cfg.owner, line, {}).catch(() => {});
+        }
+    }
+    if (due.length) memory.saveLocal();
+}
+setInterval(() => { runDueSchedules().catch((e) => console.warn('[Schedule] tick error', e.message)); }, 60000);
+
+// ── Heartbeat: periodic encrypted memory flush (local + IPFS snapshot) ───────────
+setInterval(async () => {
+    if (!memory.dirty) return;
+    try {
+        const cid = await memory.flush();
+        if (cid && cfg.verbose) console.log('[Memory] snapshot', cid);
+        await maybeAnchorMemory();
+    } catch (e) { if (cfg.verbose) console.warn('[Memory] flush error', e.message); }
+}, cfg.memory.flushMs);
+
+// ── Graceful shutdown: final flush + anchor so no memory is lost ─────────────────
+async function shutdown() {
+    console.log('\n[Agent] shutting down — flushing memory...');
+    try { await memory.flush(); } catch {}
+    try { await maybeAnchorMemory({ force: true }); } catch {}
+    for (const c of mcpClients) { try { c.close(); } catch {} }
+    process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+connect();

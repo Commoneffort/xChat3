@@ -189,12 +189,29 @@ body {
 }
 
 /* -----------------------------------------------------------
-   CONTACTS PANEL
+   ICON-RAIL SIDEBAR — matches the chat area's tone (#08090d), not its own darker
+   shade (reverted 2026-07-25 per feedback — only the contacts panel should read as a
+   visually distinct layer; the icon rail is meant to feel like part of the same surface
+   as the chat area, just with the nav icons on it).
+   ----------------------------------------------------------- */
+.sidebar {
+    background: #08090d !important;
+}
+.sidebar-header {
+    background: #08090d !important;
+}
+
+/* -----------------------------------------------------------
+   CONTACTS PANEL — the one panel that should read as visually distinct (a faint
+   diagonal hairline texture + a slightly lighter/bluer tone than the chat area).
    ----------------------------------------------------------- */
 .contacts-panel {
     width: 240px !important;
     min-width: 240px !important;
-    background: #08090d !important;
+    background:
+        repeating-linear-gradient(135deg, rgba(0,255,255,0.022) 0px, rgba(0,255,255,0.022) 1px, transparent 1px, transparent 4px),
+        radial-gradient(ellipse at top, rgba(0,255,255,0.045), transparent 55%),
+        #0b0d13 !important;
     border-top: 2px solid #00ffff !important;
     border-right: 1px solid rgba(0,255,255,0.28) !important;
     border-bottom: 1px solid rgba(0,255,255,0.28) !important;
@@ -241,15 +258,15 @@ body {
 .add-contact-btn {
     display: flex !important;
     align-items: center !important;
-    gap: 6px !important;
+    gap: 9px !important;
     width: 100% !important;
-    padding: 8px 10px !important;
+    padding: 12px 14px !important;
     background: transparent !important;
     border: none !important;
     border-bottom: 1px solid rgba(255,255,255,0.1) !important;
     color: rgba(0,255,255,0.7) !important;
-    font-size: 11px !important;
-    font-weight: 500 !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
     cursor: pointer !important;
     letter-spacing: 0.04em !important;
     text-align: left !important;
@@ -260,6 +277,11 @@ body {
     background: rgba(0,255,255,0.05) !important;
     color: #00ffff !important;
 }
+
+/* The invite-count pill's inline color:#000 was being overridden by the global wildcard
+   reset (color: #cdd1dc !important on *) above — near-invisible light-grey text on a
+   bright cyan background. Needs its own !important, specific selector to win. */
+#groupInvitesCount { color: #000 !important; }
 
 .contacts-list {
     flex: 1 !important;
@@ -802,6 +824,83 @@ body {
     background: rgba(255,255,255,0.08) !important;
 }
 
+/* In-chat message search — floats over the top of .messages-container,
+   anchored by .chat-view's own position:relative (index.html base styles) */
+.msg-search-bar {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    z-index: 50 !important;
+    background: linear-gradient(135deg, rgba(0,255,255,0.06), rgba(0,10,20,0.92)) !important;
+    backdrop-filter: blur(14px) saturate(150%) !important;
+    border-bottom: 1px solid rgba(0,255,255,0.2) !important;
+    max-height: 60vh !important;
+    overflow-y: auto !important;
+}
+.msg-search-bar.hidden { display: none !important; }
+
+.msg-search-input-row {
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    padding: 10px 14px !important;
+}
+.msg-search-input-row input {
+    flex: 1 !important;
+    background: rgba(0,0,0,0.4) !important;
+    border: 1px solid rgba(255,255,255,0.12) !important;
+    color: #fff !important;
+    padding: 6px 10px !important;
+    font-size: 13px !important;
+}
+.msg-search-input-row button {
+    background: transparent !important;
+    border: none !important;
+    color: rgba(255,255,255,0.7) !important;
+    cursor: pointer !important;
+    font-size: 14px !important;
+    padding: 4px 8px !important;
+}
+.msg-search-input-row button:hover { color: #fff !important; }
+
+.msg-search-results { padding: 0 8px 8px !important; }
+.msg-search-hit {
+    padding: 8px 10px !important;
+    cursor: pointer !important;
+    border-bottom: 1px solid rgba(255,255,255,0.06) !important;
+}
+.msg-search-hit:hover { background: rgba(0,255,255,0.08) !important; }
+.msg-search-snippet {
+    font-size: 13px !important;
+    color: rgba(255,255,255,0.9) !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+}
+.msg-search-time {
+    font-size: 11px !important;
+    color: rgba(255,255,255,0.45) !important;
+    margin-top: 2px !important;
+}
+.msg-search-empty {
+    padding: 12px !important;
+    color: rgba(255,255,255,0.5) !important;
+    font-size: 13px !important;
+    text-align: center !important;
+}
+
+.msg-search-btn {
+    background: transparent !important;
+    border: none !important;
+    color: rgba(255,255,255,0.7) !important;
+    cursor: pointer !important;
+    padding: 6px !important;
+    display: inline-flex !important;
+    align-items: center !important;
+}
+.msg-search-btn:hover { color: #00ffff !important; }
+
 /* Emoji button inside textarea right */
 .emoji-btn {
     position: absolute !important;
@@ -918,9 +1017,22 @@ body {
     letter-spacing: 0.1em !important;
     text-transform: uppercase !important;
     box-shadow: none !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+    display: block !important;
 }
 
 .connect-btn:hover { background: rgba(0,255,255,0.18) !important; }
+
+/* Primary CTA — solid fill, distinct from the secondary/tertiary options below it.
+   ID specificity beats .connect-btn (and .connect-btn:hover) so this wins in every state,
+   including while relabeled "Retry" after a failed connect attempt (same element/class). */
+#connectBtn {
+    background: linear-gradient(135deg,#00ffff,#00cccc) !important;
+    border: none !important;
+    color: #000 !important;
+}
+#connectBtn:hover { filter: brightness(1.08) !important; }
 
 .connected-wallet-badge {
     background: rgba(0,255,255,0.07) !important;
@@ -945,7 +1057,28 @@ body {
 /* -----------------------------------------------------------
    MODALS
    ----------------------------------------------------------- */
-.modal-overlay { background: rgba(8,9,13,0.86) !important; }
+/* Modal open/close — was an instant display:none/flex snap with zero transition anywhere
+   in the app. Keep display:flex always and animate opacity + a subtle scale/rise on
+   .modal instead, since `display` itself can't be transitioned. pointer-events:none while
+   hidden so an invisible-but-still-`display:flex` overlay can't eat clicks behind it. */
+.modal-overlay {
+    background: rgba(8,9,13,0.86) !important;
+    display: flex !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transition: opacity 0.18s ease !important;
+}
+.modal-overlay:not(.hidden) {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+}
+.modal-overlay .modal {
+    transform: scale(0.94) translateY(10px) !important;
+    transition: transform 0.18s cubic-bezier(0.2,0.9,0.3,1.2) !important;
+}
+.modal-overlay:not(.hidden) .modal {
+    transform: scale(1) translateY(0) !important;
+}
 
 .modal {
     background: #111318 !important;
@@ -971,6 +1104,37 @@ body {
     font-weight: 600 !important;
 }
 
+/* Profile pictures: clip the <img> to the existing avatar shapes. */
+.contact-avatar { overflow: hidden !important; }
+.wallet-badge-avatar { overflow: hidden !important; }
+.gm-avatar { overflow: hidden !important; }
+
+/* Small 🤖 badge on the avatar of a contact that's an agent you created/manage. */
+.contact-avatar { position: relative !important; }
+.agent-badge {
+    position: absolute !important;
+    bottom: -3px !important;
+    right: -3px !important;
+    font-size: 11px !important;
+    line-height: 1 !important;
+    background: #000 !important;
+    border: 1px solid rgba(0,255,255,0.5) !important;
+    border-radius: 50% !important;
+    width: 15px !important;
+    height: 15px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+
+/* Agent modals hold a lot more content (settings, wallet, permissions, policy,
+   ledger, memory, seed) than a typical form modal — give them real room on
+   desktop instead of the generic 360-540px form-modal width. */
+@media (min-width: 900px) {
+    #agentManageModal .modal { max-width: 880px !important; width: 82vw !important; }
+    #agentsModal .modal { max-width: 560px !important; }
+}
+
 .modal input {
     background: rgba(255,255,255,0.06) !important;
     border: 1px solid rgba(255,255,255,0.2) !important;
@@ -982,22 +1146,27 @@ body {
 .modal input::placeholder { color: rgba(205,209,220,0.3) !important; }
 .modal input:focus { border-color: rgba(0,255,255,0.32) !important; box-shadow: none !important; }
 
-.modal-actions button { font-size: 11px !important; font-weight: 600 !important; letter-spacing: 0.06em !important; text-transform: uppercase !important; box-shadow: none !important; }
+.modal-actions button, .group-invite-actions button { font-size: 11px !important; font-weight: 600 !important; letter-spacing: 0.06em !important; text-transform: uppercase !important; box-shadow: none !important; }
 
-.modal-actions .confirm-btn {
+/* .group-invite-actions included here — per-invite Accept/Decline buttons live inside
+   invite cards, not .modal-actions, but must look identical to every other modal button.
+   Plain ".modal .confirm-btn" also included — the "+ Add member" button in the Group
+   Members modal is a direct child of .modal, not .modal-actions, and fell back to the
+   browser's default white button styling without this. */
+.modal-actions .confirm-btn, .group-invite-actions .confirm-btn, .modal .confirm-btn {
     background: rgba(0,255,255,0.09) !important;
     border: 1px solid rgba(0,255,255,0.28) !important;
     color: rgba(0,255,255,0.88) !important;
 }
-.modal-actions .confirm-btn:hover { background: rgba(0,255,255,0.16) !important; }
-.modal-actions .confirm-btn:disabled { opacity: 0.4 !important; }
+.modal-actions .confirm-btn:hover, .group-invite-actions .confirm-btn:hover, .modal .confirm-btn:hover { background: rgba(0,255,255,0.16) !important; }
+.modal-actions .confirm-btn:disabled, .group-invite-actions .confirm-btn:disabled, .modal .confirm-btn:disabled { opacity: 0.4 !important; }
 
-.modal-actions .cancel-btn {
+.modal-actions .cancel-btn, .group-invite-actions .cancel-btn {
     background: transparent !important;
     border: 1px solid rgba(255,255,255,0.18) !important;
     color: rgba(205,209,220,0.6) !important;
 }
-.modal-actions .cancel-btn:hover { background: rgba(255,255,255,0.05) !important; color: #cdd1dc !important; }
+.modal-actions .cancel-btn:hover, .group-invite-actions .cancel-btn:hover { background: rgba(255,255,255,0.05) !important; color: #cdd1dc !important; }
 
 .delete-option { background: rgba(255,255,255,0.04) !important; border: 1px solid rgba(255,255,255,0.15) !important; color: #cdd1dc !important; }
 .delete-option:hover { background: rgba(255,255,255,0.07) !important; border-color: rgba(255,255,255,0.22) !important; }
@@ -1121,6 +1290,31 @@ body {
 .wl-file-remove { color: rgba(255,68,102,0.65) !important; background: transparent !important; border: none !important; cursor: pointer !important; }
 .wl-warn { color: rgba(255,180,0,0.75) !important; font-size: 11px !important; }
 .wl-empty { color: rgba(205,209,220,0.38) !important; font-size: 12px !important; }
+.wl-root-candidate {
+    color: #00ffff !important;
+    font-size: 11px !important;
+    font-family: monospace !important;
+    cursor: pointer !important;
+    padding: 3px 0 !important;
+}
+.wl-root-candidate:hover { text-decoration: underline !important; }
+.wl-root-candidate-inline {
+    color: #00ffff !important;
+    cursor: pointer !important;
+    text-decoration: underline !important;
+}
+
+.wl-sites-label { font-size: 11px !important; color: rgba(255,255,255,0.5) !important; margin-bottom: 5px !important; }
+.wl-site-row {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: center !important;
+    padding: 5px 0 !important;
+    border-bottom: 1px solid rgba(255,255,255,0.08) !important;
+}
+.wl-site-link { color: #00ffff !important; font-size: 12px !important; font-family: monospace !important; text-decoration: none !important; }
+.wl-site-link:hover { text-decoration: underline !important; }
+.wl-site-date { color: rgba(205,209,220,0.4) !important; font-size: 10px !important; }
 
 .wl-log { background: rgba(0,0,0,0.4) !important; border: 1px solid rgba(255,255,255,0.12) !important; color: rgba(205,209,220,0.7) !important; font-size: 11px !important; }
 
@@ -1262,6 +1456,23 @@ button[onclick*="confirmPayment"] { color: #1a1a1a !important; }
 .call-overlay-name   { color: #cdd1dc !important; font-size: 16px !important; }
 .call-overlay-type   { color: rgba(205,209,220,0.5) !important; font-size: 12px !important; }
 .call-overlay-avatar { background: rgba(255,255,255,0.06) !important; border: 1px solid rgba(255,255,255,0.16) !important; color: #cdd1dc !important; }
+.call-overlay-notjoined {
+    color: rgba(255,196,0,0.85) !important;
+    font-size: 11px !important;
+    margin-top: 4px !important;
+    text-align: center !important;
+}
+.call-decline-group-link {
+    background: none !important;
+    border: none !important;
+    color: rgba(255,85,105,0.85) !important;
+    font-size: 12px !important;
+    margin-top: 14px !important;
+    text-decoration: underline !important;
+    cursor: pointer !important;
+    padding: 4px !important;
+}
+.call-decline-group-link:hover { color: rgba(255,85,105,1) !important; }
 .call-answer-btn { background: rgba(0,180,90,0.2) !important; color: rgba(0,215,110,0.95) !important; border: 1px solid rgba(0,180,90,0.32) !important; }
 .call-reject-btn, .call-end-btn { background: rgba(255,68,102,0.18) !important; color: rgba(255,85,105,0.95) !important; border: 1px solid rgba(255,68,102,0.32) !important; }
 .call-ctrl-btn { background: rgba(255,255,255,0.07) !important; border: 1px solid rgba(255,255,255,0.18) !important; color: rgba(205,209,220,0.75) !important; }
@@ -1296,6 +1507,143 @@ a.msg-link:hover { opacity: 0.8; }
 .avatar-4 { background: rgba(220,60,90,0.08) !important; color: rgba(220,60,90,0.7) !important; }
 .avatar-5 { background: rgba(190,140,0,0.08) !important; color: rgba(190,140,0,0.7) !important; }
 .avatar-6 { background: rgba(60,180,210,0.08) !important; color: rgba(60,180,210,0.7) !important; }
+.avatar-group { background: rgba(0,255,255,0.1) !important; color: #00ffff !important; }
+
+.message-sender {
+    font-size: 11px !important;
+    color: #00ffff !important;
+    opacity: 0.75 !important;
+    margin-bottom: 2px !important;
+    font-weight: 600 !important;
+    display: flex !important;
+    align-items: center !important;
+    gap: 5px !important;
+}
+.message-sender-avatar {
+    width: 15px !important;
+    height: 15px !important;
+    border-radius: 50% !important;
+    object-fit: cover !important;
+    flex-shrink: 0 !important;
+}
+
+/* -----------------------------------------------------------
+   GROUP CHAT UI
+   ----------------------------------------------------------- */
+
+/* Pulsing cyan invite indicator — sidebar button glows + badge scales while any
+   invite is pending. Specific selectors (not the global `*` reset) so `!important`
+   here correctly wins over the global "animation: none !important" reset above. */
+@keyframes inviteGlowPulse {
+    0%   { box-shadow: 0 0 0 0 rgba(0,255,255,0.55); }
+    70%  { box-shadow: 0 0 0 9px rgba(0,255,255,0); }
+    100% { box-shadow: 0 0 0 0 rgba(0,255,255,0); }
+}
+@keyframes inviteBadgePulse {
+    0%, 100% { transform: scale(1); }
+    50%      { transform: scale(1.22); }
+}
+#groupInvitesBtn.has-invites {
+    animation: inviteGlowPulse 1.8s ease-out infinite !important;
+    border-color: rgba(0,255,255,0.5) !important;
+}
+#groupInvitesBtn.has-invites #groupInvitesCount {
+    animation: inviteBadgePulse 1.8s ease-in-out infinite !important;
+}
+
+/* New Group modal — member checklist */
+.group-member-row {
+    display: flex !important;
+    align-items: center !important;
+    gap: 10px !important;
+    padding: 8px 8px !important;
+    cursor: pointer;
+    border-left: 2px solid transparent !important;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease !important;
+}
+.group-member-row:hover {
+    background: rgba(0,255,255,0.06) !important;
+    border-left-color: rgba(0,255,255,0.5) !important;
+    transform: translateX(2px);
+}
+.group-member-row input[type="checkbox"] { accent-color: #00ffff; width: 15px; height: 15px; cursor: pointer; flex-shrink: 0; }
+.group-member-row .gm-avatar {
+    width: 26px !important; height: 26px !important;
+    background: rgba(0,255,255,0.1) !important;
+    color: #00ffff !important;
+    display: flex !important; align-items: center !important; justify-content: center !important;
+    font-size: 10px !important; font-weight: 700 !important;
+    flex-shrink: 0;
+}
+.group-member-row .gm-name { font-size: 13px !important; color: #cdd1dc !important; }
+
+/* Group invite cards */
+.group-invite-card {
+    padding: 12px !important;
+    margin-bottom: 8px !important;
+    border: 1px solid rgba(255,255,255,0.1) !important;
+    border-left: 3px solid rgba(0,255,255,0.45) !important;
+    background: rgba(255,255,255,0.02) !important;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease !important;
+}
+.group-invite-card:hover {
+    background: rgba(0,255,255,0.05) !important;
+    border-left-color: #00ffff !important;
+    transform: translateX(2px);
+}
+.group-invite-name { font-weight: 700 !important; color: #00ffff !important; font-size: 16px !important; display: flex !important; align-items: center !important; gap: 6px !important; }
+.group-invite-meta { font-size: 13px !important; color: rgba(205,209,220,0.55) !important; margin: 6px 0 12px !important; display: flex !important; align-items: center !important; gap: 6px !important; }
+.group-invite-meta .dot { width: 3px !important; height: 3px !important; border-radius: 50% !important; background: rgba(205,209,220,0.4) !important; display: inline-block !important; flex-shrink: 0; }
+.group-invite-actions { display: flex !important; gap: 8px !important; }
+.group-invite-actions button { flex: 1 !important; font-size: 13px !important; padding: 10px !important; }
+
+/* Group Members modal (leave-group box) */
+.group-member-list-row {
+    display: flex !important;
+    align-items: center !important;
+    gap: 10px !important;
+    padding: 9px 4px !important;
+    border-bottom: 1px solid rgba(255,255,255,0.06) !important;
+    transition: background 0.15s ease, padding-left 0.15s ease !important;
+}
+.group-member-list-row:last-child { border-bottom: none !important; }
+.group-member-list-row:hover { background: rgba(0,255,255,0.04) !important; padding-left: 8px !important; }
+.group-member-list-row .gm-avatar {
+    width: 28px !important; height: 28px !important;
+    background: rgba(0,255,255,0.1) !important;
+    color: #00ffff !important;
+    display: flex !important; align-items: center !important; justify-content: center !important;
+    font-size: 10px !important; font-weight: 700 !important;
+    flex-shrink: 0;
+}
+.group-member-list-row .gm-dot { width: 5px !important; height: 5px !important; border-radius: 50% !important; background: rgba(0,255,255,0.6) !important; flex-shrink: 0; }
+.group-member-list-row .gm-id {
+    font-size: 12px !important;
+    color: #cdd1dc !important;
+    font-family: monospace !important;
+    letter-spacing: 0.02em !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+}
+.group-member-list-row .gm-you-tag {
+    font-size: 10px !important;
+    color: #00ffff !important;
+    background: rgba(0,255,255,0.1) !important;
+    padding: 2px 6px !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.05em !important;
+    flex-shrink: 0;
+}
+
+/* Leave Group button — warning-tinted hover */
+#groupMembersLeaveBtn { transition: background 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease !important; }
+#groupMembersLeaveBtn:hover {
+    background: rgba(255,85,102,0.12) !important;
+    box-shadow: 0 0 12px rgba(255,85,102,0.25) !important;
+    transform: translateY(-1px);
+}
 
 /* -----------------------------------------------------------
    SCROLLBAR
@@ -1304,6 +1652,58 @@ a.msg-link:hover { opacity: 0.8; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+
+/* -----------------------------------------------------------
+   FAQ PANEL (xchat-faq.js — reuses vault-overlay/vault-panel shell)
+   ----------------------------------------------------------- */
+.faq-panel { max-width: 720px !important; width: 94vw !important; }
+.faq-search { padding: 10px 16px 4px; }
+.faq-search input {
+    width: 100%;
+    background: #000 !important;
+    border: 1px solid rgba(0,255,255,0.25) !important;
+    color: #fff !important;
+    padding: 8px 10px;
+    font-size: 13px;
+}
+.faq-section { padding: 6px 16px 2px; }
+.faq-section-title {
+    color: #00ffff !important;
+    font-size: 12px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    margin: 14px 0 6px;
+}
+.faq-item { border: 1px solid rgba(0,255,255,0.12); margin-bottom: 6px; background: rgba(0,255,255,0.02); }
+.faq-q {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    width: 100%;
+    background: transparent !important;
+    border: none !important;
+    color: #fff !important;
+    text-align: left;
+    padding: 10px 12px;
+    font-size: 13px !important;
+    cursor: pointer;
+}
+.faq-q:hover { background: rgba(0,255,255,0.06) !important; }
+.faq-chevron { flex-shrink: 0; transition: transform 0.15s ease; color: #00ffff; }
+.faq-item.open .faq-chevron { transform: rotate(180deg); }
+.faq-a {
+    display: none;
+    padding: 0 12px 12px;
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: #cdd1dc !important;
+}
+.faq-item.open .faq-a { display: block; }
+.faq-a b { color: #fff !important; }
+.faq-a code {
+    background: rgba(0,255,255,0.08);
+    color: #00ffff !important;
+    padding: 0 4px;
+    font-size: 11.5px;
+}
 
 /* -----------------------------------------------------------
    RESPONSIVE
@@ -1365,5 +1765,20 @@ a.msg-link:hover { opacity: 0.8; }
         max-width: 100% !important;
         box-sizing: border-box !important;
         padding: 24px 20px !important;
+    }
+}
+
+/* Agent modals on mobile: use nearly the full screen (they hold a lot — settings,
+   wallet, permissions, policy, ledger, memory, seed) and collapse two-column field
+   rows (character/provider, policy numbers) to one column so nothing gets crushed. */
+@media (max-width: 600px) {
+    #agentManageModal .modal, #agentsModal .modal {
+        width: 96vw !important;
+        max-width: 96vw !important;
+        max-height: 92vh !important;
+        padding: 14px !important;
+    }
+    #agentManageBody div[style*="grid-template-columns:1fr 1fr"] {
+        grid-template-columns: 1fr !important;
     }
 }

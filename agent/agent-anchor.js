@@ -1,0 +1,173 @@
+/**
+ * agent-anchor.js — On-chain anchoring of the agent's encrypted-memory CID chain.
+ *
+ * What goes on-chain: ONLY the latest IPFS CID (a hash of ciphertext) + a sequence
+ * number, in the same xchat_pq_v2 MessageArchive PDA the human client already uses
+ * for chat archives. The memory itself stays AES-256-GCM ciphertext on IPFS; the
+ * chain holds a 34-byte pointer. This is deliberate — full memory on-chain would
+ * cost rent per byte forever, be capped by the 1232-byte tx size, and permanently
+ * publish the ciphertext to everyone. A CID anchor gives the same recoverability
+ * (any host: chain → CID → IPFS → decrypt with seed) at a fixed ~fraction-of-a-cent
+ * fee per anchor.
+ *
+ * PDA: ["xchat-msg", anchorSeed, contactId] — anchorSeed is the seed-derived
+ * private value from deriveAgentIdentity() ('xchat-agent-anchor-v1'), so observers
+ * cannot compute the PDA from the agent's public contactId. Fee payer is the
+ * agent's OWN seed-derived wallet; the tx never references the owner's wallet.
+ *
+ * All RPC goes through the relay's /api/rpc privacy proxy via httpRequest, so this
+ * works against a self-signed dev relay (insecure flag) and leaks no IP upstream.
+ */
+
+import { Keypair, PublicKey, Transaction, TransactionInstruction, SystemProgram } from '@solana/web3.js';
+import { sha256 } from '@noble/hashes/sha256';
+import { httpRequest } from './agent-http.js';
+import { b58encode, b58decode } from '../webapp/public/xchat-pq-crypto.js';
+
+export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8';
+const IX_STORE_MESSAGE_CID = sha256(new TextEncoder().encode('global:store_message_cid')).slice(0, 8);
+
+// Same public user-faucet program the browser/human client uses to bootstrap a brand-new
+// soft wallet (xchat-pq-chain.js buildUserFaucetTx) — reused here to fund the disposable
+// anchor fee-payer, never via a transfer from the agent's own trading wallet.
+const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
+const USER_FAUCET_POOL_PUBKEY = '49jLJR3F1h9nA4JNFwpkKg3yJdPzouBPeXPzvKgDPufD';
+const IX_CLAIM_USER_AIRDROP = sha256(new TextEncoder().encode('global:claim_user_airdrop')).slice(0, 8);
+
+export function deriveMemoryAnchorPDA(anchorSeed, contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-msg'), anchorSeed, contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+
+function makeRpc({ apiBase, insecure }) {
+    return async function rpc(method, params = []) {
+        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+        const res = await httpRequest(`${apiBase}/api/rpc`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+            body, insecure, timeout: 25000,
+        });
+        const data = res.json();
+        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+        return data.result;
+    };
+}
+
+/**
+ * Read the current on-chain memory anchor. Returns { cid, seq, updatedAt } or null.
+ */
+export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed, contactId }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
+    const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
+    const v = info?.value;
+    if (!v?.data) return null;
+    const raw = Buffer.from(v.data[0], 'base64');
+    if (raw.length < 91) return null;
+    // Layout: [8 disc][32 contact_id][34 cid][8 seq u64 LE][8 updated_at i64 LE][1 bump]
+    return {
+        cid: b58encode(new Uint8Array(raw.subarray(40, 74))),
+        seq: Number(raw.readBigUInt64LE(74)),
+        updatedAt: Number(raw.readBigInt64LE(82)),
+    };
+}
+
+/**
+ * Fund a disposable fee-payer keypair via the public user-faucet program — same rationale
+ * and mechanism as xchat-pq-chain.js's ensureFeePayerFunded (browser client). One claim
+ * per address, enforced by the on-chain program itself; safe to call every time before
+ * anchoring.
+ */
+async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLamports = 20000 }) {
+    let balance = 0;
+    try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; } catch (_) {}
+    if (balance >= minLamports) return true;
+
+    const infoRes = await httpRequest(`${apiBase}/api/relay/info`, { insecure, timeout: 10000 });
+    const faucetPayer = infoRes.ok ? infoRes.json()?.faucetPayer : null;
+    if (!faucetPayer) return false;
+
+    const walletPk = feePayer.publicKey;
+    const feePayerPk = new PublicKey(faucetPayer);
+    const [userPda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('user'), walletPk.toBytes()],
+        new PublicKey(USER_FAUCET_PROGRAM_ID));
+
+    const data = Buffer.alloc(9);
+    data.set(IX_CLAIM_USER_AIRDROP, 0);
+    data[8] = 0; // parent = None
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(USER_FAUCET_PROGRAM_ID),
+        keys: [
+            { pubkey: walletPk, isSigner: true, isWritable: true },
+            { pubkey: userPda, isSigner: false, isWritable: true },
+            { pubkey: new PublicKey(USER_FAUCET_POOL_PUBKEY), isSigner: false, isWritable: true },
+            { pubkey: new PublicKey(USER_FAUCET_PROGRAM_ID), isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+    const tx = new Transaction({ feePayer: feePayerPk, recentBlockhash: value.blockhash }).add(ix);
+    tx.partialSign(feePayer);
+
+    const body = JSON.stringify({ faucetTx: tx.serialize({ requireAllSignatures: false }).toString('base64') });
+    const res = await httpRequest(`${apiBase}/api/faucet/claim`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        body, insecure, timeout: 30000,
+    });
+    if (!res.ok) return false;
+    try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; } catch (_) {}
+    return balance > 0;
+}
+
+/**
+ * Anchor the latest memory CID on-chain, signed by a disposable fee-payer derived from
+ * anchorFeePayerSeed — NEVER the agent's trading wallet, which is deliberately publicly
+ * disclosed for funding and would otherwise let anyone correlate every conversation this
+ * agent has ever anchored (see deriveAgentAnchorFeePayerSeed's doc comment).
+ * @returns {string} transaction signature
+ */
+export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePayerSeed, anchorSeed, contactId, cid, seq }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const wallet = Keypair.fromSeed(anchorFeePayerSeed.slice(0, 32));
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
+    if (!funded) throw new Error(`anchor fee payer unfunded (fund it directly: ${wallet.publicKey.toBase58()})`);
+    const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
+
+    const cidBytes = b58decode(cid);
+    if (cidBytes.length !== 34) throw new Error(`expected 34-byte CIDv0, got ${cidBytes.length}`);
+    const data = Buffer.alloc(114);
+    data.set(IX_STORE_MESSAGE_CID, 0);
+    data.set(anchorSeed, 8);
+    data.set(contactId, 40);
+    data.set(cidBytes, 72);
+    data.writeBigUInt64LE(BigInt(seq), 106);
+
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_PQ_V2_PROGRAM_ID),
+        keys: [
+            { pubkey: wallet.publicKey, isSigner: true,  isWritable: true },
+            { pubkey: pda,              isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(ix);
+    tx.sign(wallet);
+    const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false }]);
+
+    // HTTP-polling confirm — no ws pubsub behind the proxy.
+    for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const s = await rpc('getSignatureStatuses', [[sig]]).catch(() => null);
+        const st = s?.value?.[0];
+        if (st?.err) throw new Error(`anchor tx failed: ${JSON.stringify(st.err)}`);
+        if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return sig;
+    }
+    throw new Error('anchor tx not confirmed after 60s');
+}

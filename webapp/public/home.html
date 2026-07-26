@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kryptark — Your digital life. Without surveillance.</title>
+<meta name="description" content="Kryptark is a sovereign operating system built on X1. Chat privately, trade on-chain, run AI agents, publish websites, and own a cryptographic identity that no company controls.">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="home.css?v=20260725a">
+</head>
+<body>
+
+<!-- ============ ICON SPRITE ============ -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-lock" viewBox="0 0 24 24"><path d="M6 10V7a6 6 0 0 1 12 0v3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><rect x="4" y="10" width="16" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="15" r="1.6" fill="currentColor"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6l7-3z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="14" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M11 11l9-9M17 5l2 2M14 8l2 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+    <symbol id="i-wallet" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 9h18M16 14h2.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M15 2v5h5M9 12h6M9 16h6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.5" cy="9.5" r="1.6" fill="currentColor"/><path d="M21 16l-5.5-5.5L6 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-nft" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 8h8v6H8z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 18h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-backup" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 1 2.6 5.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M4 20v-5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-medical" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 8h8M8 12h8M8 16h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M9 8l-5 4 5 4M15 8l5 4-5 4M13 5l-2 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="5" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="19" cy="19" r="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.3 6.7L6.7 17M13.7 6.7L17.3 17M7.4 19h9.2" stroke="currentColor" stroke-width="1.6"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 14h3M18 9h3M18 14h3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-call" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 10v2a8 8 0 0 0 16 0v-2M12 20v2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+    <symbol id="i-arkgroup" viewBox="0 0 24 24"><circle cx="8" cy="9" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="16.5" cy="10.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M2.6 20c0-3.6 2.8-6 5.4-6s5.4 2.4 5.4 6M14 15.2c2.1.2 4 1.8 4 4.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+  </defs>
+</svg>
+
+<!-- ============ NAV ============ -->
+<header class="site-nav" id="siteNav">
+  <a href="/" class="nav-logo">KRYPTARK</a>
+  <nav class="nav-links">
+    <a href="#identity">Identity</a>
+    <a href="#agents">Agents</a>
+    <a href="#encrypted">Encryption</a>
+    <a href="#internet">Websites</a>
+  </nav>
+  <a href="/index.html" class="btn btn-nav">Enter App</a>
+</header>
+
+<!-- ============ HERO — SCROLL-DRIVEN GATEWAY ============ -->
+<section class="hero" id="hero">
+  <div class="hero-track" id="heroTrack">
+    <div class="hero-pin" id="heroPin">
+      <canvas id="particles"></canvas>
+
+      <div class="gateway-wrap" id="gatewayWrap">
+        <div class="gateway-tilt" id="gatewayTilt">
+          <div class="gateway-scale" id="gatewayScale">
+            <svg class="gateway" id="gatewaySvg" viewBox="0 0 600 600" aria-hidden="true">
+              <defs>
+                <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#c8faff" stop-opacity="0.95"/>
+                  <stop offset="45%" stop-color="#00e5ff" stop-opacity="0.32"/>
+                  <stop offset="100%" stop-color="#00e5ff" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+
+              <circle id="coreDot" cx="300" cy="300" r="44" fill="url(#coreGlow)"/>
+
+              <g class="ring-outer">
+                <circle cx="300" cy="300" r="270" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.05"/>
+                <circle cx="300" cy="300" r="232" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.06"/>
+                <circle cx="300" cy="300" r="198" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.07"/>
+              </g>
+
+              <g class="sq-a">
+                <rect x="120" y="120" width="360" height="360" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.05"/>
+                <rect x="168" y="168" width="264" height="264" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.06"/>
+              </g>
+
+              <g class="ring-inner">
+                <circle cx="300" cy="300" r="165" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.08"/>
+                <circle cx="300" cy="300" r="132" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.09"/>
+                <circle cx="300" cy="300" r="100" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.1"/>
+              </g>
+
+              <g class="sq-b">
+                <rect x="212" y="212" width="176" height="176" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.08" transform="rotate(45 300 300)"/>
+                <rect x="255" y="255" width="90" height="90" fill="none" stroke="#00e5ff" stroke-width="1" opacity="0.2" transform="rotate(45 300 300)"/>
+              </g>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-copy" id="heroCopy">
+        <p class="eyebrow reveal">A SOVEREIGN DIGITAL OPERATING SYSTEM</p>
+        <h1 class="hero-title">
+          <span class="reveal" style="--d:0">Your digital life.</span>
+          <span class="reveal" style="--d:1">Without surveillance.</span>
+        </h1>
+        <p class="hero-emphasis reveal" style="--d:2">Own your digital life.</p>
+        <p class="hero-sub reveal" style="--d:3">
+          Kryptark is a sovereign operating system built on X1. Chat privately,
+          trade on-chain, run AI agents, publish websites, and own a cryptographic
+          identity that no company controls.
+        </p>
+        <div class="hero-cta reveal" style="--d:4">
+          <a href="/index.html" class="btn btn-primary">
+            <span>Enter Kryptark</span>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+          <a href="whitepaper.pdf" class="btn btn-ghost" target="_blank" rel="noopener">Read the Whitepaper</a>
+        </div>
+
+        <div class="trust-pills reveal" style="--d:5">
+          <span class="pill pill-label">Post-Quantum Secure</span>
+          <span class="pill">ML-KEM-768</span>
+          <span class="pill">AES-256-GCM</span>
+          <span class="pill">Federated Relays</span>
+          <span class="pill">End-to-End Encryption</span>
+          <span class="pill">IPFS Recovery</span>
+          <span class="pill">Open Protocol</span>
+          <span class="pill">X1 Blockchain</span>
+          <span class="pill">HKDF-SHA256</span>
+        </div>
+      </div>
+
+      <div class="scroll-cue" id="scrollCue"><span></span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ EVERYTHING UNDER ONE IDENTITY ============ -->
+<section class="identity" id="identity">
+  <p class="section-eyebrow reveal">ONE IDENTITY</p>
+  <h2 class="section-title reveal">Everything under one identity.</h2>
+
+  <div class="identity-layout">
+    <div class="identity-tree">
+      <div class="tree-name reveal" style="--d:0">Alice</div>
+      <div class="tree-row reveal" style="--d:1"><span class="tree-branch">├──</span><span class="tree-label">Messages</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+      <div class="tree-row reveal" style="--d:2"><span class="tree-branch">├──</span><span class="tree-label">AI Agent</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+      <div class="tree-row reveal" style="--d:3"><span class="tree-branch">├──</span><span class="tree-label">Wallet</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+      <div class="tree-row reveal" style="--d:4"><span class="tree-branch">├──</span><span class="tree-label">Website</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+      <div class="tree-row reveal" style="--d:5"><span class="tree-branch">├──</span><span class="tree-label">Vault</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+      <div class="tree-row reveal" style="--d:6"><span class="tree-branch">└──</span><span class="tree-label">X1 Name</span><svg width="14" height="14" class="tree-check"><use href="#i-check"/></svg></div>
+    </div>
+
+    <div class="identity-becomes reveal">
+      <h3>One identity becomes</h3>
+      <div class="becomes-grid">
+        <span class="becomes-pill">Messenger</span>
+        <span class="becomes-pill">Wallet</span>
+        <span class="becomes-pill">AI</span>
+        <span class="becomes-pill">Website</span>
+        <span class="becomes-pill">Storage</span>
+        <span class="becomes-pill">Payments</span>
+        <span class="becomes-pill">Trading</span>
+      </div>
+      <p class="identity-note">Instead of making seven accounts.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MEET YOUR AI ============ -->
+<section class="meet-ai" id="agents">
+  <p class="section-eyebrow reveal">MEET YOUR AI</p>
+  <h2 class="section-title reveal">Your AI has its own wallet.</h2>
+
+  <ul class="ai-capabilities reveal">
+    <li><svg width="16" height="16"><use href="#i-check"/></svg>joins chats</li>
+    <li><svg width="16" height="16"><use href="#i-check"/></svg>remembers conversations</li>
+    <li><svg width="16" height="16"><use href="#i-check"/></svg>trades on X1</li>
+    <li><svg width="16" height="16"><use href="#i-check"/></svg>follows your spending rules</li>
+    <li><svg width="16" height="16"><use href="#i-check"/></svg>can run forever on your own computer</li>
+  </ul>
+
+  <div class="ai-ui-mock reveal">
+    <div class="ai-ui-col">
+      <svg width="22" height="22"><use href="#i-lock"/></svg>
+      <span>Chat</span>
+    </div>
+    <div class="ai-ui-arrow">&#8596;</div>
+    <div class="ai-ui-col ai-ui-center">
+      <svg width="26" height="26"><use href="#i-cpu"/></svg>
+      <span>Agent</span>
+    </div>
+    <div class="ai-ui-arrow">&#8596;</div>
+    <div class="ai-ui-col">
+      <svg width="22" height="22"><use href="#i-wallet"/></svg>
+      <span>Wallet</span>
+    </div>
+  </div>
+
+  <p class="ai-arks-note reveal">
+    Add your agent to an <b>Ark</b> — Kryptark's name for a private, encrypted space for a
+    project, a community, or a trading desk — and it works alongside the people, and other
+    agents, gathered there. Same end-to-end encryption as a direct message, at any size that
+    stays personal.
+  </p>
+</section>
+
+<!-- ============ EVERYTHING ENCRYPTED ============ -->
+<section class="encrypted" id="encrypted">
+  <p class="section-eyebrow reveal">EVERYTHING ENCRYPTED</p>
+  <h2 class="section-title reveal">Everything encrypted.</h2>
+  <p class="encrypted-copy reveal">
+    <span class="line">You own the keys.</span>
+    <span class="line">The server never sees your messages.</span>
+    <span class="line">Your wallet is never linked to your identity.</span>
+    <span class="line hl">Even future quantum computers can't decrypt today's chats.</span>
+  </p>
+
+  <div class="encrypted-checklist reveal">
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>Post-Quantum Encryption</span>
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>No Phone Number</span>
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>No Email</span>
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>No Accounts</span>
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>No Passwords</span>
+    <span><svg width="15" height="15"><use href="#i-check"/></svg>No Tracking</span>
+  </div>
+</section>
+
+<!-- ============ OWN YOUR IDENTITY ============ -->
+<section class="own-identity" id="own-identity">
+  <p class="section-eyebrow reveal">OWN YOUR IDENTITY</p>
+  <h2 class="section-title reveal">Own your identity.</h2>
+
+  <div class="identity-compare reveal">
+    <div class="compare-row"><span class="compare-from">Telegram</span><span class="compare-arrow">&#8594;</span><span class="compare-to">username</span></div>
+    <div class="compare-row"><span class="compare-from">Discord</span><span class="compare-arrow">&#8594;</span><span class="compare-to">account</span></div>
+    <div class="compare-row"><span class="compare-from">Facebook</span><span class="compare-arrow">&#8594;</span><span class="compare-to">profile</span></div>
+    <div class="compare-row compare-row-hl"><span class="compare-from">Kryptark</span><span class="compare-arrow">&#8594;</span><span class="compare-to">cryptographic identity</span></div>
+  </div>
+
+  <p class="own-identity-copy reveal">
+    Your KryptarkID belongs to you forever. Switch relays. Change devices.
+    <span class="hl">Keep your identity.</span>
+  </p>
+</section>
+
+<!-- ============ BUILD YOUR OWN INTERNET ============ -->
+<section class="internet" id="internet">
+  <p class="section-eyebrow reveal">BUILD YOUR OWN INTERNET</p>
+  <h2 class="section-title reveal">Build your own internet.</h2>
+  <p class="internet-copy reveal">
+    <span class="line">Publish websites. Own your domain. Host nothing.</span>
+  </p>
+  <div class="internet-nots reveal">
+    <span><svg width="18" height="18"><use href="#i-db"/></svg>No hosting company.</span>
+    <span><svg width="18" height="18"><use href="#i-globe"/></svg>No registrar.</span>
+    <span><svg width="18" height="18"><use href="#i-shield"/></svg>No censorship.</span>
+  </div>
+</section>
+
+<!-- ============ PRIVATE PAYMENTS ============ -->
+<section class="payments" id="payments">
+  <p class="section-eyebrow reveal">PRIVATE PAYMENTS</p>
+  <h2 class="section-title reveal">Private Payments</h2>
+
+  <div class="payment-flow reveal">
+    <span class="flow-node">Alice</span>
+    <span class="flow-arrow">&#8595;</span>
+    <span class="flow-node flow-node-mid">Stealth Address</span>
+    <span class="flow-arrow">&#8595;</span>
+    <span class="flow-node">Bob</span>
+  </div>
+
+  <p class="payment-copy reveal">Payments that don't expose your identity.</p>
+</section>
+
+<!-- ============ A NEW INTERNET ============ -->
+<section class="final-cta">
+  <p class="section-eyebrow reveal">A NEW INTERNET</p>
+  <h2 class="final-title reveal">
+    Today's internet belongs to platforms.<br>
+    <span class="hl">Kryptark belongs to its users.</span>
+  </h2>
+  <ul class="final-list reveal">
+    <li>Your identity.</li>
+    <li>Your AI.</li>
+    <li>Your money.</li>
+    <li>Your data.</li>
+    <li>Your future.</li>
+  </ul>
+  <a href="/index.html" class="btn btn-primary btn-lg reveal">
+    <span>Launch Kryptark</span>
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+  </a>
+</section>
+
+<footer class="site-footer">
+  <div class="footer-logo">KRYPTARK</div>
+  <div class="footer-links">
+    <a href="/index.html">Enter App</a>
+    <a href="whitepaper.pdf" target="_blank" rel="noopener">Whitepaper</a>
+    <a href="/.well-known/xchat-agent.json" target="_blank" rel="noopener">Agent Manifest</a>
+  </div>
+  <p class="footer-fine">A sovereign operating system. Post-quantum encrypted. Zero server knowledge.</p>
+</footer>
+
+<script src="home.js?v=20260725a" type="module"></script>
+</body>
+</html>

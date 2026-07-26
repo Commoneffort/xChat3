@@ -2,10 +2,22 @@
 data/identities.json
 data/relay-identity.json
 data/queue.json
+data/queue.json.bak
 data/relay-peers.json
 data/relay-names.json
+data/names.json
+data/archive-hints.json
 data/cache/
 data/*.db
+*.bak
+
+# ── Agent secrets (the seed IS the agent — never commit) ──────────────────────
+data/agent-seed.json
+data/agent-memory.enc
+data/agent-identity.json
+agent/agent.config.json
+**/agent-seed.json
+**/*.enc
 
 # ── Live configuration (contains local paths / operator settings) ─────────────
 relay.env

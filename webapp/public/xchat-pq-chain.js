@@ -9,6 +9,36 @@
 
 import { sha256 } from '@noble/hashes/sha256';
 
+/**
+ * Confirm a transaction by HTTP polling (getSignatureStatus) instead of the WebSocket
+ * onSignature subscription that connection.confirmTransaction() uses by default.
+ *
+ * Why: all RPC now flows through the relay's /api/rpc HTTP privacy proxy (so the RPC provider
+ * never sees the user's IP). That proxy has no WebSocket pubsub endpoint — and web3.js derives
+ * its ws URL as httpsPort+1, which is unreachable behind the relay's reverse proxy — so a
+ * ws-based confirmTransaction would falsely time out even when the tx actually confirmed.
+ * Polling uses only getSignatureStatus + getBlockHeight (both HTTP, both proxy-allowlisted) and
+ * is also the more reliable path on mobile browsers (see anchorIdentityWithKeypair, which already
+ * used this pattern). Behaviour matches confirmTransaction's blockhash strategy: resolve on
+ * confirmed/finalized, throw on tx error, throw on block-height expiry.
+ */
+export async function confirmByPolling(connection, signature, lastValidBlockHeight, { timeoutMs = 90000, intervalMs = 2000 } = {}) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        const { value } = await connection.getSignatureStatus(signature, { searchTransactionHistory: true });
+        if (value) {
+            if (value.err) throw new Error('Transaction failed on-chain: ' + JSON.stringify(value.err));
+            if (value.confirmationStatus === 'confirmed' || value.confirmationStatus === 'finalized') return value;
+        }
+        if (lastValidBlockHeight) {
+            const h = await connection.getBlockHeight('confirmed').catch(() => 0);
+            if (h > lastValidBlockHeight) throw new Error('Transaction expired (block height exceeded) — please retry');
+        }
+        await new Promise(r => setTimeout(r, intervalMs));
+    }
+    throw new Error('Transaction confirmation timed out');
+}
+
 export const XCHAT_PQ_PROGRAM_ID    = 'EWNGaAyEVDWFGTa71qR54eJXRp6CoufuE4hfCkmKz2Jc'; // v1 legacy
 export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // v2 active (mainnet)
 export const X1_MAINNET_RPC      = 'https://rpc.mainnet.x1.xyz';
@@ -111,7 +141,7 @@ export async function anchorIdentity(params) {
     tx.feePayer        = walletPk;
 
     const { signature } = await wallet.signAndSendTransaction(tx);
-    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    await confirmByPolling(connection, signature, lastValidBlockHeight);
     return signature;
 }
 
@@ -270,8 +300,56 @@ export async function storeMessageCid(params) {
     tx.feePayer        = walletPk;
 
     const { signature } = await wallet.signAndSendTransaction(tx);
-    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    await confirmByPolling(connection, signature, lastValidBlockHeight);
     return signature;
+}
+
+/**
+ * storeMessageCid, but signed with a raw Keypair instead of a wallet provider —
+ * used by agents (browser + Node), whose seed-derived wallet signs without any
+ * popup. Same instruction layout and PDA as storeMessageCid; HTTP-polling confirm
+ * (works through the /api/rpc proxy, no WebSocket needed).
+ *
+ * @param {object} params - { rpcUrl, keypair, pdaSeed, contactId, cid, seq, web3 }
+ * @returns {string} transaction signature
+ */
+export async function storeMessageCidWithKeypair(params) {
+    const { rpcUrl, keypair, pdaSeed, contactId, cid, seq, web3 } = params;
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const walletPk   = keypair.publicKey;
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const pdaPk      = new PublicKey(deriveMessageArchivePDA(pdaSeed, contactId, web3));
+
+    const cidBytes = b58decodeSimple(cid);
+    if (cidBytes.length !== 34) throw new Error(`Expected 34-byte CIDv0, got ${cidBytes.length}`);
+    const seqBytes = new Uint8Array(8);
+    new DataView(seqBytes.buffer).setBigUint64(0, BigInt(seq), true);
+
+    const data = new Uint8Array(114);
+    data.set(IX_STORE_MESSAGE_CID, 0);
+    data.set(pdaSeed,   8);
+    data.set(contactId, 40);
+    data.set(cidBytes,  72);
+    data.set(seqBytes,  106);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: walletPk, isSigner: true,  isWritable: true },
+            { pubkey: pdaPk,    isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return sig;
 }
 
 /**
@@ -809,10 +887,20 @@ const IX_CLAIM_USER_AIRDROP = anchorDisc('claim_user_airdrop');
  * feePayer = relayFeePayerB58 (relay covers the tx fee).
  * The caller must call tx.partialSign(walletKeypair) then serialize with
  * { requireAllSignatures: false } before sending to POST /api/faucet/claim.
+ *
+ * @param {string} [rpcUrl] — defaults to the direct public RPC (X1_MAINNET_RPC) for
+ *   backward compat, but callers SHOULD pass `${API_BASE}/api/rpc` (the relay's own
+ *   privacy proxy, which routes through RPC_UPSTREAM when the operator runs a local
+ *   validator). Without this, this function's own getLatestBlockhash call goes straight
+ *   to the public RPC from the BROWSER — bypassing the relay's proxy entirely — and can
+ *   fail with a 429 under public-RPC load even when the relay itself has zero rate-limit
+ *   issues, since the failure happens before the relay is ever involved. This is exactly
+ *   what caused new soft-wallet signups (and agent memory anchoring, via
+ *   ensureFeePayerFunded below) to intermittently fail with "Faucet transaction failed."
  */
-export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3) {
+export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3, rpcUrl = X1_MAINNET_RPC) {
     const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
-    const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
+    const connection = new Connection(rpcUrl, 'confirmed');
 
     const walletPk   = new PublicKey(walletPubkeyB58);
     const feePayerPk = new PublicKey(relayFeePayerB58);
@@ -846,6 +934,51 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3)
     return { tx, blockhash, lastValidBlockHeight };
 }
 
+/**
+ * Fund a disposable fee-payer keypair (deriveArchiveFeePayerSeed /
+ * deriveAgentAnchorFeePayerSeed in xchat-pq-crypto.js) via the SAME public user-faucet
+ * program any brand-new soft wallet bootstraps from — never a direct transfer from the
+ * real wallet, which would recreate exactly the link this mechanism exists to avoid (see
+ * deriveArchiveFeePayerSeed's doc comment). One claim per address, enforced by the
+ * on-chain program itself; safe to call every time before anchoring — "already claimed"
+ * just means it's already funded from an earlier call and this is a no-op.
+ *
+ * @returns {{ funded: boolean, balance: number, publicKeyB58: string, error?: string }}
+ */
+export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, web3, minLamports = 20000 } = {}) {
+    const { Connection } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const publicKeyB58 = feePayerKeypair.publicKey.toBase58();
+
+    let balance = 0;
+    try { balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed'); } catch (_) {}
+    if (balance >= minLamports) return { funded: true, balance, publicKeyB58 };
+
+    try {
+        const info = await fetch(`${apiBase}/api/relay/info`, { signal: AbortSignal.timeout(5000) }).then(r => r.json());
+        const faucetPayer = info.faucetPayer;
+        if (!faucetPayer) return { funded: false, balance, publicKeyB58, error: 'Faucet not configured on this relay' };
+
+        const { tx } = await buildUserFaucetTx(publicKeyB58, faucetPayer, web3, rpcUrl);
+        tx.partialSign(feePayerKeypair);
+        const faucetTxB64 = b64encode(tx.serialize({ requireAllSignatures: false }));
+
+        const resp = await fetch(`${apiBase}/api/faucet/claim`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ faucetTx: faucetTxB64 }),
+            signal: AbortSignal.timeout(60_000),
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            return { funded: false, balance, publicKeyB58, error: err.error || `Faucet error ${resp.status}` };
+        }
+        try { balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed'); } catch (_) {}
+        return { funded: balance > 0, balance, publicKeyB58 };
+    } catch (e) {
+        return { funded: false, balance, publicKeyB58, error: e.message };
+    }
+}
+
 // ── Agent Airdrop + Self-Declaration ─────────────────────────────────────────
 
 export const AIRDROP_PROGRAM_ID = '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR';
@@ -863,9 +996,14 @@ export const AIRDROP_PROGRAM_ID = '9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR'
  * @returns {Promise<string>} transaction signature
  */
 export async function requestAgentAirdrop(agentKeypair, rpcUrl) {
+    // Self-hosted in the browser (vendor/solana-web3.iife.min.js via a <script> tag — never
+    // a third-party CDN at runtime); real npm package fallback for a Node caller.
     let web3;
-    try { web3 = await import('https://esm.sh/@solana/web3.js@1.95.3'); }
-    catch { web3 = await import('@solana/web3.js'); }
+    if (typeof window !== 'undefined' && window.solanaWeb3) {
+        web3 = window.solanaWeb3;
+    } else {
+        web3 = await import('@solana/web3.js');
+    }
     const { Connection, PublicKey, Transaction, TransactionInstruction } = web3;
 
     const connection  = new Connection(rpcUrl || X1_MAINNET_RPC, 'confirmed');
@@ -885,7 +1023,7 @@ export async function requestAgentAirdrop(agentKeypair, rpcUrl) {
     const tx = new Transaction({ recentBlockhash: blockhash, feePayer: agentPubkey }).add(ix);
     tx.sign(agentKeypair);
     const signature = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
-    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    await confirmByPolling(connection, signature, lastValidBlockHeight);
     return signature;
 }
 
@@ -978,7 +1116,7 @@ async function sendAndConfirm(connection, wallet, feePayer, instructions, web3) 
     tx.recentBlockhash = blockhash;
     tx.feePayer        = feePayer;
     const { signature } = await wallet.signAndSendTransaction(tx);
-    await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed');
+    await confirmByPolling(connection, signature, lastValidBlockHeight);
     return signature;
 }
 
