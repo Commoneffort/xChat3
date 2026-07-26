@@ -20,8 +20,8 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260726b';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids } from './xchat-archive.js';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260726b';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260726d';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260726e';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -4860,6 +4860,11 @@ function updateWalletDisplay() {
     const badgeEl = document.getElementById('walletBadge');
     const textEl = document.getElementById('walletAddressText');
     const avatarEl = document.getElementById('walletAvatar');
+    // The actual VISIBLE avatar spot in the compact header badge — walletAvatar (above) sits
+    // inside a hardcoded display:none wrapper and was never visible no matter what it's set
+    // to, so setting a profile picture had no reflection anywhere in the app until reopening
+    // the Profile Picture modal. This is the real fix for that.
+    const avatarPicEl = document.getElementById('walletAvatarPic');
     if (!badgeEl || !textEl) return;
 
     if (state.wallet) {
@@ -4870,6 +4875,11 @@ function updateWalletDisplay() {
             } else {
                 avatarEl.textContent = state.wallet.slice(0, 2).toUpperCase();
             }
+        }
+        if (avatarPicEl) {
+            const hasPic = isValidAvatarDataUrl(state.myAvatar);
+            avatarPicEl.classList.toggle('hidden', !hasPic);
+            avatarPicEl.innerHTML = hasPic ? `<img src="${state.myAvatar}" alt="">` : '';
         }
         // Show contactId (shareable xchat identity) if available
         const stealthEl = document.getElementById('walletStealthText');
@@ -7398,6 +7408,28 @@ window.updateEnablePasskeyMenuItem = function() {
     item.classList.toggle('hidden', !eligible);
 };
 
+// On-chain archive backup only actually gets ATTEMPTED at login (anchorPendingCids) or
+// logout (archiveAllPending(true)) — funding the fee-payer address doesn't retry anything
+// by itself, which reads as "I funded it and it's still not working." Shown only after
+// warnFeePayerUnfunded() has actually fired this session (feePayerNeedsFunding()), so it
+// doesn't clutter the menu for accounts that never hit the unfunded case.
+window.updateRetryArchiveBackupMenuItem = function() {
+    const item = document.getElementById('retryArchiveBackupItem');
+    if (!item) return;
+    item.classList.toggle('hidden', !feePayerNeedsFunding());
+};
+
+window.retryArchiveBackup = async function() {
+    showToast('Retrying on-chain archive backup…', 'info', 4000);
+    try {
+        await anchorPendingCids();
+        showToast('Archive backup retried — check the wallet menu again if it\'s still unfunded', 'success');
+    } catch (e) {
+        showToast('Retry failed: ' + (e.message || 'unknown error'), 'error');
+    }
+    window.updateRetryArchiveBackupMenuItem?.();
+};
+
 window.enablePasskeyForCurrentAccount = async function() {
     if (hasPasskey()) { showToast('Face ID / Fingerprint is already enabled', 'info'); return; }
     if (!window.PublicKeyCredential) { showToast('This browser does not support passkeys', 'error'); return; }
@@ -8261,25 +8293,38 @@ window.xchat = Object.freeze({
     // Anchor a message-archive CID on-chain using a disposable, faucet-funded fee-payer
     // derived from signPrivKey (see deriveArchiveFeePayerSeed in xchat-pq-crypto.js for
     // why) — never the real wallet, so the anchor tx's signer can't be correlated back to
-    // it. The derived keypair never leaves this closure. Returns the tx signature, or null
-    // if funding/anchoring didn't work out (callers treat that as "stay IPFS-only for now,"
-    // never fatal — see xchat-archive.js).
+    // it. The derived keypair never leaves this closure.
+    // Returns { sig, unfunded, error } — NOT just a bare signature/null — so the caller
+    // (xchat-archive.js) can tell "fee payer genuinely needs funding" apart from "funded
+    // fine, but the anchor transaction itself failed for some other reason" (RPC error,
+    // expired blockhash, etc.). Both used to collapse into a single null return, which made
+    // every anchor failure show the SAME "needs funding" toast even when funding wasn't the
+    // actual problem — misleading for a user who already funded the address correctly.
     async anchorArchiveCid({ pdaSeed, contactId, cid, seq }) {
-        if (!state.pqIdentity?.signPrivKey) return null;
+        if (!state.pqIdentity?.signPrivKey) return { sig: null, unfunded: false, error: 'not connected' };
         const web3 = window.solanaWeb3;
-        if (!web3) return null;
+        if (!web3) return { sig: null, unfunded: false, error: 'web3 not loaded' };
         try {
             const feePayer = web3.Keypair.fromSeed(deriveArchiveFeePayerSeed(state.pqIdentity.signPrivKey));
-            const rpcUrl = `${API_BASE}/api/rpc`;
+            // X1_MAINNET_RPC (not a naive `${API_BASE}/api/rpc` template) — web3.js's
+            // Connection requires an ABSOLUTE URL with a protocol, but API_BASE is often ''
+            // (root-path visits with no relay override) or a bare '/prefix', neither of
+            // which start with http(s):. X1_MAINNET_RPC already resolves this correctly
+            // (see _rpcProxyUrl's doc comment above) and is what every other Connection in
+            // this file uses — this was the one place still building its own, and it broke
+            // with "Endpoint URL must start with `http:` or `https:`" for exactly the
+            // common case of visiting the site at its own root URL.
+            const rpcUrl = X1_MAINNET_RPC;
             const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: API_BASE, web3 });
             if (!funded.funded) {
                 console.warn('[Archive] Fee payer not funded — skipping on-chain anchor:', funded.error || 'insufficient balance');
-                return null;
+                return { sig: null, unfunded: true, error: funded.error || 'insufficient balance' };
             }
-            return await storeMessageCidWithKeypair({ rpcUrl, keypair: feePayer, pdaSeed, contactId, cid, seq, web3 });
+            const sig = await storeMessageCidWithKeypair({ rpcUrl, keypair: feePayer, pdaSeed, contactId, cid, seq, web3 });
+            return { sig, unfunded: false, error: null };
         } catch (e) {
             console.warn('[Archive] anchorArchiveCid failed:', e.message);
-            return null;
+            return { sig: null, unfunded: false, error: e.message };
         }
     },
     // Public key of the archive fee-payer — safe to expose (it's not the real wallet, and
@@ -8536,6 +8581,19 @@ window.agentDelete = function (contactId) {
     renderAgentsList();
 };
 
+// Durably enable/disable browser auto-start — see BrowserAgentManager.setAutoStart's doc
+// comment for why this exists (a plain stop() doesn't survive the next page reconnect).
+window.agentToggleAutoStart = async function (contactId, enable) {
+    try {
+        await _getAgentManager().setAutoStart(contactId, enable === true || enable === 'true');
+        showToast(enable === true || enable === 'true' ? 'Browser auto-start re-enabled' : 'Browser auto-start disabled — safe to run this agent on Node now', 'success');
+    } catch (e) {
+        showToast('Failed: ' + e.message, 'error');
+    }
+    renderAgentManage();
+    renderAgentsList();
+};
+
 window.submitCreateAgent = async function () {
     const name = document.getElementById('agentNameInput')?.value.trim();
     const character = document.getElementById('agentCharacterInput')?.value || 'sage';
@@ -8729,13 +8787,25 @@ function renderAgentManage() {
         `<div style="font-size:11px;color:rgba(255,255,255,0.6);line-height:1.5;margin-bottom:8px;">
             This browser agent stops the moment the tab closes — no scheduled trades, no DCA, nothing while
             you're away. The Node agent is the same agent (same seed → same identity, wallet, and memory),
-            running as a real background process on your own machine, with scheduling and the full toolbelt.
+            running as a real background process on your own machine${cfg.allowSigning ? ', with scheduling and the full toolbelt' : ''}.
             One button below builds the exact commands — no manual JSON editing, no reading docs.
+        </div>
+        ${!cfg.allowSigning ? `<div style="font-size:10.5px;color:#ffaa33;background:rgba(255,170,51,0.06);border:1px solid rgba(255,170,51,0.3);padding:6px 8px;margin-bottom:8px;line-height:1.5;">
+            Wallet &amp; trading is currently OFF for this agent — the generated Node agent will start with NO
+            scheduling, DCA, or trading tools at all (they're only registered when signing is enabled, since
+            scheduling trades without the ability to trade is meaningless). Turn on "Enable wallet &amp; trading"
+            in Settings above first if you want DCA/scheduling on the Node agent.
+        </div>` : ''}
+        <div style="font-size:11px;padding:6px 8px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;border:1px solid ${cfg.disabled ? 'rgba(255,170,51,0.3)' : 'rgba(0,255,255,0.15)'};background:${cfg.disabled ? 'rgba(255,170,51,0.06)' : 'transparent'};">
+            <span style="color:${cfg.disabled ? '#ffaa33' : 'rgba(255,255,255,0.6)'};">Browser auto-start: <b>${cfg.disabled ? 'OFF — will not reconnect from this browser' : 'ON'}</b></span>
+            <button onclick="window.agentToggleAutoStart('${cfg.contactId}', ${cfg.disabled ? 'true' : 'false'})" style="${btnStyle}">${cfg.disabled ? 'Re-enable' : 'Disable (moving to Node)'}</button>
         </div>
         <div id="agentMgNodeScriptReveal" style="display:none;margin-bottom:8px;">
             <div style="font-size:10.5px;color:#ffaa33;background:rgba(255,170,51,0.06);border:1px solid rgba(255,170,51,0.3);padding:6px 8px;margin-bottom:6px;line-height:1.5;">
-                Stop this browser agent before starting the Node one — the relay only holds one live connection
-                per identity, so running both at once makes them fight over it. Needs Node.js + git installed.
+                A plain stop isn't enough — the browser agent restarts itself every time this app reconnects
+                (page reload, network blip, etc.), silently stealing the connection back from the Node agent
+                since the relay only holds one live connection per identity. Use "Disable" above first — that's
+                the one that actually sticks. Needs Node.js + git installed.
             </div>
             <textarea id="agentMgNodeScriptText" readonly rows="10" style="width:100%;font-family:monospace;font-size:10px;background:#000;color:#00ff88;border:1px solid rgba(0,255,136,0.3);padding:8px;box-sizing:border-box;resize:vertical;" onclick="this.select()"></textarea>
             <div style="text-align:right;margin-top:5px;"><button onclick="window.agentCopyNodeScript()" style="${btnStyle}">Copy to clipboard</button></div>

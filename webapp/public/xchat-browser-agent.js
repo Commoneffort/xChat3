@@ -729,6 +729,17 @@ export class BrowserAgent {
         return cid;
     }
 
+    // web3.js's Connection requires an ABSOLUTE URL (protocol required) — this.apiBase can
+    // be a bare relay-prefix like '/xchat2' (truthy, so the constructor's `|| location.origin`
+    // fallback never kicks in) which would fail with "Endpoint URL must start with `http:` or
+    // `https:`" the same way a naive `${apiBase}/api/rpc` broke on the human archive path
+    // (xchat.js's anchorArchiveCid) for the plain root-path case. Normalizes the same way
+    // _rpcProxyUrl()/_payRpcUrl() already do in xchat.js/xchat-payments.js.
+    _rpcUrl() {
+        if (/^https?:\/\//.test(this.apiBase)) return this.apiBase + '/api/rpc';
+        return location.origin + (this.apiBase || '') + '/api/rpc';
+    }
+
     /** Anchor the latest snapshot CID on-chain (disposable fee-payer pays; ≤1 tx/hour unless forced). */
     async anchorMemory({ force = false } = {}) {
         const meta = this._meta;
@@ -736,7 +747,7 @@ export class BrowserAgent {
         if (!force && Date.now() - (meta.lastAnchorAt || 0) < 3600000) return null;
         const w3 = await this._web3();
         const feePayer = await this._anchorFeePayer();
-        const rpcUrl = `${this.apiBase}/api/rpc`;
+        const rpcUrl = this._rpcUrl();
         const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
         if (!funded.funded) throw new Error(`anchor fee payer unfunded (fund it directly: ${feePayer.publicKey.toBase58()}) — ${funded.error || 'insufficient balance'}`);
         const sig = await storeMessageCidWithKeypair({
@@ -758,7 +769,7 @@ export class BrowserAgent {
             const w3 = await this._web3();
             const anchor = await lookupMessageArchive(
                 deriveAgentAnchorSeed(b64decode(this.config.seedB64)), this.identity.contactId,
-                `${this.apiBase}/api/rpc`, w3);
+                this._rpcUrl(), w3);
             if (!anchor?.cid) return false;
             const ciphertext = await this._ipfsGet(anchor.cid);
             const j = decryptFromStorage(this.memKey, ciphertext.trim());
@@ -2008,6 +2019,27 @@ export class BrowserAgentManager {
         this.log = log || (() => {});
         this.agents = new Map(); // contactId -> BrowserAgent
         this._storeKey = 'xchat-browser-agents';
+        // Cross-tab fix: `this.agents` is per-tab in-memory state, so setAutoStart's own
+        // stop() call can only reach an instance THIS tab started. A stale tab left open
+        // elsewhere — still running an agent instance from before it was disabled — never
+        // gets that signal and keeps holding the relay's one-connection-per-identity slot
+        // forever, silently intercepting messages meant for a Node agent on the same
+        // identity. The browser 'storage' event fires in every OTHER same-origin tab
+        // whenever localStorage changes (never the tab that made the change itself) —
+        // exactly the cross-tab signal needed here.
+        try {
+            window.addEventListener('storage', (e) => {
+                if (e.key !== this._storeKey) return;
+                for (const config of this._load()) {
+                    if (config.disabled && this.agents.has(config.contactId)) {
+                        this.stop(config.contactId);
+                        this.agents.delete(config.contactId);
+                        this.log(`[${config.name}] stopped — disabled from another tab`);
+                    }
+                }
+                this.onChange();
+            });
+        } catch { /* window/localStorage unavailable outside a browser */ }
     }
 
     _load() {
@@ -2044,7 +2076,16 @@ export class BrowserAgentManager {
     }
 
     async startAll() {
+        // Runs on EVERY WebSocket auth_success (page load, refresh, reconnect, relay
+        // failover — see initBrowserAgents in xchat.js) — not just once at first login.
+        // config.disabled (persisted, see setAutoStart below) is what makes "stop this
+        // browser agent before running it on Node" actually stick across a reload: a
+        // plain stop() only halts the in-memory instance for the current page session,
+        // so without this check, the very next reconnect would silently restart it and
+        // steal the WS connection back from a same-identity Node agent — appearing as
+        // "the Node agent never receives anything" with no visible cause.
         for (const config of this._load()) {
+            if (config.disabled) continue;
             if (this.agents.has(config.contactId)) continue;
             const agent = new BrowserAgent(config, { apiBase: this.apiBase, log: (m) => this.log(`[${config.name}] ${m}`) });
             this.agents.set(config.contactId, agent);
@@ -2056,6 +2097,30 @@ export class BrowserAgentManager {
     isRunning(contactId) { return this.agents.get(contactId)?.running || false; }
 
     stop(contactId) { this.agents.get(contactId)?.stop(); this.onChange(); }
+
+    /**
+     * Durably enable/disable this agent's browser auto-start (persisted — survives page
+     * reloads, unlike a plain stop()). The real fix for "I moved this agent to my Node
+     * server but the browser keeps stealing the connection back": disabling here means
+     * startAll() will never revive it again until explicitly re-enabled, so the Node
+     * agent (same identity, same seed) can hold the relay's one-connection-per-identity
+     * slot persistently instead of getting displaced on every reconnect.
+     */
+    async setAutoStart(contactId, enabled) {
+        const list = this._load();
+        const idx = list.findIndex((c) => c.contactId === contactId);
+        if (idx === -1) throw new Error('agent not found');
+        list[idx] = { ...list[idx], disabled: !enabled };
+        this._persist(list);
+        if (!enabled && this.agents.has(contactId)) {
+            this.stop(contactId);
+            this.agents.delete(contactId);
+        } else if (enabled && !this.agents.has(contactId)) {
+            await this.startOne(contactId);
+        }
+        this.onChange();
+        return list[idx];
+    }
     async startOne(contactId) {
         let agent = this.agents.get(contactId);
         if (!agent) {

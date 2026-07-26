@@ -38,15 +38,53 @@ const BATCH_MSG_THRESHOLD  = 50;             // also archive if batch reaches 50
 let _archiveTimer = null;
 let _feePayerWarned = false;
 
+// True once this session has hit an unfunded-fee-payer anchor skip — used to show the
+// "Retry On-Chain Archive Backup" wallet-dropdown item (xchat.js/index.html) so the user
+// has a way to retry on demand after funding, instead of only at the next login/logout.
+export function feePayerNeedsFunding() { return _feePayerWarned; }
+
+// Base58, 32-44 chars — same pattern as the server's B58_RE. Defense in depth before this
+// address is interpolated into HTML via showToastHtml (only ever called with this one
+// validated, non-user-supplied value here — never pass arbitrary/relay-supplied text).
+const B58_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
 // Once per session: tell the user their archive fee-payer address ran out of funds (or the
 // one-time public faucet claim didn't go through) so they know exactly what to top up.
-// Not fatal — archiving stays IPFS-only until it's funded.
+// Not fatal — archiving stays IPFS-only until it's funded. Persistent + copy-to-clipboard
+// (not a fast-auto-dismissing plain toast) — a 44-char address is hard to select and copy
+// by hand before a short toast disappears.
 function warnFeePayerUnfunded() {
     if (_feePayerWarned) return;
     _feePayerWarned = true;
+    window.updateRetryArchiveBackupMenuItem?.();
     const addr = window.xchat?.getArchiveFeePayerAddress?.();
-    if (addr && window.showToast) {
+    if (addr && B58_ADDR_RE.test(addr) && window.showToastHtml) {
+        window.showToastHtml(
+            `<div>On-chain archive backup needs funding — send a small amount of XNT to:</div>` +
+            `<div style="display:flex;align-items:center;gap:8px;margin-top:6px">` +
+            `<code style="user-select:all;word-break:break-all;font-size:0.85em">${addr}</code>` +
+            `<button type="button" onclick="navigator.clipboard.writeText('${addr}').then(()=>window.showToast?.('Address copied','success',2000))" style="flex-shrink:0">Copy</button>` +
+            `<button type="button" onclick="this.closest('.toast').remove()" style="flex-shrink:0">OK</button>` +
+            `</div>`,
+            'warning', 30000,
+        );
+    } else if (addr && window.showToast) {
         window.showToast(`On-chain archive backup needs funding — send a small amount of XNT to ${addr}`, 'warning', 8000);
+    }
+}
+
+let _archiveErrorWarned = false;
+
+// Distinct from warnFeePayerUnfunded — fires when the fee payer IS funded (or funding
+// isn't even the problem) but the anchor transaction itself still failed for some other
+// reason (RPC error, expired blockhash, etc.). Previously every anchorArchiveCid failure
+// collapsed into the SAME "needs funding" toast regardless of cause, which was actively
+// misleading for a user who had already funded the address correctly.
+function warnArchiveAnchorFailed(error) {
+    if (_archiveErrorWarned) return;
+    _archiveErrorWarned = true;
+    if (window.showToast) {
+        window.showToast(`On-chain archive backup failed: ${error || 'unknown error'} — will retry automatically`, 'warning', 10000);
     }
 }
 
@@ -107,13 +145,22 @@ export async function anchorPendingCids() {
             // Only anchor if local seq is ahead of on-chain
             if (onChain && onChain.seq >= local.seq) continue;
 
-            const sig = await window.xchat.anchorArchiveCid({
+            const result = await window.xchat.anchorArchiveCid({
                 pdaSeed:   state.pqIdentity.pdaSeed,
                 contactId: b58decode(contactId),
                 cid:       local.lastCid,
                 seq:       local.seq,
             });
-            if (!sig) { console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)} (fee payer unfunded?)`); warnFeePayerUnfunded(); continue; }
+            if (!result?.sig) {
+                if (result?.unfunded) {
+                    console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)} — fee payer unfunded`);
+                    warnFeePayerUnfunded();
+                } else {
+                    console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)}:`, result?.error || 'unknown error');
+                    warnArchiveAnchorFailed(result?.error);
+                }
+                continue;
+            }
             console.log(`[Archive] Anchored pending CID on login: seq=${local.seq} for ${contactId.slice(0, 8)}`);
             anchored++;
         } catch (e) {
@@ -243,16 +290,19 @@ export async function archiveConversation(contactId, opts = {}) {
         if (!web3) {
             console.warn('[Archive] web3 not available — skipping on-chain anchor');
         } else {
-            const sig = await window.xchat.anchorArchiveCid({
+            const result = await window.xchat.anchorArchiveCid({
                 pdaSeed:   state.pqIdentity.pdaSeed,
                 contactId: b58decode(contactId),
                 cid, seq,
             });
-            if (sig) {
+            if (result?.sig) {
                 console.log(`[Archive] Anchored on-chain: seq=${seq} cid=${cid}`);
-            } else {
-                console.warn(`[Archive] Could not anchor seq=${seq} on-chain (fee payer unfunded?) — stays IPFS-only for now`);
+            } else if (result?.unfunded) {
+                console.warn(`[Archive] Could not anchor seq=${seq} on-chain — fee payer unfunded — stays IPFS-only for now`);
                 warnFeePayerUnfunded();
+            } else {
+                console.warn(`[Archive] Could not anchor seq=${seq} on-chain:`, result?.error || 'unknown error', '— stays IPFS-only for now');
+                warnArchiveAnchorFailed(result?.error);
             }
         }
     } else {

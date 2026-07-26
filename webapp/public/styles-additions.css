@@ -450,6 +450,24 @@ body {
     font-weight: 500 !important;
 }
 
+/* Real, visible avatar circle in the compact wallet badge — .wallet-badge-avatar (below)
+   is a ghost element permanently hidden inside a display:none wrapper; this is the actual
+   place a user can see their own profile picture reflected anywhere in the app. */
+.wallet-badge-pic {
+    width: 18px !important;
+    height: 18px !important;
+    flex-shrink: 0 !important;
+    overflow: hidden !important;
+    background: rgba(255,255,255,0.07) !important;
+    border: 1px solid rgba(255,255,255,0.18) !important;
+}
+.wallet-badge-pic img {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: cover !important;
+    display: block !important;
+}
+
 .wallet-badge-avatar,
 .wallet-badge-label,
 .wallet-badge-stealth,

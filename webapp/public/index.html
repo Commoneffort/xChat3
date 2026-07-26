@@ -2343,7 +2343,7 @@
             .message { max-width: 85%; }
         }
     </style>
-    <link rel="stylesheet" href="styles-additions.css?v=20260725a">
+    <link rel="stylesheet" href="styles-additions.css?v=20260726a">
     <style>
         #loginRevealCanvas {
             position: fixed;
@@ -2369,6 +2369,7 @@
             <div class="wallet-chip-area">
                 <div class="wallet-badge" id="walletBadge" onclick="toggleWalletDropdown()">
                     <span class="live-indicator"></span>
+                    <div class="wallet-badge-pic hidden" id="walletAvatarPic"></div>
                     <div class="wallet-badge-address" id="walletAddressText">---</div>
                     <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
                     <!-- Hidden children — JS still reads/sets these -->
@@ -2378,6 +2379,7 @@
                     <div class="drop-item" onclick="toggleQrPanel(); closeWalletDropdown()">QR Code</div>
                     <div class="drop-item" onclick="copyXchatId(); closeWalletDropdown()">Kryptark ID</div>
                     <div class="drop-item hidden" id="enablePasskeyItem" onclick="window.enablePasskeyForCurrentAccount()">Enable Face ID / Fingerprint</div>
+                    <div class="drop-item hidden" id="retryArchiveBackupItem" onclick="window.retryArchiveBackup(); closeWalletDropdown()">Retry On-Chain Archive Backup</div>
                     <div class="drop-item" onclick="window.openProfileModal(); closeWalletDropdown()">Profile Picture</div>
                     <div class="drop-item drop-danger" onclick="disconnectWallet()">Logout</div>
                 </div>
@@ -3338,6 +3340,7 @@
         var dd = document.getElementById('walletDropdown');
         if (!dd) return;
         window.updateEnablePasskeyMenuItem?.();
+        window.updateRetryArchiveBackupMenuItem?.();
         dd.classList.toggle('hidden');
     };
 
@@ -3369,7 +3372,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260726b"></script>
+    <script type="module" src="xchat.js?v=20260726f"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>
