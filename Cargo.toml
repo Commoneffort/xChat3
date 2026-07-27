@@ -1,7 +1,12 @@
 [workspace]
 members = [
-    "programs/*"
+    "programs/xchat_pq",
+    "programs/xchat_pq_v2",
 ]
+# xchat-sovereign declares its OWN [workspace] root, so globbing programs/* makes cargo
+# fail with "multiple workspace roots found in the same workspace". Build it from its own
+# directory.
+exclude = ["programs/xchat-sovereign"]
 resolver = "2"
 
 [profile.release]

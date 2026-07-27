@@ -193,6 +193,32 @@ export function deriveArchiveFeePayerSeed(signPrivKey) {
 }
 
 /**
+ * Disposable, faucet-funded fee-payer for the CORE identity anchor (anchor_identity,
+ * the mandatory-at-first-login transaction that stores contactId + key_hash on-chain) —
+ * found missing in the round-3 audit and the single highest-impact privacy fix in this
+ * codebase's history. anchor_identity's instruction data carries the plain contactId at
+ * a fixed offset, and the PDA ["xchat-id-v2", contactId] is derivable by anyone from a
+ * bare contactId (the relay itself does this, and so does everyone you've ever shared
+ * your contactId with — which is everyone you talk to). Signing that transaction with
+ * the REAL wallet — which is what every previous version of this code did, for both
+ * wallet-extension and soft-wallet accounts — means a single getSignaturesForAddress
+ * call on the PDA reveals the fee-payer, i.e. the real wallet, for ANY known contactId.
+ * Since on-chain registration is mandatory (REQUIRE_ONCHAIN_REGISTRATION=true by
+ * default), this affected every single account, always, with no opt-out — the exact
+ * property ("wallet is fee payer but not in PDA data") CLAUDE.md already documented as
+ * required was violated by the seed's own most-used code path. Same disposable-fee-payer
+ * rationale and mechanism as every other one in this file, just applied to the anchor
+ * that was somehow missed: fund via the public faucet, never a traceable transfer from
+ * the real wallet.
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @returns {Uint8Array(32)}
+ */
+export function deriveCoreIdentityFeePayerSeed(signPrivKey) {
+    return hkdf(sha256, signPrivKey, new Uint8Array(0), enc('xchat-core-identity-feepayer-v1'), 32);
+}
+
+/**
  * Agent-runtime equivalent of deriveArchiveFeePayerSeed above, for the agent's own
  * memory-anchor transactions — same rationale (anchorSeed must appear in plain instruction
  * data, so don't sign with the agent's real, publicly-disclosed trading wallet). Derived
@@ -494,6 +520,29 @@ export function signReceipt(signPrivKey, receiptObj) {
  */
 export function signRaw(signPrivKey, bytes) {
     return ed25519.sign(bytes, signPrivKey);
+}
+
+/**
+ * Domain-separated digest for WS challenge-response auth (auth_challenge/auth_response).
+ *
+ * SECURITY (round-3 audit, Critical): the server-supplied nonce must NEVER be signed
+ * raw. signContent()'s buildSignDigest() also produces a bare 32-byte SHA-256 digest
+ * signed via the same Ed25519 key — since the relay itself generates the "random"
+ * nonce, a malicious relay can substitute SHA256(content||timestamp||recipientStealthId)
+ * for content of its own choosing and get the victim's client to unknowingly sign a
+ * forged message during ordinary login (a signing-oracle attack). Prefixing with a
+ * purpose-unique domain string before hashing makes the signed digest space disjoint
+ * from every other signing purpose in the app, for any nonce a relay could send.
+ * Must byte-for-byte match buildAuthChallengeDigest() in server.js.
+ * @param {Uint8Array} nonce - the raw nonce bytes from the auth_challenge message
+ * @returns {Uint8Array(32)}
+ */
+export function buildAuthChallengeDigest(nonce) {
+    const prefix = enc('xchat-ws-auth-v1');
+    const buf = new Uint8Array(prefix.length + nonce.length);
+    buf.set(prefix, 0);
+    buf.set(nonce, prefix.length);
+    return sha256(buf);
 }
 
 // ── Conversation Key (IPFS archive encryption) ────────────────────────────────

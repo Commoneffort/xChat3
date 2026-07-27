@@ -27,13 +27,30 @@ import {
     deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
+    buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260727a';
+} from './xchat-pq-crypto.js?v=20260727b';
 import {
     storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor,
 } from './xchat-pq-chain.js?v=20260726f';
+
+// SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
+// objects keyed by externally-supplied strings — notably `groupId`, which is lifted
+// straight out of a `__GROUP_INVITE__` payload and only checked for truthiness, so
+// anyone able to message the agent can choose it freely. On a plain object,
+// `map['__proto__']` resolves to Object.prototype instead of being absent, so the usual
+// `map[k] ||= {...}` initialize-on-miss pattern silently returns Object.prototype and
+// the caller's subsequent writes mutate the prototype shared by every object on the
+// page. Object.create(null) can't be used here because memory is JSON-serialized before
+// encryption and JSON.parse always rebuilds ordinary prototyped objects — so the guard
+// belongs on the key. Mirrors safeMapKey() in agent/agent-memory.js.
+const _UNSAFE_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function _safeMapKey(k) {
+    const s = String(k);
+    return _UNSAFE_MAP_KEYS.has(s) ? `_safe_${s}` : s;
+}
 
 // ── Character presets (compact mirror of agent/agent-soul.js) ────────────────────
 export const AGENT_CHARACTERS = {
@@ -768,7 +785,7 @@ export class BrowserAgent {
         const feePayer = await this._anchorFeePayer();
         const rpcUrl = this._rpcUrl();
         const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
-        if (!funded.funded) throw new Error(`anchor fee payer unfunded (fund it directly: ${feePayer.publicKey.toBase58()}) — ${funded.error || 'insufficient balance'}`);
+        if (!funded.funded) throw new Error(`anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}`);
         const sig = await storeMessageCidWithKeypair({
             rpcUrl, keypair: feePayer,
             pdaSeed: deriveAgentAnchorSeed(b64decode(this.config.seedB64)),
@@ -826,8 +843,10 @@ export class BrowserAgent {
         }
     }
     _conv(k) {
-        const isNew = !this._mem.conversations[k];
-        const c = (this._mem.conversations[k] ||= { turns: [], summary: '' });
+        k = _safeMapKey(k);
+        const isNew = !Object.prototype.hasOwnProperty.call(this._mem.conversations, k);
+        if (isNew) this._mem.conversations[k] = { turns: [], summary: '' };
+        const c = this._mem.conversations[k];
         // A conversation partner met after this session's one-shot sendProfileUpdate()
         // (fired on connect) wouldn't otherwise ever learn the agent's name/picture —
         // introduce ourselves the moment we start hearing from/about them.
@@ -844,7 +863,7 @@ export class BrowserAgent {
         const avatarPayload = hasAvatar ? '__AVATAR__:' + avatar : null;
         if (convKey.startsWith('group:')) {
             const groupId = convKey.slice(6);
-            const g = this._mem.groups[groupId];
+            const g = this._mem.groups[_safeMapKey(groupId)];
             const members = (g?.members || []).filter((m) => m !== this.contactId);
             await Promise.allSettled(members.map(async (m) => {
                 await this._sendTo(m, namePayload, groupId);
@@ -894,7 +913,7 @@ export class BrowserAgent {
                     });
                     this.log('identity anchored on-chain');
                 } else {
-                    this.log(`identity anchor fee payer unfunded (${feePayer.publicKey.toBase58()}) — ${funded.error || 'insufficient balance'}; registration may be rejected if this relay requires on-chain anchoring`);
+                    this.log(`identity anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}; registration may be rejected if this relay requires on-chain anchoring`);
                 }
             }
         } catch (e) {
@@ -910,13 +929,39 @@ export class BrowserAgent {
         } catch { return false; }
     }
 
+    // SECURITY (round-3 audit, Critical): mirrors the Node agent's getContactKeys fix —
+    // a relay is untrusted infrastructure, and these keys decide who "the owner" is for
+    // uncapped wallet authority (see BrowserAgentPermissions) as well as who a reply gets
+    // encrypted to. Never trust them without checking against the on-chain key_hash;
+    // fail closed (refuse the keys) on no anchor, an RPC failure, or a mismatch.
     async _keysFor(contactId) {
         if (this._contactKeys.has(contactId)) return this._contactKeys.get(contactId);
         try {
             const res = await fetch(`${this.apiBase}/api/identity/contact/${encodeURIComponent(contactId)}`);
             const d = await res.json();
             if (d.mlKemPubKey && d.signPubKey) {
-                const rec = { mlKemPubKey: b64decode(d.mlKemPubKey), signPubKey: b64decode(d.signPubKey), relayDomain: d.relayDomain || null };
+                const mlKemPubKey = b64decode(d.mlKemPubKey);
+                const signPubKey  = b64decode(d.signPubKey);
+
+                let anchor;
+                try {
+                    const w3 = await this._web3();
+                    anchor = await lookupIdentityAnchor(contactId, this._rpcUrl(), w3);
+                } catch (e) {
+                    console.warn('[Agent] SECURITY: on-chain verification failed for', contactId.slice(0, 8), '— refusing unverified relay-supplied keys:', e.message);
+                    return null;
+                }
+                if (!anchor) {
+                    console.warn('[Agent] SECURITY: no on-chain anchor for', contactId.slice(0, 8), '— refusing unverified relay-supplied keys');
+                    return null;
+                }
+                const keyHash = computeKeyHash(mlKemPubKey, signPubKey);
+                if (b64encode(keyHash) !== b64encode(anchor.keyHash)) {
+                    console.warn('[Agent] SECURITY: relay-supplied keys for', contactId.slice(0, 8), 'do NOT match on-chain key_hash — refusing (possible malicious/compromised relay)');
+                    return null;
+                }
+
+                const rec = { mlKemPubKey, signPubKey, relayDomain: d.relayDomain || null };
                 this._contactKeys.set(contactId, rec);
                 return rec;
             }
@@ -962,7 +1007,9 @@ export class BrowserAgent {
         ws.onmessage = async (ev) => {
             let m; try { m = JSON.parse(ev.data); } catch { return; }
             if (m.type === 'auth_challenge') {
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(signRaw(this.identity.signPrivKey, b64decode(m.nonce))) }));
+                // Sign a domain-separated digest, never the raw nonce — see
+                // buildAuthChallengeDigest's doc comment (xchat-pq-crypto.js) for why.
+                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(signRaw(this.identity.signPrivKey, buildAuthChallengeDigest(b64decode(m.nonce)))) }));
             } else if (m.type === 'auth_success') {
                 this._reconnectDelay = 2000;
                 this.log(`online — listening`);
@@ -1019,7 +1066,7 @@ export class BrowserAgent {
         // _reply's fan-out silently send to zero people (this._mem.groups[groupId] would
         // be undefined → empty member list → a "reply" that reaches nobody, indistinguishable
         // from the agent just not talking). Replayed once the invite lands, see _joinGroup.
-        if (isGroup && !this._mem.groups[p.groupId]) {
+        if (isGroup && !this._mem.groups[_safeMapKey(p.groupId)]) {
             const buf = this._pendingGroupMsgs.get(p.groupId) || [];
             buf.push({ from, content, timestamp: p.timestamp });
             if (buf.length > 50) buf.shift();
@@ -1078,7 +1125,7 @@ export class BrowserAgent {
         try {
             const inv = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
             if (inv.groupId && Array.isArray(inv.members)) {
-                this._mem.groups[inv.groupId] = { name: inv.name || '', members: inv.members };
+                this._mem.groups[_safeMapKey(inv.groupId)] = { name: inv.name || '', members: inv.members };
                 this._saveMemory();
                 this.log(`joined group "${inv.name || inv.groupId.slice(0, 6)}"`);
                 this._flushPendingGroupMsgs(inv.groupId).catch((e) => this.log('flush pending group msgs error: ' + e.message));
@@ -1113,7 +1160,7 @@ export class BrowserAgent {
         try {
             const marker = removed ? '__GROUP_MEMBER_REMOVED__:' : '__GROUP_MEMBER_ADDED__:';
             const info = JSON.parse(content.slice(marker.length));
-            const g = this._mem.groups[info.groupId];
+            const g = this._mem.groups[_safeMapKey(info.groupId)];
             if (!g || !info.memberContactId) return;
             if (removed) g.members = g.members.filter((m) => m !== info.memberContactId);
             else if (!g.members.includes(info.memberContactId)) g.members.push(info.memberContactId);
@@ -1139,7 +1186,7 @@ export class BrowserAgent {
     }
     async _reply(convKey, content, { groupId, senderContactId }) {
         if (groupId) {
-            const g = this._mem.groups[groupId];
+            const g = this._mem.groups[_safeMapKey(groupId)];
             const members = (g?.members || []).filter((m) => m !== this.contactId);
             await Promise.allSettled(members.map((m) => this._sendTo(m, content, groupId)));
         } else {

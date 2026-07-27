@@ -791,6 +791,20 @@ async function federationKeyLookup(contactId) {
                 const sigInput = buildIdentityContactSigningInput(contactId, data.mlKemPubKey, data.signPubKey, data.relayDomain || domain);
                 const sigOk = verifyEd25519(peerPubkey, sigInput, Buffer.from(data.relaySig, 'base64'));
                 if (!sigOk) throw new Error(`${domain}: invalid relay signature on identity response`);
+                // SECURITY (round-3 audit, High): the relaySig check above only proves
+                // the PEER RELAY genuinely said this — it says nothing about whether the
+                // keys it reported are actually the real, on-chain-anchored keys for this
+                // contactId. A peer relay that's malicious, compromised, or just has
+                // stale/corrupted local state could honestly (with its own genuine
+                // signature) report forged keys, and this relay would previously have
+                // trusted them outright — including feeding them straight into WS
+                // challenge-response auth for portable identities, letting a bad peer
+                // impersonate ANY contactId not locally registered on this relay. This is
+                // the server-side analog of the client-side v2 key_hash check
+                // (xchat.js's startNewChat) and the agent-side fix from this same audit
+                // round — fail closed here too.
+                const onChainOk = await verifyOnChainIdentity(contactId, data.mlKemPubKey, data.signPubKey).catch(() => false);
+                if (!onChainOk) throw new Error(`${domain}: keys failed on-chain key_hash verification`);
                 return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: data.relayDomain || domain };
             })
         );
@@ -1504,17 +1518,49 @@ app.post('/api/archive-hint', (req, res) => {
     res.json({ ok: true });
 });
 
-// GET /api/archive-hint/:from/:contactId — fetch the latest archive hint the caller (from)
-// posted for a conversation with contactId. No auth beyond knowing both IDs — the CID isn't
-// sensitive (content stays AES-256-GCM encrypted client-side), and only the true poster (or
-// someone they told) would know to ask for it by this exact pair.
+// GET /api/archive-hint/:from/:contactId?ts=&sig= — fetch the latest archive hint the
+// caller (from) posted for a conversation with contactId.
+//
+// SECURITY (round-3 audit, High): this used to have NO auth at all, on the reasoning
+// that "only the true poster would know to ask for it by this exact pair." That
+// reasoning was wrong: a contactId is the PUBLIC routing identity, deliberately shared
+// with every person you talk to (and published in X1NS name records). So anyone holding
+// two contactIds could probe this endpoint and learn, from a 200 vs a 404 alone, whether
+// those two specific people archive a conversation together — and by iterating a list of
+// known contactIds against one target, map out that target's entire social graph. The
+// CID's *contents* were never at risk (AES-256-GCM, client-side keys), but the relay is
+// explicitly supposed to never learn who talks to whom (see the privacy model in
+// CLAUDE.md) — and this endpoint handed that out to anyone who asked. Now requires an
+// Ed25519 signature from `from` over a timestamped, domain-separated message, so only
+// the actual owner of that identity can read their own hints.
 app.get('/api/archive-hint/:from/:contactId', (req, res) => {
     if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { from, contactId } = req.params;
+    const { ts, sig } = req.query || {};
     if (!from || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(from))
         return res.status(400).json({ error: 'Invalid from' });
     if (!contactId || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(contactId))
         return res.status(400).json({ error: 'Invalid contactId' });
+
+    const tsNum = parseInt(ts, 10);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (!Number.isInteger(tsNum) || Math.abs(nowSecs - tsNum) > 300)
+        return res.status(400).json({ error: 'ts missing or outside ±5-minute window' });
+    if (!sig || typeof sig !== 'string') return res.status(401).json({ error: 'sig required' });
+
+    const identity = identityMap.get(from);
+    // Deliberately the SAME status/message as a missing hint below — a distinct
+    // "not registered" response would reintroduce a (weaker) probing oracle for which
+    // contactIds exist on this relay.
+    if (!identity?.signPubKey) return res.status(404).json({ error: 'No hint' });
+
+    let sigBuf;
+    try { sigBuf = Buffer.from(sig, 'base64'); } catch { return res.status(400).json({ error: 'Invalid sig encoding' }); }
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    const msg = Buffer.from(`archive-hint-read:${from}:${contactId}:${tsNum}`, 'utf8');
+    if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'), msg, sigBuf))
+        return res.status(401).json({ error: 'Invalid signature' });
+
     const hint = archiveHintMap.get(`${from}:${contactId}`);
     if (!hint) return res.status(404).json({ error: 'No hint' });
     res.json(hint);
@@ -1852,6 +1898,10 @@ const size         = req.body.length;
 });
 
 function serveFile(req, res) {
+    // Rate-limited like every other public endpoint — this one was missed. Without it,
+    // an unauthenticated caller can hammer file reads (and brute-force file IDs) for
+    // free, with each hit doing a full in-memory buffer send.
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const f = fileStore.get(req.params.id);
     if (!f) return res.status(404).json({ error: 'File not found or expired' });
     res.setHeader('Content-Type', f.mime);
@@ -3248,7 +3298,7 @@ async function prefetchSite(cid, manifestHash, sigPubkeyB64) {
 // Broadcast a site-announce (or replicated-notice) to all live peers.
 // Signs the envelope with this relay's Ed25519 keypair.
 // Fire-and-forget for individual peer sends — failures are soft.
-async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, replicated, hop, excludeDomain }) {
+async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, announceSig, announceTimestamp, replicated, hop, excludeDomain }) {
     if (!RELAY_DOMAIN) return; // federation disabled — no domain set
     if (hop >= GOSSIP_MAX_HOPS) return;
 
@@ -3271,6 +3321,13 @@ async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, repl
         cid,
         manifestHash,
         sigPubkey:    sigPubkeyB64 || null,
+        // SECURITY (round-3 audit): must forward the ORIGINAL publisher's announceSig
+        // and the timestamp it was actually signed over — untouched, hop after hop —
+        // see the ownership-check note below for why this can no longer be skipped for
+        // relay-forwarded announces. `timestamp` itself still refreshes every hop (used
+        // only for the anti-replay freshness window and relaySig, a separate signature).
+        announceSig:       announceSig || null,
+        announceTimestamp: announceTimestamp ?? null,
         timestamp,
         fromRelay:    RELAY_DOMAIN,
         senderPubkey: senderPubkeyBuf.toString('base64'),
@@ -3735,7 +3792,7 @@ app.get('/api/content/:cid/*', async (req, res) => {
 app.post('/api/relay/site-announce', async (req, res) => {
     if (!announceRateLimit(getClientIp(req))) return res.status(429).json({ error: `Announce rate limit exceeded (max ${MAX_ANNOUNCE_PER_MIN}/min per IP)` });
 
-    const { domain, cid, manifestHash, sigPubkey, announceSig, timestamp,
+    const { domain, cid, manifestHash, sigPubkey, announceSig, timestamp, announceTimestamp,
             fromRelay, senderPubkey, relaySig, replicated, hop = 0 } = req.body || {};
 
     // ── Required field validation ─────────────────────────────────────────────
@@ -3766,16 +3823,37 @@ app.post('/api/relay/site-announce', async (req, res) => {
         return res.status(400).json({ error: 'Invalid hop value' });
     }
 
-    // ── .x1 domain ownership check (publisher-originated only) ───────────────
-    // Prevents siteMap poisoning. Relay-forwarded announces skip this — already
-    // auth'd via relay Ed25519. For publisher-originated announces the domain must:
-    //   1. Be claimed in namesMap (proves X1NS wallet ownership via claim-name flow)
-    //   2. Have a valid announceSig — Ed25519 over "site-announce:v1:{domain}:{cid}:{ts}"
+    // ── .x1 domain ownership check ────────────────────────────────────────────
+    // Prevents siteMap poisoning. Domain must:
+    //   1. Be claimed in namesMap (proves X1NS wallet ownership via claim-name flow —
+    //      claims made on OTHER relays reach namesMap via the already-hardened
+    //      /api/relay/name-sync gossip, so this works for cross-relay domains too)
+    //   2. Have a valid announceSig — Ed25519 over "site-announce:v1:{domain}:{cid}:{ts}",
+    //      where {ts} is the ORIGINAL publisher's announceTimestamp, not the possibly
+    //      hop-refreshed top-level `timestamp` (see broadcastAnnounce)
     //   3. sigPubkey must match the registered identity for the claimed domain
+    //
+    // SECURITY (round-3 audit, Critical): this used to be skipped entirely whenever
+    // fromRelay/senderPubkey/relaySig were present ("relay-forwarded — already auth'd
+    // via relay Ed25519") — but relaySig only proves which RELAY is talking to us, not
+    // that the DOMAIN CLAIM inside the payload is legitimate; those are unrelated facts
+    // verified by unrelated keys. Any peer relay (or anyone who stood one up) could
+    // therefore fabricate a site-announce for ANY .x1/.xnt/.xen domain with an
+    // arbitrary CID, and the unconditional siteMap.set(...) below it would silently
+    // accept it — full DNS hijack for the named domain, then gossiped onward to the
+    // rest of the federation by this relay's own fan-out. The check now runs for every
+    // non-replicated announce regardless of transport path.
     const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
-    if (domain && /\.(x1|xnt|xen)$/i.test(domain) && !isRelayForwarded) {
+    const effectiveAnnounceTs = (typeof announceTimestamp === 'number' && Number.isInteger(announceTimestamp))
+        ? announceTimestamp : timestamp;
+    // Replicated notices ("I finished prefetching this CID") never write siteMap — they
+    // return early in the relay-forwarded block below — and don't assert a fresh domain
+    // claim, so they're exempt from re-proving ownership. Everything that CAN reach the
+    // siteMap.set() write further down (publisher-originated or relay-forwarded, as long
+    // as it's not `replicated`) must pass this check.
+    if (domain && /\.(x1|xnt|xen)$/i.test(domain) && !replicated) {
         const normDomain = domain.toLowerCase();
-        // Step 1 — domain must be claimed via /api/identity/claim-name
+        // Step 1 — domain must be claimed via /api/identity/claim-name (locally or peer-synced)
         const claim = namesMap.get(normDomain);
         if (!claim)
             return res.status(403).json({ error: 'Domain not linked — claim it via the X1NS panel first' });
@@ -3789,10 +3867,14 @@ app.post('/api/relay/site-announce', async (req, res) => {
         } catch { return res.status(400).json({ error: 'Invalid base64 in sigPubkey/announceSig' }); }
         if (pubBuf.length !== 32 || sigBuf.length !== 64)
             return res.status(400).json({ error: 'Invalid sigPubkey or announceSig length' });
-        const announceMsg = Buffer.from(`site-announce:v1:${normDomain}:${cid}:${timestamp}`, 'utf8');
+        const announceMsg = Buffer.from(`site-announce:v1:${normDomain}:${cid}:${effectiveAnnounceTs}`, 'utf8');
         if (!verifyEd25519(pubBuf, announceMsg, sigBuf))
             return res.status(401).json({ error: 'Invalid announce signature' });
-        // Step 3 — sigPubkey must match the identity that claimed the domain
+        // Step 3 — sigPubkey must match the identity that claimed the domain (soft —
+        // only enforced when this relay happens to have that identity cached locally;
+        // identities aren't federated the way names/relay keys are, so a cross-relay
+        // domain claim's owner identity may simply be unknown here, which is fine —
+        // steps 1+2 are the real enforcement and don't depend on local identity cache)
         const owner = identityMap.get(claim.contactId);
         if (owner) {
             const ownerPub = Buffer.from(owner.signPubKey, 'base64');
@@ -3887,6 +3969,7 @@ app.post('/api/relay/site-announce', async (req, res) => {
 
     setImmediate(() => broadcastAnnounce({
         domain: domain || null, cid, manifestHash, sigPubkeyB64: sigPubkey || null,
+        announceSig: announceSig || null, announceTimestamp: domain ? effectiveAnnounceTs : null,
         replicated: false, hop,
         excludeDomain: fromRelay || null, // don't echo back to sender
     }));
@@ -4428,9 +4511,24 @@ app.post('/api/relay/announce', (req, res) => {
     if (!verifyEd25519(pubBuf, msg, sigBuf))
         return res.status(401).json({ error: 'Invalid signature' });
 
-    // Add/update peer — update TOFU cache too
+    // SECURITY (round-3 audit): this only proves the caller controls SOME Ed25519 private
+    // key, not that it's the genuine key for `domain` — verifyEd25519 above checks
+    // signer-knows-privkey, never signer-owns-domain. Writing straight into
+    // relayPeerPubkeys (the cache fetchRelayPubkey() trusts and returns without further
+    // checks on a cache hit — see :2661) let ANY unauthenticated caller impersonate ANY
+    // relay domain for up to the cache TTL, silently overriding the on-chain lookup and
+    // TOFU-fetch-from-the-real-domain steps fetchRelayPubkey() would otherwise do. That
+    // poisoned cache is what federationKeyLookup's relaySig check, /api/relay/inbound's
+    // domain-binding check, and /api/relay/name-sync all ultimately trust — so this one
+    // write undermined the whole federation trust chain, including the round-2
+    // "sign identity-contact responses" fix, which verifies against exactly this cache.
+    // Fix: only update the low-stakes peer-discovery list (who to gossip with) here —
+    // never the key-trust cache. fetchRelayPubkey() still resolves the actual key itself,
+    // via its own on-chain lookup or a direct TOFU fetch FROM the claimed domain — an
+    // attacker can get themselves added as a peer to gossip with, but can no longer make
+    // this relay (or anyone federating through it) trust a key they didn't independently
+    // verify.
     addOrUpdatePeer(domain, { pubkey: pubBuf, lastSeen: Date.now() });
-    relayPeerPubkeys.set(domain, { publicKey: pubBuf, fetchedAt: Date.now() });
     saveRelayPeers();
 
     console.log(`[Gossip] Peer announced: ${domain} (${relayPeers.size} total peers)`);
@@ -5057,12 +5155,64 @@ function verifyEd25519(pubKeyBytes, message, signature) {
     } catch (_) { return false; }
 }
 
+// SECURITY (round-3 audit, Critical): WS challenge-response auth previously had the
+// client sign the server-supplied nonce RAW — ed25519.sign(nonce, signPrivKey), no
+// domain separation. Message-content signing (signContent/buildSignDigest in
+// xchat-pq-crypto.js) ALSO produces a bare 32-byte SHA-256 digest and signs it raw via
+// the exact same key. Since the nonce here is server-generated, a malicious or
+// compromised relay operator doesn't need to break any crypto — it can simply stop
+// calling crypto.randomBytes(32) and instead send SHA256(content || timestamp_be8 ||
+// recipientStealthId) for any (content, timestamp, recipientStealthId) of ITS OWN
+// choosing as the "nonce". The victim's client, unable to tell a real nonce from a
+// forged one, signs it during normal login — handing the relay a fully valid signature
+// that verifyContent() will accept as a genuine message from that victim, with
+// attacker-chosen content, addressed to any recipient, at any timestamp. Fixed by
+// domain-separating what gets signed: sign SHA256('xchat-ws-auth-v1' || nonce) instead
+// of the bare nonce, so the signed digest space can never collide with
+// buildSignDigest's output (which never includes this prefix) for ANY relay-chosen
+// nonce — closing the oracle regardless of what the relay sends. Must exactly match
+// buildAuthChallengeDigest() in xchat-pq-crypto.js (shared by all 3 client runtimes).
+function buildAuthChallengeDigest(nonce) {
+    return crypto.createHash('sha256')
+        .update(Buffer.from('xchat-ws-auth-v1', 'utf8'))
+        .update(nonce)
+        .digest();
+}
+
 // contactId → { nonce, timer } for connections awaiting auth
 const pendingChallenges = new Map();
 // Per-IP WebSocket connection tracking — limits concurrent WS connections per IP
 // to prevent pendingChallenges memory exhaustion and auth-displacement DoS.
 const wsConnectionsByIp = new Map(); // ip → count
 const WS_MAX_PER_IP = 20;
+
+// SECURITY (round-3 audit, High): contactId is a PUBLIC identifier (shared with every
+// contact) and pendingChallenges is keyed by it — a new connection attempt for the same
+// contactId closes/displaces whatever connection is already pending auth for it (needed
+// so an attacker can't leak orphaned sockets/timers by repeatedly overwriting the map
+// entry without ever closing the previous one — see the displacement code below). But
+// with no rate limit on how often that displacement can happen, anyone who knows a
+// victim's contactId (i.e. anyone they've ever talked to) could keep opening — or just
+// abandoning — new connections for it faster than the victim's real client can complete
+// its auth_response round trip, permanently locking that person out of ever finishing
+// login. Rate-limiting connection ATTEMPTS per contactId (separate from the existing
+// per-IP cap, which an attacker can trivially route around via multiple IPs) closes
+// this: beyond the limit, new attempts are rejected outright, before ever touching or
+// displacing the existing pending entry, giving a legitimate client's in-flight auth a
+// real window to complete.
+const wsConnAttemptByContact = new Map(); // contactId → { ts, count }
+const WS_CONN_ATTEMPTS_PER_MIN = 15;
+function wsConnAttemptRateLimit(contactId) {
+    const now = Date.now();
+    let e = wsConnAttemptByContact.get(contactId);
+    if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; wsConnAttemptByContact.set(contactId, e); }
+    e.count++;
+    if (wsConnAttemptByContact.size > 50_000) {
+        const cutoff = now - 60_000;
+        for (const [k, v] of wsConnAttemptByContact) if (v.ts < cutoff) wsConnAttemptByContact.delete(k);
+    }
+    return e.count <= WS_CONN_ATTEMPTS_PER_MIN;
+}
 
 // Legitimate client→server WS traffic is essentially just the one auth_response frame at
 // connection time — actual message content goes through POST /api/relay, not over the WS
@@ -5110,6 +5260,13 @@ function attachWss(server) {
         const contactId = params.get('contactId');
 
         if (!contactId) { ws.close(1008, 'Missing contactId param'); return; }
+
+        // Per-contactId connection-attempt rate limit — checked before anything below
+        // can touch/displace an existing pending challenge for this contactId.
+        if (!wsConnAttemptRateLimit(contactId)) {
+            ws.close(1008, 'Too many connection attempts for this contactId');
+            return;
+        }
 
         // Per-IP connection limit
         const ip    = req.socket.remoteAddress || 'unknown';
@@ -5218,7 +5375,7 @@ function attachWss(server) {
                         console.log(`[WS] Auth failed (bad lengths): ${logKey}...`);
                         return;
                     }
-                    const ok = verifyEd25519(pubBuf, pending.nonce, sigBuf);
+                    const ok = verifyEd25519(pubBuf, buildAuthChallengeDigest(pending.nonce), sigBuf);
                     if (!ok) {
                         ws.close(1008, 'Auth failed');
                         console.log(`[WS] Auth failed (bad sig): ${logKey}...`);
@@ -5244,7 +5401,22 @@ function attachWss(server) {
         }
 
         ws.on('close', () => {
-            pendingChallenges.delete(contactId);
+            // SECURITY (round-3 audit, High): this used to delete pendingChallenges
+            // unconditionally by contactId — with no check that THIS closing ws is the
+            // one actually stored there. A displaced connection's close event fires
+            // asynchronously (after the WS close handshake, not instantly), so it could
+            // land AFTER a newer connection had already taken over the pending-challenge
+            // slot for the same contactId — silently wiping out that newer, legitimate
+            // connection's own in-flight challenge and making its auth_response appear
+            // to vanish (pending.ws !== ws in the message handler above, dropped with no
+            // error) until its own 10s timeout. wsClientsByContact's cleanup two lines
+            // below already had the correct `=== ws` identity guard; pendingChallenges
+            // just never got the same treatment. Mirrors it now.
+            const pe = pendingChallenges.get(contactId);
+            if (pe && pe.ws === ws) {
+                clearTimeout(pe.timer);
+                pendingChallenges.delete(contactId);
+            }
             if (wsClientsByContact.get(contactId) === ws) wsClientsByContact.delete(contactId);
             console.log(`[WS] Disconnected: ${logKey}...`);
         });

@@ -135,7 +135,7 @@ export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePaye
     const rpc = makeRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(anchorFeePayerSeed.slice(0, 32));
     const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
-    if (!funded) throw new Error(`anchor fee payer unfunded (fund it directly: ${wallet.publicKey.toBase58()})`);
+    if (!funded) throw new Error(`anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
     const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
 
     const cidBytes = b58decode(cid);
@@ -210,7 +210,7 @@ export async function anchorAgentIdentity({ apiBase, insecure = false, identityF
     const rpc = makeRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
     const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
-    if (!funded) throw new Error(`identity anchor fee payer unfunded (fund it directly: ${wallet.publicKey.toBase58()})`);
+    if (!funded) throw new Error(`identity anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
     const pda = deriveIdentityPDA(contactId);
 
     const data = Buffer.alloc(72);

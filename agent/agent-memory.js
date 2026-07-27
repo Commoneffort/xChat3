@@ -33,6 +33,23 @@ import { encryptBatch, decryptBatch, b64encode, b64decode } from '../webapp/publ
 
 const MEM_VERSION = 'xchat-agent-mem-v1';
 
+// SECURITY (round-3 audit): every map below (conversations, profiles, groups) is a
+// plain `{}` keyed by an EXTERNALLY-SUPPLIED string — a convKey derived from a sender's
+// contactId, or a groupId lifted straight out of a group-invite payload. On a plain
+// object, `obj['__proto__']` resolves to Object.prototype rather than being absent, so
+// a lookup-then-initialize like `if (!map[k]) map[k] = {...}` silently SKIPS the init
+// (Object.prototype is truthy) and hands back Object.prototype itself — after which the
+// caller's ordinary writes (`c.label = ...`, `c.turns.push(...)`) mutate the prototype
+// shared by every object in the process. `constructor`/`prototype` are the same class of
+// key. Object.create(null) would fix the live object but NOT survive persistence, since
+// memory is JSON-serialized before encryption and JSON.parse always rebuilds ordinary
+// prototyped objects — so the guard has to be on the key itself, at every entry point.
+const UNSAFE_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function safeMapKey(k) {
+    const s = String(k);
+    return UNSAFE_MAP_KEYS.has(s) ? `_safe_${s}` : s;
+}
+
 export class AgentMemory {
     /**
      * @param {object} identity - from deriveAgentIdentity() (uses identity.memoryKey)
@@ -107,7 +124,8 @@ export class AgentMemory {
 
     // ── Conversations ──────────────────────────────────────────────────────────
     _conv(convKey) {
-        if (!this.state.conversations[convKey]) {
+        convKey = safeMapKey(convKey);
+        if (!Object.prototype.hasOwnProperty.call(this.state.conversations, convKey)) {
             this.state.conversations[convKey] = {
                 label: '', turns: [], summary: '', longTerm: [],
             };
@@ -200,7 +218,9 @@ export class AgentMemory {
     // ── Cross-conversation profiles ────────────────────────────────────────────
     noteProfile(contactId, { name, note } = {}) {
         if (!contactId) return;
-        const p = this.state.profiles[contactId] || {
+        contactId = safeMapKey(contactId);
+        const p = (Object.prototype.hasOwnProperty.call(this.state.profiles, contactId)
+            && this.state.profiles[contactId]) || {
             name: '', notes: [], firstSeen: Date.now(), lastSeen: 0,
         };
         if (name) p.name = name;
@@ -214,7 +234,8 @@ export class AgentMemory {
     }
 
     getProfile(contactId) {
-        return this.state.profiles[contactId] || null;
+        const k = safeMapKey(contactId);
+        return (Object.prototype.hasOwnProperty.call(this.state.profiles, k) && this.state.profiles[k]) || null;
     }
 
     // ── Group rosters ──────────────────────────────────────────────────────────
@@ -224,7 +245,9 @@ export class AgentMemory {
     setGroup(groupId, { name, members } = {}) {
         if (!groupId) return;
         if (!this.state.groups) this.state.groups = {};
-        const g = this.state.groups[groupId] || { name: '', members: [] };
+        groupId = safeMapKey(groupId);
+        const g = (Object.prototype.hasOwnProperty.call(this.state.groups, groupId)
+            && this.state.groups[groupId]) || { name: '', members: [] };
         if (name) g.name = name;
         if (Array.isArray(members)) g.members = Array.from(new Set(members));
         this.state.groups[groupId] = g;
@@ -232,7 +255,9 @@ export class AgentMemory {
     }
 
     getGroup(groupId) {
-        return (this.state.groups && this.state.groups[groupId]) || null;
+        if (!this.state.groups) return null;
+        const k = safeMapKey(groupId);
+        return (Object.prototype.hasOwnProperty.call(this.state.groups, k) && this.state.groups[k]) || null;
     }
 
     addGroupMember(groupId, contactId) {

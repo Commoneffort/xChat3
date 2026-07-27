@@ -11,7 +11,8 @@ import {
     signContent, verifyContent,
     derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
     deriveStealthAddress, claimStealthAddress,
-    deriveConvKeyV2, deriveArchiveFeePayerSeed,
+    deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveCoreIdentityFeePayerSeed,
+    buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
 } from './xchat-pq-crypto.js';
@@ -21,7 +22,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260727a';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260726d';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260727b';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260727d';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -546,7 +547,7 @@ async function xchatRegisterKey(wallet, identity, provider) {
     // PDA not yet created (new user). Error is silently swallowed; we re-announce after anchor.
     await relayAnnounceIdentity(identity.contactIdB58, identity);
 
-    const anchored = await xchatAnchorIdentity(wallet, identity, provider);
+    const anchored = await xchatAnchorIdentity(identity);
 
     // For new users: first announce may have been rejected (no PDA yet). Re-announce now that
     // the PDA exists, so the relay can verify and store the identity.
@@ -609,15 +610,22 @@ async function xchatAnchorIdentityV3(wallet, identity, provider) {
 // On-chain identity anchor: stores contactId + SHA-256(mlKemPubKey||signPubKey) in v2 program.
 // PDA seeds: ["xchat-id-v2", contactId (32 bytes)] — matches relay's xchatPdaAddress() derivation.
 // Full ML-KEM keys (1184 bytes) stay relay-side; this is a tamper-evident key-hash proof.
-async function xchatAnchorIdentity(wallet, identity, provider) {
+//
+// SECURITY (fixed in the round-3 audit): this transaction's instruction data carries the
+// plain contactId, and the PDA is derivable by anyone from a bare contactId — which is the
+// PUBLIC identity you share with everyone you talk to. Signing it with the real wallet (what
+// every earlier version of this function did, for both the wallet-extension AND soft-wallet
+// paths) meant a single getSignaturesForAddress call on the PDA revealed the real wallet for
+// any known contactId — defeating the app's core "wallet never linked to chat identity"
+// promise, for every account, unconditionally, since on-chain registration is mandatory.
+// Fixed by signing with a disposable, faucet-funded fee-payer (deriveCoreIdentityFeePayerSeed)
+// instead — same pattern as every other anchor in this codebase, unifying what used to be two
+// different code paths (wallet-extension vs soft-wallet) into one, since neither needs the
+// real wallet to pay for this anymore. `identity` must carry signPrivKey (state.pqIdentity
+// does, always).
+async function xchatAnchorIdentity(identity) {
     const web3 = await getWeb3();
-    // Compute key_hash = SHA-256(ml_kem_pubkey || sign_pubkey)
-    const { sha256 } = await import('@noble/hashes/sha256');
-    const combined = new Uint8Array(identity.mlKemPubKey.length + identity.signPubKey.length);
-    combined.set(identity.mlKemPubKey, 0);
-    combined.set(identity.signPubKey, identity.mlKemPubKey.length);
-    const keyHash = sha256(combined);
-
+    const keyHash = computeKeyHash(identity.mlKemPubKey, identity.signPubKey);
     const contactIdBytes = b58decode(identity.contactIdB58);
 
     // Check if already anchored. Allow login if PDA exists (any keyHash) — prevents re-anchor
@@ -639,32 +647,40 @@ async function xchatAnchorIdentity(wallet, identity, provider) {
         return false;
     }
 
-    // No PDA yet — anchor is required. Throws on failure (e.g. insufficient XNT).
-    if (!provider) {
-        // Soft wallet path: use HTTP polling instead of WebSocket confirmTransaction.
-        // WebSocket subscriptions are unreliable on mobile and cause 60-90s hangs.
-        if (!state.walletKeypair) throw new Error('On-chain identity not yet confirmed. Please wait a moment and retry.');
+    // No PDA yet — anchor is required. Disposable fee-payer, funded via the public faucet
+    // (never a traceable transfer from the real wallet) — same as archive/agent anchors.
+    const feePayer = web3.Keypair.fromSeed(deriveCoreIdentityFeePayerSeed(identity.signPrivKey));
+    const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3 });
+    if (!funded.funded) {
+        throw new Error(`Identity anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (sending from your own main wallet would link it to this identity on-chain) — ${funded.error || 'insufficient balance'}`);
+    }
+    try {
         await anchorIdentityWithKeypair({
             rpcUrl:        X1_MAINNET_RPC,
-            keypair:       state.walletKeypair,
-            walletAddress: wallet,
+            keypair:       feePayer,
+            walletAddress: feePayer.publicKey.toBase58(),
             contactId:     contactIdBytes,
             keyHash,
             web3,
         });
-        console.log('[Anchor] Identity anchored on-chain (keypair path)');
-        showToast('PQ identity anchored on-chain ✓', 'success');
-        return true;
+    } catch (e) {
+        // anchor_identity is write-once on-chain (see programs/xchat_pq_v2 — it must be,
+        // or anyone could overwrite anyone's key_hash, since the PDA is derivable from a
+        // public contactId). That makes a first-login race a hard failure where it used
+        // to be a harmless identical re-write: two devices/tabs signing in at the same
+        // moment both see no anchor, both send, and the loser gets AlreadyAnchored — which
+        // would otherwise block login entirely for a new user, since this function throws
+        // on anchor failure by design. Re-read the chain before treating the error as
+        // fatal: if an anchor now exists committing to OUR keys, the race was benign and
+        // the identity is anchored exactly as intended.
+        const settled = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3).catch(() => null);
+        if (settled && b64encode(settled.keyHash) === b64encode(keyHash)) {
+            console.log('[Anchor] Anchor race resolved — identity already anchored with our keys');
+            return true;
+        }
+        throw e;
     }
-    await anchorIdentity({
-        rpcUrl:        X1_MAINNET_RPC,
-        wallet:        provider,
-        walletAddress: wallet,
-        contactId:     contactIdBytes,
-        keyHash,
-        web3,
-    });
-    console.log('[Anchor] Identity anchored on-chain');
+    console.log('[Anchor] Identity anchored on-chain (disposable fee-payer)');
     showToast('PQ identity anchored on-chain ✓', 'success');
     return true;
 }
@@ -1173,8 +1189,8 @@ function renderGroupInvitesList() {
                     ${waitingCount > 0 ? `<span class="dot"></span><span>${waitingCount} message${waitingCount > 1 ? 's' : ''} waiting</span>` : ''}
                 </div>
                 <div class="group-invite-actions">
-                    <button class="confirm-btn" onclick="acceptGroupInvite('${escapeHtml(inv.groupId)}')">Accept</button>
-                    <button class="cancel-btn" onclick="declineGroupInvite('${escapeHtml(inv.groupId)}')">Decline</button>
+                    <button class="confirm-btn" data-group-id="${escapeHtml(inv.groupId)}" onclick="acceptGroupInvite(this.dataset.groupId)">Accept</button>
+                    <button class="cancel-btn" data-group-id="${escapeHtml(inv.groupId)}" onclick="declineGroupInvite(this.dataset.groupId)">Decline</button>
                 </div>
             </div>
         `;
@@ -1489,19 +1505,27 @@ async function getOrCreateContact(address) {
             showToast('Contact not found — they need to connect to Kryptark first', 'warning');
             return null;
         }
-        // Key change detection: if we've seen this contact before with a different keyHash,
-        // warn loudly — the relay may be serving substituted keys.
+        // Key change detection (TOFU): if we've seen this contact before with a different
+        // keyHash, warn loudly — the relay may be serving substituted keys.
+        //
+        // SECURITY (round-3 audit, High): this check, and the matching re-verification in
+        // loadPersistedContacts, were both DEAD CODE — the contact object constructed just
+        // below never set a `keyHash` field at all, so `existing?.keyHash` was always
+        // undefined, `persistContact` always wrote `keyHash: null`, and
+        // loadPersistedContacts' `if (saved.keyHash)` guard never ran either. The entire
+        // trust-on-first-use defense against a relay silently swapping a contact's keys
+        // mid-conversation was therefore inert in every code path that used it. Computing
+        // and storing it here is what actually arms both checks.
         const existing = state.contacts.get(address);
-        if (existing?.keyHash) {
-            const freshHash = b64encode(computeKeyHash(b64decode(keys.mlKemPubKey), b64decode(keys.signPubKey)));
-            if (freshHash !== existing.keyHash) {
-                console.error('[SECURITY] Key mismatch for contact', address.slice(0,8), '— relay may be substituting keys!');
-                showToast('⚠️ Contact key changed unexpectedly — possible relay attack!', 'error');
-                state.pendingContacts.delete(address);
-                return null;
-            }
+        const freshHash = b64encode(computeKeyHash(b64decode(keys.mlKemPubKey), b64decode(keys.signPubKey)));
+        if (existing?.keyHash && freshHash !== existing.keyHash) {
+            console.error('[SECURITY] Key mismatch for contact', address.slice(0,8), '— relay may be substituting keys!');
+            showToast('⚠️ Contact key changed unexpectedly — possible relay attack!', 'error');
+            state.pendingContacts.delete(address);
+            return null;
         }
         const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: keys.contactIdB58,
+                           keyHash: freshHash,
                            x1nsName: keys.x1nsName || existing?.x1nsName || null, lastMessage: null, unread: 0 };
         state.contacts.set(address, contact);
         persistContact(address, contact);
@@ -1741,6 +1765,32 @@ async function processIncomingMessage(msg) {
                 const groupKey = `group:${groupId}`;
                 const group = state.contacts.get(groupKey);
                 if (group?.type === 'group' && memberContactId) {
+                    // SECURITY (round-3 audit, High): roster mutations must come from
+                    // someone actually IN the group. The envelope's Ed25519 signature
+                    // proves WHO sent this, but nothing previously checked that they had
+                    // any relationship to the group at all — so anyone who learned a
+                    // groupId (it travels in every group message payload, and any current
+                    // or former member has it) could inject an arbitrary contactId into
+                    // every member's local roster and silently receive the group's entire
+                    // future fan-out, or evict real members from each other's rosters.
+                    // Membership here stays advisory/client-side by design (see the Group
+                    // Chats notes in CLAUDE.md — there's no cryptographic membership
+                    // enforcement), but "the sender must at least be a member" is the
+                    // minimum bar and costs nothing.
+                    const senderIsMember = senderContactId
+                        && (group.members.includes(senderContactId) || group.createdBy === senderContactId);
+                    if (!senderIsMember) {
+                        console.warn('[Group] Ignoring roster change for', groupId,
+                            '— sender', senderContactId?.slice(0, 8), 'is not a member of this group');
+                        return null;
+                    }
+                    // A member may remove themselves (leaveGroup) or be removed by the
+                    // creator; nobody else gets to evict a third party.
+                    if (removed && memberContactId !== senderContactId && group.createdBy !== senderContactId) {
+                        console.warn('[Group] Ignoring removal of', memberContactId?.slice(0, 8),
+                            '— only the creator or the member themselves may remove them');
+                        return null;
+                    }
                     if (removed) {
                         group.members = group.members.filter(m => m !== memberContactId);
                     } else if (!group.members.includes(memberContactId)) {
@@ -2298,9 +2348,12 @@ function connectRelay() {
                     console.warn('[Relay] auth_challenge received after auth_success — ignoring');
                     return;
                 }
-                // Server sent a 32-byte nonce — sign it with Ed25519 signPrivKey
+                // Server sent a 32-byte nonce — sign a domain-separated digest of it,
+                // never the raw nonce (see buildAuthChallengeDigest doc comment: a
+                // malicious relay could otherwise use this as a signing oracle for
+                // forged message content).
                 const nonce = b64decode(data.nonce);
-                const sig = signRaw(state.pqIdentity.signPrivKey, nonce);
+                const sig = signRaw(state.pqIdentity.signPrivKey, buildAuthChallengeDigest(nonce));
                 ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig) }));
                 return;
 
@@ -2751,8 +2804,12 @@ function updateContactsList() {
             const preview = contact._typing ? 'typing...' : getMessagePreview(contact.lastMessage?.content);
             const time = contact.lastMessage ? formatTime(contact.lastMessage.timestamp) : '';
 
-            // Escape the address for onclick to prevent injection
-            const escapedAddress = address.replace(/'/g, "\\'");
+            // SECURITY (round-3 audit): a JS-string-escape (backslash before `'`) is NOT
+            // HTML-attribute escaping — a `"` in address (e.g. a malicious groupId from an
+            // accepted group invite, which has no charset validation) would still break out
+            // of the onclick="..." attribute itself. Use escapeHtml + a data-* attribute
+            // instead, matching the established safe pattern used elsewhere in this file.
+            const escapedAddress = escapeHtml(address);
 
             const displayName = isGroup ? escapeHtml(contact.name) : escapeHtml(bestDisplayName(address));
             const avatarClass = isGroup ? 'avatar-group' : getAvatarClass(address);
@@ -2763,10 +2820,10 @@ function updateContactsList() {
             const isMyAgent = !isGroup && myAgentIds.has(address);
 
             const ctxAttr = isGroup
-                ? ` oncontextmenu="showGroupSidebarCtxMenu(event,'${escapedAddress}')"`
-                : ` oncontextmenu="showContactSidebarCtxMenu(event,'${escapedAddress}')"`;
+                ? ` oncontextmenu="showGroupSidebarCtxMenu(event,this.dataset.addr)"`
+                : ` oncontextmenu="showContactSidebarCtxMenu(event,this.dataset.addr)"`;
             html += `
-                <div class="contact-item ${isActive ? 'active' : ''}" onclick="selectChat('${escapedAddress}')"${ctxAttr}>
+                <div class="contact-item ${isActive ? 'active' : ''}" data-addr="${escapedAddress}" onclick="selectChat(this.dataset.addr)"${ctxAttr}>
                     <div class="contact-avatar ${avatarClass}">${contact.avatar ? `<img src="${contact.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">` : avatarLetters}${isMyAgent ? `<span class="agent-badge" title="Your AI agent">${agentBadgeIconHtml()}</span>` : ''}</div>
                     <div class="contact-info">
                         <div class="contact-name">${isGroup ? '👥 ' : ''}${displayName}</div>
@@ -4147,7 +4204,7 @@ function pinnedContentPreview(raw) {
         const f = parsed.file;
         const mime = (f.mimeType || '').toLowerCase();
         const icon = mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : '📎';
-        return `${icon} ${f.originalName || 'File'}`;
+        return `${icon} ${escapeHtml(f.originalName || 'File')}`;
     }
 
     return escapeHtml(inner.replace(/<[^>]+>/g, '').slice(0, 80));
@@ -4172,7 +4229,7 @@ function renderPinnedBanner() {
     const pinPreview = pinnedContentPreview(pin.content);
     banner.innerHTML = `
         <svg class="pinned-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V6h1a2 2 0 000-4H8a2 2 0 000 4h1v4.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24z"/></svg>
-        <div style="flex:1;min-width:0;cursor:pointer;" onclick="scrollToMessage('${pin.id}')">
+        <div style="flex:1;min-width:0;cursor:pointer;" data-msg-id="${escapeHtml(pin.id)}" onclick="scrollToMessage(this.dataset.msgId)">
             <div class="pinned-label">Pinned message</div>
             <div class="pinned-text">${pinPreview}</div>
         </div>
@@ -6158,13 +6215,13 @@ function renderVaultFile(bm) {
             <div class="vault-file-info">
                 <div class="vault-file-name">${escapeHtml(bm.filename)}</div>
                 <div class="vault-file-meta">${size} · ${date}</div>
-                ${bm.cid ? `<div class="vault-file-cid" data-tooltip="IPFS CID (click to copy):\n${bm.cid}" onclick="navigator.clipboard?.writeText('${escapeHtml(bm.cid)}').then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</div>` : ''}
+                ${bm.cid ? `<div class="vault-file-cid" data-tooltip="${escapeHtml('IPFS CID (click to copy):\n' + bm.cid)}" data-cid="${escapeHtml(bm.cid)}" onclick="navigator.clipboard?.writeText(this.dataset.cid).then(()=>showToast('CID copied','success'))" style="cursor:pointer">📌 ${cidShort}</div>` : ''}
             </div>
             <div class="vault-file-actions">
-                <button class="vault-action-btn" data-tooltip="Decrypt & download" onclick="vaultDownload('${bm.id}')">
+                <button class="vault-action-btn" data-tooltip="Decrypt & download" data-bm-id="${escapeHtml(bm.id)}" onclick="vaultDownload(this.dataset.bmId)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 </button>
-                <button class="vault-action-btn vault-delete-btn" data-tooltip="Remove from vault" onclick="vaultDelete('${bm.id}')">
+                <button class="vault-action-btn vault-delete-btn" data-tooltip="Remove from vault" data-bm-id="${escapeHtml(bm.id)}" onclick="vaultDelete(this.dataset.bmId)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>
                 </button>
             </div>
@@ -6468,6 +6525,14 @@ window.startNewChat = async function() {
             mlKemPubKey:  keys.mlKemPubKey,
             signPubKey:   keys.signPubKey,
             contactIdB58: contactId,
+            // Pin the keys we verified above (on-chain key_hash and/or the bundle's own
+            // keyHash commitment) so any LATER key substitution by a relay is caught by
+            // getOrCreateContact's TOFU check and loadPersistedContacts' re-verification
+            // — both of which were inert while this field went unset. See the round-3
+            // audit note in getOrCreateContact.
+            keyHash: b64encode(computeKeyHash(
+                typeof keys.mlKemPubKey === 'string' ? b64decode(keys.mlKemPubKey) : keys.mlKemPubKey,
+                typeof keys.signPubKey  === 'string' ? b64decode(keys.signPubKey)  : keys.signPubKey)),
             relayDomain:  remoteRelayDomain || null, // null = same relay as us
             x1nsName:     resolvedX1nsName || keys.x1nsName || null,
             lastMessage:  null,
@@ -6618,7 +6683,7 @@ function renderIpfsFileAttachment(attachment, msgId) {
     return `
         <div class="ipfs-inline-file">
             <div class="ipfs-file-name">${icon} ${escapeHtml(name)} <span class="ipfs-file-detail">(${formatFileSize(size)})</span></div>
-            <span class="ipfs-cid" data-tooltip="${cidTooltip}" onclick="${cid ? `navigator.clipboard?.writeText('${escapeHtml(cid)}').then(()=>showToast('CID copied','success'))` : ''}" style="${cid ? 'cursor:pointer' : ''}">📌 ${cidShort}</span>
+            <span class="ipfs-cid" data-tooltip="${cidTooltip}" data-cid="${escapeHtml(cid)}" onclick="${cid ? `navigator.clipboard?.writeText(this.dataset.cid).then(()=>showToast('CID copied','success'))` : ''}" style="${cid ? 'cursor:pointer' : ''}">📌 ${cidShort}</span>
             <button class="ipfs-download-btn" data-ipfs-id="${safeId}" onclick="xchatDownloadIpfsFile('${safeId}')">
                 ${btnLabel}
             </button>
@@ -8388,6 +8453,7 @@ window.API_BASE = API_BASE;
 window.getOrCreateContact = getOrCreateContact;
 window.shortenAddress = shortenAddress;
 window.showToast = showToast;
+window.showToastHtml = showToastHtml; // xchat-archive.js needs this — was never exported, so warnFeePayerUnfunded()'s toast silently never showed
 window.isGroupKey = isGroupKey; // xchat-calls.js (separate script) needs this for group calls
 window.escapeHtml = escapeHtml;
 // FAQ panel (xchat-faq.js) — inline onclick handlers in index.html need these globals.
@@ -8723,7 +8789,7 @@ function renderAgentManage() {
         `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;padding:3px 0;border-top:1px solid rgba(255,255,255,0.06);">
             <span style="font-family:monospace;">${_shortId(g.contactId, 12)}</span>
             <span>${g.perTxMax} XNT/tx · ${g.dailyMax}/day · used ${g.spentToday}</span>
-            <button onclick="window.agentRevokeSpend('${escapeHtml(g.contactId)}')" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Revoke</button>
+            <button data-contact-id="${escapeHtml(g.contactId)}" onclick="window.agentRevokeSpend(this.dataset.contactId)" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Revoke</button>
         </div>`).join('') : '<div style="font-size:11px;color:rgba(255,255,255,0.4);">No grants — only the owner can spend.</div>';
     html += section('SPEND PERMISSIONS', grantRows
         + `<div style="margin-top:8px;">

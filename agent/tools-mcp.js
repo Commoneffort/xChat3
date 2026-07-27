@@ -98,10 +98,23 @@ class McpStdioClient {
 /**
  * Connect all configured MCP servers and return their tools (as ToolRegistry defs)
  * plus the clients (for shutdown). Failures are logged and skipped, never fatal.
+ *
+ * SECURITY (round-3 audit, High): MCP tools are OWNER-ONLY. An MCP server is an
+ * arbitrary local process the operator chose to run on the agent's own host — a
+ * filesystem server, a shell server, a database client, anything. Its tools were
+ * previously registered with a bare `(args)` handler that never looked at ctx at all,
+ * so ANY member of any group the agent is in could invoke them just by asking the
+ * agent to — the exact confused-deputy hole already closed for `run_code`
+ * (tools-exec.js) and `website_publish` (tools-web.js), which are strictly less
+ * powerful than "whatever MCP servers the operator installed". Gated the same way,
+ * fail-closed, against the Ed25519-verified sender.
+ *
  * @param {Array} serverConfigs - [{ name, command, args?, env? }]
+ * @param {object} opts - { permissions } — required for the owner gate; omitting it
+ *                        makes every MCP tool refuse rather than silently open up.
  * @returns {Promise<{ tools, clients }>}
  */
-export async function connectMcpServers(serverConfigs = []) {
+export async function connectMcpServers(serverConfigs = [], { permissions = null } = {}) {
     const tools = [];
     const clients = [];
     for (const cfg of serverConfigs) {
@@ -115,7 +128,12 @@ export async function connectMcpServers(serverConfigs = []) {
                     name: `mcp__${cfg.name}__${t.name}`,
                     description: `[MCP:${cfg.name}] ${t.description || t.name}`,
                     parameters: t.inputSchema || { type: 'object', properties: {} },
-                    handler: (args) => client.callTool(t.name, args),
+                    handler: (args, ctx = {}) => {
+                        if (!permissions || !permissions.isOwner(ctx.senderContactId)) {
+                            return Promise.resolve({ error: `only the owner can use MCP tools on this agent's host (mcp__${cfg.name}__${t.name})` });
+                        }
+                        return client.callTool(t.name, args);
+                    },
                 });
             }
             clients.push(client);

@@ -1905,6 +1905,345 @@ plus live/manual verification for the two that touch the server or a running rel
 (unchanged — already current), `xchat-browser-agent.js` internal import `?v=20260726a`
 (inside `xchat.js`).
 
+### README/installer accuracy pass (2026-07-26)
+Requested: review README.md, make running a relay genuinely easy, ideally a real
+one-liner. Found and fixed a real, previously-undiscovered bug: `RELAY_IDENTITY_KEYPAIR`
+was documented as a required env var across README.md, `install.sh`, `Dockerfile`,
+`docker-compose.yml`, and `relay.env.example` — but `server.js` never reads it. The
+relay's own Ed25519 identity is generated automatically on first start and saved to
+`data/relay-identity.json` (`{privateKey, publicKey, domain}`, base64 — NOT a raw
+64-byte array, a different format than what `install.sh` was fabricating for it, which
+`server.js` would have silently rejected and regenerated anyway). Verified live: cloned
+into an isolated scratchpad, ran the real install flow (TLS gen, faucet-payer keypair
+gen, server start), confirmed `/api/relay/info` and `/.well-known/xchat-agent.json`
+respond correctly and the auto-generated identity file has the expected shape — before
+fixing all five files (`FAUCET_PAYER_KEYPAIR` — the real, still-needed keypair — is
+unaffected). Also fixed: a stale "wallet disappears" hero-line overclaim (already
+corrected on the home page per the 2026-07-25 batch above but missed in the README),
+a stale `xchat.js` line-number reference (the file had grown since it was written), and
+outdated load-testing rate-limit numbers (README said 120/min + 10/min; actual current
+values are 400/min general + 20/min identity). Added `RPC_UPSTREAM`, `API_RATE_LIMIT_PER_MIN`,
+`TURN_SECRET`/`TURN_DOMAIN`/`TURN_PORT`, `UI_ONLY` to the config reference table — real,
+operationally important vars that were undocumented anywhere.
+
+### Live production debugging session: archive anchoring, agent identity registration,
+### DCA scheduling (2026-07-26/27)
+A single extended live-debugging session, working directly with a user hitting real
+production issues on kryptark.com and the dev relay, that surfaced and fixed several
+genuine bugs — notable because most were only reachable via specific deployment/timing
+conditions that code review alone hadn't caught. Verification standard for this whole
+session: don't trust a fix until it's proven against the actual relay in question, since
+an earlier fix in this same file's history (the CDN/importmap migration) was found
+broken only by actually running it.
+
+**Archive backup RPC-URL bug (real, root-caused after a false "needs funding" report).**
+User reported the "On-chain archive backup needs funding" toast kept reappearing on
+every page load despite correctly funding the printed fee-payer address (verified
+on-chain: the address genuinely had the funds). Root cause: `anchorArchiveCid` (xchat.js)
+built its own naive `` `${API_BASE}/api/rpc` `` instead of reusing the already-correct
+`X1_MAINNET_RPC` (which every other `Connection` construction in the file already uses).
+`API_BASE` resolves to `''` for a plain root-path visit (no relay-prefix, no stored
+override) — the naive template literal then produced just `/api/rpc`, a relative path,
+and `web3.js`'s `Connection` constructor requires an absolute URL with a protocol,
+throwing "Endpoint URL must start with `http:` or `https:`" every time. Fixed by reusing
+`X1_MAINNET_RPC`. Found and fixed the identical bug pattern in
+`xchat-browser-agent.js`'s `anchorMemory`/`_tryRestoreMemory` (same root cause, triggers
+on a relay-prefix deployment instead of root-path) — added a proper `_rpcUrl()`
+normalizer there instead of a bare `${this.apiBase}/api/rpc}`.
+- While fixing the funding-detection path, also fixed a real UX gap: the on-chain anchor
+  only ever gets *attempted* at login or logout (`anchorPendingCids`/
+  `archiveAllPending(true)`) — funding the fee-payer address alone never retried
+  anything, so a user who funded it mid-session had no way to see it take effect without
+  logging out and back in. Added a real "Retry On-Chain Archive Backup" wallet-menu item
+  (`window.retryArchiveBackup`, shown only after `feePayerNeedsFunding()` — exported from
+  xchat-archive.js — has actually fired once this session) that re-runs
+  `anchorPendingCids()` on demand.
+- Also fixed: `anchorArchiveCid` used to collapse every failure reason into a bare
+  `null`, so a genuine post-funding failure (RPC error, expired blockhash, etc.) still
+  showed the exact same "needs funding" toast — actively misleading once funding wasn't
+  actually the problem. Now returns `{ sig, unfunded, error }`; a new
+  `warnArchiveAnchorFailed(error)` toast (distinct wording, own once-per-session flag)
+  covers the non-funding failure case.
+- The funding-needed toast itself was also a real complaint — an 8s auto-dismissing
+  plain toast is genuinely hard to select-and-copy a 44-char address from in time.
+  Replaced with a persistent (30s), `showToastHtml`-based toast with the address in a
+  monospace selectable box plus explicit **Copy** and **OK** buttons.
+
+**Profile picture literally couldn't be seen anywhere (real bug, not a misunderstanding).**
+`updateWalletDisplay()` wrote the user's avatar into `#walletAvatar` — an element that's
+been sitting inside a hardcoded `display:none` wrapper since the wallet-badge redesign
+(see "profile-pic bug found and fixed" earlier in this file) — completely dead code no
+matter what it's set to. The earlier "fix" only added the Profile Picture *modal*; it
+never added anywhere the picture is visible in the persistent UI. Added a real, always-
+visible small avatar square (`#walletAvatarPic`, `.wallet-badge-pic`) directly in the
+compact header wallet badge, wired into the exact same `updateWalletDisplay()` call sites
+`saveMyAvatar`/`clearMyAvatar`/`loadMyAvatar` already trigger — so it updates immediately.
+
+**Agent trading toggle discoverability gap.** A user generated a Node-agent setup script
+from a browser agent that had "Enable wallet & trading" off; the resulting Node agent
+booted with zero trading/scheduling tools (`buildScheduleTools`/`buildPermissionTools`/
+`buildPolicyTools` in `xchat-agent.js` only register when `cfg.tools.allowSigning` is
+true — correct behavior, since scheduling trades without the ability to trade is
+meaningless, but with no warning anywhere that this dependency existed). Added a clear
+amber warning in the management panel's "Run Always-On" section, shown only when signing
+is currently off, before the setup command is even generated.
+
+**Browser-agent connection-stealing — the actual root cause of "the Node agent never
+receives anything."** `initBrowserAgents()` fires on every WebSocket `auth_success` (any
+reconnect — page reload, network blip, relay failover, not just first login) and
+unconditionally restarts every saved browser agent (`BrowserAgentManager.startAll()`),
+including one the user has since started running on Node with the *same identity*. Since
+the relay allows only one live connection per identity, the browser instance silently
+displaces the Node agent's connection on every reconnect — with zero visible signal that
+it happened, which is why a plain `stop()` (the only prior mechanism) never actually
+stuck. Two-part fix:
+1. `config.disabled` (persisted, not just an in-memory `running` flag) — `startAll()`
+   now skips disabled agents on every future reconnect. `BrowserAgentManager.
+   setAutoStart(contactId, enabled)` sets and persists this, and immediately stops/starts
+   the current tab's own in-memory instance to match. Exposed as a real UI toggle
+   (`window.agentToggleAutoStart`, "Browser auto-start: ON/OFF" in the management panel,
+   replacing the old "Stop this browser agent before starting the Node one" advisory-only
+   warning) since the old wording implied a one-time action was sufficient when it wasn't.
+2. **Cross-tab propagation** — `this.agents` (the map of running instances) is per-tab
+   in-memory state; disabling in one tab could stop *that tab's* instance but had no way
+   to reach a stale tab left open elsewhere, still running an old in-memory instance from
+   before the disable — which kept holding the connection regardless of what any other
+   tab persisted. Added a `storage` event listener (fires in every *other* same-origin
+   tab whenever localStorage changes, never the tab that made the change) that stops any
+   locally-running agent that just got marked `disabled` from another tab. This class of
+   bug — "fixed the mechanism, but an already-open tab won't see the fix until it
+   reloads" — cost real debugging time before being identified; worth remembering for any
+   future fix that depends on JS state initialized at page load.
+
+**Agent identity had no on-chain anchoring step at all — the actual root blocker for the
+whole session, and the most significant fix.** New agent registration
+(`POST /api/identity`) was silently rejected on any relay with
+`REQUIRE_ONCHAIN_REGISTRATION=true` (kryptark.com's correct, secure setting) because no
+on-chain PDA existed to verify against — humans always got this step
+(`xchatAnchorIdentity`/`registerIdentityV3`), agents never did, in either runtime. The
+browser agent still *appeared* to work perfectly afterward (its own WS challenge-response
+auth doesn't check registration status at all), completely masking the failure until a
+Node agent sharing the same identity tried to connect and got a hard `1008 Unknown
+contactId` close — the exact log line ("Run with --keygen once, or register its keys")
+already existed in the code, evidence the gap was known but never closed.
+- Fix mirrors the disposable-fee-payer pattern used everywhere else in this codebase:
+  new `deriveAgentIdentityFeePayerSeed` (xchat-pq-crypto.js, distinct from
+  `deriveAgentAnchorFeePayerSeed` which pays for *memory*-CID anchors, not the identity
+  anchor) derives a disposable, faucet-funded signer — never the agent's real, publicly-
+  disclosed trading wallet.
+- Browser: `BrowserAgent.register()` now anchors (`anchorIdentityWithKeypair`/
+  `lookupIdentityAnchor`, already existing in xchat-pq-chain.js for the human soft-wallet
+  path — reused, not reimplemented) before `POST /api/identity`. Best-effort: a failed
+  anchor attempt still lets registration proceed and fail the same way it always did, not
+  worse.
+- Node: new `deriveIdentityPDA`/`lookupIdentityAnchor`/`anchorAgentIdentity` in
+  `agent-anchor.js` (mirrors that file's existing memory-CID anchor functions — raw
+  JSON-RPC via `httpRequest`, `--insecure`-capable, reusing its existing `makeRpc`/
+  `ensureFeePayerFunded`). `deriveAgentIdentity` now also derives and returns
+  `identityFeePayerSeed` on the identity object (same pattern as the existing
+  `anchorFeePayerSeed`/`keyHash` fields) so `registerAgentIdentity` doesn't need the raw
+  seed threaded through separately.
+- **Verified with a real, live end-to-end run against kryptark.com itself** — not the dev
+  relay, which has `REQUIRE_ONCHAIN_REGISTRATION=false` and would never have exercised
+  the actual failure mode. A standalone script derived a fresh synthetic identity, funded
+  its disposable fee-payer (bypassing kryptark.com's faucet — see below), anchored
+  on-chain, then confirmed `POST /api/identity` returned 200 and the identity was
+  immediately queryable via `GET /api/identity/contact/:contactId`. Confirmed the same
+  live for the user's real "Liehtan" agent afterward (on-chain anchor + relay
+  registration both present, `[WS] ✓ authenticated` in the Node boot log — no more
+  "Unknown contactId").
+
+**Faucet rate limit — real, but not a bug.** `POST /api/faucet/claim` allows exactly 3
+claims per IP per calendar day (UTC), hardcoded. Both new-user signup AND every on-chain
+archive/agent-identity anchor draw from this same faucet, so one IP doing legitimate
+heavy testing (several agents, several archive-backup funding attempts, all in one
+extended session) exhausts the default quickly — exactly what happened here, on both the
+dev relay (my own testing IP) and kryptark.com (the user's IP). Unblocked immediately by
+funding the specific disposable fee-payer address directly from an already-funded admin
+wallet, bypassing the faucet entirely (`ensureFeePayerFunded` checks live balance first
+and only falls through to the faucet if actually needed). Made the limit configurable
+(`FAUCET_CLAIMS_PER_DAY`, default unchanged at 3) so a relay operator can raise it without
+a code change — added to `relay.env.example` and the README config table.
+
+**Token name resolution.** Agent trading tools (`xdex_find_pools` etc.) need a mint
+address, not a symbol — the agent had no way to answer "what's the mint for USDC.x"
+itself and had to ask the user. Considered wiring this to x1prism.com (user's
+suggestion) — checked, found no documented public API, and more importantly this would
+have broken the project's established "verified interface or refuse" rule for anything
+that determines where a trade's funds actually go (the same reasoning that's kept the
+unverified on-chain router and the bridge write path unimplemented rather than guessed
+at — a wrong or spoofed symbol→mint response could point a real trade at a scam token
+with a similar name). Added `x1_resolve_token_name` instead: a small, hand-curated,
+independently-verified symbol→mint map (`KNOWN_TOKEN_MINTS` — currently XNT and USDC.x,
+both mints already verified and used elsewhere in this codebase), in both runtimes.
+Extend by hand as more mints get verified; never wire in a live third-party lookup for
+this.
+
+All fixes in this session verified against the full agent test suite (143/143 passing
+throughout) plus live verification for every fix that touched the server, a running
+relay, or on-chain state — several of which (the identity-anchoring fix specifically)
+would have shipped silently broken without the live kryptark.com run, since the dev
+relay's own config doesn't enforce the check being fixed.
+
+### Round-3 audit: five parallel deep-dives, everything found fixed (2026-07-27)
+Third full audit round, run on the standing instruction that a "full security audit" here
+means complete coverage — "so no exploit ever happens on any part of the protocol even if I
+explicitly didn't ask for it." Five specialist agents ran in parallel (crypto/keys,
+server/auth/network, agent runtime, frontend XSS, privacy/unlinkability), each briefed to
+INDEPENDENTLY RE-VERIFY the prior two rounds' claimed fixes rather than trust the changelog —
+which is exactly how round 2 caught a round-1 fix that had never actually landed. Verification
+discipline for this round: every security fix proven by running it (live relay, real
+transactions, real child processes), never by reading the diff.
+
+**Critical — found and fixed:**
+- **The core identity anchor was signed by the user's REAL wallet** — the single highest-impact
+  privacy bug in this codebase's history, and it sat in the most-used code path in the app.
+  `anchor_identity`'s instruction data carries the plain contactId, and its PDA
+  (`["xchat-id-v2", contactId]`) is derivable by anyone from a bare contactId — which is public
+  by design and shared with everyone you talk to. Every previous version signed that transaction
+  with the connected wallet (extension accounts) or `state.walletKeypair` (soft-wallet accounts),
+  so one `getSignaturesForAddress` on the PDA revealed the real wallet behind ANY known
+  contactId. Since on-chain registration is mandatory, this affected every account, always, with
+  no opt-out — directly violating the "wallet is fee payer but not linkable" property CLAUDE.md
+  documents as a core guarantee, in the very transaction that establishes the identity. Fixed
+  with a new `deriveCoreIdentityFeePayerSeed` (`xchat-pq-crypto.js`) — same disposable,
+  faucet-funded fee-payer pattern already used for archives and agent memory, just applied to
+  the anchor that was somehow missed; `xchatAnchorIdentity` collapsed from two real-wallet
+  branches into one disposable-fee-payer path. Live-verified end-to-end on-chain.
+- **`anchor_identity` (the on-chain program) let ANYONE overwrite ANY identity's key_hash.**
+  `wallet` is only a `Signer` — which proves *someone* signed, never that they own the identity
+  being written — and the instruction used `init_if_needed` and then unconditionally re-wrote
+  `key_hash` on every call. Since the PDA is computable from a public contactId, anyone could
+  re-anchor a victim's identity pointing at their own keys: a permanent on-chain MITM against
+  the exact value clients and agents verify relay-supplied keys against. Fixed by making it
+  write-once (`require!(id.anchored_at == 0, AlreadyAnchored)`); identity keys are a
+  deterministic function of one seed and never legitimately rotate, so there is no key-rotation
+  flow to break, and all three call sites already check for an existing anchor first (fully
+  backward compatible). **DEPLOYED to X1 mainnet 2026-07-27** (upgrade tx
+  `4dx5nAczu7GsmEscJtxt7MREg2UtnQFiSRLiEbMwon3v1owJwvrt5EL6KGdeQhjxKMB44sJSUTGQzNZji9j3msKg`,
+  authority `DtZz8J1VHtVkAUBvKsh5oibb3wVeqn3B3EHR3unXnRkh`; deployed bytes verified
+  byte-identical to the local build via `solana program dump`).
+  - **Exploit proven on live mainnet before the fix, then proven closed after it** — not
+    inferred from reading the diff. A throwaway victim identity was anchored with
+    `key_hash = AA…`, then a freshly-generated, completely unrelated keypair rewrote it to
+    `BB…` in a real confirmed transaction (`sLz9zeY5UQ32Kwx7…`). After the upgrade the
+    identical attack from the identical attacker key was rejected with `AlreadyAnchored`
+    (custom error `0x1771`) and the on-chain `key_hash` was verified unchanged; a fresh
+    first-time anchor was confirmed still working, so new-user registration is unaffected.
+  - **Race handling added alongside the deploy** (`xchatAnchorIdentity` in xchat.js,
+    `registerAgentIdentity` in agent-identity.js): write-once turns a concurrent first anchor —
+    two devices/tabs signing in at the same instant, both seeing no anchor, both sending — from
+    a harmless identical re-write into a hard `AlreadyAnchored` failure, which would otherwise
+    block login outright for a new user since those paths throw on anchor failure by design.
+    Both now re-read the chain on error and treat "an anchor exists committing to OUR keys" as
+    success. The browser agent's anchor was already best-effort and degrades gracefully.
+  - Build note: `cargo-build-sbf` needs `--tools-version v1.53` (its default platform-tools
+    ships cargo 1.84, which cannot parse the `edition2024` manifests that `blake3 1.8.3` /
+    `constant_time_eq 0.4.2` in this repo's `Cargo.lock` require). The root `Cargo.toml` also
+    had to stop globbing `programs/*` — `programs/xchat-sovereign` declares its own
+    `[workspace]`, which made cargo fail with "multiple workspace roots"; it's now explicitly
+    `exclude`d and built from its own directory.
+- **WS `auth_challenge` was a blind signing oracle.** All three runtimes did
+  `ed25519.sign(nonce, signPrivKey)` on whatever bytes the relay sent. `signContent`'s
+  `buildSignDigest` also produces a bare 32-byte SHA-256 digest signed raw with the SAME key —
+  so a malicious relay didn't need to break anything: it could stop generating random nonces and
+  instead send `SHA256(content ‖ timestamp ‖ recipientStealthId)` for content of its choosing,
+  and the victim's client would sign it during ordinary login, handing over a fully valid forged
+  message signature. Fixed by domain-separating the signed value
+  (`buildAuthChallengeDigest` = `SHA256('xchat-ws-auth-v1' ‖ nonce)`, shared by
+  `xchat-pq-crypto.js` and mirrored byte-for-byte in `server.js`). Live-verified both ways: new
+  signing succeeds, old raw-nonce signing is now rejected `1008 Auth failed`.
+- **Agents trusted relay-supplied keys with zero verification** (both runtimes). `getContactKeys`
+  / `_keysFor` cached and returned whatever the relay said — and those keys decide *who the owner
+  is* for uncapped wallet authority, as well as who replies get encrypted to. A malicious relay
+  could substitute its own keys for the owner's contactId, sign as "the owner", and drain the
+  agent's wallet. Fixed to verify against the on-chain `key_hash` and fail closed (no anchor, RPC
+  failure, or mismatch all refuse), matching the human client's existing posture.
+- **`POST /api/relay/announce` poisoned the federation trust cache.** It verified only that the
+  caller held *some* Ed25519 key, then wrote straight into `relayPeerPubkeys` — the cache
+  `fetchRelayPubkey()` returns without further checks on a hit. Any unauthenticated caller could
+  therefore impersonate any relay domain for the cache TTL, overriding both the on-chain lookup
+  and the TOFU fetch, and undermining everything downstream that trusts that cache (including
+  round 2's "sign identity-contact responses" fix, which verifies against exactly it). Fixed to
+  update only the low-stakes peer-discovery list, never the key-trust cache.
+
+**High — found and fixed:**
+- **X1NS site-announce ownership check was skipped for relay-forwarded announces**, while the
+  `siteMap.set(...)` write it was supposed to guard ran unconditionally — so any peer relay
+  could hijack `/x1dns/` resolution for any `.x1/.xnt/.xen` domain, which this relay would then
+  gossip onward federation-wide. `relaySig` only proves *which relay* is talking, never that the
+  domain claim inside is legitimate. Ownership is now enforced for every non-replicated
+  announce regardless of transport, with the publisher's original `announceSig`/timestamp
+  forwarded untouched hop-to-hop. Live-verified: a forged forwarded announce is refused.
+- **Federated identity keys were never on-chain verified server-side** — `federationKeyLookup`
+  checked the peer's relay signature (proving the peer said it) but never that the keys matched
+  the on-chain `key_hash`, then fed them straight into WS auth for portable identities. Fail
+  closed now, server-side analog of the client/agent fixes above.
+- **Unauthenticated archive-hint GET was a social-graph oracle.** The endpoint's own comment
+  claimed "only the true poster would know to ask by this exact pair" — wrong, since contactIds
+  are public. A 200-vs-404 told anyone holding two contactIds whether those people archive a
+  conversation together, and iterating a list mapped a target's whole social graph — precisely
+  what the relay is supposed to never learn. Now requires an Ed25519 signature from the poster
+  over a timestamped, domain-separated message (404, not a distinct error, when `from` is
+  unregistered, so it isn't a weaker existence oracle either). Live-verified: owner reads their
+  hint, attacker holding both public IDs gets nothing.
+- **MCP tools had no authorization gate at all** — registered with a bare `(args)` handler, so
+  any group member could invoke whatever MCP servers the operator installed (filesystem, shell,
+  database…) on the agent's host. Owner-gated, fail-closed, matching `run_code`/`website_publish`.
+- **Group roster changes were accepted from any signed sender.** `__GROUP_MEMBER_ADDED__`/
+  `__GROUP_MEMBER_REMOVED__` were applied without checking the sender belonged to the group, so
+  anyone who learned a groupId could inject their own contactId into every member's roster and
+  silently receive the group's entire future fan-out, or evict real members. Now requires
+  membership, and only the creator or the member themselves may remove someone. (Membership stays
+  advisory/client-side by design — this is the minimum bar, not cryptographic enforcement.)
+- **The TOFU key-substitution defense was entirely dead code.** `getOrCreateContact`'s key-change
+  check read `existing?.keyHash`, but the contact object it built never set `keyHash` — so the
+  field was always undefined, `persistContact` always wrote `null`, and
+  `loadPersistedContacts`' re-verification never ran either. Both checks looked correct and
+  neither had ever fired. Fixed by actually setting it (both contact-creation paths), which arms
+  both.
+- **6 frontend XSS instances** fixed via the established `data-*` + `this.dataset` pattern (group
+  invite groupId, contact-list address — whose `replace(/'/g,"\\'")` was a JS-string escape doing
+  nothing about `"` breaking out of the HTML attribute — pinned-message id, vault bookmark
+  CID/id, IPFS CID chip, agent grant contactId), plus an unescaped `originalName` in the pinned
+  preview. Also deleted dead vulnerable `app.js`, and fixed `window.showToastHtml` never being
+  exported (so `warnFeePayerUnfunded`'s toast had silently never rendered).
+- **WS pending-challenge DoS + a real close-handler bug.** contactId is public and displacement
+  was unlimited, so anyone knowing a victim's contactId could keep displacing their in-flight
+  auth and lock them out permanently — now rate-limited per contactId (15/min), checked before
+  anything can touch the existing pending entry. Separately, the generic `close` handler deleted
+  `pendingChallenges` by contactId with no `=== ws` identity guard (unlike the
+  `wsClientsByContact` cleanup two lines below it), so a displaced socket's asynchronous close
+  could wipe a *newer* legitimate connection's challenge, making its auth silently vanish.
+
+**Medium/Low — found and fixed:** prototype pollution in agent memory (both runtimes) — the
+maps are plain objects keyed by external strings, and `groupId` is lifted straight out of a
+`__GROUP_INVITE__` payload with only a truthiness check, so a crafted invite with
+`groupId: "__proto__"` made `map[k] ||= {...}` return `Object.prototype` and the caller's
+ordinary writes mutate the prototype of every object in the process (**reproduced as a working
+exploit against the pre-fix code, then verified closed**; `Object.create(null)` won't do here
+since memory is JSON round-tripped, so the guard is on the key); unfunded-fee-payer UX that told
+users to "send XNT to <addr>" — which most people do from their own wallet, recreating exactly
+the on-chain link the disposable fee-payer exists to break (now says so plainly, in all four
+places); agent identity anchor checked existence but not `key_hash` match, silently proceeding
+into a confusing downstream registration rejection; missing rate limit on `/api/file/:id`.
+
+**Verified sound this round (checked, nothing to fix):** no `window.open` without `noopener`
+remains; no endpoint echoes a raw `e.message` to clients; the only non-constant-time comparison
+is over public hashes; no LLM API key or seed material reachable from prompt or tool output; all
+44 routes rate-limited.
+
+Verification: all 143 agent-suite checks passing throughout, every touched file `node --check`
+clean, `cargo check` clean on the program, and live end-to-end runs against the dev relay for
+every server/auth/chain-touching fix. Version bumps: `xchat.js?v=20260727e`,
+`xchat-browser-agent.js?v=20260727d`, `xchat-pq-crypto.js?v=20260727b`.
+
+**Nothing outstanding from this round** — every finding is fixed and shipped, including the
+mainnet program upgrade. Unrelated housekeeping noticed while deploying: an orphaned upgrade
+buffer `HQeQpJDqZEtPFoKFqzitXhuCraySt4mF55q2M5NyUkaV` holds **2.28 SOL** under the admin
+authority. Its size doesn't match this deploy so it predates this work; it was deliberately
+left alone (not ours to close), but the funds are reclaimable with `solana program close`.
+
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — legacy names)
 

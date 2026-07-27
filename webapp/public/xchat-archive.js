@@ -58,6 +58,16 @@ function warnFeePayerUnfunded() {
     _feePayerWarned = true;
     window.updateRetryArchiveBackupMenuItem?.();
     const addr = window.xchat?.getArchiveFeePayerAddress?.();
+    // SECURITY/PRIVACY (round-3 audit): the old copy just said "send a small amount of
+    // XNT to <addr>", which most people will naturally do FROM THEIR OWN WALLET — and
+    // that single transfer recreates exactly the link this disposable fee-payer exists
+    // to break. The anchor transaction carries the private pdaSeed in its instruction
+    // data, so once RealWallet → FeePayer is on-chain, anyone can walk RealWallet →
+    // FeePayer → pdaSeed → every conversation that identity ever anchors. Say so plainly
+    // instead of quietly steering people into it; archiving still works (IPFS + relay
+    // hint) if they'd rather not fund it at all.
+    const privacyNote = 'Use an unlinked source (exchange withdrawal, or a wallet not tied to this identity). '
+        + 'Sending from your own main wallet links that wallet to this identity on-chain.';
     if (addr && B58_ADDR_RE.test(addr) && window.showToastHtml) {
         window.showToastHtml(
             `<div>On-chain archive backup needs funding — send a small amount of XNT to:</div>` +
@@ -65,11 +75,13 @@ function warnFeePayerUnfunded() {
             `<code style="user-select:all;word-break:break-all;font-size:0.85em">${addr}</code>` +
             `<button type="button" onclick="navigator.clipboard.writeText('${addr}').then(()=>window.showToast?.('Address copied','success',2000))" style="flex-shrink:0">Copy</button>` +
             `<button type="button" onclick="this.closest('.toast').remove()" style="flex-shrink:0">OK</button>` +
-            `</div>`,
+            `</div>` +
+            `<div style="margin-top:6px;font-size:0.8em;opacity:0.85">⚠ ${privacyNote} ` +
+            `Skipping this is fine — your messages still back up to IPFS either way.</div>`,
             'warning', 30000,
         );
     } else if (addr && window.showToast) {
-        window.showToast(`On-chain archive backup needs funding — send a small amount of XNT to ${addr}`, 'warning', 8000);
+        window.showToast(`On-chain archive backup needs funding — send a small amount of XNT to ${addr}. ${privacyNote}`, 'warning', 12000);
     }
 }
 
@@ -178,7 +190,14 @@ async function fetchArchiveHintsFromRelay(contactIds) {
     const result = {};
     await Promise.allSettled(contactIds.map(async (contactId) => {
         try {
-            const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${encodeURIComponent(from)}/${encodeURIComponent(contactId)}`);
+            // Signed read — the relay must not answer this for anyone but the identity
+            // that posted the hint (see the endpoint's own comment: an unauthenticated
+            // read was a social-graph oracle, since contactIds are public).
+            const ts  = Math.floor(Date.now() / 1000);
+            const sig = b64encode(await window.xchat.signNonce(
+                new TextEncoder().encode(`archive-hint-read:${from}:${contactId}:${ts}`)));
+            const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${encodeURIComponent(from)}/${encodeURIComponent(contactId)}`
+                + `?ts=${ts}&sig=${encodeURIComponent(sig)}`);
             if (!res.ok) return;
             const hint = await res.json();
             if (hint?.cid && typeof hint.seq === 'number') {

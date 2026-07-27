@@ -39,13 +39,28 @@ pub mod xchat_pq_v2 {
 
     /// Anchor a PQ identity on-chain. Stores contactId + key_hash (64 bytes).
     /// key_hash = SHA-256(ml_kem_pubkey || sign_pubkey) — tamper-evident key commitment.
-    /// Can be called again to rotate keys (init_if_needed).
+    ///
+    /// Write-once. `xchat_identity`'s PDA seeds are `["xchat-id-v2", contact_id]` and
+    /// contact_id is PUBLIC (it's the routing identity every user shares to be
+    /// contacted) — so the PDA is trivially computable by anyone, and `wallet` is only
+    /// a `Signer`, not an authority check tied to this specific identity (by design:
+    /// the wallet is deliberately unlinkable from the identity, see the module doc).
+    /// Previously this instruction re-wrote key_hash unconditionally on every call via
+    /// `init_if_needed`, so ANY signer could re-anchor an EXISTING contactId with a
+    /// forged key_hash — a permanent on-chain MITM, since key_hash is exactly what
+    /// clients/agents verify relay-supplied keys against before trusting them for
+    /// encryption and sender authentication. An identity's keys are a deterministic
+    /// function of one seed (HKDF from signPrivKey) and never legitimately change in
+    /// this protocol — there is no key-rotation flow — so requiring the account be
+    /// uninitialized is the correct model, not an owner-gated update (there is no
+    /// on-chain "owner" to gate against without breaking wallet-unlinkability).
     pub fn anchor_identity(
         ctx:        Context<AnchorIdentity>,
         contact_id: [u8; 32],
         key_hash:   [u8; 32],
     ) -> Result<()> {
         let id = &mut ctx.accounts.xchat_identity;
+        require!(id.anchored_at == 0, XChatError::AlreadyAnchored);
         id.contact_id  = contact_id;
         id.key_hash    = key_hash;
         id.anchored_at = Clock::get()?.unix_timestamp;
@@ -163,4 +178,6 @@ pub struct XChatCidStored {
 pub enum XChatError {
     #[msg("Sequence number must be strictly increasing")]
     SeqNotIncreasing,
+    #[msg("Identity already anchored — key_hash is write-once and cannot be rotated")]
+    AlreadyAnchored,
 }

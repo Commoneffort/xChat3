@@ -34,7 +34,7 @@ import {
     xchatEncapsulate, xchatDecapsulate,
     computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload,
-    signContent, verifyContent,
+    signContent, verifyContent, computeKeyHash, buildAuthChallengeDigest,
     b58decode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 
@@ -47,7 +47,7 @@ import { ToolRegistry } from './agent-tools.js';
 import { AgentPermissions, buildPermissionTools } from './agent-permissions.js';
 import { AgentPolicy, buildPolicyTools } from './agent-policy.js';
 import { AgentSchedule, buildScheduleTools } from './agent-schedule.js';
-import { anchorMemoryCid, lookupMemoryAnchor } from './agent-anchor.js';
+import { anchorMemoryCid, lookupMemoryAnchor, lookupIdentityAnchor } from './agent-anchor.js';
 import { buildX1Tools } from './tools-x1.js';
 import { buildXdexTools } from './tools-xdex.js';
 import { buildBridgeTools } from './tools-bridge.js';
@@ -274,7 +274,7 @@ if (cfg.tools.x1) {
 registry.registerMany(buildExecTools({ allowCodeExec: cfg.tools.allowCodeExec, timeoutMs: cfg.tools.execTimeoutMs, permissions }));
 let mcpClients = [];
 if (cfg.tools.mcpServers.length) {
-    const { tools, clients } = await connectMcpServers(cfg.tools.mcpServers);
+    const { tools, clients } = await connectMcpServers(cfg.tools.mcpServers, { permissions });
     registry.registerMany(tools);
     mcpClients = clients;
 }
@@ -291,15 +291,47 @@ if (cfg.tools.allowSigning) {
 
 // ── Contact key cache (recipients we encrypt replies to) ────────────────────────
 const contactKeys = new Map(); // contactId -> { mlKemPubKey:Uint8Array, signPubKey:Uint8Array, relayDomain }
+// SECURITY (round-3 audit, Critical): a relay is untrusted infrastructure — every other
+// runtime in this codebase (xchat.js's startNewChat v2 check) already refuses to trust
+// relay-supplied keys without independently verifying them against the on-chain
+// key_hash. This function never did that: it cached and returned whatever keys the
+// relay handed back, no questions asked. Since these are the exact keys used both to
+// verify a sender's Ed25519 signature (deciding who "the owner" is for uncapped wallet
+// authority — see agent-permissions.js) AND to encrypt replies, a malicious or
+// compromised relay could substitute its own keys for the owner's contactId, sign a
+// message as "the owner", and drain the agent's wallet — or just read every reply the
+// agent ever sends. Fixed to match the human client's fail-closed posture: no on-chain
+// anchor, an RPC failure, or a key_hash mismatch all refuse the keys rather than trust
+// them.
 async function getContactKeys(contactId) {
     if (contactKeys.has(contactId)) return contactKeys.get(contactId);
     try {
         const res = await httpRequest(`${API_BASE}/api/identity/contact/${encodeURIComponent(contactId)}`, { insecure: cfg.insecureTLS });
         const data = res.json();
         if (data.mlKemPubKey && data.signPubKey) {
+            const mlKemPubKey = b64decode(data.mlKemPubKey);
+            const signPubKey  = b64decode(data.signPubKey);
+
+            let anchor;
+            try {
+                anchor = await lookupIdentityAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, contactId: b58decode(contactId) });
+            } catch (e) {
+                console.warn('[Keys] SECURITY: on-chain verification failed for', contactId.slice(0, 8), '— refusing unverified relay-supplied keys:', e.message);
+                return null;
+            }
+            if (!anchor) {
+                console.warn('[Keys] SECURITY: no on-chain anchor for', contactId.slice(0, 8), '— refusing unverified relay-supplied keys');
+                return null;
+            }
+            const keyHash = computeKeyHash(mlKemPubKey, signPubKey);
+            if (b64encode(keyHash) !== b64encode(anchor.keyHash)) {
+                console.warn('[Keys] SECURITY: relay-supplied keys for', contactId.slice(0, 8), 'do NOT match on-chain key_hash — refusing (possible malicious/compromised relay)');
+                return null;
+            }
+
             const rec = {
-                mlKemPubKey: b64decode(data.mlKemPubKey),
-                signPubKey:  b64decode(data.signPubKey),
+                mlKemPubKey,
+                signPubKey,
                 relayDomain: data.relayDomain || null,
                 x1nsName:    data.x1nsName || null,
             };
@@ -672,9 +704,12 @@ function connect() {
         let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
         switch (msg.type) {
             case 'auth_challenge': {
-                // WS auth signs the raw 32-byte nonce with the Ed25519 signing key.
+                // SECURITY (round-3 audit): sign a domain-separated digest of the
+                // nonce, never the raw nonce — see buildAuthChallengeDigest's doc
+                // comment (xchat-pq-crypto.js) for why signing it raw was a
+                // signing-oracle vulnerability.
                 const nonce = b64decode(msg.nonce);
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(ed25519.sign(nonce, id.signPrivKey)) }));
+                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(ed25519.sign(buildAuthChallengeDigest(nonce), id.signPrivKey)) }));
                 break;
             }
             case 'auth_success':

@@ -171,13 +171,34 @@ export function loadOrCreateSeed(file, createIfMissing = false) {
 export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure = false } = {}) {
     try {
         const already = await lookupIdentityAnchor({ apiBase, insecure, contactId: id.contactId }).catch(() => null);
+        // SECURITY (round-3 audit): "an anchor exists" is not the same as "the anchor
+        // commits to OUR keys". This only tested existence, so an anchor whose key_hash
+        // doesn't match this agent's actual keys was treated as done — and since relays
+        // with REQUIRE_ONCHAIN_REGISTRATION=true verify the key_hash, registration would
+        // then fail with no indication of why. Surface the mismatch explicitly rather
+        // than silently proceeding into a confusing downstream rejection.
+        if (already && b64encode(already.keyHash) !== b64encode(id.keyHash)) {
+            console.warn('[Keygen] SECURITY: on-chain identity anchor for this contactId commits to DIFFERENT keys '
+                + 'than this agent derived. Either the seed changed, or this contactId is anchored by someone else. '
+                + 'Registration will be rejected by any relay enforcing on-chain verification.');
+        }
         if (!already) {
-            const sig = await anchorAgentIdentity({
-                apiBase, insecure,
-                identityFeePayerSeed: id.identityFeePayerSeed,
-                contactId: id.contactId, keyHash: id.keyHash,
-            });
-            console.log('[Keygen] identity anchored on-chain:', sig.slice(0, 12));
+            try {
+                const sig = await anchorAgentIdentity({
+                    apiBase, insecure,
+                    identityFeePayerSeed: id.identityFeePayerSeed,
+                    contactId: id.contactId, keyHash: id.keyHash,
+                });
+                console.log('[Keygen] identity anchored on-chain:', sig.slice(0, 12));
+            } catch (e) {
+                // anchor_identity is write-once on-chain — a concurrent first anchor (two
+                // hosts booting the same seed at once) now hard-fails instead of harmlessly
+                // re-writing identical data. Re-read before treating it as an error.
+                const settled = await lookupIdentityAnchor({ apiBase, insecure, contactId: id.contactId }).catch(() => null);
+                if (settled && b64encode(settled.keyHash) === b64encode(id.keyHash)) {
+                    console.log('[Keygen] anchor race resolved — already anchored with our keys');
+                } else throw e;
+            }
         }
     } catch (e) {
         console.warn('[Keygen] identity anchor failed — registration may be rejected if this relay requires on-chain anchoring:', e.message);
