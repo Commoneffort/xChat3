@@ -1437,6 +1437,12 @@ document.addEventListener('click', (e) => {
 
 async function sendReadReceipts(contactAddress) {
     if (!state.wallet) return;
+    // Groups have no single recipient socket — `to` would be the local `group:<id>` key,
+    // which isn't a contactId. That always failed, but silently; since /api/relay started
+    // format-validating `to` it fails as a visible 400 on every group chat you open.
+    // Per-member read receipts aren't implemented (see the Group Chats notes), so the
+    // correct behaviour is simply not to send one.
+    if (isGroupKey(contactAddress)) return;
     const messages = state.messages.get(contactAddress) || [];
     const unreadIds = messages
         .filter(m => m.direction === 'received' && !m.readAt)

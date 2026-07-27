@@ -58,6 +58,14 @@
         }
     }
     </script>
+    <!-- Buffer global — the vendored /web3.js IIFE build needs it (the CDN ESM build
+
+         it replaced shimmed one in; this dist expects a bundler to inject it). MUST load
+
+         first: without it every transaction-encoding path throws "Buffer is not defined". -->
+
+    <script src="vendor/buffer.min.js"></script>
+
     <script src="vendor/solana-web3.iife.min.js"></script>
     <style>
         * {
@@ -3372,7 +3380,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260727e"></script>
+    <script type="module" src="xchat.js?v=20260727f"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>
