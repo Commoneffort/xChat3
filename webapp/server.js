@@ -2072,14 +2072,18 @@ app.post('/api/agent/llm', express.json({ limit: '256kb' }), async (req, res) =>
 
 // ─── User Faucet — soft-wallet onboarding ─────────────────────────────────────
 
-// Rate limit: max 3 claims per IP per day, tracked separately from general API limits.
+// Rate limit: max FAUCET_CLAIMS_PER_DAY claims per IP per day, tracked separately from
+// general API limits. Default 3 was hit by legitimate extended testing from a single IP
+// (agent creation + archive backup, both draw from this same faucet) well within a day —
+// not abuse, just NAT/shared-IP or heavy-dev-session volume. Configurable per relay.
+const FAUCET_CLAIMS_PER_DAY = parseInt(process.env.FAUCET_CLAIMS_PER_DAY || '', 10) || 3;
 const faucetRateMap = new Map(); // ip → { date: 'YYYY-MM-DD', count: number }
 function faucetRateLimit(ip) {
     const today = new Date().toISOString().slice(0, 10);
     let e = faucetRateMap.get(ip);
     if (!e || e.date !== today) { e = { date: today, count: 0 }; faucetRateMap.set(ip, e); }
     e.count++;
-    return e.count <= 3;
+    return e.count <= FAUCET_CLAIMS_PER_DAY;
 }
 
 // POST /api/faucet/claim

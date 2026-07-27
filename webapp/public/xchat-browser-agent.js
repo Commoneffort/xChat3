@@ -94,6 +94,16 @@ export const AGENT_TOOLS = [
         parameters: { type: 'object', properties: { address: { type: 'string' }, limit: { type: 'number', description: '1-20, default 10' } }, required: ['address'] },
     },
     {
+        name: 'x1_resolve_token_name',
+        description: 'Resolve a common token symbol (e.g. "USDC.x", "XNT") to its verified mint address, for use '
+            + 'with xdex_find_pools/xdex_quote/xdex_swap (which need a mint, not a name). Only returns entries from '
+            + 'a small, hand-curated list of independently-verified mints — NOT a live lookup against any '
+            + 'third-party site, since a wrong or spoofed symbol->mint mapping could point a real trade at a scam '
+            + 'token with a similar name. If a token isn\'t in this list, ask the owner for its exact mint address '
+            + 'rather than guessing.',
+        parameters: { type: 'object', properties: { symbol: { type: 'string', description: 'e.g. USDC.x, XNT' } }, required: ['symbol'] },
+    },
+    {
         name: 'x1radio_bootstrap',
         description: 'X1 Agents Radio: the core program registry — canonical program IDs for system/token/staking plus the X1 agent-economy programs (wallet factory, faucets, agent channels, marketplaces). Call this when asked which programs exist on X1 or for a program ID by name.',
         parameters: { type: 'object', properties: {} },
@@ -140,6 +150,12 @@ const BRIDGE_PROGRAM_ADDR = '6JbPTuxVuoTgyQeXFb9MH8C8nUY8NBbLP1Lu4B13JfMD';
 const BRIDGE_OUT_DISC = '1bc23977d7a5f796';
 const BRIDGE_IN_DISC = '91891e3ab4f969b5';
 const BRIDGE_KNOWN_MINTS = { B69chRzqzDCmdB5WYB8NRu5Yv5ZA95ABiZcdzCgGm9Tq: 'USDC.x' };
+// Symbol -> mint, mirrors agent/tools-x1.js's KNOWN_TOKEN_MINTS — same "verified list only,
+// never a live third-party lookup" rule (see that file's doc comment for the full rationale).
+const KNOWN_TOKEN_MINTS = {
+    xnt: NATIVE_MINT_ADDR, wxnt: NATIVE_MINT_ADDR, native: NATIVE_MINT_ADDR,
+    'usdc.x': 'B69chRzqzDCmdB5WYB8NRu5Yv5ZA95ABiZcdzCgGm9Tq', usdc: 'B69chRzqzDCmdB5WYB8NRu5Yv5ZA95ABiZcdzCgGm9Tq',
+};
 
 function _cpmmQuote(reserveIn, reserveOut, amountInRaw) {
     const afterFee = (amountInRaw * BigInt(10000 - XDEX_FEE_BPS)) / 10000n;
@@ -1506,6 +1522,13 @@ export class BrowserAgent {
                 const v = r?.value;
                 if (!v) return _trimJson({ address: input.address, exists: false });
                 return _trimJson({ address: input.address, exists: true, owner: v.owner, lamports: v.lamports, xnt: v.lamports / 1e9, executable: v.executable, dataBytes: Array.isArray(v.data) ? Math.ceil(v.data[0].length * 3 / 4) : 0 });
+            }
+            case 'x1_resolve_token_name': {
+                const key = String(input.symbol || '').trim().toLowerCase();
+                const mint = KNOWN_TOKEN_MINTS[key];
+                return _trimJson(mint
+                    ? { symbol: input.symbol, mint, verified: true }
+                    : { symbol: input.symbol, found: false, note: 'not in the verified list — ask the owner for the exact mint address rather than guessing one' });
             }
             case 'x1_get_transaction': {
                 const r = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);

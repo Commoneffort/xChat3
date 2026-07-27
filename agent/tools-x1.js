@@ -17,6 +17,24 @@ import { httpRequest } from './agent-http.js';
 
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
+// Small, hand-curated, VERIFIED token symbol -> mint map — deliberately NOT a live lookup
+// against a third-party API (e.g. an explorer/portfolio-tracker site). This project's
+// established rule for anything that determines where funds actually go is "verified
+// interface or refuse" (see the unverified router program and the bridge write path,
+// both deliberately left unimplemented rather than guessed) — a compromised or simply
+// wrong third-party symbol->mint response could point "USDC.x" at a scam token with a
+// similar name, and the agent would trade against it as if it were the real thing.
+// Every entry here is a mint already independently verified and used elsewhere in this
+// codebase (tools-bridge.js BRIDGE_KNOWN_MINTS, tools-xdex.js USDC_MINT). Extend this
+// list by hand as more mints get verified — never by wiring in a live external API.
+const KNOWN_TOKEN_MINTS = {
+    'xnt': 'So11111111111111111111111111111111111111112',
+    'wxnt': 'So11111111111111111111111111111111111111112',
+    'native': 'So11111111111111111111111111111111111111112',
+    'usdc.x': 'B69chRzqzDCmdB5WYB8NRu5Yv5ZA95ABiZcdzCgGm9Tq',
+    'usdc': 'B69chRzqzDCmdB5WYB8NRu5Yv5ZA95ABiZcdzCgGm9Tq',
+};
+
 /**
  * Build the X1 tool set.
  * @param {object} opts
@@ -115,6 +133,23 @@ export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigni
                 const res = await httpRequest(`${apiBase}/api/identity/resolve-name/${encodeURIComponent(String(name).toLowerCase())}`, { insecure, timeout: 8000 });
                 const d = res.json();
                 return d?.contactId ? { name, contactId: d.contactId, relayDomain: d.relayDomain || null } : { name, found: false };
+            },
+        },
+        {
+            name: 'x1_resolve_token_name',
+            description: 'Resolve a common token symbol (e.g. "USDC.x", "XNT") to its verified mint address, for use '
+                + 'with xdex_find_pools/xdex_quote/xdex_swap (which need a mint, not a name). Only returns entries from '
+                + 'a small, hand-curated list of independently-verified mints — NOT a live lookup against any '
+                + 'third-party site, since a wrong or spoofed symbol->mint mapping could point a real trade at a '
+                + 'scam token with a similar name. If a token isn\'t in this list, ask the owner for its exact mint '
+                + 'address rather than guessing.',
+            parameters: { type: 'object', properties: { symbol: { type: 'string', description: 'e.g. USDC.x, XNT' } }, required: ['symbol'] },
+            handler: async ({ symbol }) => {
+                const key = String(symbol || '').trim().toLowerCase();
+                const mint = KNOWN_TOKEN_MINTS[key];
+                return mint
+                    ? { symbol, mint, verified: true }
+                    : { symbol, found: false, note: 'not in the verified list — ask the owner for the exact mint address rather than guessing one' };
             },
         },
         // ── X1 Agents Radio (x1radio.vercel.app) — public program registry APIs.

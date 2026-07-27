@@ -492,6 +492,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `UI_ONLY` | No | false | Opposite of `RELAY_MODE` — serves the chat web UI only, no relay WebSocket/API |
 | `UPSTREAM_FRONTEND_URL` | No | — | When set (e.g. `https://kryptark.com`), relay redirects `/` and `/index.html` here instead of serving local UI. Set this on all non-canonical relays to ensure users always get the verified Kryptark frontend. |
 | `FAUCET_PAYER_KEYPAIR` | Recommended | — | 64-byte JSON array. Co-signs new-user XNT airdrop txs. Fund the corresponding address with ~0.1 XNT |
+| `FAUCET_CLAIMS_PER_DAY` | No | 3 | Max faucet claims per IP per day. New signups AND every on-chain archive/agent-identity anchor draw from this — heavy legitimate testing from one IP can exhaust the default quickly |
 | `RPC_UPSTREAM` | No | public X1 RPC | Upstream node for the client-facing `/api/rpc` privacy proxy. Point at your own validator (e.g. `http://localhost:8899`) to keep RPC queries off third-party infra entirely |
 | `API_RATE_LIMIT_PER_MIN` | No | 400 | Per-IP rate limit across identity/relay/vault endpoints. Group chats fan out one `/api/relay` call per member per message from the same sender IP — raise this if active group users see 429s |
 | `TURN_SECRET` / `TURN_DOMAIN` / `TURN_PORT` | No | — / RELAY_DOMAIN's host / 3478 | Self-hosted coturn credentials for calls. Without it, calls fall back to public STUN only (works, but leaks IPs to Google and can fail behind symmetric NAT) |
