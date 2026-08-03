@@ -27,14 +27,16 @@ import {
     deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
+    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash,
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260727b';
+} from './xchat-pq-crypto.js?v=20260803a';
 import {
     storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor,
-} from './xchat-pq-chain.js?v=20260726f';
+  anchorPqSigningKey,
+} from './xchat-pq-chain.js?v=20260803g';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
@@ -885,6 +887,16 @@ export class BrowserAgent {
         const bundle = this.bundle();
         const signMsg = new TextEncoder().encode(`${bundle.contactId}:${bundle.mlKemPubKey}:${bundle.signPubKey}`);
         const sig = signRaw(this.identity.signPrivKey, signMsg);
+        // `sig` keeps the ORIGINAL 3-field input so an agent still registers on an
+        // un-upgraded relay; the PQ key is bound by two extra fields old relays ignore.
+        const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
+        const mlDsaPubKeyB64 = b64encode(mlDsaPubKey);
+        const extMsg = new TextEncoder().encode(`${bundle.contactId}:${bundle.mlKemPubKey}:${bundle.signPubKey}:${mlDsaPubKeyB64}`);
+        const pqReg = {
+            mlDsaPubKey:  mlDsaPubKeyB64,
+            mlDsaBindSig: b64encode(signRaw(this.identity.signPrivKey, extMsg)),
+            mlDsaSig:     signRegistrationPQ(mlDsaSecretKey, extMsg),
+        };
         const relayDomain = this.apiBase.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
 
         // On-chain identity anchor — REQUIRED before POST /api/identity below will succeed
@@ -912,6 +924,17 @@ export class BrowserAgent {
                         contactId: this.identity.contactId, keyHash, web3: w3,
                     });
                     this.log('identity anchored on-chain');
+            // Commit the agent's ML-DSA key on-chain too, so peers can verify the
+            // agent's PQ key against the chain exactly as they do for humans.
+            try {
+                const { mlDsaPubKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
+                const pq = await anchorPqSigningKey({
+                    rpcUrl: this._rpcUrl(), keypair: feePayer,
+                    contactId: b58decode(this.contactId), mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
+                });
+                this.log(pq.alreadyAnchored ? `ML-DSA key already anchored (${pq.pda})`
+                                            : `ML-DSA key anchored on-chain — ${pq.pda}`);
+            } catch (pqErr) { this.log('ML-DSA on-chain anchor skipped — ' + pqErr.message); }
                 } else {
                     this.log(`identity anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}; registration may be rejected if this relay requires on-chain anchoring`);
                 }
@@ -923,7 +946,7 @@ export class BrowserAgent {
         try {
             const res = await fetch(`${this.apiBase}/api/identity`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ...bundle, sig: b64encode(sig), relayDomain }),
+                body: JSON.stringify({ ...bundle, sig: b64encode(sig), ...pqReg, relayDomain }),
             });
             return res.ok;
         } catch { return false; }
@@ -1009,7 +1032,14 @@ export class BrowserAgent {
             if (m.type === 'auth_challenge') {
                 // Sign a domain-separated digest, never the raw nonce — see
                 // buildAuthChallengeDigest's doc comment (xchat-pq-crypto.js) for why.
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(signRaw(this.identity.signPrivKey, buildAuthChallengeDigest(b64decode(m.nonce)))) }));
+                {
+                    const _n = b64decode(m.nonce);
+                    ws.send(JSON.stringify({
+                        type: 'auth_response',
+                        sig:  b64encode(signRaw(this.identity.signPrivKey, buildAuthChallengeDigest(_n))),
+                        sig2: signAuthChallengePQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, _n),
+                    }));
+                }
             } else if (m.type === 'auth_success') {
                 this._reconnectDelay = 2000;
                 this.log(`online — listening`);
@@ -1052,7 +1082,8 @@ export class BrowserAgent {
         if (!keys?.signPubKey || !p.sig) return;
         const isGroup = !!p.groupId;
         const bindId = isGroup ? b58decode(p.groupId) : this.identity.contactId;
-        if (!verifyContent(keys.signPubKey, p.sig, p.content || '', p.timestamp, bindId)) return;
+        // Hybrid: Ed25519 always fatal; ML-DSA also required once the sender's PQ key is known.
+        if (!verifyContentHybrid(keys, p, p.content || '', p.timestamp, bindId).ok) return;
         this._ack(msg.from, msg.id);
 
         const content = p.content || '';
@@ -1072,6 +1103,16 @@ export class BrowserAgent {
             if (buf.length > 50) buf.shift();
             this._pendingGroupMsgs.set(p.groupId, buf);
             if (this._pendingGroupMsgs.size > 20) this._pendingGroupMsgs.delete(this._pendingGroupMsgs.keys().next().value);
+            return;
+        }
+
+        // ── Direct-message access control ─────────────────────────────────────
+        // A contactId is public, so ANYONE who learns the agent's ID can DM it — and
+        // every reply spends the OWNER's LLM credits. Default is therefore closed:
+        // only the owner may DM. Group messages are unaffected, since being in an Ark
+        // is already an explicit membership decision made by a member.
+        if (!isGroup && from !== this.config.owner && !this.config.allowPublicDms) {
+            this.log(`ignored DM from ${from.slice(0, 8)} — public DMs are off (owner-only)`);
             return;
         }
 
@@ -1177,7 +1218,8 @@ export class BrowserAgent {
         const mid = Date.now().toString(36) + Math.random().toString(36).slice(2);
         const bindId = groupId ? b58decode(groupId) : b58decode(recipient);
         const sig = signContent(this.identity.signPrivKey, content, timestamp, bindId);
-        const payload = { from: this.contactId, type: 'text', content, timestamp, mid, ...(groupId ? { groupId } : {}), sig };
+        const sig2 = signContentPQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, content, timestamp, bindId);
+        const payload = { from: this.contactId, type: 'text', content, timestamp, mid, ...(groupId ? { groupId } : {}), sig, sig2 };
         const blob = encryptPayload(sharedSecret, payload);
         const body = { to: recipient, type: 'pq_message', id: groupId ? `${mid}-${recipient.slice(0, 8)}` : mid, from: this.contactId,
             kemCt: b64encode(kemCt), blob: b64encode(blob), matchTag: b64encode(computeMatchTag(sharedSecret)), timestamp,
@@ -2167,11 +2209,13 @@ export class BrowserAgentManager {
 
     list() { return this._load(); }
 
-    async create({ name, character, provider, apiKey, model, baseUrl, persona, groupReplyMode, owner, allowSigning, maxXntPerTx }) {
+    async create({ name, character, provider, apiKey, model, baseUrl, persona, groupReplyMode, owner, allowSigning, allowPublicDms, maxXntPerTx }) {
         const seedB64 = b64encode(generateAgentSeed64());
         const config = { seedB64, name: name || 'Agent', character: character || 'sage', provider: provider || 'anthropic',
             apiKey: apiKey || '', model: model || '', baseUrl: baseUrl || '', persona: persona || '', groupReplyMode: groupReplyMode || 'mention',
-            owner: owner || this.getOwnerContactId() || '', allowSigning: !!allowSigning, maxXntPerTx: Number(maxXntPerTx) > 0 ? Number(maxXntPerTx) : 1 };
+            owner: owner || this.getOwnerContactId() || '', allowSigning: !!allowSigning,
+            // Default CLOSED — see the DM gate in _onMessage for why this matters.
+            allowPublicDms: !!allowPublicDms, maxXntPerTx: Number(maxXntPerTx) > 0 ? Number(maxXntPerTx) : 1 };
         const agent = new BrowserAgent(config, { apiBase: this.apiBase, log: (m) => this.log(`[${config.name}] ${m}`) });
         config.contactId = agent.contactId;
         const ok = await agent.register();

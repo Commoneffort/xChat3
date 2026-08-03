@@ -25,7 +25,7 @@
 import { x25519 } from '@noble/curves/ed25519';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
-import { xchatEncapsulate, xchatDecapsulate } from './xchat-pq-crypto.js';
+import { xchatEncapsulate, xchatDecapsulate } from './xchat-pq-crypto.js?v=20260803a';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 

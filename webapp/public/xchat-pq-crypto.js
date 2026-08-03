@@ -15,10 +15,12 @@
  */
 
 import { ml_kem768 }    from '@noble/post-quantum/ml-kem.js';
+import { ml_dsa65 }     from '@noble/post-quantum/ml-dsa.js';
 import { ed25519, x25519,
          edwardsToMontgomeryPriv,
          edwardsToMontgomeryPub }  from '@noble/curves/ed25519';
 import { hkdf }         from '@noble/hashes/hkdf';
+import { scrypt }       from '@noble/hashes/scrypt';
 import { sha256 }       from '@noble/hashes/sha256';
 import { hmac }         from '@noble/hashes/hmac';
 import { gcm }          from '@noble/ciphers/aes';
@@ -46,8 +48,30 @@ export const PASSKEY_DIRECT_SEED_INFO = 'xchat-passkey-direct-identity-v1';
  * @param {Uint8Array} walletSig - 64-byte ed25519 signature from wallet.sign(IDENTITY_MSG)
  * @returns {{ mlKemPubKey, mlKemSecretKey, signPrivKey, signPubKey, stealthId, stealthIdB58 }}
  */
-export function deriveIdentity(walletSig) {
+export function deriveIdentity(walletSig, passphrase = '') {
     if (walletSig.length !== 64) throw new Error('wallet signature must be exactly 64 bytes');
+
+    // ── Optional passphrase — the "25th word" ─────────────────────────────────
+    // THE remaining classical gap for extension-wallet accounts: walletSig is a
+    // DETERMINISTIC Ed25519 signature over a fixed, public string, so an attacker who
+    // recovers the wallet's private key from its on-chain public key (Shor) can
+    // recompute it exactly and re-derive this entire identity — ML-KEM secret key,
+    // ML-DSA key, everything. No amount of post-quantum machinery downstream helps
+    // when the seed itself is recomputable.
+    //
+    // Mixing in a passphrase the attacker does NOT have closes it. scrypt (not a bare
+    // HKDF) because a human-chosen passphrase is low entropy: an attacker holding
+    // walletSig can grind candidates offline, so each guess must be made expensive.
+    // N=2^15/r=8 is ~32 MB and ~100 ms per attempt — negligible once at login,
+    // brutal at scale. walletSig is the salt: high-entropy and unique per wallet, so
+    // precomputation across users is impossible.
+    //
+    // Empty passphrase reproduces the previous derivation BYTE FOR BYTE, so existing
+    // identities are completely unaffected and this stays purely opt-in.
+    if (passphrase) {
+        walletSig = scrypt(enc(String(passphrase).normalize('NFKC')), walletSig,
+                           { N: 2 ** 15, r: 8, p: 1, dkLen: 64 });
+    }
 
     // ML-KEM-768 keygen requires 64 bytes of entropy
     const mlKemSeed = hkdf(sha256, walletSig, new Uint8Array(0), enc(MLKEM_SEED_INFO), 64);
@@ -447,6 +471,177 @@ function buildSignDigest(content, timestamp, recipientStealthId) {
     buf.set(ts, cb.length);
     buf.set(recipientStealthId, cb.length + 8);
     return sha256(buf);
+}
+
+// ── ML-DSA-65 Message Authentication (post-quantum) ───────────────────────────
+//
+// Ed25519 (above) is quantum-vulnerable at the application layer. ML-DSA-65
+// (FIPS 204, NIST category 3 — matched to ML-KEM-768's level) runs ALONGSIDE it,
+// never instead of it: a message carries both `sig` (Ed25519) and `sig2` (ML-DSA).
+//
+// Why hybrid rather than replacement:
+//   - The on-chain key_hash = SHA-256(ml_kem_pub || sign_pub) is WRITE-ONCE
+//     (xchat_pq_v2 AlreadyAnchored, deployed 2026-07-27). Every already-anchored
+//     identity's commitment covers the Ed25519 key only and can never be rewritten,
+//     so Ed25519 cannot simply be swapped out under existing identities.
+//   - A partially-upgraded network never splits: old clients ignore the extra
+//     field, new clients still accept messages that lack it.
+//
+// The ML-DSA keypair derives from the SAME root seed via a distinct HKDF info, so
+// contactId / pdaSeed / storageKey / payment keys are all untouched and every
+// existing identity, recovery key and passkey keeps working unchanged.
+
+export const MLDSA_SEED_INFO  = 'xchat-pq-v2-mldsa65';
+export const MLDSA_MSG_DOMAIN = 'xchat-mldsa-msg-v1';
+// Distinct domain tags per PURPOSE. Every place the ML-DSA key signs something gets
+// its own tag, so a signature produced for one purpose can never be replayed as a
+// signature for another — the generalised fix for the blind-signing-oracle class of
+// bug the round-3 audit found between WS auth and message content on the Ed25519 key.
+export const MLDSA_AUTH_DOMAIN = 'xchat-mldsa-wsauth-v1';
+export const MLDSA_REG_DOMAIN  = 'xchat-mldsa-register-v1';
+
+export const MLDSA_PUBKEY_LEN = 1952;
+export const MLDSA_SIG_LEN    = 3309;
+
+// Single-entry cache: ML-DSA keygen is ~2ms, but message signing calls this on
+// every send. Keyed by the seed so a re-login with a different identity cannot
+// return the previous identity's key. Holds one entry — the active identity.
+let _mlDsaCache = null;
+
+/**
+ * Derive the ML-DSA-65 keypair from the Ed25519 signing seed.
+ *
+ * mlDsaSeed = HKDF-SHA256(ikm=signPrivKey, salt=∅, info='xchat-pq-v2-mldsa65', len=32)
+ *
+ * Deterministic: the same seed reproduces the same keypair on any device, forever
+ * — same recovery property the rest of the identity already has. Deliberately NOT
+ * folded into deriveIdentity()'s return value or the sessionStorage blob, so that
+ * neither shape changes and every existing call site is unaffected.
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed (from deriveIdentity)
+ * @returns {{ mlDsaPubKey: Uint8Array(1952), mlDsaSecretKey: Uint8Array(4032) }}
+ */
+export function deriveMlDsaKeypair(signPrivKey) {
+    if (!(signPrivKey instanceof Uint8Array) || signPrivKey.length !== 32) {
+        throw new Error('deriveMlDsaKeypair: signPrivKey must be 32 bytes');
+    }
+    const tag = b64encode(sha256(signPrivKey));
+    if (_mlDsaCache && _mlDsaCache.tag === tag) return _mlDsaCache.keys;
+
+    const seed = hkdf(sha256, signPrivKey, new Uint8Array(0), enc(MLDSA_SEED_INFO), 32);
+    const { publicKey, secretKey } = ml_dsa65.keygen(seed);
+    const keys = { mlDsaPubKey: publicKey, mlDsaSecretKey: secretKey };
+    _mlDsaCache = { tag, keys };
+    return keys;
+}
+
+/** Drop the cached ML-DSA keypair — call on logout alongside clearXChatPQSession(). */
+export function clearMlDsaCache() { _mlDsaCache = null; }
+
+/**
+ * SHA-256 commitment to an ML-DSA public key — the value a future on-chain
+ * write-once anchor stores, mirroring how key_hash commits to the Ed25519 key.
+ */
+export function mlDsaKeyHash(mlDsaPubKey) { return sha256(mlDsaPubKey); }
+
+/**
+ * Domain-separated digest for ML-DSA message signatures.
+ *
+ * SECURITY: this is deliberately NOT the raw buildSignDigest() output. The
+ * round-3 audit found a Critical blind-signing oracle where the relay could feed
+ * a chosen buildSignDigest() value in as a WS auth "nonce" and have the client
+ * sign it with the message-signing key. Prefixing a purpose tag here means an
+ * ML-DSA signature produced for message content can never be replayed as an
+ * ML-DSA signature for any other purpose added later (WS auth, receipts,
+ * manifests) — each gets its own domain tag.
+ */
+function buildPqSignDigest(content, timestamp, bindId) {
+    const dom  = enc(MLDSA_MSG_DOMAIN);
+    const base = buildSignDigest(content, timestamp, bindId);
+    const buf  = new Uint8Array(dom.length + base.length);
+    buf.set(dom, 0);
+    buf.set(base, dom.length);
+    return sha256(buf);
+}
+
+/**
+ * Sign message content with ML-DSA-65. Companion to signContent().
+ *
+ * @param {Uint8Array} mlDsaSecretKey - 4032 bytes (from deriveMlDsaKeypair)
+ * @param {string}     content
+ * @param {number}     timestamp      - unix ms
+ * @param {Uint8Array} bindId         - recipient contactId (1:1) or groupId (group)
+ * @returns {string} base64-encoded 3309-byte signature
+ */
+export function signContentPQ(mlDsaSecretKey, content, timestamp, bindId) {
+    return b64encode(ml_dsa65.sign(buildPqSignDigest(content, timestamp, bindId), mlDsaSecretKey));
+}
+
+/**
+ * Verify an ML-DSA-65 content signature.
+ * @returns {boolean}
+ */
+export function verifyContentPQ(mlDsaPubKey, sigB64, content, timestamp, bindId) {
+    try {
+        if (!mlDsaPubKey || mlDsaPubKey.length !== MLDSA_PUBKEY_LEN) return false;
+        const sig = b64decode(sigB64);
+        if (sig.length !== MLDSA_SIG_LEN) return false;
+        return ml_dsa65.verify(sig, buildPqSignDigest(content, timestamp, bindId), mlDsaPubKey);
+    } catch {
+        return false;
+    }
+}
+
+/** Domain-separated ML-DSA digest for an arbitrary purpose tag over raw bytes. */
+export function buildPqPurposeDigest(domain, bytes) {
+    const d   = enc(domain);
+    const buf = new Uint8Array(d.length + bytes.length);
+    buf.set(d, 0);
+    buf.set(bytes, d.length);
+    return sha256(buf);
+}
+
+/** ML-DSA-65 companion signature for the WS auth challenge. Pairs with signRaw(). */
+export function signAuthChallengePQ(mlDsaSecretKey, nonce) {
+    return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_AUTH_DOMAIN, nonce), mlDsaSecretKey));
+}
+
+/** ML-DSA-65 companion signature for relay identity registration. */
+export function signRegistrationPQ(mlDsaSecretKey, regMsgBytes) {
+    return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_REG_DOMAIN, regMsgBytes), mlDsaSecretKey));
+}
+
+/**
+ * Hybrid verification — the single decision point for whether a message is authentic.
+ *
+ * Rules, in order:
+ *   1. Ed25519 must ALWAYS verify. Failure is fatal, exactly as before.
+ *   2. If the sender's ML-DSA public key is known, `sig2` is REQUIRED and must
+ *      verify. This is the anti-downgrade rule: without it, an attacker who broke
+ *      Ed25519 could simply strip sig2 and be indistinguishable from a legacy
+ *      client. Knowing the key means the sender has proven they can produce sig2.
+ *   3. If the sender's ML-DSA key is NOT known, Ed25519 alone is accepted — this
+ *      is what keeps a partially-upgraded network working.
+ *
+ * @param {object} keys    - { signPubKey, mlDsaPubKey? }
+ * @param {object} payload - decrypted payload; reads .sig and .sig2
+ * @returns {{ ok: boolean, pq: boolean, reason: string }}
+ */
+export function verifyContentHybrid(keys, payload, content, timestamp, bindId) {
+    if (!payload || !payload.sig) return { ok: false, pq: false, reason: 'missing-sig' };
+
+    if (!verifyContent(keys.signPubKey, payload.sig, content, timestamp, bindId)) {
+        return { ok: false, pq: false, reason: 'ed25519-failed' };
+    }
+
+    const known = keys.mlDsaPubKey && keys.mlDsaPubKey.length === MLDSA_PUBKEY_LEN;
+    if (!known) return { ok: true, pq: false, reason: 'ed25519-only-peer-has-no-pq-key' };
+
+    if (!payload.sig2) return { ok: false, pq: false, reason: 'pq-sig-stripped' };
+    if (!verifyContentPQ(keys.mlDsaPubKey, payload.sig2, content, timestamp, bindId)) {
+        return { ok: false, pq: false, reason: 'mldsa-failed' };
+    }
+    return { ok: true, pq: true, reason: 'hybrid-ok' };
 }
 
 // ── Payment Receipt Encryption ────────────────────────────────────────────────

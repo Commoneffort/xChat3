@@ -35,6 +35,7 @@ import {
     computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload,
     signContent, verifyContent, computeKeyHash, buildAuthChallengeDigest,
+    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ,
     b58decode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 
@@ -332,6 +333,11 @@ async function getContactKeys(contactId) {
             const rec = {
                 mlKemPubKey,
                 signPubKey,
+                // ML-DSA public key, if this relay has one on file for the peer. Once set,
+                // verifyContentHybrid REQUIRES a valid sig2 from them — so a stripped
+                // signature from a broken-Ed25519 attacker is refused rather than accepted.
+                mlDsaPubKey: (typeof data.mlDsaPubKey === 'string' && data.mlDsaPubKey)
+                    ? b64decode(data.mlDsaPubKey) : null,
                 relayDomain: data.relayDomain || null,
                 x1nsName:    data.x1nsName || null,
             };
@@ -421,10 +427,13 @@ async function sendTo(recipientContactId, content, { groupId } = {}) {
     // Signature binding: group → groupId bytes; 1:1 → recipient's contactId bytes
     const bindId = groupId ? b58decode(groupId) : b58decode(recipientContactId);
     const sig    = signContent(id.signPrivKey, content, timestamp, bindId);
+    // ML-DSA-65 companion signature — see verifyContentHybrid for the anti-downgrade rule.
+    const { mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
+    const sig2   = signContentPQ(mlDsaSecretKey, content, timestamp, bindId);
 
     const payload = {
         from: id.contactIdB58, type: 'text', content, timestamp, mid,
-        ...(groupId ? { groupId } : {}), sig,
+        ...(groupId ? { groupId } : {}), sig, sig2,
     };
     const blob = encryptPayload(sharedSecret, payload);
 
@@ -522,7 +531,9 @@ async function handlePqMessage(msg) {
     if (!senderKeys?.signPubKey || !payload.sig) return;
     const isGroup = !!payload.groupId;
     const bindId  = isGroup ? b58decode(payload.groupId) : id.contactId;
-    if (!verifyContent(senderKeys.signPubKey, payload.sig, payload.content || '', payload.timestamp, bindId)) {
+    // Hybrid: Ed25519 always fatal; ML-DSA additionally REQUIRED once we know the
+    // sender's PQ key, so a broken-Ed25519 attacker can't strip sig2 to get through.
+    if (!verifyContentHybrid(senderKeys, payload, payload.content || '', payload.timestamp, bindId).ok) {
         console.warn('[Recv] signature invalid — dropping from', senderContactId.slice(0, 8));
         return;
     }
@@ -709,7 +720,11 @@ function connect() {
                 // comment (xchat-pq-crypto.js) for why signing it raw was a
                 // signing-oracle vulnerability.
                 const nonce = b64decode(msg.nonce);
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(ed25519.sign(buildAuthChallengeDigest(nonce), id.signPrivKey)) }));
+                ws.send(JSON.stringify({
+                    type: 'auth_response',
+                    sig:  b64encode(ed25519.sign(buildAuthChallengeDigest(nonce), id.signPrivKey)),
+                    sig2: signAuthChallengePQ(deriveMlDsaKeypair(id.signPrivKey).mlDsaSecretKey, nonce),
+                }));
                 break;
             }
             case 'auth_success':

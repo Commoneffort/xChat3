@@ -64,6 +64,7 @@ function anchorDisc(name) { return sha256(TE.encode(`global:${name}`)).slice(0, 
 
 const IX_ANCHOR_IDENTITY   = anchorDisc('anchor_identity');
 const IX_STORE_MESSAGE_CID = anchorDisc('store_message_cid');
+const IX_ANCHOR_PQ_SIGNING = anchorDisc('anchor_pq_signing');
 
 // Account discriminators (for reading account data)
 const DISC_XCHAT_IDENTITY = new Uint8Array([52, 150, 233, 149, 123, 199, 177, 246]);
@@ -128,7 +129,7 @@ export async function anchorIdentity(params) {
     });
 
     // Memo instruction — visible in wallet popup and explorers
-    const memoText = 'Kryptark · Post-Quantum Identity · ML-KEM-768 on X1';
+    const memoText = 'Kryptark · Post-Quantum Identity · ML-KEM-768 + ML-DSA-65 on X1';
     const memoIx = new TransactionInstruction({
         programId: new PublicKey(MEMO_PROGRAM),
         keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
@@ -154,6 +155,89 @@ export async function anchorIdentity(params) {
  * @param {{ rpcUrl, keypair, walletAddress, contactId: Uint8Array, keyHash: Uint8Array, web3 }}
  * @returns {string} transaction signature
  */
+/**
+ * Anchor the ML-DSA-65 public-key commitment on-chain (pre-quantum key continuity).
+ *
+ * Stores SHA-256(mlDsaPubKey) in a write-once PDA seeded ["xchat-pq-sign", contactId].
+ * The VALUE is the timestamp: a commitment recorded now, authorised by an Ed25519
+ * transaction while Ed25519 is still sound, provably predates any future break — which
+ * is what lets a later protocol upgrade tell the real owner apart from someone who has
+ * just cracked the Ed25519 key. It cannot be backdated, so it only has worth if done early.
+ *
+ * Signed by the same disposable, faucet-funded fee payer as the identity anchor, so the
+ * user's real wallet never appears. Best-effort: a failure here must not block login.
+ */
+/**
+ * Read the on-chain ML-DSA commitment for a contactId.
+ * Account layout: [8 disc][32 contact_id][32 ml_dsa_key_hash][1 scheme][8 anchored_at][1 bump]
+ *
+ * @returns {{ found: boolean, keyHash: Uint8Array|null, anchoredAt: number|null }}
+ */
+export async function lookupPqSigningAnchor(contactIdBytes, { rpcUrl, web3 }) {
+    const { Connection, PublicKey } = web3;
+    const programPk = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const [pdaPk] = PublicKey.findProgramAddressSync(
+        [TE.encode('xchat-pq-sign'), contactIdBytes], programPk);
+    const acc = await new Connection(rpcUrl, 'confirmed').getAccountInfo(pdaPk);
+    if (!acc || acc.data.length < 81) return { found: false, keyHash: null, anchoredAt: null };
+    const d = new Uint8Array(acc.data);
+    return {
+        found: true,
+        keyHash: d.slice(40, 72),
+        anchoredAt: Number(new DataView(d.buffer, d.byteOffset).getBigInt64(73, true)),
+    };
+}
+
+export async function anchorPqSigningKey({ rpcUrl, keypair, contactId, mlDsaKeyHash, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const [pdaPk]    = PublicKey.findProgramAddressSync(
+        [TE.encode('xchat-pq-sign'), contactId], programPk);
+
+    // Already anchored? Write-once, so a second call would fail with AlreadyAnchored.
+    const existing = await connection.getAccountInfo(pdaPk).catch(() => null);
+    if (existing) return { alreadyAnchored: true, pda: pdaPk.toBase58(), sig: null };
+
+    // Ground truth immediately before sending: report the ACTUAL signer and balance.
+    // "insufficient lamports 0" from the runtime never says which account is empty, which
+    // made this failure impossible to diagnose from the client log alone.
+    const bal = await connection.getBalance(keypair.publicKey, 'confirmed').catch(() => -1);
+    console.log(`[PQ] anchor signer ${keypair.publicKey.toBase58()} balance ${bal} lamports (need >= 1461600 + fee)`);
+    if (bal >= 0 && bal < 2_400_000) {
+        throw new Error(`anchor signer ${keypair.publicKey.toBase58()} has ${bal} lamports — needs >= 2400000 (1461600 PDA rent + 890880 payer rent-exemption + fees)`);
+    }
+
+    const data = new Uint8Array(8 + 32 + 32);
+    data.set(IX_ANCHOR_PQ_SIGNING, 0);
+    data.set(contactId, 8);
+    data.set(mlDsaKeyHash, 40);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: keypair.publicKey,       isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,                   isSigner: false, isWritable: true  },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    // Human-readable memo, same convention as the identity anchor: the PDA itself only
+    // holds a 32-byte hash, so without this an explorer shows an opaque instruction with
+    // no indication of what was committed or under which scheme.
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM),
+        keys: [],
+        data: new TextEncoder().encode('Kryptark · Post-Quantum Signing Key · ML-DSA-65 (FIPS 204) commitment on X1'),
+    });
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize());
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
+}
+
 export async function anchorIdentityWithKeypair({ rpcUrl, keypair, walletAddress, contactId, keyHash, web3 }) {
     const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
     const connection = new Connection(rpcUrl, 'confirmed');
@@ -180,7 +264,7 @@ export async function anchorIdentityWithKeypair({ rpcUrl, keypair, walletAddress
     const memoIx = new TransactionInstruction({
         programId: new PublicKey(MEMO_PROGRAM),
         keys: [{ pubkey: walletPk, isSigner: true, isWritable: false }],
-        data: new TextEncoder().encode('Kryptark · Post-Quantum Identity · ML-KEM-768 on X1'),
+        data: new TextEncoder().encode('Kryptark · Post-Quantum Identity · ML-KEM-768 + ML-DSA-65 on X1'),
     });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
@@ -345,7 +429,17 @@ export async function storeMessageCidWithKeypair(params) {
     });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix);
+    // Memo policy: archive-CID anchors DO get one — the transaction already calls
+    // xchat_pq_v2, so the program ID alone identifies it and a label adds clarity
+    // without leaking anything new. PAYMENTS deliberately get NO memo: stealth
+    // Tx1/Tx2 are plain SystemProgram transfers that must stay indistinguishable
+    // from ordinary ones — a memo would tag them as Kryptark payments and destroy
+    // the unlinkability the stealth-address design exists to provide.
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM), keys: [],
+        data: new TextEncoder().encode('Kryptark · Encrypted Message Archive · AES-256-GCM + HKDF-SHA256 · IPFS CID on X1'),
+    });
+    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
     tx.sign(keypair);
     const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
@@ -945,7 +1039,14 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3,
  *
  * @returns {{ funded: boolean, balance: number, publicKeyB58: string, error?: string }}
  */
-export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, web3, minLamports = 20000 } = {}) {
+export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, web3, minLamports = 5_000_000 } = {}) {
+    // Sizing matters more than it looks. Creating a rent-exempt PDA costs ~1_461_600,
+    // BUT the payer is itself a 0-data system account that must retain ~890_880 to stay
+    // rent-exempt — so it needs ~2_352_480 minimum just for ONE PDA, plus fees. Earlier
+    // defaults of 20_000 and then 2_000_000 both looked sufficient and were not: the
+    // runtime reports the shortfall as "Transfer: insufficient lamports 0", which names
+    // neither the account nor the real reason. 5_000_000 covers the identity PDA, the
+    // PQ-key PDA, and archive anchors with headroom.
     const { Connection } = web3;
     const connection = new Connection(rpcUrl, 'confirmed');
     const publicKeyB58 = feePayerKeypair.publicKey.toBase58();
@@ -972,8 +1073,18 @@ export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, w
             const err = await resp.json().catch(() => ({}));
             return { funded: false, balance, publicKeyB58, error: err.error || `Faucet error ${resp.status}` };
         }
-        try { balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed'); } catch (_) {}
-        return { funded: balance > 0, balance, publicKeyB58 };
+        // The faucet transfer may not be visible at 'confirmed' the instant the relay
+        // responds, so poll briefly rather than reading once and giving a wrong answer.
+        for (let i = 0; i < 8; i++) {
+            try { balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed'); } catch (_) {}
+            if (balance >= minLamports) break;
+            await new Promise(r => setTimeout(r, 750));
+        }
+        // Must be >= what the caller needs, NOT merely > 0 — reporting success on a dust
+        // balance is what let an unfunded anchor proceed and fail on-chain.
+        return { funded: balance >= minLamports, balance, publicKeyB58,
+                 error: balance >= minLamports ? undefined
+                      : `funded only ${balance} lamports, need ${minLamports}` };
     } catch (e) {
         return { funded: false, balance, publicKeyB58, error: e.message };
     }

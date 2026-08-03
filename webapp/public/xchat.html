@@ -18,6 +18,8 @@
             "@noble/curves/abstract/montgomery.js": "/vendor/@noble/curves/abstract/montgomery.js",
             "@noble/curves/abstract/weierstrass.js": "/vendor/@noble/curves/abstract/weierstrass.js",
             "@noble/hashes/hkdf": "/vendor/@noble/hashes/hkdf.js",
+            "@noble/hashes/scrypt": "/vendor/@noble/hashes/scrypt.js",
+            "@noble/hashes/scrypt.js": "/vendor/@noble/hashes/scrypt.js",
             "@noble/hashes/hkdf.js": "/vendor/@noble/hashes/hkdf.js",
             "@noble/hashes/sha256": "/vendor/@noble/hashes/sha256.js",
             "@noble/hashes/sha256.js": "/vendor/@noble/hashes/sha256.js",
@@ -40,13 +42,18 @@
             "@noble/ciphers/webcrypto.js": "/vendor/@noble/ciphers/webcrypto.js",
             "@noble/ciphers/crypto": "/vendor/@noble/ciphers/crypto.js",
             "@noble/ciphers/crypto.js": "/vendor/@noble/ciphers/crypto.js",
-            "@noble/post-quantum/ml-kem.js": "/vendor/@noble/post-quantum/ml-kem.js"
+            "@noble/post-quantum/ml-kem.js": "/vendor/@noble/post-quantum/ml-kem.js",
+            "@noble/post-quantum/ml-dsa.js": "/vendor/@noble/post-quantum/ml-dsa.js"
         },
         "scopes": {
             "/vendor/@noble/post-quantum/": {
                 "@noble/hashes/sha3.js": "/vendor/@noble-v2/hashes/sha3.js",
                 "@noble/hashes/utils.js": "/vendor/@noble-v2/hashes/utils.js",
-                "@noble/curves/abstract/fft.js": "/vendor/@noble-v2/curves/abstract/fft.js"
+                "@noble/curves/abstract/fft.js": "/vendor/@noble-v2/curves/abstract/fft.js",
+                "@noble/curves/utils.js": "/vendor/@noble-v2/curves/utils.js"
+            },
+            "/vendor/@noble-v2/": {
+                "@noble/hashes/utils.js": "/vendor/@noble-v2/hashes/utils.js"
             }
         }
     }
@@ -1685,6 +1692,6 @@
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
-    <script type="module" src="xchat.js?v=20260727f"></script>
+    <script type="module" src="xchat.js?v=20260803v"></script>
 </body>
 </html>

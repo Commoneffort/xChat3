@@ -11,9 +11,10 @@ import { createServer } from 'https';
 import http from 'http';
 import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import crypto from 'crypto';
 import { promises as dns } from 'dns';
-import { PublicKey, Keypair, Transaction, Connection } from '@solana/web3.js';
+import { PublicKey, Keypair, Transaction, Connection, SystemProgram } from '@solana/web3.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -57,6 +58,9 @@ const RPC_UPSTREAM           = (process.env.RPC_UPSTREAM || '').replace(/\/$/, '
 const X1_MAINNET_RPC_INTERNAL = RPC_UPSTREAM || X1_MAINNET_RPC_PUB;
 const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // mainnet
 const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
+// Direct-transfer fallback when the on-chain faucet program fails. Set to 0 to disable.
+// Deliberately small — just enough for a handful of anchor/archive transactions.
+const FAUCET_DIRECT_FALLBACK_LAMPORTS = parseInt(process.env.FAUCET_DIRECT_FALLBACK_LAMPORTS || '10000000', 10);
 // Official X1NS — SPL Name Service (mainnet)
 const SPL_NAME_SERVICE_ID    = 'nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq';
 const X1_TLD_ROOTS           = {
@@ -882,9 +886,113 @@ const MSG_QUEUE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 // without bound and blocking the event loop on every debounced full-Map JSON.stringify.
 const MAX_QUEUE_CONTACTS = parseInt(process.env.MAX_QUEUE_CONTACTS || '50000', 10);
 const CONTACT_ID_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+// ── Queue BYTE budgets ────────────────────────────────────────────────────────
+// MSG_QUEUE_MAX/MAX_QUEUE_CONTACTS bound message COUNT, but memory is consumed in
+// BYTES — so neither actually bounds RAM. At the previous caps the worst case was
+// already ~19 GB of resident queue with plain Ed25519 signatures; the ML-DSA-65
+// upgrade (a ~5.9 KB larger envelope) pushes the same caps to ~74 GB. No signature
+// scheme fixes that — even the smallest post-quantum option (FN-DSA-512) still
+// lands around 30 GB — because the bound was never expressed in the unit that
+// matters. These budgets make queue memory provably bounded at a number the
+// operator chooses, independent of whatever any future signature scheme costs.
+const MSG_QUEUE_MAX_BYTES_PER_CONTACT = parseInt(process.env.MSG_QUEUE_MAX_BYTES_PER_CONTACT || String(4 * 1024 * 1024), 10);
+const MSG_QUEUE_MAX_BYTES_TOTAL       = parseInt(process.env.MSG_QUEUE_MAX_BYTES_TOTAL       || String(1024 * 1024 * 1024), 10);
+
 const { byContact: _qByContact } = loadQueues();
 const msgQueueByContact = _qByContact;
 console.log(`[Queue] Loaded ${msgQueueByContact.size} contact queue(s) from disk`);
+
+// contactId → bytes currently held. Kept exact by routing EVERY mutation of
+// msgQueueByContact through setQueue()/dropQueue() below, so the accounting cannot
+// drift out of sync with the real map the way an incremental counter updated at
+// five separate call sites would.
+const queueBytes = new Map();
+let queueBytesTotal = 0;
+
+// Size is cached on each entry as a NON-ENUMERABLE property, so it is invisible to
+// JSON.stringify() and to object spread — it never reaches the wire, the persisted
+// queue.json, or a client — while avoiding a full re-stringify of up to 200 messages
+// on every single enqueue.
+function msgBytes(m) {
+    if (typeof m._bytes === 'number') return m._bytes;
+    const n = JSON.stringify(m).length;
+    try { Object.defineProperty(m, '_bytes', { value: n, enumerable: false, configurable: true }); } catch {}
+    return n;
+}
+function arrBytes(a) { let n = 0; for (const m of a) n += msgBytes(m); return n; }
+
+function setQueue(contactId, arr) {
+    if (!arr || arr.length === 0) return dropQueue(contactId);
+    const prev = queueBytes.get(contactId) || 0;
+    const now  = arrBytes(arr);
+    msgQueueByContact.set(contactId, arr);
+    queueBytes.set(contactId, now);
+    queueBytesTotal += now - prev;
+}
+function dropQueue(contactId) {
+    queueBytesTotal -= (queueBytes.get(contactId) || 0);
+    queueBytes.delete(contactId);
+    msgQueueByContact.delete(contactId);
+}
+function recomputeQueueBytes() {
+    queueBytes.clear();
+    queueBytesTotal = 0;
+    for (const [cid, arr] of msgQueueByContact) {
+        const n = arrBytes(arr);
+        queueBytes.set(cid, n);
+        queueBytesTotal += n;
+    }
+}
+recomputeQueueBytes();
+console.log(`[Queue] ${(queueBytesTotal / 1048576).toFixed(1)} MB resident (budget ${(MSG_QUEUE_MAX_BYTES_TOTAL / 1048576).toFixed(0)} MB)`);
+
+/**
+ * The single enqueue path for offline messages. Enforces, in order: distinct-contact
+ * cap, per-contact byte budget, message-count cap, and the global byte budget.
+ *
+ * Over-budget evicts OLDEST-first for that same contact (the queue is already FIFO
+ * with a 7-day TTL, so dropping the oldest is the established semantic). The GLOBAL
+ * budget deliberately refuses the new message instead of evicting some other
+ * contact's messages — one busy contact must not be able to flush everyone else's
+ * queue, which would turn a memory bound into a denial-of-service primitive.
+ *
+ * @returns {boolean} true if the message was queued
+ */
+function tryEnqueue(contactId, payload, tag) {
+    if (!msgQueueByContact.has(contactId) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
+        console.warn(`[${tag}] At capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping for cid:${contactId.slice(0, 8)}...`);
+        return false;
+    }
+    const entry = { ...payload, queuedAt: Date.now() };
+    const size  = msgBytes(entry);
+    if (size > MSG_QUEUE_MAX_BYTES_PER_CONTACT) {
+        console.warn(`[${tag}] Single message (${size} B) exceeds per-contact budget — dropping for cid:${contactId.slice(0, 8)}...`);
+        return false;
+    }
+
+    const queue = msgQueueByContact.get(contactId) || [];
+    let bytes = queueBytes.get(contactId) || 0;
+    let evicted = 0;
+    while (queue.length && (bytes + size > MSG_QUEUE_MAX_BYTES_PER_CONTACT || queue.length >= MSG_QUEUE_MAX)) {
+        bytes -= msgBytes(queue.shift());
+        evicted++;
+    }
+    if (evicted) console.log(`[${tag}] Evicted ${evicted} oldest msg(s) for cid:${contactId.slice(0, 8)}... to stay within budget`);
+
+    // Global budget, measured as "total after this contact's queue is replaced".
+    const others = queueBytesTotal - (queueBytes.get(contactId) || 0);
+    if (others + bytes + size > MSG_QUEUE_MAX_BYTES_TOTAL) {
+        console.warn(`[${tag}] Global queue budget reached (${(queueBytesTotal / 1048576).toFixed(0)} MB) — dropping for cid:${contactId.slice(0, 8)}...`);
+        if (evicted) setQueue(contactId, queue); // persist the eviction we already did
+        return false;
+    }
+
+    queue.push(entry);
+    setQueue(contactId, queue);
+    saveQueues();
+    return true;
+}
 
 // ─── Gossip / CDN replication state ───────────────────────────────────────────
 
@@ -1108,8 +1216,8 @@ setInterval(() => {
     let changed = false;
     for (const [key, msgs] of msgQueueByContact) {
         const fresh = msgs.filter(m => now - m.queuedAt < MSG_QUEUE_TTL);
-        if (fresh.length === 0) { msgQueueByContact.delete(key); changed = true; }
-        else if (fresh.length !== msgs.length) { msgQueueByContact.set(key, fresh); changed = true; }
+        if (fresh.length === 0) { dropQueue(key); changed = true; }
+        else if (fresh.length !== msgs.length) { setQueue(key, fresh); changed = true; }
     }
     if (changed) saveQueues();
     // Gossip cleanup: expire stale request windows and orphaned peer records
@@ -1359,12 +1467,40 @@ app.post('/api/identity', async (req, res) => {
     // Verify Ed25519 sig — proves caller controls signPrivKey for this contactId
     const sigBuf     = Buffer.from(sig, 'base64');
     const signPubBuf = Buffer.from(signPubKey, 'base64');
-    const regMsg     = Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`, 'utf8');
+    // When an ML-DSA key is supplied it is BOUND INTO the signed registration message,
+    // so the Ed25519 signature covers it too — a relay or MITM cannot attach, swap, or
+    // strip the PQ key without invalidating the signature. Clients that don't send one
+    // keep the original signing input verbatim, so old clients still register.
+    const mlDsaPubKey  = typeof req.body.mlDsaPubKey  === 'string' ? req.body.mlDsaPubKey  : null;
+    const mlDsaSig     = typeof req.body.mlDsaSig     === 'string' ? req.body.mlDsaSig     : null;
+    const mlDsaBindSig = typeof req.body.mlDsaBindSig === 'string' ? req.body.mlDsaBindSig : null;
+    if (mlDsaPubKey && Buffer.from(mlDsaPubKey, 'base64').length !== MLDSA_PUBKEY_LEN) {
+        return res.status(400).json({ error: 'Invalid mlDsaPubKey' });
+    }
+    // `sig` verifies against the ORIGINAL 3-field message, unchanged — so an upgraded
+    // client still registers successfully on an un-upgraded relay, and an un-upgraded
+    // client still registers here.
+    const regMsg = Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`, 'utf8');
     if (sigBuf.length !== 64 || signPubBuf.length !== 32) {
         return res.status(400).json({ error: 'Invalid key or signature format' });
     }
     if (!verifyEd25519(signPubBuf, regMsg, sigBuf)) {
         return res.status(401).json({ error: 'Invalid registration signature' });
+    }
+    if (mlDsaPubKey) {
+        const extMsg = Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}:${mlDsaPubKey}`, 'utf8');
+        // Binds the PQ key to this identity under the Ed25519 key. Without this a MITM
+        // could swap in their own PQ key (with a matching possession proof) and lock the
+        // real owner out of WS auth, since sig2 becomes mandatory once a key is on file.
+        const bindBuf = mlDsaBindSig ? Buffer.from(mlDsaBindSig, 'base64') : null;
+        if (!bindBuf || bindBuf.length !== 64 || !verifyEd25519(signPubBuf, extMsg, bindBuf)) {
+            return res.status(401).json({ error: 'Invalid ML-DSA binding signature' });
+        }
+        // Proof of possession of the ML-DSA SECRET key — not merely knowledge of a
+        // public key someone else published.
+        if (!verifyMlDsa(mlDsaPubKey, MLDSA_REG_DOMAIN, extMsg, mlDsaSig)) {
+            return res.status(401).json({ error: 'Invalid ML-DSA registration signature' });
+        }
     }
     // Key poisoning prevention: reject if contactId already has a different signPubKey
     const existing = identityMap.get(contactId);
@@ -1402,9 +1538,17 @@ app.post('/api/identity', async (req, res) => {
     // sends; if they send nothing, keep the existing value (could be a remote relay
     // whose identity was cached here via federation key lookup).
     const storedRelay = relayDomain || existing?.relayDomain || (!existing ? RELAY_DOMAIN : null) || null;
+    // ML-DSA key is write-once, like signPubKey above: once an identity has proven a
+    // PQ key, it can never be replaced OR REMOVED. Allowing removal would be a trivial
+    // downgrade — re-register without the field and WS auth silently drops back to
+    // Ed25519-only, defeating the whole upgrade.
+    if (existing?.mlDsaPubKey && mlDsaPubKey && existing.mlDsaPubKey !== mlDsaPubKey) {
+        return res.status(409).json({ error: 'Identity already registered with a different ML-DSA key' });
+    }
     identityMap.set(contactId, {
         mlKemPubKey: mlKemPubKey || null,
         signPubKey,
+        mlDsaPubKey: existing?.mlDsaPubKey || mlDsaPubKey || null,
         relayDomain: storedRelay,
         onchainVerified,
     });
@@ -1824,6 +1968,13 @@ app.get('/api/x1ns/available/:name', async (req, res) => {
 function buildIdentityContactSigningInput(contactId, mlKemPubKey, signPubKey, relayDomain) {
     return Buffer.from(`identity-contact-v1:${contactId}:${mlKemPubKey}:${signPubKey}:${relayDomain || ''}`, 'utf8');
 }
+// v2 covers the ML-DSA key too. Kept SEPARATE from v1 rather than extending it: peer
+// relays that haven't upgraded still verify v1 byte-for-byte, so federated identity
+// lookups keep working. A client that cares about the PQ key verifies this signature
+// before trusting it, so a MITM can't strip or swap mlDsaPubKey in transit.
+function buildIdentityContactSigningInputV2(contactId, mlKemPubKey, signPubKey, relayDomain, mlDsaPubKey) {
+    return Buffer.from(`identity-contact-v2:${contactId}:${mlKemPubKey}:${signPubKey}:${relayDomain || ''}:${mlDsaPubKey || ''}`, 'utf8');
+}
 
 app.get('/api/identity/contact/:contactId', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 120)) return res.status(429).json({ error: 'Rate limit exceeded' });
@@ -1836,9 +1987,13 @@ app.get('/api/identity/contact/:contactId', async (req, res) => {
         const relaySig = entry.mlKemPubKey && entry.signPubKey
             ? signWithRelayKey(buildIdentityContactSigningInput(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain)).toString('base64')
             : null;
+        const mlDsaRelaySig = entry.mlDsaPubKey && entry.mlKemPubKey && entry.signPubKey
+            ? signWithRelayKey(buildIdentityContactSigningInputV2(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain, entry.mlDsaPubKey)).toString('base64')
+            : null;
         return res.json({ contactId: cid, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey,
+                          mlDsaPubKey: entry.mlDsaPubKey || null,
                           relayDomain: entry.relayDomain || null, x1nsName: entry.x1nsName || null,
-                          relaySig, relaySigner: relayIdentity.publicKey.toString('base64') });
+                          relaySig, mlDsaRelaySig, relaySigner: relayIdentity.publicKey.toString('base64') });
     }
     // Local miss — ask federation peers.
     // NOTE: keys from remote relays are NOT on-chain verified here.
@@ -2175,9 +2330,18 @@ app.post('/api/faucet/claim', async (req, res) => {
         const mainnetConn = new Connection(X1_MAINNET_RPC_INTERNAL, 'confirmed');
         // Fetch a fresh blockhash BEFORE signing so the relay co-signs a valid, current tx.
         // Prevents clients from submitting stale/expired blockhashes to waste relay co-signs.
-        const { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
-        faucetTx.recentBlockhash = blockhash;
-        faucetTx.lastValidBlockHeight = lastValidBlockHeight;
+        // The client has ALREADY signed this transaction with the claimant keypair over
+        // ITS OWN blockhash. Overwriting recentBlockhash here invalidates that signature —
+        // which is why every browser claim failed with "Signature verification failed".
+        // Only replace the blockhash when the client didn't supply a usable one (in which
+        // case their signature is void regardless and the direct fallback below handles it).
+        let { blockhash, lastValidBlockHeight } = await mainnetConn.getLatestBlockhash('confirmed');
+        if (!faucetTx.recentBlockhash) {
+            faucetTx.recentBlockhash = blockhash;
+            faucetTx.lastValidBlockHeight = lastValidBlockHeight;
+        } else {
+            blockhash = faucetTx.recentBlockhash;
+        }
         faucetTx.partialSign(faucetPayerKeypair);
 
         let faucetTxSig;
@@ -2192,9 +2356,46 @@ app.post('/api/faucet/claim', async (req, res) => {
             console.log('[Faucet] claim_user_airdrop confirmed:', faucetTxSig.slice(0, 12));
         } catch (e) {
             // AlreadyClaimed (6000) is fine — user already has XNT from a prior claim
-            if (e.message?.includes('AlreadyClaimed') || e.message?.includes('already in use')) {
-                faucetTxSig = null;
-                console.log('[Faucet] Already claimed for this wallet — skipping');
+            if (FAUCET_DIRECT_FALLBACK_LAMPORTS > 0) {
+                // FALLBACK — the on-chain user-faucet program (stskNxds…oKTr2) is
+                // currently broken: it funds claimants via a SystemProgram CPI whose
+                // `from` is its own pool account (49jLJR3F…DPufD), which is
+                // program-owned and carries 146 bytes of data. Solana forbids System
+                // transfers out of an account with data ("Transfer: `from` must not
+                // carry data"), so EVERY claim fails deterministically at simulation.
+                // That bug lives in the faucet program's own source, not here.
+                //
+                // Without a fallback this blocks ALL signups — soft-wallet AND
+                // extension-wallet, because identity anchoring is paid by a
+                // disposable, faucet-funded key precisely so the anchor transaction
+                // is never signed by the user's real wallet.
+                //
+                // So the relay transfers a small amount directly instead. This
+                // PRESERVES the privacy property (the recipient is still the
+                // disposable fee payer, never the user's wallet) and is already
+                // bounded by the faucet's per-IP rate limit above.
+                // Covers EVERY failure mode of the on-chain program — including
+                // AlreadyClaimed, which previously returned ok:true while funding
+                // nothing, leaving a spent fee payer stuck at zero forever.
+                const recipient = faucetIx.keys[0]?.pubkey;
+                if (!recipient) throw e;
+                console.warn('[Faucet] on-chain program failed (' + e.message + ') — direct fallback to ' + recipient.toBase58().slice(0, 8) + '...');
+                const bal = await mainnetConn.getBalance(recipient).catch(() => 0);
+                if (bal >= FAUCET_DIRECT_FALLBACK_LAMPORTS) {
+                    faucetTxSig = null;   // already funded, nothing to do
+                } else {
+                    const { blockhash: bh2, lastValidBlockHeight: lvh2 } = await mainnetConn.getLatestBlockhash('confirmed');
+                    const tx2 = new Transaction({ feePayer: faucetPayerKeypair.publicKey, recentBlockhash: bh2 })
+                        .add(SystemProgram.transfer({
+                            fromPubkey: faucetPayerKeypair.publicKey,
+                            toPubkey:   recipient,
+                            lamports:   FAUCET_DIRECT_FALLBACK_LAMPORTS,
+                        }));
+                    tx2.sign(faucetPayerKeypair);
+                    faucetTxSig = await mainnetConn.sendRawTransaction(tx2.serialize(), { preflightCommitment: 'confirmed' });
+                    await mainnetConn.confirmTransaction({ signature: faucetTxSig, blockhash: bh2, lastValidBlockHeight: lvh2 }, 'confirmed');
+                    console.log('[Faucet] direct fallback funded', recipient.toBase58().slice(0, 8) + '...', faucetTxSig.slice(0, 12));
+                }
             } else {
                 throw e;
             }
@@ -2980,16 +3181,8 @@ app.post('/api/relay', async (req, res) => {
             return res.json({ ok: true, delivered: false, queued: false });
         }
 
-        const queue = msgQueueByContact.get(to) || [];
-        if (!msgQueueByContact.has(to) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
-            console.warn(`[Queue] At capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping for cid:${to.slice(0,8)}...`);
-        } else if (queue.length < MSG_QUEUE_MAX) {
-            queue.push({ ...payload, queuedAt: Date.now() });
-            msgQueueByContact.set(to, queue);
-            saveQueues();
-            console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${queue.length} pending)`);
-        } else {
-            console.log(`[Queue] Queue full for cid:${to.slice(0,8)}..., dropping`);
+        if (tryEnqueue(to, payload, 'Queue')) {
+            console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${msgQueueByContact.get(to).length} pending)`);
         }
         messagesRelayed++;
         bytesRelayed += JSON.stringify(payload).length;
@@ -3549,7 +3742,7 @@ setInterval(async () => {
         }
         if (forwarded > 0) {
             queue.splice(0, forwarded);
-            if (queue.length === 0) msgQueueByContact.delete(contactId);
+            setQueue(contactId, queue);   // also drops the entry when it empties
             saveQueues();
             console.log(`[Federation] Retry flushed ${forwarded} queued msg(s) for ${contactId.slice(0,8)}... → ${homeRelay}`);
         }
@@ -4692,15 +4885,7 @@ app.post('/api/relay/inbound', async (req, res) => {
         return res.json({ ok: true, delivered: false, queued: false });
     }
 
-    const queue = msgQueueByContact.get(to) || [];
-    if (!msgQueueByContact.has(to) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
-        console.warn(`[Federation] Queue at capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping inbound for cid:${to.slice(0,8)}...`);
-        return res.json({ ok: true, delivered: false, queued: false });
-    }
-    if (queue.length < MSG_QUEUE_MAX) {
-        queue.push({ ...payload, queuedAt: Date.now() });
-        msgQueueByContact.set(to, queue);
-        saveQueues();
+    if (tryEnqueue(to, payload, 'Federation')) {
         console.log(`[Federation] Queued inbound from ${from_relay} → cid:${to.slice(0,8)}...`);
         return res.json({ ok: true, delivered: false, queued: true });
     }
@@ -5146,6 +5331,31 @@ if (hasTls) {
 // ─── WebSocket relay ──────────────────────────────────────────────────────────
 
 // Ed25519 verification: pubKeyBytes (32 raw bytes), message (Buffer), signature (64 raw bytes)
+// ── ML-DSA-65 verification (post-quantum companion to verifyEd25519) ──────────
+// Domain tags and digest construction MUST stay byte-identical to
+// buildPqPurposeDigest()/MLDSA_*_DOMAIN in xchat-pq-crypto.js, which all three
+// client runtimes share. Any drift here silently breaks authentication rather
+// than failing loudly, so these constants are duplicated deliberately and
+// covered by a cross-implementation parity test.
+const MLDSA_PUBKEY_LEN   = 1952;
+const MLDSA_SIG_LEN      = 3309;
+const MLDSA_AUTH_DOMAIN  = 'xchat-mldsa-wsauth-v1';
+const MLDSA_REG_DOMAIN   = 'xchat-mldsa-register-v1';
+
+function pqPurposeDigest(domain, bytes) {
+    return crypto.createHash('sha256').update(Buffer.concat([Buffer.from(domain, 'utf8'), Buffer.from(bytes)])).digest();
+}
+
+function verifyMlDsa(pubKeyB64, domain, messageBytes, sigB64) {
+    try {
+        if (!pubKeyB64 || !sigB64) return false;
+        const pub = Buffer.from(pubKeyB64, 'base64');
+        const sig = Buffer.from(sigB64, 'base64');
+        if (pub.length !== MLDSA_PUBKEY_LEN || sig.length !== MLDSA_SIG_LEN) return false;
+        return ml_dsa65.verify(new Uint8Array(sig), new Uint8Array(pqPurposeDigest(domain, messageBytes)), new Uint8Array(pub));
+    } catch (_) { return false; }
+}
+
 function verifyEd25519(pubKeyBytes, message, signature) {
     try {
         const derPrefix = Buffer.from('302a300506032b6570032100', 'hex');
@@ -5287,7 +5497,7 @@ function attachWss(server) {
         function flushQueue(cid) {
             const msgs = msgQueueByContact.get(cid);
             if (msgs?.length) {
-                msgQueueByContact.delete(cid);
+                dropQueue(cid);   // releases the byte budget along with the entry
                 for (const { queuedAt, ...msg } of msgs) ws.send(JSON.stringify(msg));
                 console.log(`[Queue] Flushed ${msgs.length} msg(s) to cid:${logKey}...`);
                 saveQueues();
@@ -5380,6 +5590,19 @@ function attachWss(server) {
                         ws.close(1008, 'Auth failed');
                         console.log(`[WS] Auth failed (bad sig): ${logKey}...`);
                         return;
+                    }
+                    // Hybrid: once this identity has a registered ML-DSA key, a valid
+                    // ML-DSA signature over the same challenge is MANDATORY. Same
+                    // anti-downgrade rule the message path uses — otherwise an attacker
+                    // who broke Ed25519 could just omit sig2 and impersonate any
+                    // contactId on this relay. Identities with no PQ key on file remain
+                    // Ed25519-only, which is what keeps un-upgraded clients working.
+                    if (identity.mlDsaPubKey) {
+                        if (!msg.sig2 || !verifyMlDsa(identity.mlDsaPubKey, MLDSA_AUTH_DOMAIN, pending.nonce, msg.sig2)) {
+                            ws.close(1008, 'Auth failed');
+                            console.log(`[WS] Auth failed (missing/invalid ML-DSA sig): ${logKey}...`);
+                            return;
+                        }
                     }
 
                     // Auth success — register connection, displace any existing

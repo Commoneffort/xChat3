@@ -24,6 +24,7 @@ import { ed25519 }   from '@noble/curves/ed25519';
 import { hkdf }      from '@noble/hashes/hkdf';
 import { sha256 }    from '@noble/hashes/sha256';
 import { randomBytes } from 'crypto';
+import { deriveMlDsaKeypair, signRegistrationPQ } from '../webapp/public/xchat-pq-crypto.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname }   from 'path';
 
@@ -204,13 +205,23 @@ export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure
         console.warn('[Keygen] identity anchor failed — registration may be rejected if this relay requires on-chain anchoring:', e.message);
     }
 
+    // `sig` keeps the ORIGINAL 3-field signing input so an agent still registers on an
+    // un-upgraded relay. The ML-DSA key is bound by two extra fields old relays ignore:
+    // mlDsaBindSig (Ed25519 over the extended message — stops a MITM swapping in their
+    // own PQ key) and mlDsaSig (proof of possession of the ML-DSA secret key).
     const signMsg = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}`);
     const sig = ed25519.sign(signMsg, id.signPrivKey);
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
+    const mlDsaPubKeyB64 = b64encode(mlDsaPubKey);
+    const extMsg = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}:${mlDsaPubKeyB64}`);
     const body = JSON.stringify({
-        contactId:   id.contactIdB58,
-        mlKemPubKey: id.mlKemPubKeyB64,
-        signPubKey:  id.signPubKeyB64,
-        sig:         b64encode(sig),
+        contactId:    id.contactIdB58,
+        mlKemPubKey:  id.mlKemPubKeyB64,
+        signPubKey:   id.signPubKeyB64,
+        sig:          b64encode(sig),
+        mlDsaPubKey:  mlDsaPubKeyB64,
+        mlDsaBindSig: b64encode(ed25519.sign(extMsg, id.signPrivKey)),
+        mlDsaSig:     signRegistrationPQ(mlDsaSecretKey, extMsg),
         relayDomain,
     });
     try {

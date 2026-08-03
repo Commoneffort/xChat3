@@ -32,6 +32,11 @@ declare_id!("F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8");
 pub const XCHAT_IDENTITY_SIZE:    usize = 8 + 32 + 32 + 8 + 1; // 81
 // discriminator(8) + contact_id(32) + cid(34) + seq(8) + updated_at(8) + bump(1)
 pub const XCHAT_MSG_ARCHIVE_SIZE: usize = 8 + 32 + 34 + 8 + 8 + 1; // 91
+// discriminator(8) + contact_id(32) + ml_dsa_key_hash(32) + scheme(1) + anchored_at(8) + bump(1)
+pub const XCHAT_PQ_KEY_SIZE:      usize = 8 + 32 + 32 + 1 + 8 + 1; // 82
+/// Scheme identifier, so a future PQ algorithm can be added without ambiguity about
+/// what an existing commitment refers to.
+pub const PQ_SCHEME_ML_DSA_65:    u8 = 1;
 
 #[program]
 pub mod xchat_pq_v2 {
@@ -69,6 +74,53 @@ pub mod xchat_pq_v2 {
         Ok(())
     }
 
+    /// Anchor a post-quantum (ML-DSA-65) signing key commitment for an identity.
+    ///
+    /// WHY THIS EXISTS — pre-quantum key continuity.
+    ///
+    /// Solana/X1 transactions are verified by validators using Ed25519. Nothing at the
+    /// application layer can change that: attaching an ML-DSA signature to a memo would
+    /// be inert, because the runtime never reads it — an attacker who breaks Ed25519
+    /// simply omits the memo and their forged transaction is still valid. So this is NOT
+    /// a way to make transactions post-quantum today.
+    ///
+    /// What it IS: a TIMESTAMPED, WRITE-ONCE commitment, authorised by an Ed25519
+    /// transaction made while Ed25519 is still sound, saying "this identity's post-quantum
+    /// signing key is X". After a cryptographically relevant quantum computer exists,
+    /// every Ed25519 key becomes forgeable — but the ledger is immutable and ordered, so
+    /// a commitment recorded at slot N provably predates the break. That is exactly what
+    /// lets a future protocol upgrade (or any auditor) distinguish the real owner, who
+    /// registered their PQ key years earlier, from an attacker who just recovered the
+    /// Ed25519 key today. Registering early is the entire value; it cannot be done after
+    /// the fact, which is why this ships now rather than when X1 adds PQ signatures.
+    ///
+    /// Stores a 32-byte SHA-256 of the 1952-byte ML-DSA public key rather than the key
+    /// itself — same commitment model as `key_hash`, at ~1/60th the rent. Clients fetch
+    /// the full key from a relay and verify it against this hash, so a malicious relay
+    /// still cannot substitute one.
+    ///
+    /// Write-once for the same reason `anchor_identity` is: the PDA is computable by
+    /// anyone from the public contact_id, `wallet` is only a Signer (the wallet is
+    /// deliberately unlinkable from the identity), and the key is a deterministic
+    /// function of one seed that never legitimately rotates. Allowing rewrites would let
+    /// anyone overwrite a victim's commitment — destroying the very pre-break guarantee
+    /// this instruction exists to create.
+    pub fn anchor_pq_signing(
+        ctx:             Context<AnchorPqSigning>,
+        contact_id:      [u8; 32],
+        ml_dsa_key_hash: [u8; 32],
+    ) -> Result<()> {
+        let k = &mut ctx.accounts.xchat_pq_key;
+        require!(k.anchored_at == 0, XChatError::AlreadyAnchored);
+        k.contact_id      = contact_id;
+        k.ml_dsa_key_hash = ml_dsa_key_hash;
+        k.scheme          = PQ_SCHEME_ML_DSA_65;
+        k.anchored_at     = Clock::get()?.unix_timestamp;
+        k.bump            = ctx.bumps.xchat_pq_key;
+        emit!(XChatPqKeyAnchored { contact_id, ml_dsa_key_hash, scheme: k.scheme, timestamp: k.anchored_at });
+        Ok(())
+    }
+
     /// Store the latest IPFS CID for a conversation's encrypted message archive.
     ///
     /// The CID points to an AES-256-GCM encrypted batch of messages on IPFS.
@@ -97,6 +149,27 @@ pub mod xchat_pq_v2 {
 }
 
 // ── Account contexts ──────────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+#[instruction(contact_id: [u8; 32])]
+pub struct AnchorPqSigning<'info> {
+    /// Fee payer — NOT stored in the PDA, so no wallet-to-identity link on-chain.
+    /// In practice this is the disposable, faucet-funded fee payer the clients derive,
+    /// never the user's real wallet or an agent's trading wallet.
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = XCHAT_PQ_KEY_SIZE,
+        seeds = [b"xchat-pq-sign", contact_id.as_ref()],
+        bump
+    )]
+    pub xchat_pq_key: Account<'info, XChatPqKey>,
+
+    pub system_program: Program<'info, System>,
+}
 
 #[derive(Accounts)]
 #[instruction(contact_id: [u8; 32])]
@@ -163,6 +236,26 @@ pub struct XChatIdentityAnchored {
     pub contact_id: [u8; 32],
     pub key_hash:   [u8; 32],
     pub timestamp:  i64,
+}
+
+#[account]
+pub struct XChatPqKey {
+    pub contact_id:      [u8; 32],
+    /// SHA-256 of the 1952-byte ML-DSA-65 public key.
+    pub ml_dsa_key_hash: [u8; 32],
+    pub scheme:          u8,
+    /// Unix seconds at anchoring. This timestamp IS the security property: it proves
+    /// the commitment predates any future break of Ed25519.
+    pub anchored_at:     i64,
+    pub bump:            u8,
+}
+
+#[event]
+pub struct XChatPqKeyAnchored {
+    pub contact_id:      [u8; 32],
+    pub ml_dsa_key_hash: [u8; 32],
+    pub scheme:          u8,
+    pub timestamp:       i64,
 }
 
 #[event]

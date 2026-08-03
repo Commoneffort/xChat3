@@ -9,20 +9,24 @@ import {
     encryptPayload, decryptPayload,
     saveIdentityToSession, loadIdentityFromSession, clearXChatPQSession,
     signContent, verifyContent,
+    deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
+    signAuthChallengePQ, signRegistrationPQ,
+    MLDSA_PUBKEY_LEN,
     derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
     deriveStealthAddress, claimStealthAddress,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js';
+} from './xchat-pq-crypto.js?v=20260803a';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
-         storeMessageCidWithKeypair, ensureFeePayerFunded } from './xchat-pq-chain.js?v=20260727a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260726d';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260727d';
+         storeMessageCidWithKeypair, ensureFeePayerFunded,
+         anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803b';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -30,7 +34,7 @@ import {
     encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
-} from './ipfs-upload.js';
+} from './ipfs-upload.js?v=20260803a';
 import { edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
@@ -48,8 +52,17 @@ const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 // Privacy note: contactId@relay routing uses on-chain lookupHomeRelay() — this
 // list is only for displaying relay options in the settings UI.
 const KNOWN_RELAYS = [
-    { domain: 'kryptark.com',                    url: 'https://kryptark.com',                     name: 'Kryptark (production)' },
-    { domain: '193-34-212-186.sslip.io:12443',   url: 'https://193-34-212-186.sslip.io:12443',   name: 'xChat Dev Relay' },
+    // kryptark.com is DELIBERATELY NOT LISTED. It is a separate deployment running a
+    // ~4-month-old build with none of the post-quantum work, an /api/rpc that rejects the
+    // solana-client header (CORS), and no knowledge of identities registered here. Leaving
+    // it in this list meant performRelayFailover could silently relocate a working client
+    // onto it — where auth loops forever and contact lookup reports "no user found",
+    // because the identity simply does not exist in that relay's registry. Re-add only
+    // once it actually runs current code.
+    // Port 443 (nginx, valid cert) — NOT :12443, which serves the relay's self-signed
+    // cert directly and fails every fetch with ERR_CERT_AUTHORITY_INVALID. nginx proxies
+    // 443 -> 12443, so this is the same relay with a cert browsers actually accept.
+    { domain: '193-34-212-186.sslip.io',        url: 'https://193-34-212-186.sslip.io',         name: 'xChat Dev Relay' },
 ];
 
 // Score a relay from its /api/relay/info response.
@@ -663,7 +676,34 @@ async function xchatAnchorIdentity(identity) {
             keyHash,
             web3,
         });
+        // Post-quantum key continuity: commit SHA-256(mlDsaPubKey) on-chain, timestamped
+        // and write-once, while Ed25519 still holds. Best-effort — a failure here must
+        // never block login, since the identity itself is already anchored above.
+        try {
+            const { mlDsaPubKey } = deriveMlDsaKeypair(identity.signPrivKey);
+            const res = await anchorPqSigningKey({
+                rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+                contactId: contactIdBytes, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
+            });
+            console.log(res.alreadyAnchored
+                ? `[PQ] ML-DSA key already anchored on-chain (${res.pda})`
+                : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig}`);
+        } catch (pqErr) {
+            console.warn('[PQ] on-chain ML-DSA anchor skipped:', pqErr.message);
+        }
     } catch (e) {
+        // Name the EXACT address that needs funding. There are three distinct disposable
+        // fee payers (core identity, archive, agent anchor) all derived from the same seed
+        // but at different addresses — so "insufficient funds for fee" with no address is
+        // actively misleading: it's easy to fund one and have a different one still short.
+        if (/insufficient funds|Insufficient funds/i.test(e.message || '')) {
+            const bal = await new web3.Connection(X1_MAINNET_RPC, 'confirmed')
+                .getBalance(feePayer.publicKey).catch(() => null);
+            throw new Error(`Identity anchor fee payer ${feePayer.publicKey.toBase58()} has `
+                + `${bal === null ? 'unknown' : (bal / 1e9).toFixed(6)} XNT — needs ~0.0015 XNT. `
+                + `Fund THAT address from an UNLINKED source (not your main wallet, which would `
+                + `link it to this identity on-chain).`);
+        }
         // anchor_identity is write-once on-chain (see programs/xchat_pq_v2 — it must be,
         // or anyone could overwrite anyone's key_hash, since the PDA is derivable from a
         // public contactId). That makes a first-login race a hard failure where it used
@@ -713,14 +753,161 @@ async function getRelayDomain() {
 async function buildIdentityAnnounceBody(contactId, identity) {
     const mlKemPubKeyB64 = b64encode(identity.mlKemPubKey);
     const signPubKeyB64  = b64encode(identity.signPubKey);
-    // Sign registration payload — proves ownership of signPrivKey without sending wallet
+    // Sign registration payload — proves ownership of signPrivKey without sending wallet.
+    // The ML-DSA public key is BOUND INTO the signed message (not merely sent alongside),
+    // so neither a relay nor a MITM can attach, swap, or strip it without breaking the
+    // Ed25519 signature. mlDsaSig separately proves possession of the ML-DSA SECRET key,
+    // so nobody can register someone else's PQ public key and lock them out.
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(identity.signPrivKey);
+    const mlDsaPubKeyB64 = b64encode(mlDsaPubKey);
+
+    // `sig` keeps the ORIGINAL 3-field signing input, unchanged. This matters: a new
+    // client must still be able to register on an un-upgraded relay (kryptark.com, any
+    // community relay), and announceIdentityToBackupRelays POSTs to every KNOWN_RELAYS
+    // entry. Folding mlDsaPubKey into this message would make every old relay compute a
+    // different digest and 401 the registration outright.
     const regMsg = new TextEncoder().encode(`${contactId}:${mlKemPubKeyB64}:${signPubKeyB64}`);
     const sig = await signRaw(identity.signPrivKey, regMsg);
-    const body = { contactId, mlKemPubKey: mlKemPubKeyB64, signPubKey: signPubKeyB64, sig: b64encode(sig) };
+
+    // The PQ key is bound by TWO extra signatures over an extended message that old
+    // relays simply ignore:
+    //   mlDsaBindSig — Ed25519 over the extended message. Without it, `sig` wouldn't
+    //     cover mlDsaPubKey and a MITM could swap in THEIR PQ key (with a matching
+    //     possession proof), locking the real owner out of WS auth forever.
+    //   mlDsaSig     — proves possession of the ML-DSA secret key itself.
+    const extMsg = new TextEncoder().encode(`${contactId}:${mlKemPubKeyB64}:${signPubKeyB64}:${mlDsaPubKeyB64}`);
+    const body = {
+        contactId, mlKemPubKey: mlKemPubKeyB64, signPubKey: signPubKeyB64, sig: b64encode(sig),
+        mlDsaPubKey:   mlDsaPubKeyB64,
+        mlDsaBindSig:  b64encode(await signRaw(identity.signPrivKey, extMsg)),
+        mlDsaSig:      signRegistrationPQ(mlDsaSecretKey, extMsg),
+    };
     // Include home relay domain so federated relays can route to us when offline.
     const relayDomain = await getRelayDomain();
     if (relayDomain) body.relayDomain = relayDomain;
     return body;
+}
+
+// The passphrase is read straight off the connect screen and never persisted. We DO
+// remember a boolean per wallet address ("this account uses a passphrase") so a returning
+// user is shown the field instead of silently deriving a different, empty-passphrase
+// identity and appearing to have lost their account — the single most likely way this
+// feature could confuse someone.
+const PASSPHRASE_FLAG_PREFIX = 'xchat-uses-passphrase-';
+function walletUsesPassphrase(addr) {
+    try { return localStorage.getItem(PASSPHRASE_FLAG_PREFIX + addr) === '1'; } catch { return false; }
+}
+function setWalletUsesPassphrase(addr, on) {
+    try {
+        if (on) localStorage.setItem(PASSPHRASE_FLAG_PREFIX + addr, '1');
+        else localStorage.removeItem(PASSPHRASE_FLAG_PREFIX + addr);
+    } catch {}
+}
+function getWalletPassphraseInput() {
+    const el = document.getElementById('walletPassphrase');
+    return el && !el.closest('.hidden') ? (el.value || '') : '';
+}
+// Reveal/hide what's being typed. A passphrase that can't be read back is far too easy
+// to mistype — and a typo here doesn't error, it silently derives a DIFFERENT, empty
+// account, which is the worst possible failure mode for this feature.
+window.toggleWalletPassphraseVisible = function () {
+    const inp = document.getElementById('walletPassphrase');
+    const btn = document.getElementById('walletPassphraseEye');
+    if (!inp) return;
+    const show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    if (btn) {
+        btn.textContent = show ? 'Hide' : 'Show';
+        btn.setAttribute('aria-label', show ? 'Hide passphrase' : 'Show passphrase');
+        btn.title = btn.getAttribute('aria-label');
+    }
+    inp.focus();
+};
+
+// Live character count + a trailing-whitespace warning. Leading/trailing spaces are a
+// common invisible cause of "my passphrase stopped working", and since the value is
+// NFKC-normalised but NOT trimmed, a stray space really does produce a different identity.
+window._passphraseEcho = function () {
+    const inp = document.getElementById('walletPassphrase');
+    const out = document.getElementById('walletPassphraseEcho');
+    if (!inp || !out) return;
+    const v = inp.value;
+    if (!v) { out.textContent = ''; return; }
+    const ws = v !== v.trim();
+    out.textContent = `${v.length} character${v.length === 1 ? '' : 's'}`
+        + (ws ? ' — warning: starts or ends with a space' : '');
+    out.classList.toggle('warn', ws);
+};
+
+window.toggleWalletPassphrase = function () {
+    const box = document.getElementById('walletPassphraseBox');
+    const btn = document.getElementById('walletPassphraseToggle');
+    if (!box) return;
+    const showing = !box.classList.contains('hidden');
+    box.classList.toggle('hidden', showing);
+    if (btn) btn.textContent = showing ? 'Use a passphrase (advanced)' : 'Don\u2019t use a passphrase';
+    const inp = document.getElementById('walletPassphrase');
+    if (showing) {
+        // Collapsing: clear it and re-mask, so a revealed passphrase is never left on screen.
+        if (inp) { inp.value = ''; inp.type = 'password'; }
+        const eye = document.getElementById('walletPassphraseEye');
+        if (eye) eye.textContent = 'Show';
+        window._passphraseEcho();
+    } else if (inp) {
+        inp.oninput = window._passphraseEcho;
+        inp.focus();
+    }
+};
+
+// Anchor the ML-DSA key on-chain if it isn't already. Safe to call on every login:
+// the PDA is write-once and we check for it first, so a repeat call is a no-op read.
+let _pqAnchorChecked = false;
+async function catchUpPqAnchor() {
+    if (_pqAnchorChecked || !state.pqIdentity) return;
+    _pqAnchorChecked = true;
+    try {
+        // Session restore skips connectWallet entirely, so it never re-announces keys to
+        // the relay NOR anchors the identity on-chain. Two real consequences seen live:
+        //  - the relay lost this identity's mlDsaPubKey (a restart between debounced
+        //    saves) and nothing ever re-sent it, so peers silently fell back to Ed25519;
+        //  - the core identity anchor never existed, so agents — which fail closed
+        //    without an on-chain anchor to verify keys against — refused to message this
+        //    user at all ("no on-chain anchor … refusing unverified relay-supplied keys").
+        // Re-announcing is idempotent and cheap, so do it on every restore.
+        try { await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity); } catch (_) {}
+
+        // Catch up the CORE IDENTITY anchor too, not just the PQ one. xchatAnchorIdentity
+        // is a no-op when the PDA already exists, so this is safe to call every time.
+        try {
+            await xchatAnchorIdentity(state.pqIdentity);
+        } catch (e) {
+            console.warn('[Anchor] identity catch-up failed:', e.message);
+        }
+
+        const web3 = await getWeb3();
+        const feePayer = web3.Keypair.fromSeed(deriveCoreIdentityFeePayerSeed(state.pqIdentity.signPrivKey));
+        // MUST fund first — the PDA needs ~0.00146 XNT rent and this disposable payer
+        // starts empty. The fresh-login path funds it before anchoring; this catch-up
+        // path skipped that, which is why the anchor failed with "insufficient lamports 0".
+        const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3 });
+        if (!funded.funded) {
+            console.warn(`[PQ] on-chain anchor deferred — fee payer ${feePayer.publicKey.toBase58()} `
+                + `has ${(funded.balance || 0) / 1e9} XNT, needs 0.002 XNT — ${funded.error || ''}`);
+            _pqAnchorChecked = false;   // allow a retry on the next login
+            return;
+        }
+        const { mlDsaPubKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+        const res = await anchorPqSigningKey({
+            rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+            contactId: state.pqIdentity.contactId, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
+        });
+        console.log(res.alreadyAnchored
+            ? `[PQ] ML-DSA key already anchored on-chain — PDA ${res.pda}`
+            : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig}`);
+    } catch (e) {
+        _pqAnchorChecked = false;   // transient (RPC/funding) — retry next login
+        console.warn('[PQ] on-chain ML-DSA anchor skipped:', e.message);
+    }
 }
 
 async function relayAnnounceIdentity(contactId, identity) {
@@ -936,6 +1123,12 @@ async function xchatSendMessage(from, to, content, opts = {}) {
             ? contact.contactId
             : contact.contactIdB58 ? b58decode(contact.contactIdB58) : new Uint8Array(32);
         payload.sig = signContent(state.pqIdentity.signPrivKey, content, payload.timestamp, recipContactId);
+        // ML-DSA-65 companion signature (post-quantum). Deliberately NOT wrapped in a
+        // try/catch: silently falling back to Ed25519-only would produce exactly the
+        // downgraded message that verifyContentHybrid() is built to reject, so a peer
+        // who knows our PQ key would drop it. Fail loudly instead of failing silently.
+        const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+        payload.sig2 = signContentPQ(mlDsaSecretKey, content, payload.timestamp, recipContactId);
     }
 
     const blob = encryptPayload(sharedSecret, payload);
@@ -986,6 +1179,11 @@ async function xchatSendGroupMessage(groupKey, content, opts = {}) {
     // Bound to the group, not any single recipient — every member's envelope carries the
     // same signature and verifies it identically using the shared groupId (public anyway).
     const sig = signContent(state.pqIdentity.signPrivKey, content, timestamp, groupIdBytes);
+    // Both signatures are computed ONCE here, outside the fan-out map below — signing
+    // cost stays O(1) in group size while only bandwidth is O(N). Moving either call
+    // inside the map would make a 50-member Ark pay 50 ML-DSA signs per message.
+    const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+    const sig2 = signContentPQ(mlDsaSecretKey, content, timestamp, groupIdBytes);
 
     // Fire all N member deliveries concurrently instead of one-at-a-time — a sequential
     // await-in-a-loop here meant total latency scaled linearly with group size (each
@@ -1009,6 +1207,7 @@ async function xchatSendGroupMessage(groupKey, content, opts = {}) {
             mid: msgId, // same inner id for every member — each tracks their own seenMessageIds independently
             groupId: group.groupId,
             sig,
+            sig2,
             replyTo: opts.replyTo || undefined,
             linkPreview: opts.linkPreview || undefined,
         };
@@ -1129,7 +1328,25 @@ window.acceptGroupInvite = async function(groupId) {
     const buffered = state.pendingGroupMessages.get(groupId);
     if (buffered?.length) {
         const msgs = state.messages.get(groupKey);
-        msgs.push(...buffered);
+        // Control markers (__NAME__:, __AVATAR__:, __PQKEY__: …) are normally consumed and
+        // discarded by processIncomingMessage BEFORE anything is stored. Buffered messages
+        // bypass that path entirely and were being pushed straight into history, so an
+        // agent that announced itself before its invite was accepted showed up as a chat
+        // bubble reading "__NAME__:Rambo". Apply the same filter here, and honour the
+        // markers so the name/avatar/PQ key still register.
+        const chatOnly = [];
+        for (const bm of buffered) {
+            const c = typeof bm.content === 'string' ? bm.content : '';
+            if (c.startsWith('__NAME__:')) { setKnownName(bm.from || bm.senderContactId, c.slice('__NAME__:'.length)); continue; }
+            if (c.startsWith('__AVATAR__:')) {
+                const url = c.slice('__AVATAR__:'.length);
+                if (isValidAvatarDataUrl(url)) setKnownAvatar(bm.from || bm.senderContactId, url);
+                continue;
+            }
+            if (c.startsWith('__')) continue;   // every other control marker
+            chatOnly.push(bm);
+        }
+        msgs.push(...chatOnly);
         msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
         persistMessages(groupKey);
         group.lastMessage = msgs[msgs.length - 1];
@@ -1523,7 +1740,12 @@ async function getOrCreateContact(address) {
         // mid-conversation was therefore inert in every code path that used it. Computing
         // and storing it here is what actually arms both checks.
         const existing = state.contacts.get(address);
-        const freshHash = b64encode(computeKeyHash(b64decode(keys.mlKemPubKey), b64decode(keys.signPubKey)));
+        // keys.* arrive as base64 strings from a relay lookup but as Uint8Array from the
+        // local/cached paths. b64decode() on a Uint8Array throws InvalidCharacterError in
+        // atob, which killed getOrCreateContact — and since processIncomingMessage awaits
+        // it, every message from that contact was silently dropped.
+        const asBytes = (v) => (v instanceof Uint8Array ? v : b64decode(v));
+        const freshHash = b64encode(computeKeyHash(asBytes(keys.mlKemPubKey), asBytes(keys.signPubKey)));
         if (existing?.keyHash && freshHash !== existing.keyHash) {
             console.error('[SECURITY] Key mismatch for contact', address.slice(0,8), '— relay may be substituting keys!');
             showToast('⚠️ Contact key changed unexpectedly — possible relay attack!', 'error');
@@ -1652,9 +1874,20 @@ async function processIncomingMessage(msg) {
         // 1:1 messages bind to our own contactId (proves "sent to me"); group messages bind
         // to the shared groupId instead (proves "sent to this group") — see PLAN.md.
         const bindId = isGroupMsg ? b58decode(payload.groupId) : state.pqIdentity.contactId;
-        const valid = verifyContent(senderPubKey, payload.sig, content, payload.timestamp, bindId);
-        if (!valid) {
-            console.error('[Process] Ed25519 signature INVALID — dropping msg', msg.id, 'from', contactAddress.slice(0, 8));
+
+        // ── Hybrid Ed25519 + ML-DSA-65 verification ────────────────────────────
+        // Ed25519 remains fatal exactly as before. On top of that, if we know this
+        // sender's ML-DSA public key, a valid `sig2` becomes MANDATORY — otherwise an
+        // attacker who broke Ed25519 could simply strip sig2 and be indistinguishable
+        // from a legacy client. Senders whose PQ key we don't know yet still verify
+        // Ed25519-only, which is what keeps a partially-upgraded network working.
+        const senderMlDsaPub = safeMlDsaPub(senderContact?.mlDsaPubKey);
+        const verdict = verifyContentHybrid(
+            { signPubKey: senderPubKey, mlDsaPubKey: senderMlDsaPub },
+            payload, content, payload.timestamp, bindId,
+        );
+        if (!verdict.ok) {
+            console.error('[Process] Signature INVALID —', verdict.reason, '— dropping msg', msg.id, 'from', contactAddress.slice(0, 8));
             return null;
         }
 
@@ -1847,6 +2080,69 @@ async function processIncomingMessage(msg) {
                 setKnownName(senderContactId, content.slice('__NAME__:'.length));
                 updateContactsList();
                 if (state.activeChat === contactAddress) renderMessages();
+            } catch (_) {}
+            return null;
+        }
+        if (content.startsWith('__PQKEY__:')) {
+            try {
+                // Peer exchange of the sender's ML-DSA-65 public key.
+                //
+                // This control message is itself Ed25519-verified above before we get
+                // here, so the PQ key arrives authenticated by the sender's existing,
+                // currently-unbroken signing key. That is the whole transitional trust
+                // model: bind the PQ key NOW, while Ed25519 still holds.
+                //
+                // TRUST-ON-FIRST-USE, then IMMUTABLE. Once stored, a *different* key for
+                // the same contact is refused, mirroring the write-once on-chain identity
+                // anchor. Without this, an attacker who later broke Ed25519 could simply
+                // send a fresh __PQKEY__ and replace the peer's real PQ key with their
+                // own — re-opening the exact hole the PQ upgrade exists to close.
+                const keyB64 = content.slice('__PQKEY__:'.length).trim();
+                const raw    = b64decode(keyB64);
+                if (raw.length !== MLDSA_PUBKEY_LEN) {
+                    console.warn('[PQ] Ignoring __PQKEY__ with wrong length', raw.length, 'from', senderContactId.slice(0, 8));
+                    return null;
+                }
+                // ON-CHAIN VERIFICATION. The relay-supplied key is Ed25519-bound and
+                // possession-proven, but that only proves the RELAY said it. The chain is
+                // the trust root: if this contactId has an on-chain commitment, the key
+                // must hash to it or we refuse — a malicious relay cannot substitute a key
+                // it controls. If there is NO commitment yet (peer hasn't anchored), we
+                // fall back to trust-on-first-use rather than blocking, since anchoring is
+                // still rolling out; that is a deliberate, temporary allowance.
+                try {
+                    const web3v = await getWeb3();
+                    const chain = await lookupPqSigningAnchor(b58decode(senderContactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
+                    if (chain.found) {
+                        const localHash = mlDsaKeyHash(raw);
+                        const match = b64encode(localHash) === b64encode(chain.keyHash);
+                        if (!match) {
+                            console.error('[PQ] REJECTED ML-DSA key for', senderContactId.slice(0, 8),
+                                          '— does NOT match the on-chain commitment. Possible relay key substitution.');
+                            return null;
+                        }
+                        console.log('[PQ] ML-DSA key VERIFIED on-chain for', senderContactId.slice(0, 8),
+                                    '(anchored', new Date(chain.anchoredAt * 1000).toISOString() + ')');
+                    } else {
+                        console.log('[PQ] no on-chain commitment yet for', senderContactId.slice(0, 8), '— accepting TOFU');
+                    }
+                } catch (vErr) {
+                    console.warn('[PQ] on-chain verification unavailable:', vErr.message, '— accepting TOFU');
+                }
+                const c = state.contacts.get(senderContactId);
+                if (c) {
+                    if (c.mlDsaPubKey && c.mlDsaPubKey !== keyB64) {
+                        console.error('[PQ] REFUSED ML-DSA key change for', senderContactId.slice(0, 8),
+                                      '— a contact\'s PQ key is write-once. Possible key-substitution attempt.');
+                        return null;
+                    }
+                    if (!c.mlDsaPubKey) {
+                        c.mlDsaPubKey = keyB64;
+                        persistContact(senderContactId, c);
+                        console.log('[PQ] Stored ML-DSA key for', senderContactId.slice(0, 8),
+                                    '— messages from them now require a valid sig2');
+                    }
+                }
             } catch (_) {}
             return null;
         }
@@ -2094,6 +2390,37 @@ function broadcastMyAvatar() {
     const payload = '__AVATAR__:' + state.myAvatar;
     for (const [address] of state.contacts) {
         if (isGroupKey(address)) continue; // no shared identity to attach a 1:1 avatar to yet
+        xchatSendMessage(state.pqIdentity.contactIdB58, address, payload, { type: 'text', silent: true }).catch(() => {});
+    }
+}
+
+// Announce our ML-DSA-65 public key to a peer so they can start requiring `sig2`
+// from us. Same peer-exchange convention as __AVATAR__/__NAME__ — deliberately NOT
+// published to the relay or on-chain in this phase, so no server change and no
+// mainnet program upgrade is needed for message signing to go post-quantum.
+function pqKeyPayload() {
+    if (!state.pqIdentity) return null;
+    const { mlDsaPubKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+    return '__PQKEY__:' + b64encode(mlDsaPubKey);
+}
+
+function sendPqKeyTo(address) {
+    const payload = pqKeyPayload();
+    if (!payload || isGroupKey(address)) return;
+    xchatSendMessage(state.pqIdentity.contactIdB58, address, payload, { type: 'text', silent: true }).catch(() => {});
+}
+
+// Fan out once per connected session. Cheap relative to its value: it's ~2.6KB of
+// key per contact, sent once, and it's what flips every subsequent message with
+// that peer from "Ed25519 only" to "both signatures required".
+let _pqKeyBroadcastDone = false;
+function broadcastPqKey() {
+    if (_pqKeyBroadcastDone || !state.pqIdentity) return;
+    const payload = pqKeyPayload();
+    if (!payload) return;
+    _pqKeyBroadcastDone = true;
+    for (const [address] of state.contacts) {
+        if (isGroupKey(address)) continue;
         xchatSendMessage(state.pqIdentity.contactIdB58, address, payload, { type: 'text', silent: true }).catch(() => {});
     }
 }
@@ -2360,7 +2687,11 @@ function connectRelay() {
                 // forged message content).
                 const nonce = b64decode(data.nonce);
                 const sig = signRaw(state.pqIdentity.signPrivKey, buildAuthChallengeDigest(nonce));
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig) }));
+                // ML-DSA companion signature. Its own domain tag (MLDSA_AUTH_DOMAIN), so
+                // an auth signature can never be replayed as a message-content signature.
+                const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+                const sig2 = signAuthChallengePQ(mlDsaSecretKey, nonce);
+                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig), sig2 }));
                 return;
 
             } else if (data.type === 'auth_success') {
@@ -2373,6 +2704,13 @@ function connectRelay() {
                 renderMessages();
                 console.log('[Relay] Auth OK — connection live');
                 try { window.initBrowserAgents?.(); } catch (e) { console.warn('[Agent] init', e); }
+                // Announce our ML-DSA key once per connected session so peers can begin
+                // requiring sig2 from us. Deferred slightly so it never competes with the
+                // queue flush that follows auth_success.
+                setTimeout(() => { try { broadcastPqKey(); } catch (e) { console.warn('[PQ] key broadcast', e); } }, 2000);
+                // Both login paths converge here, so this guarantees the on-chain PQ
+                // commitment exists regardless of how the user got connected.
+                setTimeout(() => { catchUpPqAnchor().catch(() => {}); }, 3000);
                 return;
 
             } else if (data.type === 'pq_message') {
@@ -3006,6 +3344,21 @@ function contactStoragePrefix() {
     return `xchat-contact-${state.wallet}-`;
 }
 
+// Decode a stored ML-DSA public key without ever throwing. b64decode() throws on
+// malformed input, and both call sites sit inside broad try/catch blocks where a
+// throw would do real damage: in loadPersistedContacts it would abort the whole
+// loop and silently drop every remaining contact, and in processIncomingMessage it
+// would permanently swallow that sender's messages. A corrupt entry must degrade to
+// "treat as a legacy peer", never to data loss.
+function safeMlDsaPub(v) {
+    if (v instanceof Uint8Array) return v.length === MLDSA_PUBKEY_LEN ? v : null;
+    if (typeof v !== 'string' || !v) return null;
+    try {
+        const raw = b64decode(v);
+        return raw.length === MLDSA_PUBKEY_LEN ? raw : null;
+    } catch { return null; }
+}
+
 function persistContact(address, contact) {
     if (!state.wallet) return;
     lsSet(contactStorageKey(address), {
@@ -3015,6 +3368,12 @@ function persistContact(address, contact) {
         keyHash:      contact.keyHash || null,
         x1nsName:     contact.x1nsName || null,
         avatar:       contact.avatar || null,
+        // Must persist: if this were dropped on reload, the contact would look like a
+        // legacy peer again and verifyContentHybrid() would silently stop requiring
+        // sig2 from them — quietly undoing the anti-downgrade guarantee.
+        mlDsaPubKey:  typeof contact.mlDsaPubKey === 'string'
+            ? contact.mlDsaPubKey
+            : (contact.mlDsaPubKey ? b64encode(contact.mlDsaPubKey) : null),
     });
 }
 
@@ -3053,6 +3412,9 @@ function loadPersistedContacts() {
                 keyHash:      saved.keyHash || null,
                 x1nsName:     saved.x1nsName || null,
                 avatar:       isValidAvatarDataUrl(saved.avatar) ? saved.avatar : null,
+                // Length-checked via a non-throwing decoder so a corrupted/truncated
+                // entry degrades to "legacy peer" instead of aborting the load loop.
+                mlDsaPubKey:  safeMlDsaPub(saved.mlDsaPubKey) ? saved.mlDsaPubKey : null,
                 lastMessage,
                 unread: 0,
             });
@@ -5629,7 +5991,7 @@ ${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX (Tx 2)</span>
   }
 </style></head><body>
 <h1>Kryptark — ${title}</h1>
-<div class="subtitle">Kryptark &bull; X1 Mainnet &bull; Post-Quantum Encrypted Payments</div>
+<div class="subtitle">Kryptark &bull; X1 Mainnet &bull; Post-Quantum Encrypted Receipt (Ed25519 attestation)</div>
 ${badge}
 ${privacyNote}
 ${bodyRows}
@@ -6551,6 +6913,9 @@ window.startNewChat = async function() {
         if (state.myAvatar) {
             xchatSendMessage(state.pqIdentity?.contactIdB58, contactId, '__AVATAR__:' + state.myAvatar, { type: 'text', silent: true }).catch(() => {});
         }
+        // Announce our ML-DSA key to a brand-new contact right away, so the very next
+        // message they receive from us is already held to the hybrid standard.
+        try { sendPqKeyTo(contactId); } catch (e) { console.warn('[PQ] key send', e); }
     }
 
     closeNewChatModal();
@@ -7883,6 +8248,13 @@ window.connectWallet = async function() {
             state.pqIdentity = existingSession;
         } else {
             // Update overlay to show wallet connected, needs signature
+            // A returning passphrase user must be shown the field BEFORE they sign —
+            // otherwise they'd silently derive the empty-passphrase identity and appear
+            // to have lost their account.
+            if (walletUsesPassphrase(walletAddress)) {
+                const box = document.getElementById('walletPassphraseBox');
+                if (box?.classList.contains('hidden')) window.toggleWalletPassphrase();
+            }
             updateConnectOverlay('sign', walletAddress);
 
             const message = new TextEncoder().encode(SIGN_MESSAGE);
@@ -7894,10 +8266,18 @@ window.connectWallet = async function() {
         }
 
         if (signatureBytes) {
-            // Fresh sign — derive and cache (signature itself is NOT stored)
-            const identity = deriveIdentity(signatureBytes);
+            // Fresh sign — derive and cache (signature itself is NOT stored).
+            // An optional passphrase (the "25th word") is mixed in via scrypt — see
+            // deriveIdentity(). It is NEVER stored anywhere: it is typed at each login
+            // and exists only as a local variable for the duration of this call.
+            const _pp = getWalletPassphraseInput();
+            const identity = deriveIdentity(signatureBytes, _pp);
             state.pqIdentity = identity;
             saveIdentityToSession(identity);
+            // Record ONLY that this wallet uses a passphrase — never the value itself.
+            setWalletUsesPassphrase(walletAddress, !!_pp);
+            const _ppEl = document.getElementById('walletPassphrase');
+            if (_ppEl) _ppEl.value = '';   // don't leave it sitting in the DOM
         }
         const identity = state.pqIdentity;
 
@@ -8030,6 +8410,8 @@ window.disconnectWallet = async function() {
     state.claimedStealthTxs.clear();
     state.claimSigs.clear();
     clearXChatPQSession();
+    clearMlDsaCache();          // ML-DSA secret key is cached in-module, not in sessionStorage
+    _pqKeyBroadcastDone = false; // re-announce on the next login (possibly a different identity)
 
     // Clear wallet address from localStorage and sig from sessionStorage.
     // For soft wallets: keep x1msg-wallet so tryAutoReconnect can restore the same
@@ -8116,6 +8498,10 @@ async function tryAutoReconnect() {
             initArchive();
             anchorPendingCids().catch(e => console.warn('[Archive] Login anchor check failed:', e.message));
             console.log('[Auto] Soft wallet session restored:', walletAddress);
+            // Catch-up: a restored session skips the full login path, so an identity
+            // created BEFORE the on-chain PQ anchor existed would never get one. Same
+            // pattern as anchorPendingCids — fire once, best-effort, never block login.
+            catchUpPqAnchor().catch(() => {});
         } catch (e) {
             console.log('[Auto] Soft wallet restore failed:', e.message);
         }
@@ -8673,13 +9059,15 @@ window.submitCreateAgent = async function () {
     const apiKey = document.getElementById('agentApiKeyInput')?.value.trim();
     const baseUrl = document.getElementById('agentBaseUrlInput')?.value.trim();
     const allowSigning = !!document.getElementById('agentAllowSigningInput')?.checked;
+    // Default CLOSED: only the owner may DM the agent unless explicitly opened up.
+    const allowPublicDms = !!document.getElementById('agentAllowPublicDmsInput')?.checked;
     const maxXntPerTx = parseFloat(document.getElementById('agentMaxXntInput')?.value) || 1;
     if (!name) { showToast('Give your agent a name', 'warning'); return; }
     if (!apiKey && !baseUrl) { showToast('Add an API key (or a custom endpoint URL)', 'warning'); return; }
     const btn = document.getElementById('agentCreateBtn');
     if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
     try {
-        const { config, registered, bundle } = await _getAgentManager().create({ name, character, provider, apiKey, baseUrl, allowSigning, maxXntPerTx });
+        const { config, registered, bundle } = await _getAgentManager().create({ name, character, provider, apiKey, baseUrl, allowSigning, allowPublicDms, maxXntPerTx });
         // Add the agent to the user's own contacts so it can be DM'd / added to a group.
         try { await getOrCreateContact(config.contactId); } catch {}
         showToast(registered ? `Agent "${name}" is live ✓` : `Agent "${name}" created (relay registration unconfirmed)`, registered ? 'success' : 'warning');
@@ -8779,6 +9167,15 @@ function renderAgentManage() {
         </select>
         <label style="font-size:11px;display:flex;align-items:center;gap:6px;margin:6px 0;">
             <input type="checkbox" id="agentMgAllowSigning" ${cfg.allowSigning ? 'checked' : ''}> Enable wallet & trading (signing)
+          </label>
+          <label style="display:flex;align-items:flex-start;gap:8px;font-size:11px;margin-top:6px;">
+            <input type="checkbox" id="agentMgAllowPublicDms" ${cfg.allowPublicDms ? 'checked' : ''} style="width:auto;margin:2px 0 0 0;">
+            <span>Allow anyone to DM this agent
+              <span style="display:block;color:rgba(255,255,255,0.45);font-size:10px;line-height:1.5;">
+                Off by default. Anyone who learns its KryptarkID could message it and
+                <strong>spend your LLM credits</strong>. Ark members can always talk to it in a shared Ark.
+              </span>
+            </span>
         </label>
         <input type="number" id="agentMgMaxTx" value="${Number(cfg.maxXntPerTx || 1)}" placeholder="Global cap for granted members (XNT/tx)" style="${inStyle}">
         <div style="text-align:right;"><button onclick="window.agentSaveSettings()" style="${btnStyle}">Save settings</button></div>
@@ -8946,6 +9343,7 @@ window.agentSaveSettings = async function () {
             persona: document.getElementById('agentMgPersona')?.value.trim(),
             groupReplyMode: document.getElementById('agentMgGroupReply')?.value,
             allowSigning: !!document.getElementById('agentMgAllowSigning')?.checked,
+            allowPublicDms: !!document.getElementById('agentMgAllowPublicDms')?.checked,
             maxXntPerTx: parseFloat(document.getElementById('agentMgMaxTx')?.value),
         });
         showToast('Agent settings saved', 'success');
