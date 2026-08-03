@@ -152,6 +152,42 @@ export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigni
                     : { symbol, found: false, note: 'not in the verified list — ask the owner for the exact mint address rather than guessing one' };
             },
         },
+        // ── Market discovery (x1scr.xyz) ─────────────────────────────────────
+        // DELIBERATELY SEPARATE from x1_resolve_token_name. This returns live market
+        // data from a third party and is explicitly NOT a verified symbol->mint source:
+        // anyone can launch a token with a familiar-looking symbol, so trading purely on
+        // a name from here could route real funds into a decoy. Mints returned here must
+        // be treated as candidates to show the owner, never as a resolver result.
+        {
+            name: 'x1_market_tokens',
+            description: 'Live X1 token market data from x1scr.xyz — symbol, name, mint, price in USD, '
+                + '24h change and volume, ranked. Use for "what is trending", "top tokens by volume", '
+                + 'or to find a token the owner is asking about. IMPORTANT: symbols here are NOT verified '
+                + 'and anyone can mint a token with a lookalike symbol. Before trading any mint from this '
+                + 'list, show the owner the exact mint address and get explicit confirmation — do not treat '
+                + 'a matching symbol as proof of identity.',
+            parameters: { type: 'object', properties: {
+                limit: { type: 'number', description: 'how many tokens (default 20, max 50)' },
+                sort:  { type: 'string', description: 'volume | change | price (default volume)' },
+            }, required: [] },
+            handler: async ({ limit, sort } = {}) => {
+                const n = Math.min(Math.max(Number(limit) || 20, 1), 50);
+                const sortKey = ({ volume: 'volume', change: 'change24h', price: 'priceUsd' })[String(sort || 'volume')] || 'volume';
+                const res = await httpRequest(`https://x1scr.xyz/api/tokens?limit=${n}&sort=${encodeURIComponent(sortKey)}`,
+                    { method: 'GET', timeout: 12000 });
+                let data; try { data = JSON.parse(res.body); } catch { return { error: 'x1scr returned malformed JSON' }; }
+                return {
+                    xntUsd: data.xntUsd,
+                    unverified: true,
+                    note: 'Symbols are NOT verified. Confirm the exact mint with the owner before any trade.',
+                    tokens: (data.tokens || []).map((t) => ({
+                        symbol: t.symbol, name: t.name, mint: t.mint, decimals: t.decimals,
+                        priceUsd: t.priceUsd, change24h: t.change24h, pair: t.pair,
+                    })),
+                };
+            },
+        },
+
         // ── X1 Agents Radio (x1radio.vercel.app) — public program registry APIs.
         //    External HTTPS with a real cert: plain fetch, always verified.
         {

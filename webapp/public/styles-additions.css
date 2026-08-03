@@ -1861,3 +1861,84 @@ a.msg-link:hover { opacity: 0.8; }
     background: rgba(0,255,255,0.05) !important;
     line-height: 1.4 !important;
 }
+
+/* ── Guided agent creation wizard ─────────────────────────────────────────── */
+#agentWizard { position: relative; }
+.wiz-step { display: none; animation: wizIn 340ms cubic-bezier(.22,.9,.3,1) both; }
+.wiz-step.active { display: block; }
+@keyframes wizIn {
+    from { opacity: 0; transform: translateX(26px) scale(.985); filter: blur(2px); }
+    to   { opacity: 1; transform: none; filter: none; }
+}
+@media (prefers-reduced-motion: reduce) { .wiz-step { animation: none !important; } }
+
+.wiz-progress { display: flex; gap: 6px; margin-bottom: 20px; }
+.wiz-dot {
+    flex: 1; height: 3px; background: rgba(0,255,255,0.14);
+    position: relative; overflow: hidden;
+}
+.wiz-dot::after {
+    content: ''; position: absolute; inset: 0; width: 0;
+    background: var(--green); box-shadow: 0 0 10px var(--green);
+    transition: width 420ms cubic-bezier(.22,.9,.3,1);
+}
+.wiz-dot.done::after, .wiz-dot.current::after { width: 100%; }
+.wiz-dot.current::after { animation: wizPulse 1.9s ease-in-out infinite; }
+@keyframes wizPulse { 0%,100% { opacity: 1 } 50% { opacity: .48 } }
+
+.wiz-kicker {
+    font-size: 11px !important; letter-spacing: .22em; text-transform: uppercase;
+    color: rgba(0,255,255,0.62) !important; margin-bottom: 8px !important;
+}
+.wiz-title {
+    font-size: 27px !important; font-weight: 900 !important; line-height: 1.12 !important;
+    margin-bottom: 8px !important; color: #fff !important;
+}
+.wiz-sub {
+    font-size: 14px !important; line-height: 1.6 !important;
+    color: rgba(255,255,255,0.62) !important; margin-bottom: 22px !important;
+}
+#agentWizard input[type=text], #agentWizard input[type=password], #agentWizard select {
+    width: 100% !important; padding: 16px 18px !important;
+    font-size: 17px !important; font-weight: 600 !important;
+    background: rgba(0,255,255,0.035) !important;
+    border: 1px solid rgba(0,255,255,0.28) !important;
+    color: #fff !important; transition: border-color .18s, box-shadow .18s, background .18s;
+}
+#agentWizard input:focus, #agentWizard select:focus {
+    outline: none !important; border-color: var(--green) !important;
+    background: rgba(0,255,255,0.07) !important;
+    box-shadow: 0 0 0 3px rgba(0,255,255,0.11), 0 0 22px rgba(0,255,255,0.13) !important;
+}
+#agentWizard input::placeholder { color: rgba(255,255,255,0.3) !important; font-weight: 400 !important; }
+
+.wiz-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 10px; }
+.wiz-card {
+    padding: 16px 14px; cursor: pointer; text-align: left;
+    background: rgba(0,255,255,0.035); border: 1px solid rgba(0,255,255,0.2);
+    transition: transform .16s cubic-bezier(.22,.9,.3,1), border-color .16s, background .16s, box-shadow .16s;
+}
+.wiz-card:hover { transform: translateY(-3px); border-color: rgba(0,255,255,0.55); background: rgba(0,255,255,0.07); }
+.wiz-card.sel {
+    border-color: var(--green); background: rgba(0,255,255,0.11);
+    box-shadow: 0 0 0 1px var(--green), 0 0 22px rgba(0,255,255,0.16);
+}
+.wiz-card-t { font-size: 15px !important; font-weight: 800 !important; color: #fff !important; margin-bottom: 3px; }
+.wiz-card-d { font-size: 11.5px !important; color: rgba(255,255,255,0.5) !important; line-height: 1.45 !important; }
+
+.wiz-nav { display: flex; gap: 10px; margin-top: 26px; align-items: center; }
+.wiz-nav button { padding: 14px 26px !important; font-size: 15px !important; font-weight: 800 !important; letter-spacing: .04em; }
+.wiz-next { flex: 1; background: var(--green) !important; color: #000 !important; border: none !important; }
+.wiz-next:hover { box-shadow: 0 0 26px rgba(0,255,255,0.42) !important; }
+.wiz-next:disabled { opacity: .32 !important; cursor: not-allowed; box-shadow: none !important; }
+.wiz-back { background: transparent !important; color: rgba(255,255,255,0.5) !important; border: 1px solid rgba(255,255,255,0.16) !important; }
+.wiz-note {
+    font-size: 12px !important; line-height: 1.6 !important; padding: 13px 15px; margin-top: 16px;
+    background: rgba(0,255,255,0.05); border-left: 2px solid var(--green);
+    color: rgba(255,255,255,0.7) !important;
+}
+.wiz-review { display: flex; flex-direction: column; gap: 9px; margin-bottom: 6px; }
+.wiz-row { display: flex; justify-content: space-between; gap: 14px; padding: 11px 0; border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 13.5px; }
+.wiz-row span:first-child { color: rgba(255,255,255,0.44) !important; }
+.wiz-row span:last-child { color: #fff !important; font-weight: 700 !important; text-align: right; word-break: break-word; }
+@media (max-width: 600px) { .wiz-title { font-size: 22px !important; } #agentWizard input, #agentWizard select { font-size: 16px !important; } }

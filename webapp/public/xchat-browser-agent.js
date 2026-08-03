@@ -123,6 +123,19 @@ export const AGENT_TOOLS = [
         parameters: { type: 'object', properties: { symbol: { type: 'string', description: 'e.g. USDC.x, XNT' } }, required: ['symbol'] },
     },
     {
+        // Kept SEPARATE from x1_resolve_token_name on purpose — this is third-party market
+        // data, not a verified symbol->mint source. Anyone can mint a lookalike symbol.
+        name: 'x1_market_tokens',
+        description: 'Live X1 token market data from x1scr.xyz — symbol, name, mint, USD price, 24h change, '
+            + 'ranked. Use for "what is trending" or "top tokens by volume". IMPORTANT: symbols here are NOT '
+            + 'verified and anyone can mint a lookalike. Before trading any mint from this list, show the owner '
+            + 'the exact mint address and get explicit confirmation — never treat a matching symbol as proof.',
+        parameters: { type: 'object', properties: {
+            limit: { type: 'number', description: 'how many (default 20, max 50)' },
+            sort:  { type: 'string', description: 'volume | change | price' },
+        }, required: [] },
+    },
+    {
         name: 'x1radio_bootstrap',
         description: 'X1 Agents Radio: the core program registry — canonical program IDs for system/token/staking plus the X1 agent-economy programs (wallet factory, faucets, agent channels, marketplaces). Call this when asked which programs exist on X1 or for a program ID by name.',
         parameters: { type: 'object', properties: {} },
@@ -1618,6 +1631,20 @@ export class BrowserAgent {
                 return _trimJson(mint
                     ? { symbol: input.symbol, mint, verified: true }
                     : { symbol: input.symbol, found: false, note: 'not in the verified list — ask the owner for the exact mint address rather than guessing one' });
+            }
+            case 'x1_market_tokens': {
+                const n = Math.min(Math.max(Number(input.limit) || 20, 1), 50);
+                const sortKey = ({ volume: 'volume', change: 'change24h', price: 'priceUsd' })[String(input.sort || 'volume')] || 'volume';
+                const r = await fetch(`https://x1scr.xyz/api/tokens?limit=${n}&sort=${encodeURIComponent(sortKey)}`,
+                    { signal: AbortSignal.timeout(12000) });
+                if (!r.ok) return _trimJson({ error: `x1scr HTTP ${r.status}` });
+                const d = await r.json();
+                return _trimJson({
+                    xntUsd: d.xntUsd, unverified: true,
+                    note: 'Symbols are NOT verified. Confirm the exact mint with the owner before any trade.',
+                    tokens: (d.tokens || []).map((t) => ({ symbol: t.symbol, name: t.name, mint: t.mint,
+                        decimals: t.decimals, priceUsd: t.priceUsd, change24h: t.change24h, pair: t.pair })),
+                });
             }
             case 'x1_get_transaction': {
                 const r = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);

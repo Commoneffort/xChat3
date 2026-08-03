@@ -26,8 +26,8 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803b';
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260725a';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803c';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260803a';
 import {
     encryptAndUpload, fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
@@ -9514,4 +9514,129 @@ window.agentCopyNodeScript = function () {
         () => showToast('Setup command copied — paste it in a terminal', 'success'),
         () => showToast('Copy failed — select the text manually', 'error')
     );
+};
+
+// ── Guided agent creation ────────────────────────────────────────────────────
+// Replaces the one-shot modal. Most people creating their first agent don't know
+// what a "provider" is, that a public contactId means anyone can spend their
+// credits, or that a browser agent dies with the tab — so each of those gets its
+// own step with the consequence stated plainly rather than a dense form.
+const _wiz = { step: 0, character: '', provider: '', dms: false, wallet: false };
+const WIZ_STEPS = 5;
+
+window.agentWizardOpen = function () {
+    Object.assign(_wiz, { step: 0, character: '', provider: '', dms: false, wallet: false });
+    document.getElementById('agentWizardStart')?.classList.add('hidden');
+    document.getElementById('agentWizard')?.classList.remove('hidden');
+    ['wizName', 'wizApiKey', 'wizBaseUrl', 'wizMaxXnt'].forEach((id) => {
+        const el = document.getElementById(id); if (el) el.value = '';
+    });
+    _wizRenderCharacters();
+    _wizRenderProviders();
+    _wizShow(0);
+    try { _runLocalLlmDetection?.(); } catch (_) {}
+};
+window.agentWizardCancel = function () {
+    document.getElementById('agentWizard')?.classList.add('hidden');
+    document.getElementById('agentWizardStart')?.classList.remove('hidden');
+};
+
+function _wizShow(n) {
+    _wiz.step = n;
+    document.querySelectorAll('#agentWizard .wiz-step').forEach((el) => {
+        el.classList.toggle('active', Number(el.dataset.step) === n);
+    });
+    const prog = document.getElementById('wizProgress');
+    if (prog) {
+        prog.innerHTML = Array.from({ length: WIZ_STEPS }, (_, i) =>
+            `<div class="wiz-dot ${i < n ? 'done' : i === n ? 'current' : ''}"></div>`).join('');
+    }
+    if (n === WIZ_STEPS - 1) _wizRenderReview();
+    window.agentWizardValidate();
+}
+window.agentWizardBack = () => _wizShow(Math.max(0, _wiz.step - 1));
+window.agentWizardNext = () => _wizShow(Math.min(WIZ_STEPS - 1, _wiz.step + 1));
+
+function _wizRenderCharacters() {
+    const box = document.getElementById('wizCharacters'); if (!box) return;
+    box.innerHTML = Object.entries(AGENT_CHARACTERS || {}).map(([k, c]) =>
+        `<div class="wiz-card" data-ch="${escapeHtml(k)}" onclick="window.agentWizardPickCharacter('${escapeHtml(k)}')">
+           <div class="wiz-card-t">${escapeHtml(c.label || k)}</div>
+           <div class="wiz-card-d">${escapeHtml(String(c.voice || '').split('.')[0])}</div>
+         </div>`).join('');
+}
+window.agentWizardPickCharacter = function (k) {
+    _wiz.character = k;
+    document.querySelectorAll('#wizCharacters .wiz-card').forEach((el) =>
+        el.classList.toggle('sel', el.dataset.ch === k));
+    window.agentWizardValidate();
+};
+
+function _wizRenderProviders() {
+    const sel = document.getElementById('wizProvider'); if (!sel) return;
+    sel.innerHTML = Object.entries(AGENT_PROVIDERS || {}).map(([k, p]) =>
+        `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`).join('');
+    _wiz.provider = sel.value;
+}
+window.agentWizardProviderChange = function () {
+    _wiz.provider = document.getElementById('wizProvider')?.value || '';
+    window.agentWizardValidate();
+};
+window.agentWizardToggle = function (which) {
+    _wiz[which] = !_wiz[which];
+    const el = document.getElementById(which === 'dms' ? 'wizCardDms' : 'wizCardWallet');
+    el?.classList.toggle('sel', _wiz[which]);
+    const cap = document.getElementById('wizMaxXnt');
+    if (cap) cap.style.display = _wiz.wallet ? 'block' : 'none';
+};
+
+window.agentWizardValidate = function () {
+    const name = document.getElementById('wizName')?.value.trim();
+    const key  = document.getElementById('wizApiKey')?.value.trim();
+    const base = document.getElementById('wizBaseUrl')?.value.trim();
+    const set = (id, ok) => { const b = document.getElementById(id); if (b) b.disabled = !ok; };
+    set('wizNext0', !!name);
+    set('wizNext1', !!_wiz.character);
+    // A local endpoint needs no key — that's the whole point of self-hosting.
+    set('wizNext2', !!(key || base));
+};
+
+function _wizRenderReview() {
+    const box = document.getElementById('wizReview'); if (!box) return;
+    const row = (k, v) => `<div class="wiz-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(String(v))}</span></div>`;
+    const prov = (AGENT_PROVIDERS || {})[_wiz.provider];
+    const ch = (AGENT_CHARACTERS || {})[_wiz.character];
+    box.innerHTML =
+        row('Name', document.getElementById('wizName')?.value.trim() || '—')
+      + row('Personality', ch?.label || _wiz.character || '—')
+      + row('Model', prov?.label || _wiz.provider || '—')
+      + row('Public DMs', _wiz.dms ? 'Anyone can DM' : 'Owner only')
+      + row('Wallet & trading', _wiz.wallet ? 'Enabled' : 'Disabled')
+      + row('Identity', 'ML-KEM-768 + ML-DSA-65, anchored on X1');
+}
+
+window.agentWizardSubmit = async function () {
+    const btn = document.getElementById('wizCreate');
+    const name = document.getElementById('wizName')?.value.trim();
+    if (!name) { _wizShow(0); return; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+    try {
+        const { config } = await _getAgentManager().create({
+            name,
+            character: _wiz.character,
+            provider: _wiz.provider,
+            apiKey: document.getElementById('wizApiKey')?.value.trim() || '',
+            baseUrl: document.getElementById('wizBaseUrl')?.value.trim() || '',
+            allowSigning: _wiz.wallet,
+            allowPublicDms: _wiz.dms,
+            maxXntPerTx: Number(document.getElementById('wizMaxXnt')?.value) || 1,
+        });
+        showToast(`${config.name} is online`, 'success');
+        window.agentWizardCancel();
+        renderAgentsList();
+    } catch (e) {
+        showToast('Could not create agent: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Create Agent'; }
+    }
 };
