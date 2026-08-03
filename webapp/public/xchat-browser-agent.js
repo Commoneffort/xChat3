@@ -942,8 +942,8 @@ export class BrowserAgent {
             try {
                 const { mlDsaPubKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
                 const pq = await anchorPqSigningKey({
-                    rpcUrl: this._rpcUrl(), keypair: feePayer,
-                    contactId: b58decode(this.contactId), mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
+                    rpcUrl, keypair: feePayer,
+                    contactId: b58decode(this.contactId), mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3: w3,
                 });
                 this.log(pq.alreadyAnchored ? `ML-DSA key already anchored (${pq.pda})`
                                             : `ML-DSA key anchored on-chain — ${pq.pda}`);

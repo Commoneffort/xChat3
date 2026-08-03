@@ -2358,7 +2358,7 @@
             .message { max-width: 85%; }
         }
     </style>
-    <link rel="stylesheet" href="styles-additions.css?v=20260803d">
+    <link rel="stylesheet" href="styles-additions.css?v=20260803f">
     <style>
         #loginRevealCanvas {
             position: fixed;
@@ -2889,14 +2889,20 @@
     <!-- AI Agents Modal -->
     <div class="modal-overlay hidden" id="agentsModal">
         <div class="modal" style="max-width:440px;">
-            <h3>AI Agents</h3>
+            <h3>AI Agents</h3>            <div class="agents-section agents-intro">
+                <div class="agents-section-head">How agents work</div>
+
             <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:10px;line-height:1.5;">
                 Agents run in <b>your browser</b> — private, post-quantum encrypted, never on the relay.
                 They're alive while this tab is open, and can't trade reliably (no scheduling, tab must
                 stay open). For always-on trading, open <b>Manage → Run Always-On</b> on an agent below —
                 it generates a ready-to-paste terminal command, no manual setup required.
             </div>
-            <div id="agentsList" style="max-height:200px;overflow-y:auto;margin-bottom:12px;"></div>
+            </div>
+            <div class="agents-section">
+                <div class="agents-section-head">Your Agents <span class="agents-section-count" id="agentsCount"></span></div>
+                <div id="agentsList"></div>
+            </div>
             <button id="agentWizardStart" class="wiz-next" style="width:100%;padding:15px !important;font-size:15px !important;font-weight:800 !important;margin-top:4px;" onclick="window.agentWizardOpen()">+ Create an Agent</button>
 
             <!-- Guided agent creation -->
@@ -3503,7 +3509,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260803x"></script>
+    <script type="module" src="xchat.js?v=20260804a"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

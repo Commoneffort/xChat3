@@ -1942,3 +1942,51 @@ a.msg-link:hover { opacity: 0.8; }
 .wiz-row span:first-child { color: rgba(255,255,255,0.44) !important; }
 .wiz-row span:last-child { color: #fff !important; font-weight: 700 !important; text-align: right; word-break: break-word; }
 @media (max-width: 600px) { .wiz-title { font-size: 22px !important; } #agentWizard input, #agentWizard select { font-size: 16px !important; } }
+
+/* Wizard takes over the modal, so the modal must be able to scroll on short screens.
+   Measured 751px tall at the personality step — that overflows a 700px viewport. */
+#agentsModal .modal:has(#agentWizard:not(.hidden)) {
+    max-height: 92vh !important;
+    overflow-y: auto !important;
+}
+/* Tighter personality grid so 6 cards don't dominate the step. */
+#wizCharacters { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; }
+#wizCharacters .wiz-card { padding: 12px 12px; }
+#wizCharacters .wiz-card-d { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+@media (max-height: 780px) {
+    .wiz-title { font-size: 22px !important; margin-bottom: 5px !important; }
+    .wiz-sub { font-size: 13px !important; margin-bottom: 15px !important; }
+    .wiz-progress { margin-bottom: 14px; }
+    .wiz-nav { margin-top: 18px; }
+    #agentWizard input, #agentWizard select { padding: 13px 15px !important; font-size: 15.5px !important; }
+}
+
+/* ── Agents modal: distinguishable sections, bounded height ───────────────── */
+/* The list grew unbounded — with several agents the modal ran off screen. */
+#agentsModal .modal { max-height: 88vh; overflow-y: auto; }
+#agentsList { max-height: 40vh !important; overflow-y: auto !important; padding-right: 4px; }
+
+/* Sections were visually monotone — same tone, same spacing, nothing to
+   separate "what this is" from "your agents" from "create one". */
+.agents-section {
+    border: 1px solid rgba(0,255,255,0.14);
+    background: rgba(0,255,255,0.022);
+    padding: 13px 14px;
+    margin-bottom: 12px;
+}
+.agents-section-head {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 10.5px; letter-spacing: .2em; text-transform: uppercase;
+    color: rgba(0,255,255,0.72) !important;
+    margin-bottom: 10px; padding-bottom: 8px;
+    border-bottom: 1px solid rgba(0,255,255,0.12);
+}
+.agents-section-head::before {
+    content: ''; width: 3px; height: 12px; background: var(--green);
+    box-shadow: 0 0 8px var(--green); flex-shrink: 0;
+}
+.agents-section-count {
+    margin-left: auto; font-size: 10px; letter-spacing: .06em;
+    color: rgba(255,255,255,0.42) !important;
+}
+.agents-intro { background: transparent; border-color: rgba(255,255,255,0.09); }

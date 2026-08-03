@@ -26,7 +26,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803c';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803d';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260803a';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -8982,6 +8982,13 @@ window.openAgentsModal = function () {
     renderAgentsList();
     const m = document.getElementById('agentsModal');
     if (m) m.classList.remove('hidden');
+    // The guided wizard markup lives in index.html. xchat.html (the legacy variant)
+    // doesn't have it, and agentCreatePanel is hidden by default to make room for the
+    // wizard — so without this fallback that page would show NEITHER, silently losing
+    // agent creation and the public-DM toggle entirely.
+    const hasWizard = !!document.getElementById('agentWizard');
+    document.getElementById('agentWizardStart')?.classList.toggle('hidden', !hasWizard);
+    document.getElementById('agentCreatePanel')?.classList.toggle('hidden', hasWizard);
     _runLocalLlmDetection();
 };
 window.closeAgentsModal = function () {
@@ -8993,6 +9000,8 @@ function renderAgentsList() {
     if (!el) return;
     const mgr = _getAgentManager();
     const list = mgr.list();
+    const countEl = document.getElementById('agentsCount');
+    if (countEl) countEl.textContent = list.length ? `${list.length} agent${list.length === 1 ? '' : 's'}` : '';
     if (!list.length) { el.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No agents yet. Create one below.</div>'; return; }
     el.innerHTML = list.map((a) => {
         const running = mgr.isRunning(a.contactId);
@@ -9528,6 +9537,9 @@ window.agentWizardOpen = function () {
     Object.assign(_wiz, { step: 0, character: '', provider: '', dms: false, wallet: false });
     document.getElementById('agentWizardStart')?.classList.add('hidden');
     document.getElementById('agentWizard')?.classList.remove('hidden');
+    // Take over the whole modal. Leaving the title, blurb and agent list stacked above
+    // meant the personality step (6 cards) ran off the bottom of the screen.
+    _wizChrome(false);
     ['wizName', 'wizApiKey', 'wizBaseUrl', 'wizMaxXnt'].forEach((id) => {
         const el = document.getElementById(id); if (el) el.value = '';
     });
@@ -9539,7 +9551,19 @@ window.agentWizardOpen = function () {
 window.agentWizardCancel = function () {
     document.getElementById('agentWizard')?.classList.add('hidden');
     document.getElementById('agentWizardStart')?.classList.remove('hidden');
+    _wizChrome(true);
 };
+
+// Show/hide everything in the agents modal that isn't the wizard.
+function _wizChrome(show) {
+    const modal = document.querySelector('#agentsModal .modal');
+    if (!modal) return;
+    for (const el of modal.children) {
+        if (el.id === 'agentWizard') continue;
+        el.classList.toggle('hidden', !show);
+    }
+    if (!show) document.getElementById('agentWizard')?.classList.remove('hidden');
+}
 
 function _wizShow(n) {
     _wiz.step = n;
