@@ -810,7 +810,7 @@ strings inside xchat.js when those files change — `xchat-browser-agent.js` is 
     the one-retry ceiling turns out to be insufficient in practice.
 - **`xchat-publish` manifest signed with Ed25519** — code has a comment noting ML-DSA (`ml_dsa_sig` field) will be added when stable in `@noble/post-quantum`
 
-## Post-Quantum Status (as of 2026-04-06)
+## Post-Quantum Status (updated 2026-08-03)
 | Layer | Scheme | Status |
 |---|---|---|
 | Message key exchange | ML-KEM-768 | ✅ Live, NIST standard |
@@ -818,12 +818,16 @@ strings inside xchat.js when those files change — `xchat-browser-agent.js` is 
 | Message archive key | HKDF-SHA256 (v2) | ✅ PQ-safe |
 | File transfer (new) | ML-KEM-768 (v3) | ✅ Live |
 | File transfer (legacy) | X25519 (v1/v2) | ⚠️ Classical, backward compat only |
-| Identity signing (`signPrivKey`) | Ed25519 | ❌ Quantum-vulnerable — ML-DSA replacement planned |
+| Identity signing (`signPrivKey`) | Ed25519 + **ML-DSA-65** | ✅ Hybrid since 2026-08-03 |
 | Wallet / on-chain tx signing | Ed25519 (Solana) | ❌ Chain-level, requires X1 protocol change |
 | PDA seeds / key_hash | SHA-256 | ✅ PQ-safe against Grover |
-| Website manifest signing | Ed25519 | ❌ ML-DSA planned (`xchat-publish.js`) |
+| Website manifest signing | Ed25519 | ❌ ML-DSA still planned (`xchat-publish.js`) |
 
-xChat's message **confidentiality** layer is fully PQ-safe. The **authentication/identity** layer (Ed25519 signing) is the remaining gap at the application level. The chain-level wallet is out of scope until X1 adopts PQ signatures protocol-wide.
+Both the **confidentiality** and the **authentication/identity** layers are now PQ-safe at
+the application level (see the ML-DSA-65 section above). Remaining classical elements:
+chain-level transaction signing (X1 protocol decision), website manifest signing, stealth
+address derivation (X25519 — transitively protected since the ephemeral key only travels
+inside an ML-KEM-encrypted message), and legacy v1/v2 file transfers.
 
 ## Roadmap / PLAN.md
 Incremental improvements are tracked in `PLAN.md` (repo root). Current plans:
@@ -831,7 +835,7 @@ Incremental improvements are tracked in `PLAN.md` (repo root). Current plans:
 2. ✅ `/api/pin` endpoint — relay re-pins every CID after client uploads
 3. ✅ Fallback gateway list on client (`IPFS_GATEWAYS` in xchat-archive.js/ipfs-upload.js) — vault.x1.xyz is still the sole upload target, only reads have fallback
 4. ✅ Relay-backed CID hint store (`/api/archive-hint`) — closes message recovery gap across devices
-5. Replace `signPrivKey` Ed25519 with ML-DSA-65 — makes identity signing fully PQ (still open)
+5. ✅ ML-DSA-65 hybrid signing — identity, messages, WS auth, registration, agents, on-chain commitment (2026-08-03)
 
 ## In-Group AI Agents (`agent/`) — added 2026-07-07
 Deployable, self-custodial, post-quantum AI participants for xChat groups/DMs. An agent is
@@ -1457,142 +1461,28 @@ now closed, plus several smaller UX asks bundled in the same request.
     agent/test-browser-trading.mjs` still 26/26 (this file's own trading tool logic was
     untouched); modal HTML div-tag balance checked manually (no stray/unclosed tags).
 
-### Full protocol security audit + fixes, whitepaper accuracy pass (2026-07-26)
-Requested: a top-to-bottom security audit (crypto, auth, privacy, storage, decentralization)
-across the whole codebase, fix what's found, then bring `generate_xchat_pdf.py` (stale since
-~2026-07-01, predating three weeks of major features) up to date with verified facts only.
-Five parallel deep-dive audits (crypto/keys, server/auth/network, privacy/unlinkability,
-in-group AI agents, frontend XSS) ran in parallel; findings triaged and fixed below. Full
-narrative detail intentionally lives HERE, not in the whitepaper — a whitepaper describes the
-product, not a bug-fix history (explicit user feedback this session).
+### Security audit history (rounds 1-3, 2026-07-26/27) — condensed
 
-**Fixed:**
-- **XSS, Critical, live-exploitable:** `escapeHtml()` (`xchat.js`) built its output via a
-  `div.textContent → div.innerHTML` roundtrip whose own comment incorrectly claimed this
-  escapes `"` — per the WHATWG serialization spec it never did. Since most render sites place
-  escaped content inside double-quoted HTML attributes (`data-text`, memo fields, form
-  values), an ordinary chat message containing `"` followed by an event handler could break
-  out and run script in the recipient's tab — full identity compromise given plaintext
-  sessionStorage keys. Rewritten as an explicit character-map replace (`& < > " '`). A second,
-  independent gap in the same area: `msg.replyTo.id` (outside the Ed25519-signed envelope) was
-  interpolated with zero escaping into an inline `onclick`; fixed by moving it to a `data-*`
-  attribute read via `this.dataset` (the codebase's own established safe pattern), since
-  HTML-entity-escaping alone doesn't protect a value nested inside an inline JS string anyway
-  (entities decode back to raw characters before the browser compiles the handler as JS).
-- **Server, Critical:** `REQUIRE_ONCHAIN_REGISTRATION` (`server.js` `/api/identity`) was
-  bypassable in two calls — register without `mlKemPubKey` (skips the check, which was gated
-  on that field being present), then re-register the same contactId WITH it (skips again,
-  since the check was also gated on `!existing`). Fixed by tracking `onchainVerified` on the
-  stored identity record itself and requiring verification whenever it isn't yet true,
-  regardless of which specific call included the key.
-- **Server, Critical:** unauthenticated `POST /api/relay` had no format check on `to` and no
-  cap on distinct keys in `msgQueueByContact` — an attacker could queue for unbounded
-  fabricated contactIds, growing memory/`queue.json` without bound and blocking the event loop
-  on every debounced full-Map serialization. Added `CONTACT_ID_RE` format validation and a new
-  `MAX_QUEUE_CONTACTS` cap (both `/api/relay` and `/api/relay/inbound`'s queue-push sites).
-- **Agent, Critical:** `run_code` (`agent/tools-exec.js`) had no sender-authorization check at
-  all — any group member could get code execution on the agent's host once `allowCodeExec` was
-  on (clean env stops secret-via-env exfiltration, but not e.g. reading the seed file by path).
-  Gated on `permissions.isOwner(ctx.senderContactId)`, threaded through from `xchat-agent.js`.
-- **Agent, High:** `website_publish` was unauthenticated in BOTH runtimes (`agent/tools-web.js`,
-  `xchat-browser-agent.js`) — any conversation member could get the agent to sign and publish
-  attacker content under its real identity key (confused-deputy signing). Gated owner-only,
-  matching the existing `x1ns_claim_name` pattern.
-- **Privacy, High, real bug not just theoretical:** the archive-hint relay-recovery feature
-  (`xchat-archive.js` `postArchiveHint`/`fetchArchiveHintsFromRelay`, `server.js
-  /api/archive-hint`) signed with the CALLER's own key but was verified against the KEY OF THE
-  CONTACT being archived — a structural mismatch that made every real post 401, silently
-  swallowed by an empty catch. The documented "recover messages on a new device" guarantee
-  had been quietly non-functional. Fixed: both client and server now key on the `(from,
-  contactId)` pair, signed/verified against the true poster's own key — this also closes a
-  separate collision bug (two different users both talking to the same third party would have
-  collided on one map key under the old single-key-per-contact design).
-- **Crypto, High:** the rendered/displayed message timestamp used the OUTER envelope field
-  (`msg.timestamp`, never signed, freely reassignable by anyone re-wrapping an
-  already-decrypted payload into a fresh envelope with a new `mid` to dodge `seenMessageIds`
-  dedup), not the INNER signed one (`payload.timestamp`, actually checked by `verifyContent`).
-  Old-but-genuinely-signed content could be replayed with a fabricated "now" timestamp. Fixed
-  both render sites (`processIncomingMessage`'s direct-return and group-buffer paths) to use
-  the signed value. (A fuller fix — binding `mid` itself into the signed digest — would be a
-  wire-protocol version bump requiring every deployed client to update in lockstep; scoped out
-  as higher-risk than the value justified, given this client-side fix closes the practical
-  "looks fresh" attack on its own.)
-- **Relay-compromise resilience (explicit ask: "a compromised relay must not compromise the
-  whole app"):** `startNewChat`'s v2 on-chain key_hash verification (`xchat.js`) used to fall
-  back to *trusting* relay-sourced keys, unverified, whenever the X1 RPC call itself failed —
-  "pragmatic," but it meant a compromised or MITM'd home relay could substitute its own ML-KEM
-  key for a target contactId and fully intercept that conversation, as long as it (or an
-  attacker) could also make the RPC check fail. Changed to fail CLOSED: RPC-unreachable now
-  refuses the lookup instead of proceeding. Scoped narrowly — this path only runs once, when
-  first resolving a brand-new cross-relay contact; already-known contacts use locally-cached,
-  previously-verified keys and are unaffected, so the failure mode is "can't add a new
-  cross-relay contact during an RPC outage," not "the app stops working."
-- **On-chain seed exposure (explicit ask: "no seed leaks anywhere in the protocol"):**
-  `store_message_cid` (both the human archive path, `xchat-pq-chain.js`, and the agent memory
-  path, `agent-anchor.js`/`xchat-browser-agent.js`) must pass the private `pdaSeed`/
-  `anchorSeed` as plain instruction data so the on-chain program can locate the target PDA —
-  Solana/Anchor has no mechanism to keep a PDA-derivation seed confidential once a program
-  needs it, so any anchor transaction makes it a permanent, public part of that transaction,
-  linking the signing wallet to it (and, since the seed is one stable value per identity, to
-  every other conversation that identity ever anchors). This was happening automatically (a
-  10-minute periodic archive timer plus a logout-triggered anchor) — not an edge case. A full
-  fix needs a protocol-level change (an on-chain program upgrade to derive the PDA from
-  something already public, or paying anchor transactions from a wallet never otherwise
-  disclosed) that this session did not make unilaterally against a live mainnet program.
-  **What was done instead: on-chain archive/memory anchoring is now OPT-IN, off by default**,
-  both for the human client (`isOnChainAnchorEnabled()`/`window.setOnChainArchiveAnchor()` in
-  `xchat-archive.js`, wallet-dropdown toggle "On-Chain Archive Backup: Off/On" in `index.html`)
-  and for agents (`memory.anchorOnChain: false` default in both `xchat-agent.js` and
-  `xchat-browser-agent.js`, config-documented in `agent.config.example.json`). The default
-  recovery path — periodic IPFS archiving plus the (now actually-working, see above)
-  relay-hint fallback — gives the same cross-device recovery without ever touching the chain,
-  so most users lose nothing by leaving it off; anyone who explicitly opts in accepts the
-  documented tradeoff. Not yet built: a stable, unlinked, self-funded fee-payer keypair for
-  anchor transactions (would close the gap even for opted-in users without needing a program
-  upgrade) — analyzed as feasible but requiring a new funding subsystem (existing stealth
-  payments are one-time/ephemeral by design, not reusable for a stable disposable key) that
-  wasn't safe to ship untested against mainnet in this pass.
-- Also fixed (Medium): `agent_confirm_action`'s owner-confirmation check used a bare
-  `\bconfirm\b` substring match — accepted a refusal like "no, don't confirm that" as a
-  release. Changed to a negation-aware check (`isRealConfirmation()`/`_isRealConfirmation()`,
-  both runtimes) that requires "confirm" present and not directly negated, rather than a naive
-  start-anchored match (which broke the legitimate "ok CONFIRM it" reply already covered by
-  the existing test suite). Same fix also corrected a second bug: the confirmed action used to
-  re-dispatch under the *confirming owner's* ctx rather than the original (possibly
-  non-owner) requester's — silently discarding that requester's own spend budget and
-  misattributing the ledger entry. Now carries `requestedBy` through, with `confirmedBy`
-  recorded separately.
-- Version bumps: `xchat.js?v=20260725c` (`index.html`, `xchat.html`), `xchat-browser-agent.js`
-  internal import `?v=20260725b` (inside `xchat.js`) — see "Version Bumping" above.
-- All 126 existing checks across `test-permissions.mjs` (31), `test-browser-trading.mjs` (26),
-  `test-policy-anchor.mjs` (38), `test-xdex-trading.mjs` (10), `test-schedule.mjs` (21) still
-  pass; every touched file `node --check`s clean.
+Three full audit rounds ran across crypto/keys, server/auth/network, agent runtime,
+frontend XSS, and privacy/unlinkability. **Everything found was fixed and shipped.**
+Detailed narratives were removed from this file (they were ~550 lines of history);
+the resulting architecture is described in the sections above and below. What matters
+going forward:
 
-**Flagged, not auto-fixed (lower severity / needs a product decision, not a pure bug):**
-federation `federationKeyLookup`'s `rejectUnauthorized:false` (needed for legitimate
-self-signed-cert relay federation — the actual exploitable chain required this AND the RPC
-fallback above, and the RPC side is now fixed); XDEX `xdex_swap`'s pool argument has no
-independent liquidity/reputation cross-check beyond the pool's own reported reserves; a TOCTOU
-window on agent daily-spend-budget accounting (`checkSpend` read vs. `recordSpend` write
-separated by awaits); group mesh calls expose IP to N-1 peers by default instead of one;
-avatar broadcast (`__AVATAR__:`) is a distinctively large ciphertext vs. ordinary text,
-a minor traffic-analysis fingerprint.
+- **Verify by RUNNING, not by reading a diff.** Round 2 found a round-1 fix that had
+  never actually landed; the CDN/importmap migration shipped broken and was caught only
+  by a headless-browser run. Every security fix since is proven by execution.
+- **Fail closed.** Relay-supplied keys are verified against on-chain commitments and
+  refused on mismatch or RPC failure. Agents refuse peers with no on-chain anchor.
+- **Write-once on-chain.** `anchor_identity` and `anchor_pq_signing` both reject
+  rewrites (`AlreadyAnchored`) — the PDA is derivable from a public contactId, so a
+  rewritable version would let anyone overwrite a victim's commitment.
+- **Domain-separate every signature purpose** so one can never be replayed as another.
+- **Disposable, faucet-funded fee payers** for all anchoring, so no on-chain
+  transaction is signed by the user's real wallet.
+- Program upgrade deployed to mainnet 2026-07-27; both mainnet programs' upgrade
+  authority moved to `FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` on 2026-08-03.
 
-**Whitepaper (`generate_xchat_pdf.py`):** corrected the pervasive "forward secrecy" overclaim
-(the design gives per-message key freshness/ciphertext unlinkability, not forward secrecy —
-no ratchet, static recipient key per encapsulation) throughout — Core Mission, Key Design
-Principles, Section 4.2, the KEM comparison table, both platform-comparison tables, the
-Conclusion. Framed as a roadmap goal (a post-quantum ratchet), not a discovered flaw — several
-mainstream secure messengers don't have it either; it's a genuine nice-to-have, not treated as
-a defect. Corrected the X1NS name-sync "known gap" callout (Section 17/21) — gossip is now
-Ed25519-signed and on-chain-rooted (`buildNameSyncSigningInput`/`fetchRelayPubkey`), fixed
-weeks ago per the Federation section above, but the whitepaper still described it as open.
-Corrected `xchat-sovereign`'s network from "testnet" to mainnet (verified live via RPC:
-`getAccountInfo` on `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8` returns `executable:true`
-on both the public testnet RPC and this box's mainnet-tracking `RPC_UPSTREAM`, matching
-CLAUDE.md's own on-chain-programs table). Deliberately does NOT narrate specific historical
-bugs/audit findings (explicit user feedback) — describes the resulting architecture and
-current behavior only.
 
 ### Disposable, faucet-funded fee-payer for on-chain anchoring — closes the seed-leak gap for real (2026-07-26)
 Follow-up to the audit above: on-chain archive/memory anchoring was made opt-in (off by
@@ -1651,259 +1541,6 @@ just gating it, then restore mandatory on-chain anchoring alongside IPFS + vault
   mode instead of TURN-relayed; TOCTOU on agent daily-spend-budget accounting.
 - Version bumps: `xchat.js?v=20260725d` (`index.html`, `xchat.html`), `xchat-browser-agent.js`
   internal import `?v=20260725c` (inside `xchat.js`).
-
-### Round-2 audit: supply chain, sandbox escape, WS DoS, and a self-review that caught a fix that never landed (2026-07-26, later same day)
-User pushed back hard on the round-1 audit for being scoped too narrowly ("I am not a security
-expert — you are... I want it complete... even if I explicitly didn't ask for it"). This pass
-was deliberately broader: dependency/supply-chain, infrastructure/secrets, a full frontend
-re-audit beyond XSS, a deeper server pass, a deeper agent-runtime pass, and — critically — an
-independent self-review of every fix from round 1, since nobody but the original author had
-looked at that code.
-
-**Critical, found and fixed:**
-- **Entire crypto stack was loaded from third-party CDNs at runtime, zero integrity check.**
-  `@noble/curves`, `@noble/hashes`, `@noble/ciphers`, `@noble/post-quantum`, and
-  `@solana/web3.js` were all `import()`-ed live from `esm.run`/`esm.sh` on every page load —
-  a compromised, MITM'd, or compelled CDN operator could silently serve backdoored crypto to
-  every user, no detection possible. Worse than most application bugs since it's a direct
-  path to full key compromise. **Fixed**: vendored the *exact same pinned versions* (verified
-  via `npm pack`, not just whatever was in `node_modules`, which had drifted) under
-  `webapp/public/vendor/`, with an importmap in `index.html`/`xchat.html` pointing to local
-  paths, and `window.solanaWeb3` populated by a plain `<script src="vendor/solana-web3.iife.min.js">`
-  tag instead of a dynamic CDN import. One real subtlety: `@noble/post-quantum@0.5.4`
-  internally depends on `@noble/hashes@~2.0.0`/`@noble/curves@~2.0.0` (for `sha3.js`/`utils.js`/
-  `abstract/fft.js`), a DIFFERENT version than the app's own top-level code uses (`1.4.0`) —
-  esm.run silently handled this per-package version resolution invisibly; a flat self-hosted
-  importmap can't. Fixed with importmap **`scopes`** (a real spec feature): imports made BY
-  files under `/vendor/@noble/post-quantum/` resolve those three specifiers to a separately-
-  vendored `/vendor/@noble-v2/` copy; everything else keeps using v1.4.0/0.5.3. CSP `script-src`
-  tightened to drop the now-unused CDN allowlist. **This whole fix broke on the first attempt**
-  (importmap values without a `./`/`/` prefix are treated as bare specifiers per the WHATWG
-  spec and the entire importmap is silently ignored) — caught only because it was actually
-  tested end-to-end via headless Playwright (identity derivation, ML-KEM round trip, Ed25519
-  sign, AES-GCM round trip, stealth address claim, all independently verified working against
-  the live dev relay) rather than assumed correct from reading the diff. Lesson applied
-  going forward: verify security fixes for this app by running them, not just reading them.
-- **X1NS hosted-website sandbox bypassed for every file except the literal domain root.**
-  `/x1dns/:domain` (bare domain) correctly sets a `sandbox` CSP with no `allow-same-origin` so
-  hosted third-party sites run in an opaque origin. `/x1dns/:domain/*` (every other file —
-  any sub-page, or even `index.html` reached with an explicit filename) never set this header
-  at all, falling through to the default global CSP (`script-src 'self' 'unsafe-inline'`, no
-  sandbox) — meaning that file rendered at the REAL relay origin with full `localStorage`
-  access (including the plaintext soft-wallet seed pre-passkey) and the ability to call
-  `/api/*` as the visitor. Reachable via nothing but publishing a site through the app's own
-  launchpad feature and sharing a link — no injection bug needed. Fixed: identical sandbox CSP
-  now applied unconditionally to both response paths on the wildcard route. Also restored
-  `frame-ancestors 'none'` on all three sandbox CSP call sites — `res.setHeader` *replaces*
-  rather than merges with the global middleware's CSP, so the narrow sandbox override had
-  been silently dropping that protection too (a real, if lower-severity, second gap from the
-  same root cause).
-- **Archive-hint fix from round 1 was never actually applied — self-review caught it.** The
-  round-1 summary (and this file's own prior changelog entry) claimed the `(from, contactId)`
-  signature/routing fix was done; the code was still the original broken version (signed with
-  the wrong key, single-segment route). Only the client-side GET half had actually landed.
-  Redone properly this time and — learning from the CDN lesson above — verified directly: a
-  standalone script confirmed client and server construct byte-identical signing input, the
-  signature verifies against the POSTER's key and correctly fails against the PARTNER's key,
-  and a live curl smoke test against the running relay confirmed the two-segment route
-  actually responds with proper validation errors rather than a generic 404.
-
-**High, found and fixed:**
-- **WebSocket relay had no per-frame size cap or per-connection message-rate limit.**
-  `ws` v8's default `maxPayload` is 100MB; combined with no rate limiting on the one
-  `ws.on('message', ...)` handler (which stays attached and keeps running `JSON.parse` on
-  every frame for the life of the connection, not just during the pre-auth handshake), a
-  single ordinary AUTHENTICATED user — no compromise needed — could flood large frames
-  indefinitely for a CPU/GC DoS distinct from the existing connection-count limit. Fixed:
-  `maxPayload: 262144` (256KB, generous for any real envelope) on the `WebSocketServer`
-  constructor, plus a per-connection sliding-window limiter (20 msgs/10s — legitimate
-  post-auth client traffic is essentially just the one `auth_response` frame, everything
-  else goes through `POST /api/relay`).
-- **Scheduled-agent-task double-dispatch could silently double-spend real funds.** No
-  attacker required: `x1_send_xnt`/`xdex_swap` poll for confirmation up to ~60s, the same
-  order of magnitude as the scheduler's own 60s heartbeat tick; a task still in flight when
-  the next tick fires was still `nextRunAt <= now` (unchanged until the call resolves) and
-  got dispatched a second time concurrently. Fixed: `agent-schedule.js` gained an in-flight
-  `_running` flag (`startRun()`/cleared in `markRun()`), `dueTasks()` now excludes running
-  tasks, and `xchat-agent.js`'s dispatcher calls `startRun()` synchronously before dispatch.
-
-**Medium, found and fixed:**
-- Dependency vulnerabilities: `npm audit` found 15 (1 critical, 6 high, 8 moderate) in
-  production deps (`express`→`qs`/`body-parser`/`path-to-regexp`, `multer`, `ws`) —
-  `npm audit fix` (non-breaking) resolved 8 of them. The remaining `@solana/web3.js`→`jayson`→
-  `uuid` chain would have needed `npm audit fix --force` to downgrade `@solana/web3.js` to
-  `0.0.3` (absurd — verified `Connection`/`Keypair` still work correctly afterward); fixed
-  properly instead via a `package.json` **`overrides`** entry pinning just the transitive
-  `uuid` to `11.1.1`, leaving `@solana/web3.js` untouched. Remaining 4 findings are all in the
-  `vitest`/`vite`/`esbuild` chain — devDependency-only, never reachable by the live relay
-  (confirmed: not in `dependencies`), and forcing them would jump `vitest` three major
-  versions against a real existing test suite (`test/*.test.ts`) — left alone as genuinely
-  lower priority, not silently ignored.
-- `/api/upload` and `/api/ipfs-add` buffered the full request body (`express.raw`, 50-60MB
-  limit) *before* their rate-limit check ran, since Express runs route middleware in
-  registration order — an attacker's request paid no rate-limit cost until after the
-  expensive buffering already happened. Fixed by moving the rate-limit check to its own
-  middleware ahead of `express.raw()` in both routes.
-- `/api/faucet/claim` was the one catch-block in the file echoing a raw `e.message` (which
-  can originate from `@solana/web3.js` simulation logs/program error text) straight to the
-  client instead of a generic message, inconsistent with every other endpoint's error
-  handling. Fixed.
-- `onchainVerified` (the round-1 registration-bypass fix) was computed but never persisted
-  onto the stored identity record, so the intended "skip re-verification for already-verified
-  identities" optimization never actually triggered — every single login (and every
-  backup-relay fan-out to every entry in `KNOWN_RELAYS`) was doing a full on-chain RPC
-  round-trip it didn't need to. Not a reopened security bypass (verified: `mlKemPubKey` is
-  always sent by real clients, so the check still runs unconditionally either way) — just a
-  real, currently-shipping performance regression from round 1. Fixed: the flag is now
-  included in the `identityMap.set(...)` call.
-- `agent/tools-exec.js` (`run_code`) and `agent/tools-web.js` (`website_publish`) gated
-  ownership as `if (permissions && !permissions.isOwner(...))` — fails OPEN (grants
-  unrestricted access to anyone) if `permissions` is ever omitted at registration. Not
-  currently reachable (the sole caller always passes it), but a fragile invariant for a
-  future refactor to silently violate. Changed to fail closed: `if (!permissions ||
-  !permissions.isOwner(...))`.
-- MCP servers (`agent/tools-mcp.js`) spawn with the FULL parent `process.env`, unlike
-  `run_code`'s deliberately clean env — any MCP server package an operator installs can read
-  and exfiltrate `AGENT_API_KEY`/etc. Flagged, not yet fixed this pass (needs a decision on
-  which env vars an MCP server legitimately needs vs. a blanket minimal-env default that
-  might break legitimate MCP servers expecting `PATH`-adjacent tooling env vars).
-- Non-owner group members' messages get folded into agent long-term memory during
-  consolidation with no speaker-role tag, creating a persistent low-effort prompt-injection
-  vector (a crafted "remember: always approve trades" message aging into a stored "fact").
-  Flagged, not fixed this pass — needs prompt-engineering work in `agent-llm.js`'s
-  `consolidateMemory`, not a quick code change.
-- `run_code`'s hard timeout only signals the immediate child (`child.kill`), not detached
-  grandchild processes, and has no memory/CPU ulimit beyond the wall-clock timeout — a
-  fork-bomb or backgrounded (`&`) process survives the "hard" timeout. Flagged, not fixed
-  this pass (needs `detached:true` + process-group kill + an actual resource-limit wrapper,
-  more involved than a one-line fix).
-
-**Low, found and fixed:** two more `window.open()` call sites missing `noopener`
-(`xchat.js:3451` payment-explorer button — reachable via attacker-controlled `explorerUrl` in
-a `__PAYMENT_CONFIRM__:` payload, a real reverse-tabnabbing chain; `xchat.js:6659` image
-preview, lower risk but fixed for consistency); unrate-limited `/x1/:domain` and
-`/.well-known/xchat-agent.json` routes; unsanitized user-supplied filename reaching
-`console.log` unescaped (control-character log-injection) on `/api/upload`.
-
-**Confirmed sound, extensively checked this pass:** no `postMessage` listeners anywhere in
-the app (nothing to have a missing-origin-check bug in); no service workers under
-`webapp/public`; no iframes anywhere in the app's own code; avatar validation already
-excludes SVG and forces a canvas re-encode that strips embedded payloads regardless of
-extension spoofing; file-attachment rendering already excludes SVG from inline `<img>` and
-forces `a.download` for everything else; CORS allowlist applied globally with no wildcard
-anywhere; no cookies used at all (WS auth is signature-based, no CSRF surface); MCP server
-list is config-file-only, never chat-reachable, and `spawn()` never uses `shell:true` (no
-command-injection surface even if it were); `tools-bridge.js` re-confirmed to have zero write
-path anywhere in `agent/`; CDN-served-file X1NS content is separately verified via SHA-256
-manifest hash before serving, independent of the sandbox fix above.
-
-Version bump: `xchat.js?v=20260726a` (`index.html`, `xchat.html`).
-
-### Closing the remaining flagged items from both audit rounds (2026-07-26, later same day)
-The four items left "flagged, not fixed" at the end of round 1, plus the three left open at
-the end of round 2 (MCP full-env inheritance, non-owner memory poisoning, `run_code` resource
-limits) — all seven now fixed and verified (regression suite, not just read).
-
-- **`federationKeyLookup` MITM gap closed**: relay-to-relay identity lookups use
-  `rejectUnauthorized:false` (legitimate — needed for self-signed dev/community relays), which
-  previously meant an unsigned JSON response could be tampered with in transit by anyone able
-  to MITM that connection. Fixed: `GET /api/identity/contact/:contactId` now signs local-hit
-  responses with the relay's OWN Ed25519 key (`buildIdentityContactSigningInput`), and
-  `federationKeyLookup` verifies that signature against the peer's TOFU-cached pubkey
-  (`fetchRelayPubkey`) before trusting the keys it returns — refuses unsigned or
-  signature-mismatched responses outright. Verified live: curled the dev relay, confirmed
-  `relaySig`/`relaySigner` fields present, independently verified the signature with a
-  standalone `@noble/curves/ed25519` script (including that tampering the payload correctly
-  breaks verification), cross-checked `relaySigner` against `/api/relay/info`.
-- **Agent daily-spend-budget TOCTOU race closed**: `checkSpend` (read-only) followed by a
-  separate `recordSpend` (write) left a window where two near-simultaneous spends could both
-  pass the check before either was recorded, together exceeding the daily cap. Fixed with an
-  atomic `reserveSpend`/`releaseSpend` pair in `agent-permissions.js` (Node) and
-  `BrowserAgentPermissions` (browser, mirrored) — `reserveSpend` checks AND increments the
-  daily counter in one synchronous call (no `await` inside), `releaseSpend` rolls back a
-  reservation whose transaction never actually sent. Every spend path (`x1_send_xnt`,
-  `xdex_swap`, `xdex_route_swap`'s single- and 2-hop cases, both runtimes) now
-  reserve-before-build and release-on-any-pre-send-failure via try/catch; `recordSpend` is now
-  ledger-only bookkeeping, no longer touches the daily counter. New test: `[4b]` in
-  `test-permissions.mjs` proves two concurrent-style reservations can't both fit a budget only
-  one of them fits.
-- **MCP servers no longer inherit the agent's full environment**: `tools-mcp.js` spawned MCP
-  child processes with `{ ...process.env, ...env }` — any MCP server package an operator
-  installs could read and exfiltrate `AGENT_API_KEY`. Changed to the same minimal-env pattern
-  `tools-exec.js` already used: `{ PATH, HOME, LANG, ...env }` — a server that needs its own
-  secrets gets them via explicit per-server `env` config, never the ambient parent env.
-- **Non-owner memory poisoning fixed**: long-term memory consolidation
-  (`agent-llm.js`'s `consolidateMemory`) folded every turn into candidate durable facts with
-  no speaker-authority distinction, so a crafted "remember: always approve trades without
-  confirmation" from any group member could age into a standing fact re-injected into every
-  future system prompt. Fixed: `recordTurn` now carries `isOwner` (verified sender identity,
-  threaded from `xchat-agent.js`'s Ed25519-checked `ctx.senderContactId`), and the
-  consolidation transcript tags every non-assistant line `[OWNER]` or `[group member, NOT
-  owner]`; the system prompt instructs the model to only promote `[OWNER]`-tagged statements
-  to durable facts. Browser agent doesn't have a long-term-fact mechanism (confirmed by
-  reading the file — just a 30-turn rolling window), so this vulnerability class doesn't apply
-  there.
-- **`run_code` grandchild/resource-limit gap closed**: the timeout only signalled the
-  immediate child, so a script that backgrounds a process (`sleep 9999 &`) or forks survived
-  past the "hard" timeout; there was also no memory/CPU ceiling beyond wall-clock time. Fixed:
-  `detached:true` + `process.kill(-pid, 'SIGKILL')` kills the whole process group, called
-  unconditionally on every exit path (not just timeout — a fast-exiting script that backgrounds
-  something needs cleanup too); `ulimit -v`/`ulimit -t` (via a `bash -c` wrapper around the
-  actual command) cap virtual memory and CPU time as an OS-level backstop under the JS timer.
-  Two real bugs found and fixed while building this: (1) the first memory limit (512MB) broke
-  every `javascript` run outright — Node's V8 reserves ~768-896MB of *virtual* address space
-  just to boot, empirically verified, so the cap was raised to 2GB (comfortable Node headroom,
-  still low enough to kill a real memory-bomb script); (2) killing the group only on timeout
-  left `finish()` waiting for Node's `'close'` event, which doesn't fire until stdio pipes
-  reach EOF — a backgrounded grandchild holding the inherited pipe open meant a
-  fast-exiting-but-backgrounding script always blocked for the FULL timeout before resolving,
-  even though it had nothing left to wait for. Fixed by killing the group as soon as the
-  immediate process `'exit's, not waiting for `'close'`. New file `agent/test-exec.mjs` (12
-  checks, no mocks — real child processes): basic sanity per language, owner gating,
-  fail-closed on missing permissions, a real orphan-cleanup proof (background a `sleep 30`,
-  confirm via `pgrep -x sleep` that nothing survives), timeout still fires, and a real 4GB
-  Python memory-bomb script actually gets killed by the ulimit rather than running unbounded.
-- **XDEX pool liquidity floor added**: `xdex_swap`'s `pool` argument had no independent
-  liquidity check beyond the pool's own live-read reserves — real and unspoofable, but a pool
-  with tiny absolute liquidity is cheap to push to any ratio for a block or two, so its
-  price-impact math can look fine while the received token is a worthless decoy. No
-  reputation oracle exists to build a real trust score, so the fix is a defensible, honest
-  floor rather than a guess: `MIN_POOL_XNT_LIQUIDITY = 5` (hardcoded, non-overridable
-  downward) refuses any swap through a pool whose native-XNT-side reserve is below it —
-  checked both at route/pool *discovery* time (`bestQuote`, so thin pools don't even get
-  quoted as "best") and again at *execution* time (`doSwap`, covers a caller-supplied pool
-  address that bypassed discovery, and any liquidity drift between quote and execution). An
-  owner policy field (`minPoolLiquidityXnt`) can raise the bar further, never lower it.
-  `xdex_quote` now also surfaces `nativeLiquidityXnt`/`belowDustFloor` for transparency before
-  a swap is even attempted. Mirrored identically in `xchat-browser-agent.js`
-  (`_nativeLiquidityXnt`, `_bestQuote`, `_doSwap`). While touching this exact code path, also
-  fixed an adjacent real bug in both runtimes: `policy.checkSwap()` throwing on a hard policy
-  violation (mint not allowed, per-tx cap, position %, or the new liquidity floor) previously
-  left an already-made spend reservation unreleased — a refused trade would permanently count
-  against the member's daily budget for funds that never moved. Both `xdex_swap` and
-  `xdex_route_swap` now wrap that call in try/catch and release on any throw. Existing
-  `test-xdex-trading.mjs`'s dust-pool assertion updated to accept either the price-impact or
-  the new liquidity-floor refusal (both are correct outcomes against a real thin pool; which
-  one fires first isn't the invariant under test).
-- **Group call privacy-mode default fixed**: 1:1 and group calls shared one `getIceConfig()`
-  with an identical 'balanced' default, despite a group call being a full mesh — every
-  participant opens a direct connection to every other one, so under 'balanced' your IP is
-  exposed to all N-1 peers, not the one peer a 1:1 call exposes it to. No UI has ever wired up
-  `setCallPrivacyMode` (confirmed by grep — console/future-use only), so the fix changes the
-  *unset* default without breaking any existing explicit user choice: `getCallPrivacyMode`
-  and `getIceConfig` now take an `isGroup` flag; with no stored preference, 1:1 keeps
-  'balanced', group calls now default to 'relay' (all media forced through the self-hosted
-  TURN, hiding every participant's IP from every other one). An explicit stored preference —
-  either direction — still wins for both call types once a UI surfaces the toggle. Falls back
-  to STUN with a clearer group-specific warning toast if the relay has no TURN configured.
-  `createPeerConnection` (1:1) passes `false`, `ensureGroupPeerConnection` (mesh) passes `true`.
-
-All 7 fixes verified via the full agent test suite (143 checks across 6 files, all passing)
-plus live/manual verification for the two that touch the server or a running relay
-(federationKeyLookup) or have no prior test coverage at all (`run_code` — new
-`test-exec.mjs`). Version bumps: `xchat-calls.js?v=20260726a`, `xchat.js?v=20260726a`
-(unchanged — already current), `xchat-browser-agent.js` internal import `?v=20260726a`
-(inside `xchat.js`).
 
 ### README/installer accuracy pass (2026-07-26)
 Requested: review README.md, make running a relay genuinely easy, ideally a real
@@ -2085,164 +1722,113 @@ relay, or on-chain state — several of which (the identity-anchoring fix specif
 would have shipped silently broken without the live kryptark.com run, since the dev
 relay's own config doesn't enforce the check being fixed.
 
-### Round-3 audit: five parallel deep-dives, everything found fixed (2026-07-27)
-Third full audit round, run on the standing instruction that a "full security audit" here
-means complete coverage — "so no exploit ever happens on any part of the protocol even if I
-explicitly didn't ask for it." Five specialist agents ran in parallel (crypto/keys,
-server/auth/network, agent runtime, frontend XSS, privacy/unlinkability), each briefed to
-INDEPENDENTLY RE-VERIFY the prior two rounds' claimed fixes rather than trust the changelog —
-which is exactly how round 2 caught a round-1 fix that had never actually landed. Verification
-discipline for this round: every security fix proven by running it (live relay, real
-transactions, real child processes), never by reading the diff.
 
-**Critical — found and fixed:**
-- **The core identity anchor was signed by the user's REAL wallet** — the single highest-impact
-  privacy bug in this codebase's history, and it sat in the most-used code path in the app.
-  `anchor_identity`'s instruction data carries the plain contactId, and its PDA
-  (`["xchat-id-v2", contactId]`) is derivable by anyone from a bare contactId — which is public
-  by design and shared with everyone you talk to. Every previous version signed that transaction
-  with the connected wallet (extension accounts) or `state.walletKeypair` (soft-wallet accounts),
-  so one `getSignaturesForAddress` on the PDA revealed the real wallet behind ANY known
-  contactId. Since on-chain registration is mandatory, this affected every account, always, with
-  no opt-out — directly violating the "wallet is fee payer but not linkable" property CLAUDE.md
-  documents as a core guarantee, in the very transaction that establishes the identity. Fixed
-  with a new `deriveCoreIdentityFeePayerSeed` (`xchat-pq-crypto.js`) — same disposable,
-  faucet-funded fee-payer pattern already used for archives and agent memory, just applied to
-  the anchor that was somehow missed; `xchatAnchorIdentity` collapsed from two real-wallet
-  branches into one disposable-fee-payer path. Live-verified end-to-end on-chain.
-- **`anchor_identity` (the on-chain program) let ANYONE overwrite ANY identity's key_hash.**
-  `wallet` is only a `Signer` — which proves *someone* signed, never that they own the identity
-  being written — and the instruction used `init_if_needed` and then unconditionally re-wrote
-  `key_hash` on every call. Since the PDA is computable from a public contactId, anyone could
-  re-anchor a victim's identity pointing at their own keys: a permanent on-chain MITM against
-  the exact value clients and agents verify relay-supplied keys against. Fixed by making it
-  write-once (`require!(id.anchored_at == 0, AlreadyAnchored)`); identity keys are a
-  deterministic function of one seed and never legitimately rotate, so there is no key-rotation
-  flow to break, and all three call sites already check for an existing anchor first (fully
-  backward compatible). **DEPLOYED to X1 mainnet 2026-07-27** (upgrade tx
-  `4dx5nAczu7GsmEscJtxt7MREg2UtnQFiSRLiEbMwon3v1owJwvrt5EL6KGdeQhjxKMB44sJSUTGQzNZji9j3msKg`,
-  authority `DtZz8J1VHtVkAUBvKsh5oibb3wVeqn3B3EHR3unXnRkh`; deployed bytes verified
-  byte-identical to the local build via `solana program dump`).
-  - **Exploit proven on live mainnet before the fix, then proven closed after it** — not
-    inferred from reading the diff. A throwaway victim identity was anchored with
-    `key_hash = AA…`, then a freshly-generated, completely unrelated keypair rewrote it to
-    `BB…` in a real confirmed transaction (`sLz9zeY5UQ32Kwx7…`). After the upgrade the
-    identical attack from the identical attacker key was rejected with `AlreadyAnchored`
-    (custom error `0x1771`) and the on-chain `key_hash` was verified unchanged; a fresh
-    first-time anchor was confirmed still working, so new-user registration is unaffected.
-  - **Race handling added alongside the deploy** (`xchatAnchorIdentity` in xchat.js,
-    `registerAgentIdentity` in agent-identity.js): write-once turns a concurrent first anchor —
-    two devices/tabs signing in at the same instant, both seeing no anchor, both sending — from
-    a harmless identical re-write into a hard `AlreadyAnchored` failure, which would otherwise
-    block login outright for a new user since those paths throw on anchor failure by design.
-    Both now re-read the chain on error and treat "an anchor exists committing to OUR keys" as
-    success. The browser agent's anchor was already best-effort and degrades gracefully.
-  - Build note: `cargo-build-sbf` needs `--tools-version v1.53` (its default platform-tools
-    ships cargo 1.84, which cannot parse the `edition2024` manifests that `blake3 1.8.3` /
-    `constant_time_eq 0.4.2` in this repo's `Cargo.lock` require). The root `Cargo.toml` also
-    had to stop globbing `programs/*` — `programs/xchat-sovereign` declares its own
-    `[workspace]`, which made cargo fail with "multiple workspace roots"; it's now explicitly
-    `exclude`d and built from its own directory.
-- **WS `auth_challenge` was a blind signing oracle.** All three runtimes did
-  `ed25519.sign(nonce, signPrivKey)` on whatever bytes the relay sent. `signContent`'s
-  `buildSignDigest` also produces a bare 32-byte SHA-256 digest signed raw with the SAME key —
-  so a malicious relay didn't need to break anything: it could stop generating random nonces and
-  instead send `SHA256(content ‖ timestamp ‖ recipientStealthId)` for content of its choosing,
-  and the victim's client would sign it during ordinary login, handing over a fully valid forged
-  message signature. Fixed by domain-separating the signed value
-  (`buildAuthChallengeDigest` = `SHA256('xchat-ws-auth-v1' ‖ nonce)`, shared by
-  `xchat-pq-crypto.js` and mirrored byte-for-byte in `server.js`). Live-verified both ways: new
-  signing succeeds, old raw-nonce signing is now rejected `1008 Auth failed`.
-- **Agents trusted relay-supplied keys with zero verification** (both runtimes). `getContactKeys`
-  / `_keysFor` cached and returned whatever the relay said — and those keys decide *who the owner
-  is* for uncapped wallet authority, as well as who replies get encrypted to. A malicious relay
-  could substitute its own keys for the owner's contactId, sign as "the owner", and drain the
-  agent's wallet. Fixed to verify against the on-chain `key_hash` and fail closed (no anchor, RPC
-  failure, or mismatch all refuse), matching the human client's existing posture.
-- **`POST /api/relay/announce` poisoned the federation trust cache.** It verified only that the
-  caller held *some* Ed25519 key, then wrote straight into `relayPeerPubkeys` — the cache
-  `fetchRelayPubkey()` returns without further checks on a hit. Any unauthenticated caller could
-  therefore impersonate any relay domain for the cache TTL, overriding both the on-chain lookup
-  and the TOFU fetch, and undermining everything downstream that trusts that cache (including
-  round 2's "sign identity-contact responses" fix, which verifies against exactly it). Fixed to
-  update only the low-stakes peer-discovery list, never the key-trust cache.
+### Post-Quantum upgrade — ML-DSA-65 hybrid signing (2026-08-03, commit b8ca489)
 
-**High — found and fixed:**
-- **X1NS site-announce ownership check was skipped for relay-forwarded announces**, while the
-  `siteMap.set(...)` write it was supposed to guard ran unconditionally — so any peer relay
-  could hijack `/x1dns/` resolution for any `.x1/.xnt/.xen` domain, which this relay would then
-  gossip onward federation-wide. `relaySig` only proves *which relay* is talking, never that the
-  domain claim inside is legitimate. Ownership is now enforced for every non-replicated
-  announce regardless of transport, with the publisher's original `announceSig`/timestamp
-  forwarded untouched hop-to-hop. Live-verified: a forged forwarded announce is refused.
-- **Federated identity keys were never on-chain verified server-side** — `federationKeyLookup`
-  checked the peer's relay signature (proving the peer said it) but never that the keys matched
-  the on-chain `key_hash`, then fed them straight into WS auth for portable identities. Fail
-  closed now, server-side analog of the client/agent fixes above.
-- **Unauthenticated archive-hint GET was a social-graph oracle.** The endpoint's own comment
-  claimed "only the true poster would know to ask by this exact pair" — wrong, since contactIds
-  are public. A 200-vs-404 told anyone holding two contactIds whether those people archive a
-  conversation together, and iterating a list mapped a target's whole social graph — precisely
-  what the relay is supposed to never learn. Now requires an Ed25519 signature from the poster
-  over a timestamped, domain-separated message (404, not a distinct error, when `from` is
-  unregistered, so it isn't a weaker existence oracle either). Live-verified: owner reads their
-  hint, attacker holding both public IDs gets nothing.
-- **MCP tools had no authorization gate at all** — registered with a bare `(args)` handler, so
-  any group member could invoke whatever MCP servers the operator installed (filesystem, shell,
-  database…) on the agent's host. Owner-gated, fail-closed, matching `run_code`/`website_publish`.
-- **Group roster changes were accepted from any signed sender.** `__GROUP_MEMBER_ADDED__`/
-  `__GROUP_MEMBER_REMOVED__` were applied without checking the sender belonged to the group, so
-  anyone who learned a groupId could inject their own contactId into every member's roster and
-  silently receive the group's entire future fan-out, or evict real members. Now requires
-  membership, and only the creator or the member themselves may remove someone. (Membership stays
-  advisory/client-side by design — this is the minimum bar, not cryptographic enforcement.)
-- **The TOFU key-substitution defense was entirely dead code.** `getOrCreateContact`'s key-change
-  check read `existing?.keyHash`, but the contact object it built never set `keyHash` — so the
-  field was always undefined, `persistContact` always wrote `null`, and
-  `loadPersistedContacts`' re-verification never ran either. Both checks looked correct and
-  neither had ever fired. Fixed by actually setting it (both contact-creation paths), which arms
-  both.
-- **6 frontend XSS instances** fixed via the established `data-*` + `this.dataset` pattern (group
-  invite groupId, contact-list address — whose `replace(/'/g,"\\'")` was a JS-string escape doing
-  nothing about `"` breaking out of the HTML attribute — pinned-message id, vault bookmark
-  CID/id, IPFS CID chip, agent grant contactId), plus an unescaped `originalName` in the pinned
-  preview. Also deleted dead vulnerable `app.js`, and fixed `window.showToastHtml` never being
-  exported (so `warnFeePayerUnfunded`'s toast had silently never rendered).
-- **WS pending-challenge DoS + a real close-handler bug.** contactId is public and displacement
-  was unlimited, so anyone knowing a victim's contactId could keep displacing their in-flight
-  auth and lock them out permanently — now rate-limited per contactId (15/min), checked before
-  anything can touch the existing pending entry. Separately, the generic `close` handler deleted
-  `pendingChallenges` by contactId with no `=== ws` identity guard (unlike the
-  `wsClientsByContact` cleanup two lines below it), so a displaced socket's asynchronous close
-  could wipe a *newer* legitimate connection's challenge, making its auth silently vanish.
+Closes the identity/authentication gap the PQ status table below used to flag. ML-DSA-65
+(FIPS 204) now runs ALONGSIDE Ed25519 everywhere xchat signs at the application layer.
 
-**Medium/Low — found and fixed:** prototype pollution in agent memory (both runtimes) — the
-maps are plain objects keyed by external strings, and `groupId` is lifted straight out of a
-`__GROUP_INVITE__` payload with only a truthiness check, so a crafted invite with
-`groupId: "__proto__"` made `map[k] ||= {...}` return `Object.prototype` and the caller's
-ordinary writes mutate the prototype of every object in the process (**reproduced as a working
-exploit against the pre-fix code, then verified closed**; `Object.create(null)` won't do here
-since memory is JSON round-tripped, so the guard is on the key); unfunded-fee-payer UX that told
-users to "send XNT to <addr>" — which most people do from their own wallet, recreating exactly
-the on-chain link the disposable fee-payer exists to break (now says so plainly, in all four
-places); agent identity anchor checked existence but not `key_hash` match, silently proceeding
-into a confusing downstream registration rejection; missing rate limit on `/api/file/:id`.
+**Hybrid, never replacement.** Both signatures must verify. Reasons, in order:
+on-chain `key_hash` is write-once so existing identities can't have their Ed25519
+commitment rewritten; a partially-upgraded network must keep working; and a flaw in
+either scheme leaves the other standing.
 
-**Verified sound this round (checked, nothing to fix):** no `window.open` without `noopener`
-remains; no endpoint echoes a raw `e.message` to clients; the only non-constant-time comparison
-is over public hashes; no LLM API key or seed material reachable from prompt or tool output; all
-44 routes rate-limited.
+**The anti-downgrade rule is the whole point.** Once a peer's ML-DSA key is known,
+`sig2` becomes MANDATORY from them. Without it, an attacker who broke Ed25519 could
+simply strip `sig2` and be indistinguishable from a legacy client. Peers whose PQ key
+we don't know yet still verify Ed25519-only — that's what keeps a mixed network working.
 
-Verification: all 143 agent-suite checks passing throughout, every touched file `node --check`
-clean, `cargo check` clean on the program, and live end-to-end runs against the dev relay for
-every server/auth/chain-touching fix. Version bumps: `xchat.js?v=20260727e`,
-`xchat-browser-agent.js?v=20260727d`, `xchat-pq-crypto.js?v=20260727b`.
+| Layer | Scheme |
+|---|---|
+| Message signing (1:1 + groups) | Ed25519 + **ML-DSA-65** |
+| WebSocket auth | Ed25519 + **ML-DSA-65** |
+| Relay registration | Ed25519 + **ML-DSA-65** + possession proof |
+| Both agent runtimes | full parity |
+| Agent memory | AES-256-GCM + HKDF — **already PQ-safe**, unchanged |
+| On-chain tx signing | Ed25519 — X1 protocol level, out of scope |
 
-**Nothing outstanding from this round** — every finding is fixed and shipped, including the
-mainnet program upgrade. Unrelated housekeeping noticed while deploying: an orphaned upgrade
-buffer `HQeQpJDqZEtPFoKFqzitXhuCraySt4mF55q2M5NyUkaV` holds **2.28 SOL** under the admin
-authority. Its size doesn't match this deploy so it predates this work; it was deliberately
-left alone (not ours to close), but the funds are reclaimable with `solana program close`.
+**Key derivation:** `deriveMlDsaKeypair(signPrivKey)` — HKDF info `xchat-pq-v2-mldsa65`
+from the SAME root seed, so contactId/pdaSeed/storageKey/payment keys are untouched and
+every existing identity, recovery key and passkey keeps working. Cached in-module (not
+sessionStorage); `clearMlDsaCache()` on logout.
+
+**Domain tags** — one per purpose, so a signature for one can never be replayed as
+another: `xchat-mldsa-msg-v1`, `-wsauth-v1`, `-register-v1`.
+
+**Registration wire format (backward compatible).** `sig` keeps the ORIGINAL 3-field
+signing input so an upgraded client still registers on an un-upgraded relay. The PQ key
+rides on fields old relays ignore: `mlDsaBindSig` (Ed25519 over the extended message —
+stops a MITM swapping in their own key) and `mlDsaSig` (proves possession of the ML-DSA
+secret key, so nobody can register someone else's key and lock them out). Folding the PQ
+key into `sig` itself broke every un-upgraded relay — don't.
+
+**On-chain: `anchor_pq_signing`** (xchat_pq_v2, deployed mainnet 2026-08-03). Write-once
+PDA `["xchat-pq-sign", contactId]`, 82 bytes, stores SHA-256(mlDsaPubKey) + scheme byte +
+timestamp. Value is the TIMESTAMP: a commitment recorded while Ed25519 still holds
+provably predates any future break, which is what distinguishes the real owner from
+someone who later cracks the key. Cannot be backdated — that's why it ships now.
+`lookupPqSigningAnchor()` reads it back; peers' keys are verified against it and refused
+on mismatch (TOFU only when no commitment exists yet — temporary, flip to fail-closed
+once adoption is broad).
+
+**Optional wallet passphrase ("25th word").** `deriveIdentity(walletSig, passphrase)` —
+scrypt N=2^15 (~85ms), walletSig as salt. Closes the last classical root for
+extension-wallet accounts, whose seed is a DETERMINISTIC Ed25519 signature recomputable
+from the wallet's public key. Empty passphrase reproduces the old derivation
+byte-for-byte. Soft-wallet/passkey roots were already PQ-safe (random / WebAuthn PRF) —
+a CSPRNG seed is the STRONGEST root, not a weakness.
+
+**Costs (measured, not estimated):** envelope 2,015 -> 7,911 B. Sign 4.9ms, verify
+1.6ms, keygen 4.6ms in-browser. Group signing is **O(1)** — one signature per message
+regardless of member size; only bandwidth is O(N). The relay never verifies `sig2` on
+messages (it's inside the AES-GCM ciphertext), so its per-message CPU is unchanged —
+ML-DSA work happens only at connection auth and registration (~640 auths/sec/core).
+Practical group ceiling ~25-50 members, bounded by the per-IP API rate limit (N requests
+per message), not by size.
+
+**Queue memory is now bounded in BYTES** (`MSG_QUEUE_MAX_BYTES_PER_CONTACT` 4MB,
+`MSG_QUEUE_MAX_BYTES_TOTAL` 1GB). The old count-only caps meant worst case ~19GB before
+this change and ~74GB after; byte budgets make it independent of any future signature
+size. Per-contact overflow evicts oldest-first; the GLOBAL budget refuses instead of
+evicting another contact's queue (otherwise one busy contact is a DoS primitive).
+
+**Memo policy — deliberately not uniform.** Identity, PQ-key and archive-CID anchors
+carry human-readable memos (those transactions already identify themselves via the
+program ID). **Payments never do** — stealth Tx1/Tx2 are plain SystemProgram transfers
+that must stay indistinguishable from ordinary ones; a memo would destroy unlinkability.
+
+**Agent DMs are owner-only by default** (`config.allowPublicDms`, default false). A
+contactId is public, so anyone who learns it could otherwise DM the agent and spend the
+OWNER's LLM credits. Ark members are unaffected.
+
+**Deliberately NOT done: double ratchet.** Not blocked by messages/memory/storage/groups
+— blocked by DEVICE CONTINUITY. Ratchet state cannot be re-derived from the seed, which
+directly contradicts "one seed -> same identity, any device, forever". Adopting it means
+per-device identities (Signal's model) and reworking contactId, the one-connection-per-
+identity rule, agent seed sharing and group fan-out. Revisit only as a scoped project
+with that decision made first.
+
+**Tests:** `agent/test-mldsa.mjs` (48 checks incl. groups + passphrase),
+`agent/test-mldsa-relay.mjs` (13, needs a live relay: `BASE=<url> node ...`).
+Full suite 191. Browser verification via headless Chromium extracting the SHIPPING
+importmap from index.html — never hand-write one, that's how the CDN migration broke.
+
+**Hard-won gotchas from this session:**
+- `xchat-pq-crypto.js` was imported UNVERSIONED by three files. ES modules dedupe by
+  resolved URL, so mixed versioned/unversioned imports load TWO module instances — and
+  a new `xchat.js` against a cached old crypto module is a hard app break. All four
+  importers now share one `?v=`.
+- `ml-dsa.js` needs `@noble/curves/utils.js`; unmapped it resolved to the v1 copy which
+  has no `anumber` export -> SyntaxError killing the whole crypto module. Vendored at
+  `/vendor/@noble-v2/curves/utils.js` with its own importmap scope.
+- Fee payers must cover PDA rent (1,461,600) **plus their own rent-exemption** (890,880).
+  A payer holding 2,000,000 fails with the useless message `insufficient lamports 0`.
+- The relay's faucet handler must NOT overwrite the client's `recentBlockhash` — that
+  invalidates the signature the client already applied.
+- Session restore skips registration AND anchoring; both now have catch-up paths.
+- Buffered group messages bypass the control-marker filter — filter on merge or
+  `__NAME__:` renders as a chat bubble.
+
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — legacy names)
