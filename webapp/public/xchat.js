@@ -2959,6 +2959,36 @@ function connectRelay() {
 
         if (!state.wallet) return; // intentional logout — don't reconnect
 
+        // ── Displaced by another session ────────────────────────────────────────
+        // The relay allows ONE live connection per identity: a second session
+        // authenticating for the same contactId closes this one with 1001. Blindly
+        // reconnecting turns that into a fight neither side wins — both sessions loop
+        // forever, every message is delivered into a socket that is about to die, and
+        // the rate limiter eventually starts refusing everything. Observed exactly that:
+        // an Ark owner never received join requests because their socket never lived
+        // long enough to be the live one.
+        //
+        // So stop, and say so. This is a real state the user can resolve (close the other
+        // tab, or take over here) — an endless silent loop is not.
+        if (event?.code === 1001 && /replaced/i.test(event?.reason || '')) {
+            state._displacedCount = (state._displacedCount || 0) + 1;
+            if (state._displacedCount >= 2) {
+                console.warn('[Relay] This account is live in another session — not reconnecting.');
+                showToastHtml(
+                    `<div style="line-height:1.6"><b>This account is open somewhere else.</b><br>
+                     Kryptark allows one live connection per identity, so messages are arriving
+                     in that session, not this one. Close the other tab or device — or take over here.<br>
+                     <button onclick="window.takeOverRelayConnection()" style="margin-top:8px;
+                       background:rgba(0,255,255,0.15);border:1px solid rgba(0,255,255,0.5);color:#00ffff;
+                       padding:4px 12px;cursor:pointer;font-family:inherit;font-size:12px;">Use here instead</button>
+                     </div>`, 'error', 120000);   // long-lived: 0 would dismiss instantly
+                updateConnectionStatus(false);
+                return;   // deliberately no reconnect — that is what caused the loop
+            }
+        } else {
+            state._displacedCount = 0;   // an unrelated drop is not a displacement fight
+        }
+
         // Track failure timestamps for failover decision.
         // Was >=2 within 30s — too trigger-happy: a single ordinary server restart (deploying
         // a fix, `pm2 restart`) causes exactly one disconnect+reconnect blip, but if the
@@ -2995,6 +3025,16 @@ function disconnectRelay() {
 // Keep old names as aliases so legacy call sites work
 function connectSSE()    { connectRelay(); }
 function disconnectSSE() { disconnectRelay(); }
+
+
+// Reconnect after being displaced by another session. Deliberately manual: doing it
+// automatically is precisely the loop this exists to stop. Whichever session the user
+// picks wins, and the other one is told the same thing rather than silently fighting back.
+window.takeOverRelayConnection = function () {
+    state._displacedCount = 0;
+    showToast('Reconnecting here — the other session will be disconnected', 'info');
+    connectRelay();
+};
 
 function updateConnectionStatus(online) {
     const status = document.getElementById('connectionStatus');

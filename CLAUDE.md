@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804r` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804s` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804r` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804s` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2117,8 +2117,27 @@ future reconnect — strictly worse than the bug — hence releasing it in all t
 log could never say WHY. A reconnect loop with no close code is undiagnosable; the code
 named the cause instantly once logged. Always log close code, reason and clean flag.
 
-**Note:** genuine multi-tab or multi-device use of one identity still displaces by design.
-The fix removes only the self-inflicted case.
+**Multi-session displacement is now surfaced, not looped.** The re-entrancy guard above only
+removed the self-inflicted case. When a SECOND session (another tab, another device) holds
+the same identity, the relay legitimately closes this one with 1001 — and blindly
+reconnecting makes both sessions fight forever, with every message delivered into a socket
+about to die and the rate limiter eventually refusing everything.
+
+On a second consecutive 1001/"Replaced", the client now **stops reconnecting** and shows a
+persistent notice explaining that the account is open elsewhere, plus a manual
+`takeOverRelayConnection()` button. Take-over is deliberately manual — doing it
+automatically is precisely the loop this exists to stop. One displacement is tolerated
+first, since a relay restart can produce a single benign one.
+
+Diagnosing which identities are fighting:
+```bash
+pm2 logs qchat-server --lines 80 --nostream | grep -oE "\[WS\] Auth OK: [A-Za-z0-9]{8}" | sort | uniq -c | sort -rn
+```
+A stable client authenticates once; a displaced pair shows repeated counts. Note a browser
+agent is a SECOND identity from the same browser, so one duplicated tab produces two
+thrashing identities, not one.
+
+**Tests:** `agent/test-relay-displacement.mjs` (12).
 
 **Tests:** `agent/test-relay-connect-guard.mjs` (12 — lifts the real `connectRelay`; three
 calls during the handshake open one socket, a live socket blocks a new one, and a genuine
