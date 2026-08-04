@@ -10,6 +10,9 @@
   "groupReplyMode": "mention",
 
   "owner": "",
+  "allowPublicDms": false,
+  "_allowPublicDmsNote": "Who may DM this agent 1:1. false (default) = owner only. A contactId is PUBLIC, so leaving this open means anyone who learns it can DM the agent and spend your LLM credits. Group/Ark messages are never restricted by this — group membership is already an explicit decision. Enforced against the cryptographically verified sender, so it can't be talked around.",
+
   "_ownerNote": "YOUR contactId (base58). The owner has absolute wallet authority — uncapped spending, and only the owner can grant/revoke other members' spending limits (just ask the agent in chat: 'grant <contactId> up to 2 XNT per tx, 10 XNT per day'). Verified per-message via Ed25519 signatures, so nobody can impersonate the owner by talking. Empty = spending disabled for everyone.",
 
   "llm": {

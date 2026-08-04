@@ -1,0 +1,164 @@
+/**
+ * test-call-signal-integrity.mjs — call-signal tampering, end to end.
+ *
+ * THE VULNERABILITY THIS CLOSES: `/api/signal` signed only `from:to:timestamp`, so the
+ * signal PAYLOAD was unauthenticated, and the relay never forwarded the signature to the
+ * recipient at all. WebRTC media is DTLS-SRTP encrypted, but the DTLS FINGERPRINT travels
+ * inside the SDP — so a relay able to rewrite unauthenticated SDP substitutes its own
+ * fingerprint and becomes a silent man-in-the-middle on the call's audio and video.
+ *
+ * The fix is `sigV2`, which covers SHA-256 of the exact payload and is forwarded to the
+ * recipient so THEY verify it against a locally pinned, on-chain-checked key. Relay-side
+ * verification proves nothing against the relay itself; only the end-to-end check does.
+ *
+ * Verifies both halves: the relay rejects a bad v2, and the recipient-side check catches
+ * a payload swapped by a relay that never validated it in the first place.
+ *
+ * Live-relay section needs: BASE=<url> node agent/test-call-signal-integrity.mjs
+ * Runs the offline crypto half regardless.
+ */
+import { ed25519 } from '@noble/curves/ed25519';
+import { createHash } from 'crypto';
+import { deriveIdentity, signRaw, verifyRaw, b64encode }
+    from '../webapp/public/xchat-pq-crypto.js';
+
+let pass = 0, fail = 0;
+const t = (n, c, extra = '') => { c ? (pass++, console.log('  ✓', n, extra)) : (fail++, console.log('  ✗', n, extra)); };
+const enc = (s) => new TextEncoder().encode(s);
+const sha256Hex = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
+
+const alice = deriveIdentity(new Uint8Array(64).fill(11));
+const mallory = deriveIdentity(new Uint8Array(64).fill(66));
+const BOB = 'BobContactId1111111111111111111111111111111';
+
+// Exactly what sendSignal builds.
+const buildV2 = (from, to, ts, wireText, priv) =>
+    b64encode(signRaw(priv, enc(`call-signal-v2:${from}:${to}:${ts}:${sha256Hex(wireText)}`)));
+// Exactly what verifyIncomingSignal checks.
+const checkV2 = (from, to, ts, wireText, sigB64, pub) =>
+    verifyRaw(pub, enc(`call-signal-v2:${from}:${to}:${ts}:${sha256Hex(wireText)}`),
+        Uint8Array.from(atob(sigB64), (c) => c.charCodeAt(0)));
+
+const HONEST_SDP = '__CALL__:{"type":"call-offer","sdp":"v=0\\r\\na=fingerprint:sha-256 AA:BB:CC"}';
+const MITM_SDP = '__CALL__:{"type":"call-offer","sdp":"v=0\\r\\na=fingerprint:sha-256 EV:IL:99"}';
+
+console.log('\n[1] verifyRaw basics');
+{
+    const m = enc('hello');
+    const sig = signRaw(alice.signPrivKey, m);
+    t('valid signature verifies', verifyRaw(alice.signPubKey, m, sig));
+    t('wrong key rejected', !verifyRaw(mallory.signPubKey, m, sig));
+    t('altered message rejected', !verifyRaw(alice.signPubKey, enc('hello!'), sig));
+    t('truncated signature rejected without throwing', verifyRaw(alice.signPubKey, m, sig.slice(0, 30)) === false);
+    t('wrong-length key rejected without throwing', verifyRaw(alice.signPubKey.slice(0, 10), m, sig) === false);
+    t('garbage rejected without throwing', verifyRaw(null, m, null) === false);
+}
+
+console.log('\n[2] The MITM: relay rewrites the SDP fingerprint');
+{
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = buildV2(alice.contactIdB58, BOB, ts, HONEST_SDP, alice.signPrivKey);
+    t('honest signal verifies', checkV2(alice.contactIdB58, BOB, ts, HONEST_SDP, sig, alice.signPubKey));
+    t('SWAPPED DTLS fingerprint is CAUGHT',
+        !checkV2(alice.contactIdB58, BOB, ts, MITM_SDP, sig, alice.signPubKey));
+    t('relay cannot re-sign it (has no private key)',
+        !checkV2(alice.contactIdB58, BOB, ts, MITM_SDP,
+            buildV2(alice.contactIdB58, BOB, ts, MITM_SDP, mallory.signPrivKey), alice.signPubKey));
+}
+
+console.log('\n[3] Binding covers sender, recipient and time — not just the body');
+{
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = buildV2(alice.contactIdB58, BOB, ts, HONEST_SDP, alice.signPrivKey);
+    t('replay to a DIFFERENT recipient fails',
+        !checkV2(alice.contactIdB58, 'CarolContactId111111111111111111111111111', ts, HONEST_SDP, sig, alice.signPubKey));
+    t('claiming a different sender fails',
+        !checkV2(mallory.contactIdB58, BOB, ts, HONEST_SDP, sig, alice.signPubKey));
+    t('altered timestamp fails', !checkV2(alice.contactIdB58, BOB, ts + 1, HONEST_SDP, sig, alice.signPubKey));
+    t('v1 signature cannot stand in for v2',
+        !checkV2(alice.contactIdB58, BOB, ts, HONEST_SDP,
+            b64encode(signRaw(alice.signPrivKey, enc(`call-signal:${alice.contactIdB58}:${BOB}:${ts}`))),
+            alice.signPubKey));
+}
+
+console.log('\n[3b] Anti-downgrade by pinning (relay strips sigV2)');
+{
+    // Lift the real pinning helpers out of xchat-calls.js rather than re-implementing them.
+    const { readFileSync } = await import('fs');
+    const src = readFileSync(new URL('../webapp/public/xchat-calls.js', import.meta.url), 'utf8');
+    const store = new Map();
+    globalThis.localStorage = {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+    };
+    const cut = (name) => {
+        const i = src.indexOf(`function ${name}`);
+        let d = 0; const j = src.indexOf('{', i);
+        for (let k = j; k < src.length; k++) {
+            if (src[k] === '{') d++;
+            else if (src[k] === '}' && --d === 0) return src.slice(i, k + 1);
+        }
+    };
+    const key = src.match(/const SIGNED_CALLERS_KEY = '[^']+';/)[0];
+    const api = new Function('localStorage', `${key}\nlet _signedCallers=null;\n`
+        + `${cut('_loadSignedCallers')}\n${cut('peerHasSignedBefore')}\n${cut('rememberPeerSigned')}\n`
+        + 'return {peerHasSignedBefore, rememberPeerSigned};')(globalThis.localStorage);
+
+    t('an unknown peer is not yet pinned', api.peerHasSignedBefore('PeerA') === false);
+    api.rememberPeerSigned('PeerA');
+    t('pinned after one verified signed signal', api.peerHasSignedBefore('PeerA') === true);
+    t('pin persists across a reload', (() => {
+        const again = new Function('localStorage', `${key}\nlet _signedCallers=null;\n`
+            + `${cut('_loadSignedCallers')}\n${cut('peerHasSignedBefore')}\n`
+            + 'return {peerHasSignedBefore};')(globalThis.localStorage);
+        return again.peerHasSignedBefore('PeerA') === true;
+    })());
+    t('other peers are unaffected', api.peerHasSignedBefore('PeerB') === false);
+    t('pinning is idempotent', (() => { api.rememberPeerSigned('PeerA'); 
+        return JSON.parse(store.get('xchat-signed-callers')).filter((x) => x === 'PeerA').length === 1; })());
+}
+
+if (process.env.BASE) {
+    console.log('\n[4] Live relay: rejects a v2 that does not match the payload');
+    const BASE = process.env.BASE;
+    const { deriveMlDsaKeypair, signRegistrationPQ } = await import('../webapp/public/xchat-pq-crypto.js');
+    const id = { ...alice, mlKemPubKeyB64: b64encode(alice.mlKemPubKey), signPubKeyB64: b64encode(alice.signPubKey) };
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
+    const pq = b64encode(mlDsaPubKey);
+    const three = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}`);
+    const ext = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}:${pq}`);
+    await fetch(`${BASE}/api/identity`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            contactId: id.contactIdB58, mlKemPubKey: id.mlKemPubKeyB64, signPubKey: id.signPubKeyB64,
+            sig: b64encode(ed25519.sign(three, id.signPrivKey)), mlDsaPubKey: pq,
+            mlDsaBindSig: b64encode(ed25519.sign(ext, id.signPrivKey)),
+            mlDsaSig: signRegistrationPQ(mlDsaSecretKey, ext), relayDomain: 'relay.example.com',
+        }),
+    });
+    const post = async (body) => {
+        const r = await fetch(`${BASE}/api/signal`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        return { status: r.status, body: await r.json().catch(() => null) };
+    };
+    const ts = Math.floor(Date.now() / 1000);
+    const mk = (text, v2text) => ({
+        from: id.contactIdB58, to: BOB, timestamp: ts,
+        signal: { type: 'call-offer', callId: 'c1', text },
+        sig: b64encode(signRaw(id.signPrivKey, enc(`call-signal:${id.contactIdB58}:${BOB}:${ts}`))),
+        sigV2: buildV2(id.contactIdB58, BOB, ts, v2text ?? text, id.signPrivKey),
+    });
+    const good = await post(mk(HONEST_SDP));
+    t('honest signal accepted', good.status === 200, `(${good.status})`);
+    const tampered = await post(mk(MITM_SDP, HONEST_SDP));   // body swapped, sig still for the honest body
+    t('relay REJECTS a payload/signature mismatch', tampered.status === 401,
+        `(${tampered.status} ${tampered.body?.error || ''})`);
+    const noV2 = await post({ ...mk(HONEST_SDP), sigV2: undefined });
+    t('signal without v2 still accepted (rollout compatibility)', noV2.status === 200, `(${noV2.status})`);
+} else {
+    console.log('\n[4] Live relay section skipped (set BASE=<url> to run it)');
+}
+
+console.log(`\n${pass} passed, ${fail} failed\n`);
+process.exit(fail ? 1 : 0);

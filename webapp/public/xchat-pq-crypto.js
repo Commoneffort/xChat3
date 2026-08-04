@@ -718,6 +718,20 @@ export function signRaw(signPrivKey, bytes) {
 }
 
 /**
+ * Counterpart to signRaw — verify raw signed bytes against a peer's Ed25519 public key.
+ * Used by the recipient-side call-signal check (see window.xchat.verifyPeerSignal): the
+ * relay verifying a signal proves nothing against a malicious relay, so the recipient
+ * must verify it themselves against locally pinned, on-chain-checked keys.
+ * @returns {boolean} false on any malformed input rather than throwing.
+ */
+export function verifyRaw(signPubKey, bytes, sig) {
+    try {
+        if (!signPubKey || signPubKey.length !== 32 || !sig || sig.length !== 64) return false;
+        return ed25519.verify(sig, bytes, signPubKey);
+    } catch { return false; }
+}
+
+/**
  * Domain-separated digest for WS challenge-response auth (auth_challenge/auth_response).
  *
  * SECURITY (round-3 audit, Critical): the server-supplied nonce must NEVER be signed

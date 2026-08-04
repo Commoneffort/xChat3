@@ -12,13 +12,13 @@ import {
     deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
     signAuthChallengePQ, signRegistrationPQ,
     MLDSA_PUBKEY_LEN,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw, verifyRaw,
     deriveStealthAddress, claimStealthAddress,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260803a';
+} from './xchat-pq-crypto.js?v=20260804a';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
@@ -26,8 +26,8 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804b';
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260803a';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804e';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804c';
 import {
     encryptAndUpload, fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
@@ -286,7 +286,36 @@ function scheduleUrlPreview(text) {
     _linkPreviewTimer = setTimeout(() => fetchAndShowPreview(url), 600);
 }
 
+// ── Link previews are OFF by default, deliberately ──────────────────────────────
+// Generating a preview means asking the relay to fetch the URL (/api/og). That hands the
+// relay, in cleartext, a URL that was otherwise sealed inside an E2E-encrypted message —
+// converting "the relay knows nothing about what you share" into "the relay has a log of
+// every link in every conversation". The receive side was worse: it fetched on RENDER, so
+// merely READING a message disclosed its links.
+//
+// With this off, previews still work end-to-end: the SENDER (if they opt in) embeds the
+// preview in the encrypted payload, and recipients render that without ever contacting the
+// relay. Opting in is a real disclosure to your relay, so it is a choice, not a default.
+const LINK_PREVIEW_KEY = 'xchat-link-previews';
+function linkPreviewsEnabled() {
+    try { return localStorage.getItem(LINK_PREVIEW_KEY) === 'on'; } catch { return false; }
+}
+window.linkPreviewsEnabled = linkPreviewsEnabled;
+window.setLinkPreviews = function (on) {
+    try { localStorage.setItem(LINK_PREVIEW_KEY, on ? 'on' : 'off'); } catch (_) {}
+    showToast(on
+        ? 'Link previews ON — your relay will see URLs you share'
+        : 'Link previews OFF — URLs stay inside the encrypted message', 'info');
+    updateLinkPreviewMenuItem();
+};
+function updateLinkPreviewMenuItem() {
+    const el = document.getElementById('linkPreviewItem');
+    if (el) el.textContent = linkPreviewsEnabled() ? 'Link Previews: ON' : 'Link Previews: OFF';
+}
+window.updateLinkPreviewMenuItem = updateLinkPreviewMenuItem;
+
 async function fetchAndShowPreview(url) {
+    if (!linkPreviewsEnabled()) return;   // never disclose the URL to the relay unless asked
     const clean = cleanUrl(url);
     try {
         const res = await fetch(`${API_BASE}/api/og?url=${encodeURIComponent(clean)}`);
@@ -985,6 +1014,7 @@ async function lookupContactKey(contactId) {
                     contactIdB58: data.contactId || contactId,
                     relayDomain:  data.relayDomain || null,
                     x1nsName:     data.x1nsName || null,
+                    mlDsaPubKey:  data.mlDsaPubKey || null,
                     requiresOnChainVerification: true,
                 };
             }
@@ -993,6 +1023,14 @@ async function lookupContactKey(contactId) {
                 mlKemPubKey:  b64decode(data.mlKemPubKey),
                 signPubKey:   b64decode(data.signPubKey),
                 contactIdB58: data.contactId || contactId,
+                // The relay already stores and serves the peer's ML-DSA key, but nothing
+                // read it here — so a contact's PQ key was learned ONLY from their
+                // __PQKEY__ control message. That message is sent on first contact and on
+                // connect, so anyone who missed it (added offline, restored on a new
+                // device, added from a bundle) stayed on Ed25519-only indefinitely, with
+                // no way to notice. Carried here as an UNTRUSTED candidate: vetPeerPqKey
+                // checks it against the on-chain commitment before it is ever adopted.
+                mlDsaPubKey:  data.mlDsaPubKey || null,
                 // If this contact has publicly claimed an X1NS name (name↔contactId is a
                 // voluntary public link; wallet stays hidden), surface it so they show up under
                 // that name for anyone who added them by raw contactId — "people see me under
@@ -1006,6 +1044,49 @@ async function lookupContactKey(contactId) {
         console.error('[Lookup] Failed:', e.message);
         return null;
     }
+}
+
+/**
+ * Vet a peer's ML-DSA-65 public key before it is adopted for hybrid verification.
+ *
+ * Every source of a peer PQ key is untrusted infrastructure: the relay serves it from
+ * /api/identity/contact, a federated peer relay vouches for it, or the peer sends it in a
+ * __PQKEY__ control message. The chain is the trust root — the ["xchat-pq-sign", contactId]
+ * PDA is write-once, so a commitment that exists cannot be rewritten by whoever is serving
+ * the key. If it exists and doesn't match, refuse; a relay must not be able to substitute a
+ * PQ key it controls.
+ *
+ * No commitment yet (peer hasn't anchored) → trust-on-first-use, matching the deliberate,
+ * temporary allowance documented for the rollout. Adoption is write-once at the caller.
+ *
+ * @returns {Promise<string|null>} the key (base64) if it may be adopted, else null
+ */
+async function vetPeerPqKey(contactId, keyB64) {
+    if (!keyB64 || typeof keyB64 !== 'string') return null;
+    let raw;
+    try { raw = b64decode(keyB64); } catch { return null; }
+    if (raw.length !== MLDSA_PUBKEY_LEN) {
+        console.warn('[PQ] Ignoring ML-DSA key with wrong length', raw.length, 'for', contactId.slice(0, 8));
+        return null;
+    }
+    try {
+        const web3v = await getWeb3();
+        const chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
+        if (chain.found) {
+            if (b64encode(mlDsaKeyHash(raw)) !== b64encode(chain.keyHash)) {
+                console.error('[PQ] REJECTED ML-DSA key for', contactId.slice(0, 8),
+                              '— does NOT match the on-chain commitment. Possible relay key substitution.');
+                return null;
+            }
+            console.log('[PQ] ML-DSA key VERIFIED on-chain for', contactId.slice(0, 8),
+                        '(anchored', new Date(chain.anchoredAt * 1000).toISOString() + ')');
+        } else {
+            console.log('[PQ] no on-chain commitment yet for', contactId.slice(0, 8), '— accepting TOFU');
+        }
+    } catch (e) {
+        console.warn('[PQ] on-chain verification unavailable:', e.message, '— accepting TOFU');
+    }
+    return keyB64;
 }
 
 // POST an already-encrypted envelope to /api/relay with proper failure detection and one
@@ -1185,20 +1266,19 @@ async function xchatSendGroupMessage(groupKey, content, opts = {}) {
     const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
     const sig2 = signContentPQ(mlDsaSecretKey, content, timestamp, groupIdBytes);
 
-    // Fire all N member deliveries concurrently instead of one-at-a-time — a sequential
-    // await-in-a-loop here meant total latency scaled linearly with group size (each
-    // member added a full network round-trip to the wait). Promise.allSettled so one
-    // member's failure (e.g. stale relayDomain) doesn't block or slow down the rest.
-    const sends = group.members.map(async (memberContactId) => {
+    // Build one envelope per member. The crypto is unchanged and deliberately so: each
+    // member still gets their OWN ML-KEM encapsulation and AES-GCM ciphertext — there is no
+    // shared group key, so removing a member never requires re-keying (see CLAUDE.md).
+    // Only the TRANSPORT is batched below.
+    const envelopes = [];
+    for (const memberContactId of group.members) {
         const contact = state.contacts.get(memberContactId);
         if (!contact?.mlKemPubKey) {
             console.warn('[Group] No keys cached for member', memberContactId.slice(0, 8), '— skipping');
-            return false;
+            continue;
         }
-
         const { kemCt, sharedSecret } = xchatEncapsulate(contact.mlKemPubKey);
         const matchTag = computeMatchTag(sharedSecret);
-
         const payload = {
             from: state.pqIdentity.contactIdB58,
             type: opts.type || 'text',
@@ -1212,8 +1292,7 @@ async function xchatSendGroupMessage(groupKey, content, opts = {}) {
             linkPreview: opts.linkPreview || undefined,
         };
         const blob = encryptPayload(sharedSecret, payload);
-
-        const result = await sendDurableEnvelope({
+        envelopes.push({
             to: memberContactId,
             type: 'pq_message',
             id: msgId + '-' + memberContactId.slice(0, 8),
@@ -1224,15 +1303,59 @@ async function xchatSendGroupMessage(groupKey, content, opts = {}) {
             timestamp,
             ...(contact.relayDomain ? { toRelay: contact.relayDomain } : {}),
         });
-        if (!result.delivered && !result.queued) {
-            console.warn('[Group] Send failed for member', memberContactId.slice(0, 8), result.status || result.networkError || '');
-        }
-        return result.delivered || result.queued;
-    });
+    }
+    if (!envelopes.length) return null;
 
-    const results = await Promise.allSettled(sends);
-    const anyDelivered = results.some(r => r.status === 'fulfilled' && r.value === true);
+    const anyDelivered = await sendEnvelopeFanOut(envelopes);
     return anyDelivered ? msgId : null;
+}
+
+// Deliver N envelopes, preferring one batched request over N separate ones.
+//
+// N separate POSTs is what made large Arks unreliable: each member cost a full round-trip
+// AND a unit of the per-IP rate limit, so a big group could trip 429s mid-fan-out and lose
+// messages to members at the end of the list. One request removes both problems. The relay
+// charges the rate limiter per envelope, so this buys round-trips, never budget.
+//
+// Falls back to the per-member path automatically when the relay has no batch endpoint
+// (404) — federation means you can be talking to a relay older than your client, and a
+// hard dependency on a new endpoint would silently break group chat against those.
+let _batchUnsupported = false;
+async function sendEnvelopeFanOut(envelopes) {
+    const BATCH_MAX = 64;   // must not exceed the relay's MAX_BATCH_ENVELOPES
+    if (!_batchUnsupported && envelopes.length > 1) {
+        try {
+            let anyOk = false;
+            for (let i = 0; i < envelopes.length; i += BATCH_MAX) {
+                const chunk = envelopes.slice(i, i + BATCH_MAX);
+                const res = await fetch(`${API_BASE}/api/relay/batch`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ envelopes: chunk }),
+                });
+                if (res.status === 404) { _batchUnsupported = true; break; }   // old relay — fall through
+                if (!res.ok) throw new Error(`batch HTTP ${res.status}`);
+                const data = await res.json();
+                for (const r of data.results || []) {
+                    if (r.delivered || r.queued) anyOk = true;
+                    else console.warn('[Group] Send failed for member', String(r.to).slice(0, 8), r.error || '');
+                }
+            }
+            if (!_batchUnsupported) return anyOk;
+        } catch (e) {
+            console.warn('[Group] Batch fan-out failed, falling back to per-member sends:', e.message);
+        }
+    }
+    // Per-member path: also the durable path (ack + one retry), which the batch endpoint
+    // does not do. Batched sends rely on the relay's own delivered/queued report.
+    const results = await Promise.allSettled(envelopes.map(async (env) => {
+        const r = await sendDurableEnvelope(env);
+        if (!r.delivered && !r.queued) {
+            console.warn('[Group] Send failed for member', String(env.to).slice(0, 8), r.status || r.networkError || '');
+        }
+        return r.delivered || r.queued;
+    }));
+    return results.some((r) => r.status === 'fulfilled' && r.value === true);
 }
 
 // Create a group and fan out an invite to every selected member (as a normal 1:1 message —
@@ -1708,6 +1831,55 @@ function updateMessageReadStatus(messageId, readAt) {
 // CONTACT MANAGEMENT
 // ============================================================================
 
+/**
+ * THE CHAIN IS THE TRUTH — verify a contact's keys against their on-chain anchor.
+ *
+ * A relay is untrusted infrastructure. Until now the browser client only did this for
+ * keys that arrived via FEDERATION; keys served by your own home relay were trusted
+ * outright. That was the gap: a malicious home relay could serve substituted keys for a
+ * contact you had never spoken to and read the conversation from the very first message.
+ * The `keyHash` TOFU pin only detects a key CHANGING later — it cannot help if the first
+ * key you ever saw was already the attacker's. Both agent runtimes already fail closed
+ * here; the browser client now matches them.
+ *
+ * FAILS CLOSED on mismatch, on a missing anchor, and on an unreachable chain. A hostile
+ * relay proxies /api/rpc, so treating "RPC failed" as "probably fine" would hand it a
+ * trivial way to disable the check — deny availability instead, loudly.
+ *
+ * @returns {Promise<{ok: boolean, reason: string}>}
+ */
+const _onChainKeyCache = new Map();   // contactId -> { ok, reason, at }
+const ONCHAIN_KEY_TTL = 10 * 60 * 1000;
+
+async function verifyContactKeysOnChain(contactId, mlKemPubKey, signPubKey) {
+    const cached = _onChainKeyCache.get(contactId);
+    if (cached && Date.now() - cached.at < ONCHAIN_KEY_TTL) return cached;
+
+    let result;
+    try {
+        const web3 = await getWeb3();
+        if (!web3) throw new Error('web3 unavailable');
+        const anchor = await lookupIdentityAnchor(contactId, X1_MAINNET_RPC, web3);
+        if (!anchor?.keyHash) {
+            result = { ok: false, reason: 'no on-chain anchor — this identity has not been registered on X1' };
+        } else {
+            const asBytes = (v) => (v instanceof Uint8Array ? v : b64decode(v));
+            const computed = computeKeyHash(asBytes(mlKemPubKey), asBytes(signPubKey));
+            result = anchor.keyHash.every((b, i) => b === computed[i])
+                ? { ok: true, reason: 'verified on-chain' }
+                : { ok: false, reason: 'KEY MISMATCH — the relay served keys that do not match the blockchain' };
+        }
+    } catch (e) {
+        result = { ok: false, reason: `could not reach the blockchain to verify (${e.message})` };
+    }
+    result.at = Date.now();
+    // Only cache successes — a failure may be transient, and caching it would keep a
+    // legitimate contact unusable for ten minutes after one RPC blip.
+    if (result.ok) _onChainKeyCache.set(contactId, result);
+    return result;
+}
+window.verifyContactKeysOnChain = verifyContactKeysOnChain;
+
 async function getOrCreateContact(address) {
     if (state.contacts.has(address)) return state.contacts.get(address);
 
@@ -1744,6 +1916,15 @@ async function getOrCreateContact(address) {
         // local/cached paths. b64decode() on a Uint8Array throws InvalidCharacterError in
         // atob, which killed getOrCreateContact — and since processIncomingMessage awaits
         // it, every message from that contact was silently dropped.
+        // THE CHAIN IS THE TRUTH. Verify before adopting, not after — TOFU pinning below
+        // only catches a key that CHANGES, never a first key that was already forged.
+        const chain = await verifyContactKeysOnChain(address, keys.mlKemPubKey, keys.signPubKey);
+        if (!chain.ok) {
+            console.error('[SECURITY] Refusing keys for', address.slice(0, 8), '—', chain.reason);
+            showToast(`Cannot verify this contact against the blockchain — ${chain.reason}`, 'error');
+            state.pendingContacts.delete(address);
+            return null;
+        }
         const asBytes = (v) => (v instanceof Uint8Array ? v : b64decode(v));
         const freshHash = b64encode(computeKeyHash(asBytes(keys.mlKemPubKey), asBytes(keys.signPubKey)));
         if (existing?.keyHash && freshHash !== existing.keyHash) {
@@ -1752,8 +1933,11 @@ async function getOrCreateContact(address) {
             state.pendingContacts.delete(address);
             return null;
         }
+        // A contact's PQ key is write-once locally (same rule as __PQKEY__): keep whatever
+        // we already pinned, and only adopt a relay-supplied one when there's nothing yet.
+        const pqKey = existing?.mlDsaPubKey || await vetPeerPqKey(address, keys.mlDsaPubKey);
         const contact = { mlKemPubKey: keys.mlKemPubKey, signPubKey: keys.signPubKey, contactIdB58: keys.contactIdB58,
-                           keyHash: freshHash,
+                           keyHash: freshHash, mlDsaPubKey: pqKey || null,
                            x1nsName: keys.x1nsName || existing?.x1nsName || null, lastMessage: null, unread: 0 };
         state.contacts.set(address, contact);
         persistContact(address, contact);
@@ -2097,38 +2281,11 @@ async function processIncomingMessage(msg) {
                 // anchor. Without this, an attacker who later broke Ed25519 could simply
                 // send a fresh __PQKEY__ and replace the peer's real PQ key with their
                 // own — re-opening the exact hole the PQ upgrade exists to close.
-                const keyB64 = content.slice('__PQKEY__:'.length).trim();
-                const raw    = b64decode(keyB64);
-                if (raw.length !== MLDSA_PUBKEY_LEN) {
-                    console.warn('[PQ] Ignoring __PQKEY__ with wrong length', raw.length, 'from', senderContactId.slice(0, 8));
-                    return null;
-                }
-                // ON-CHAIN VERIFICATION. The relay-supplied key is Ed25519-bound and
-                // possession-proven, but that only proves the RELAY said it. The chain is
-                // the trust root: if this contactId has an on-chain commitment, the key
-                // must hash to it or we refuse — a malicious relay cannot substitute a key
-                // it controls. If there is NO commitment yet (peer hasn't anchored), we
-                // fall back to trust-on-first-use rather than blocking, since anchoring is
-                // still rolling out; that is a deliberate, temporary allowance.
-                try {
-                    const web3v = await getWeb3();
-                    const chain = await lookupPqSigningAnchor(b58decode(senderContactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
-                    if (chain.found) {
-                        const localHash = mlDsaKeyHash(raw);
-                        const match = b64encode(localHash) === b64encode(chain.keyHash);
-                        if (!match) {
-                            console.error('[PQ] REJECTED ML-DSA key for', senderContactId.slice(0, 8),
-                                          '— does NOT match the on-chain commitment. Possible relay key substitution.');
-                            return null;
-                        }
-                        console.log('[PQ] ML-DSA key VERIFIED on-chain for', senderContactId.slice(0, 8),
-                                    '(anchored', new Date(chain.anchoredAt * 1000).toISOString() + ')');
-                    } else {
-                        console.log('[PQ] no on-chain commitment yet for', senderContactId.slice(0, 8), '— accepting TOFU');
-                    }
-                } catch (vErr) {
-                    console.warn('[PQ] on-chain verification unavailable:', vErr.message, '— accepting TOFU');
-                }
+                // ON-CHAIN VERIFICATION (length check, chain check, TOFU fallback) lives in
+                // vetPeerPqKey — shared with the relay-lookup adoption path in
+                // getOrCreateContact/startNewChat so both can't drift apart.
+                const keyB64 = await vetPeerPqKey(senderContactId, content.slice('__PQKEY__:'.length).trim());
+                if (!keyB64) return null;
                 const c = state.contacts.get(senderContactId);
                 if (c) {
                     if (c.mlDsaPubKey && c.mlDsaPubKey !== keyB64) {
@@ -2737,7 +2894,16 @@ function connectRelay() {
                 }
             } else if (data.type === 'call_signal') {
                 if (data.from && data.signal?.text) {
-                    window.tryHandleCallSignal?.(data.signal.text, data.from);
+                    // Verify END-TO-END before acting on it. The relay already checked the
+                    // signature, but that is worthless against a malicious relay — and an
+                    // altered SDP means a swapped DTLS fingerprint, i.e. a media MITM.
+                    // See verifyIncomingSignal in xchat-calls.js.
+                    (async () => {
+                        const ok = window.verifyIncomingSignal
+                            ? await window.verifyIncomingSignal(data.from, data.signal.text, data.sigV2, data.timestamp)
+                            : true;
+                        if (ok) window.tryHandleCallSignal?.(data.signal.text, data.from);
+                    })();
                 }
             } else if (data.type === 'typing') {
                 showTypingIndicator(data.from);
@@ -4194,6 +4360,10 @@ function renderMessages() {
                 if (cached) placeholder.innerHTML = buildLinkPreviewHtml(cached, url);
                 return;
             }
+            // Reading a message must never disclose its links to the relay. A preview the
+            // SENDER attached travels inside the encrypted payload and is rendered from
+            // there; this network fetch only ever runs if the user explicitly opted in.
+            if (!linkPreviewsEnabled()) return;
             _ogCache.set(url, null); // mark as in-flight to avoid duplicate fetches
             fetch(`${API_BASE}/api/og?url=${encodeURIComponent(url)}`)
                 .then(r => r.ok ? r.json() : null)
@@ -5032,6 +5202,9 @@ function hideTypingIndicator(fromAddress) {
 window.selectChat = function(address) {
     try {
         state.activeChat = address;
+
+        // Right-hand agent panel: only for agents you manage on this device.
+        try { updateAgentPanelForChat(address); } catch (e) { console.warn('[AgentPanel]', e); }
 
         // On mobile: collapse contacts panel so the chat view is visible
         if (window.innerWidth <= 768) {
@@ -6889,6 +7062,15 @@ window.startNewChat = async function() {
     }
 
     if (!state.contacts.has(contactId)) {
+        // THE CHAIN IS THE TRUTH. The federated path above already checks this; keys served
+        // by our OWN relay used to skip it entirely, which is exactly the case a hostile
+        // home relay would exploit. Verify every path, fail closed.
+        const chain = await verifyContactKeysOnChain(contactId, keys.mlKemPubKey, keys.signPubKey);
+        if (!chain.ok) {
+            console.error('[SECURITY] Refusing keys for', contactId.slice(0, 8), '—', chain.reason);
+            showToast(`Cannot verify this contact against the blockchain — ${chain.reason}`, 'error');
+            return;
+        }
         const contact = {
             mlKemPubKey:  keys.mlKemPubKey,
             signPubKey:   keys.signPubKey,
@@ -6902,6 +7084,10 @@ window.startNewChat = async function() {
                 typeof keys.mlKemPubKey === 'string' ? b64decode(keys.mlKemPubKey) : keys.mlKemPubKey,
                 typeof keys.signPubKey  === 'string' ? b64decode(keys.signPubKey)  : keys.signPubKey)),
             relayDomain:  remoteRelayDomain || null, // null = same relay as us
+            // Adopt the peer's ML-DSA key at add-time when the relay (or their home relay)
+            // already has it, instead of waiting for their next __PQKEY__ — which never
+            // arrives if they're offline. On-chain-verified before adoption.
+            mlDsaPubKey:  await vetPeerPqKey(contactId, keys.mlDsaPubKey),
             x1nsName:     resolvedX1nsName || keys.x1nsName || null,
             lastMessage:  null,
             unread:       0,
@@ -8748,6 +8934,30 @@ window.xchat = Object.freeze({
         if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
         return signRaw(state.pqIdentity.signPrivKey, bytes);
     },
+    /**
+     * Verify a call signal actually came from `fromContactId` AND was not altered in
+     * transit. This is the check that matters: the RELAY already verifies signals it
+     * forwards, but that proves nothing against a malicious relay — it is the party we
+     * are defending against. Only the recipient verifying, against keys pinned locally
+     * and checked on-chain, closes that.
+     *
+     * Why it matters more than it looks: WebRTC media is DTLS-SRTP encrypted, but the
+     * DTLS FINGERPRINT travels inside the SDP. A relay able to rewrite unauthenticated
+     * SDP substitutes its own fingerprint and becomes a full man-in-the-middle on the
+     * call's audio and video. Binding the signature to the payload is what prevents it.
+     *
+     * @returns {'ok'|'no-key'|'bad'} — 'no-key' means we have no pinned key for them
+     *          (can't verify, caller decides), 'bad' means verification FAILED.
+     */
+    verifyPeerSignal(fromContactId, messageBytes, sigB64) {
+        try {
+            const c = state.contacts.get(fromContactId);
+            const pub = c?.signPubKey;
+            if (!pub) return 'no-key';
+            const pubBytes = typeof pub === 'string' ? b64decode(pub) : pub;
+            return verifyRaw(pubBytes, messageBytes, b64decode(sigB64)) ? 'ok' : 'bad';
+        } catch { return 'bad'; }
+    },
     getMyContactId: () => state.pqIdentity?.contactIdB58 ?? null,
     getWallet:      () => state.wallet ?? null,
     getActiveChat:  () => state.activeChat ?? null,
@@ -8893,6 +9103,423 @@ function _myAgentContactIds() {
     try { return new Set(_getAgentManager().list().map((a) => a.contactId)); }
     catch { return new Set(); }
 }
+
+// ============================================================================
+// RUN YOUR OWN RELAY (self-hosting panel)
+// ============================================================================
+// Deliberately written for someone who has never run a server. The security argument
+// comes FIRST, because "you can run it yourself" is the entire reason the zero-trust
+// design matters — if nobody ever does, "any relay could be hostile" is just a warning
+// with no remedy attached.
+const SELF_HOST_ONELINER =
+    'curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo WITH_IPFS=1 WITH_TURN=1 bash';
+
+window.openSelfHostPanel = function () {
+    const body = document.getElementById('selfHostBody');
+    if (body) body.innerHTML = _selfHostHtml();
+    document.getElementById('selfHostOverlay')?.classList.remove('hidden');
+};
+window.closeSelfHostPanel = function () {
+    document.getElementById('selfHostOverlay')?.classList.add('hidden');
+};
+window.copySelfHostCmd = function () {
+    navigator.clipboard?.writeText(SELF_HOST_ONELINER).then(
+        () => showToast('Command copied — paste it into your server’s terminal', 'success'),
+        () => showToast('Copy failed — select the text manually', 'error'));
+};
+
+function _selfHostHtml() {
+    return `
+    <div class="sh-lead">
+      <p><b>A relay passes messages along. It cannot read them.</b> Not your messages, not your
+      Arks, not your calls, not your files. That is enforced by maths, not by trust — everything
+      is encrypted on your device before it ever reaches a relay, and only the person you are
+      talking to holds the key to open it.</p>
+      <p>So why run one? Because a relay still sees the <i>outside</i> of the envelope: that
+      someone contacted someone, and when. The more independent relays exist, the less any single
+      operator can see, and the harder the network is to switch off. Running one is how you stop
+      depending on somebody else’s goodwill.</p>
+    </div>
+
+    <div class="agents-section-head">What you need</div>
+    <ul class="sh-list">
+      <li>A cheap Linux server (a $5/month VPS is plenty)</li>
+      <li>Root access — that is the <code>sudo</code> in the command below</li>
+      <li>About two minutes</li>
+    </ul>
+
+    <div class="agents-section-head">Install everything, one command</div>
+    <div class="sh-cmd-wrap">
+      <code class="sh-cmd" id="shCmd">${escapeHtml(SELF_HOST_ONELINER)}</code>
+      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd()">Copy command</button>
+    </div>
+    <p class="sh-note">That installs all three pieces and wires them together for you:</p>
+    <ul class="sh-list">
+      <li><b>The relay</b> — passes encrypted messages between people.</li>
+      <li><b>An IPFS node</b> — stores encrypted files and chat backups, so they don’t depend on
+          anyone else’s storage. Optional; without it the app uses a public store.</li>
+      <li><b>coturn</b> — helps calls connect through home routers, and carries the call when a
+          direct connection isn’t possible. It only forwards; call audio and video stay encrypted
+          end to end and it cannot listen in. Optional; without it calls use public helpers.</li>
+    </ul>
+    <p class="sh-note">Want only the relay? Drop the two flags:
+      <code>curl -s &hellip;/install.sh | sudo bash</code></p>
+
+    <div class="agents-section-head">When it finishes</div>
+    <ol class="sh-list">
+      <li>It prints your relay address — that is what you share with people.</li>
+      <li>It prints one wallet address to fund with a little XNT. That pays the tiny on-chain
+          fees for new people signing up through your relay.</li>
+      <li>Check it is alive:
+          <code>curl -sk https://YOUR-ADDRESS/api/relay/info</code></li>
+    </ol>
+    <p class="sh-note">Updating later:
+      <code>cd /opt/xchat-relay &amp;&amp; git pull &amp;&amp; npm ci --omit=dev &amp;&amp; systemctl restart xchat-relay</code></p>
+
+    <div class="agents-section-head">The part worth understanding</div>
+    <div class="sh-warn">
+      <p><b>Kryptark assumes every relay is hostile — including this one.</b> That is not
+      pessimism, it is the design. Your app verifies who it is talking to against the X1
+      blockchain, not against whatever a relay claims. Messages are signed, so a relay cannot
+      forge or alter one. Call setup is signed too, so a relay cannot slip itself into the
+      middle of a call. A relay that misbehaves gets caught by your own device, not by a
+      moderator.</p>
+      <p><b>The one thing to be careful about:</b> if you open the app <i>from</i> someone’s
+      relay, you are also running their copy of the app code. Encryption cannot protect you from
+      a booby-trapped app. So open Kryptark from an address you trust — or from your own relay
+      once you run one — and use other relays for carrying messages.</p>
+    </div>`;
+}
+// ============================================================================
+// AGENT PANEL (right column)
+// ============================================================================
+// Shown only when the active conversation is an agent YOU manage on THIS device.
+// Everything it displays comes from that agent's own encrypted memory, decrypted
+// locally via BrowserAgentManager.peek() — nothing here is fetched from the relay,
+// and no other party's agent is inspectable.
+//
+// SCOPE LIMIT, stated because it's easy to assume otherwise: this reads the BROWSER
+// agent's memory. An agent you've migrated to the Node runtime keeps its own memory on
+// that machine, and this panel cannot see it live — the browser only holds whatever the
+// local copy had when it last ran. The panel says so rather than showing stale data as
+// if it were current. Reading a Node agent's state here would mean fetching its latest
+// IPFS memory snapshot via the on-chain anchor and decrypting with the seed (possible —
+// the browser has the seed — but read-only, minutes stale, and it would need a
+// conflict story before allowing edits). Deliberately not attempted here.
+let _apTab = 'knowledge';
+let _apAgentId = null;
+let _apFormOpen = false;
+let _apEditId = null;
+let _apExpanded = new Set();
+
+function _apOwnerId() { return state.pqIdentity?.contactIdB58 || ''; }
+
+function _apAgent() {
+    if (!_apAgentId) return null;
+    try { return _getAgentManager().peek(_apAgentId); } catch { return null; }
+}
+
+window.toggleAgentPanel = function (open) {
+    const panel = document.getElementById('agentPanel');
+    const handle = document.getElementById('agentPanelHandle');
+    if (!panel) return;
+    const applicable = !!_apAgentId;
+    panel.classList.toggle('open', !!open && applicable);
+    // The handle is the only way back once closed, so it must never be visible for a
+    // non-agent chat (nothing to open) nor while the panel is already open.
+    if (handle) handle.classList.toggle('hidden', !applicable || !!open);
+    try { lsSet('xchat-agent-panel-open', !!open); } catch (_) {}
+    if (open && applicable) renderAgentPanel();
+};
+
+window.agentPanelTab = function (tab) {
+    _apTab = tab;
+    _apFormOpen = false;
+    _apEditId = null;
+    document.querySelectorAll('#apTabs .ap-tab').forEach((b) => {
+        b.classList.toggle('active', b.dataset.aptab === tab);
+    });
+    renderAgentPanel();
+};
+
+// Called from selectChat: decide whether this conversation gets a panel at all.
+function updateAgentPanelForChat(address) {
+    const panel = document.getElementById('agentPanel');
+    const handle = document.getElementById('agentPanelHandle');
+    if (!panel) return;
+    const isMine = !isGroupKey(address) && _myAgentContactIds().has(address);
+    _apAgentId = isMine ? address : null;
+    if (!isMine) {
+        panel.classList.remove('open');
+        if (handle) handle.classList.add('hidden');
+        return;
+    }
+    _apExpanded = new Set();
+    let wantOpen = true;
+    try { wantOpen = lsGet('xchat-agent-panel-open', true) !== false; } catch (_) {}
+    // Never auto-open on a phone — it would cover the conversation the user just tapped.
+    if (window.innerWidth <= 768) wantOpen = false;
+    window.toggleAgentPanel(wantOpen);
+    if (!wantOpen && handle) handle.classList.remove('hidden');
+}
+
+function renderAgentPanel() {
+    const body = document.getElementById('agentPanelBody');
+    if (!body || !_apAgentId) return;
+    const agent = _apAgent();
+    const cfg = _getAgentManager().list().find((c) => c.contactId === _apAgentId);
+    if (!agent || !cfg) { body.innerHTML = '<div class="ap-empty">Agent not available.</div>'; return; }
+
+    const nameEl = document.getElementById('apName');
+    const subEl = document.getElementById('apSub');
+    const avEl = document.getElementById('apAvatar');
+    if (nameEl) nameEl.textContent = cfg.name || 'Agent';
+    if (subEl) {
+        const running = !!_getAgentManager().get(_apAgentId)?.running;
+        subEl.textContent = `${running ? '● running' : '○ stopped'} · ${cfg.character || 'sage'}`;
+    }
+    if (avEl) {
+        if (cfg.avatar && isValidAvatarDataUrl(cfg.avatar)) {
+            avEl.style.backgroundImage = `url("${cfg.avatar}")`;
+            avEl.textContent = '';
+        } else {
+            avEl.style.backgroundImage = '';
+            avEl.textContent = (cfg.name || 'A').slice(0, 1).toUpperCase();
+        }
+    }
+
+    if (_apTab === 'knowledge')  body.innerHTML = _apRenderKnowledge(agent);
+    else if (_apTab === 'directives') body.innerHTML = _apRenderDirectives(agent);
+    else if (_apTab === 'memory') body.innerHTML = _apRenderMemory(agent, cfg);
+    else body.innerHTML = _apRenderActivity(agent);
+}
+window.renderAgentPanel = renderAgentPanel;
+
+function _apRenderKnowledge(agent) {
+    const entries = agent.knowledge.list();
+    const { chars, dropped } = agent.knowledge.compose();
+    const pct = Math.min(100, Math.round((chars / 12000) * 100));
+    let h = `<div class="ap-section-note">Reference material this agent always knows. Included in its `
+          + `prompt in full, so keep entries short and focused. Stored encrypted with its memory and `
+          + `carried to the Node runtime with the seed.</div>`;
+    h += `<div class="ap-meter">
+            <div class="ap-meter-bar"><div class="ap-meter-fill ${dropped.length ? 'over' : ''}" style="width:${pct}%"></div></div>
+            <div class="ap-meter-label ${dropped.length ? 'over' : ''}">${chars.toLocaleString()} / 12,000 characters used${dropped.length ? ` — ${dropped.length} entry(ies) over budget and NOT in the prompt` : ''}</div>
+          </div>`;
+    if (dropped.length) {
+        h += `<div class="ap-warn">Over budget — these are stored but the agent cannot see them: `
+           + `${dropped.map(escapeHtml).join(', ')}. Disable or shorten another entry to make room.</div>`;
+    }
+    if (_apFormOpen) {
+        const ed = _apEditId ? entries.find((e) => e.id === _apEditId) : null;
+        h += `<div class="ap-form">
+                <input id="apKbTitle" placeholder="Title, e.g. Deployment runbook" maxlength="80" value="${ed ? escapeHtml(ed.title) : ''}">
+                <textarea id="apKbContent" placeholder="The material itself…" maxlength="8000">${ed ? escapeHtml(ed.content) : ''}</textarea>
+                <div class="ap-form-actions">
+                  <button onclick="apKbSave()">${ed ? 'Save' : 'Add'}</button>
+                  <button class="ghost" onclick="apCancelForm()">Cancel</button>
+                </div>
+              </div>`;
+    } else {
+        h += `<button class="ap-add-btn" onclick="apOpenForm()">+ Add knowledge</button>`;
+    }
+    if (!entries.length) {
+        h += `<div class="ap-empty">No knowledge yet.<br>Add project notes, terminology, or procedures to specialise this agent.</div>`;
+        return h;
+    }
+    for (const e of entries) {
+        const on = e.enabled !== false;
+        const exp = _apExpanded.has(e.id);
+        h += `<div class="ap-item ${on ? '' : 'disabled'}">
+                <div class="ap-item-head">
+                  <div class="ap-item-title">${escapeHtml(e.title)}</div>
+                  <button class="ap-icon-btn ${on ? 'on' : ''}" onclick="apKbToggle('${e.id}')" data-tooltip="${on ? 'In use — click to disable' : 'Disabled — click to enable'}">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="${on ? 'M20 6 9 17l-5-5' : 'M18 6 6 18M6 6l12 12'}"/></svg>
+                  </button>
+                  <button class="ap-icon-btn" onclick="apKbEdit('${e.id}')" data-tooltip="Edit">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+                  </button>
+                  <button class="ap-icon-btn danger" onclick="apKbDelete('${e.id}')" data-tooltip="Delete">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+                  </button>
+                </div>
+                <div class="ap-item-body ${exp ? 'expanded' : ''}" onclick="apToggleExpand('${e.id}')">${escapeHtml(e.content)}</div>
+                <div class="ap-item-meta">${e.content.length.toLocaleString()} chars${on ? '' : ' · disabled'}</div>
+              </div>`;
+    }
+    return h;
+}
+
+function _apRenderDirectives(agent) {
+    const list = agent.directives.list();
+    const running = agent.directives.runningTasks();
+    let h = `<div class="ap-section-note">Standing instructions that change how this agent behaves. `
+          + `These are guidance to the model — <b>not</b> enforced limits. Spending caps and trading rules `
+          + `are separate and enforced in code (Manage → Policy).</div>`;
+    if (_apFormOpen) {
+        const ed = _apEditId ? list.find((d) => d.id === _apEditId) : null;
+        h += `<div class="ap-form">
+                <textarea id="apDirText" placeholder="One clear rule, e.g. Always reply in Spanish." maxlength="500">${ed ? escapeHtml(ed.text) : ''}</textarea>
+                <div class="ap-form-actions">
+                  <button onclick="apDirSave()">${ed ? 'Save' : 'Add'}</button>
+                  <button class="ghost" onclick="apCancelForm()">Cancel</button>
+                </div>
+              </div>`;
+    } else {
+        h += `<button class="ap-add-btn" onclick="apOpenForm()">+ Add directive</button>`;
+    }
+    if (!list.length) {
+        h += `<div class="ap-empty">No standing instructions.</div>`;
+    } else {
+        for (const d of list) {
+            const on = d.enabled !== false;
+            h += `<div class="ap-item ${on ? '' : 'disabled'}">
+                    <div class="ap-item-head">
+                      <div class="ap-item-title" style="font-weight:400;white-space:normal">${escapeHtml(d.text)}</div>
+                      <button class="ap-icon-btn ${on ? 'on' : ''}" onclick="apDirToggle('${d.id}')" data-tooltip="${on ? 'Active — click to pause' : 'Paused — click to activate'}">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="${on ? 'M20 6 9 17l-5-5' : 'M18 6 6 18M6 6l12 12'}"/></svg>
+                      </button>
+                      <button class="ap-icon-btn" onclick="apDirEdit('${d.id}')" data-tooltip="Edit">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+                      </button>
+                      <button class="ap-icon-btn danger" onclick="apDirDelete('${d.id}')" data-tooltip="Delete">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+                      </button>
+                    </div>
+                  </div>`;
+        }
+    }
+    // "What is it actually doing right now" — the whole point of this tab.
+    h += `<div class="agents-section-head" style="margin-top:16px">Running tasks</div>`;
+    if (!running.supported) {
+        h += `<div class="ap-warn">${escapeHtml(running.reason)}</div>`;
+    } else if (!running.tasks.length) {
+        h += `<div class="ap-empty">Nothing scheduled. This agent only acts when someone messages it.</div>`;
+    } else {
+        for (const t of running.tasks) {
+            const every = Math.round(t.intervalMs / 3600000);
+            h += `<div class="ap-task">
+                    <div class="ap-task-name">${escapeHtml(t.label)}</div>
+                    <div class="ap-task-meta">every ${every}h · next ${t.nextRunAt ? formatTime(t.nextRunAt) : '—'} · ${t.runCount} run(s)</div>
+                    ${t.lastResult ? `<div class="ap-task-meta ap-task-result ${t.lastOk ? 'ok' : 'fail'}">last: ${escapeHtml(String(t.lastResult).slice(0, 120))}</div>` : ''}
+                  </div>`;
+        }
+    }
+    return h;
+}
+
+function _apRenderMemory(agent, cfg) {
+    const mem = agent._mem || {};
+    const convs = Object.entries(mem.conversations || {});
+    const facts = [];
+    for (const [, c] of convs) if (Array.isArray(c.longTerm)) facts.push(...c.longTerm);
+    const meta = mem.__meta || {};
+    let h = `<div class="ap-section-note">Everything the agent remembers, encrypted with its own key. `
+          + `Snapshotted to IPFS as ciphertext and anchored on-chain as a CID pointer, so it survives `
+          + `a new device with nothing but the seed.</div>`;
+    h += `<div class="agents-section-head">Durable state</div>`;
+    h += `<div class="ap-item"><div class="ap-item-meta" style="font-size:10.5px;line-height:1.7">
+            Conversations remembered: <b>${convs.length}</b><br>
+            Durable facts learned: <b>${facts.length}</b><br>
+            Knowledge entries: <b>${agent.knowledge.list().length}</b><br>
+            Standing directives: <b>${agent.directives.list().length}</b><br>
+            Last snapshot CID: ${meta.latestCid ? `<b>${escapeHtml(String(meta.latestCid).slice(0, 14))}…</b>` : '<b>none yet</b>'}<br>
+            Last on-chain anchor: ${meta.lastAnchorAt ? `<b>${formatTime(meta.lastAnchorAt)}</b>` : '<b>not anchored yet</b>'}
+          </div></div>`;
+    if (facts.length) {
+        h += `<div class="agents-section-head" style="margin-top:14px">Facts it has learned</div>`;
+        for (const f of facts.slice(0, 25)) {
+            h += `<div class="ap-item"><div class="ap-item-body expanded" style="font-size:11px">${escapeHtml(String(f))}</div></div>`;
+        }
+    }
+    h += `<button class="ap-add-btn" style="margin-top:12px" onclick="agentManage('${_apAgentId}')">Open full management panel</button>`;
+    return h;
+}
+
+function _apRenderActivity(agent) {
+    const convs = Object.entries(agent._mem?.conversations || {});
+    let h = `<div class="ap-section-note">Recent conversations this agent has had, newest first. `
+          + `Read from its local encrypted memory — never from the relay.</div>`;
+    if (!convs.length) return h + `<div class="ap-empty">No activity yet.</div>`;
+    for (const [key, c] of convs.slice(-8).reverse()) {
+        const turns = c.turns || [];
+        h += `<div class="ap-item">
+                <div class="ap-item-head"><div class="ap-item-title">${escapeHtml(c.label || key.slice(0, 18))}</div></div>
+                <div class="ap-item-meta">${turns.length} turn(s)${c.summary ? ' · consolidated' : ''}</div>`;
+        if (c.summary) h += `<div class="ap-item-body" style="margin-top:5px">${escapeHtml(c.summary)}</div>`;
+        for (const t of turns.slice(-3)) {
+            h += `<div class="ap-item-meta" style="margin-top:5px;color:rgba(255,255,255,0.5)">
+                    <b>${escapeHtml(t.name || t.role)}:</b> ${escapeHtml(String(t.content).slice(0, 140))}
+                  </div>`;
+        }
+        h += `</div>`;
+    }
+    return h;
+}
+
+// ── Panel actions ───────────────────────────────────────────────────────────
+// All mutations go through the SAME owner-checked methods the chat tools use, passing
+// our own contactId — so if you are somehow not the owner of this agent, the panel gets
+// refused exactly like a stranger asking in chat would. No UI-only authority.
+window.apOpenForm = function () { _apFormOpen = true; _apEditId = null; renderAgentPanel(); };
+window.apCancelForm = function () { _apFormOpen = false; _apEditId = null; renderAgentPanel(); };
+window.apToggleExpand = function (id) {
+    if (_apExpanded.has(id)) _apExpanded.delete(id); else _apExpanded.add(id);
+    renderAgentPanel();
+};
+
+function _apRun(fn, okMsg) {
+    const agent = _apAgent();
+    if (!agent) return;
+    try {
+        fn(agent);
+        _apFormOpen = false;
+        _apEditId = null;
+        renderAgentPanel();
+        if (okMsg) showToast(okMsg, 'success');
+    } catch (e) {
+        showToast(e.message || 'Failed', 'error');
+    }
+}
+
+window.apKbSave = function () {
+    const title = document.getElementById('apKbTitle')?.value || '';
+    const content = document.getElementById('apKbContent')?.value || '';
+    const id = _apEditId;
+    _apRun((a) => (id ? a.knowledge.update(_apOwnerId(), id, { title, content })
+                      : a.knowledge.add(_apOwnerId(), { title, content })),
+           id ? 'Knowledge updated' : 'Knowledge added');
+};
+window.apKbEdit = function (id) { _apEditId = id; _apFormOpen = true; renderAgentPanel(); };
+window.apKbToggle = function (id) {
+    _apRun((a) => {
+        const e = a.knowledge.list().find((x) => x.id === id);
+        a.knowledge.update(_apOwnerId(), id, { enabled: !(e.enabled !== false) });
+    });
+};
+window.apKbDelete = function (id) {
+    if (!confirm('Delete this knowledge entry? The agent will stop knowing it.')) return;
+    _apRun((a) => a.knowledge.remove(_apOwnerId(), id), 'Deleted');
+};
+
+window.apDirSave = function () {
+    const text = document.getElementById('apDirText')?.value || '';
+    const id = _apEditId;
+    _apRun((a) => (id ? a.directives.update(_apOwnerId(), id, { text })
+                      : a.directives.add(_apOwnerId(), { text })),
+           id ? 'Directive updated' : 'Directive added');
+};
+window.apDirEdit = function (id) { _apEditId = id; _apFormOpen = true; renderAgentPanel(); };
+window.apDirToggle = function (id) {
+    _apRun((a) => {
+        const d = a.directives.list().find((x) => x.id === id);
+        a.directives.update(_apOwnerId(), id, { enabled: !(d.enabled !== false) });
+    });
+};
+window.apDirDelete = function (id) {
+    if (!confirm('Delete this directive?')) return;
+    _apRun((a) => a.directives.remove(_apOwnerId(), id), 'Deleted');
+};
 
 // Called from the relay auth_success handler — starts any saved agents once logged in.
 window.initBrowserAgents = function () {
@@ -9477,6 +10104,10 @@ function _buildNodeSetupScript(cfg) {
         persona: cfg.persona || '',
         groupReplyMode: cfg.groupReplyMode || 'mention',
         owner: cfg.owner || '',
+        // Carry the DM restriction across the migration. Omitting it silently reopened the
+        // agent to public DMs on Node — the opposite of the browser default, and a direct
+        // way for anyone holding the (public) contactId to burn the owner's LLM credits.
+        allowPublicDms: !!cfg.allowPublicDms,
         llm: {
             provider: cfg.provider,
             apiKey: cfg.apiKey || '',

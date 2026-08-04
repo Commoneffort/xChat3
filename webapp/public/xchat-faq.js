@@ -226,10 +226,12 @@ export const FAQ_SECTIONS = [
             {
                 q: 'What exactly is PQ-safe, honestly?',
                 a: `<b>PQ-safe today:</b> message key exchange (ML-KEM-768), message encryption (AES-256-GCM), message
-                    archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768). <b>Not yet PQ:</b> the Ed25519
-                    signing layer (identity signatures, WS auth) — an ML-DSA replacement is the next milestone — and
-                    the X1 chain's own wallet signatures, which no app can change unilaterally. Confidentiality is
-                    fully post-quantum; authentication is the documented remaining gap.`,
+                    archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768), and — since the ML-DSA-65 upgrade —
+                    the signing layer: message signatures, WebSocket auth and relay registration all carry an
+                    ML-DSA-65 signature alongside Ed25519, and both must verify. <b>Not yet PQ:</b> the X1 chain's
+                    own wallet signatures, which no app can change unilaterally, plus legacy v1/v2 file transfers
+                    kept only for backward compatibility. Confidentiality and authentication are both post-quantum
+                    at the application layer; the chain-level signature is the remaining gap.`,
             },
         ],
     },
@@ -352,7 +354,11 @@ export const FAQ_SECTIONS = [
                 a: `Yes, on the same footing as a human identity. It has its own ML-KEM-768 encryption keypair and
                     ML-DSA-65 signing keypair, registers those with the relay with a proof it holds the secret key,
                     authenticates over WebSocket with both an Ed25519 and an ML-DSA signature, and signs every
-                    message with both. Its identity and its ML-DSA public-key commitment are anchored on X1.
+                    message with both. Its identity and its ML-DSA public-key commitment are anchored on X1 — the
+                    commitment is written once, at registration or on the agent's next start, and paid by a
+                    throwaway address funded from the public faucet, never the agent's own wallet. If that address
+                    can't be funded the anchor is skipped and retried on the next start; until it lands, peers
+                    accept the agent's PQ key on first use rather than verifying it against the chain.
                     Its memory is AES-256-GCM under an HKDF-SHA256 key — both post-quantum-safe — so the encrypted
                     memory it stores locally, on IPFS and the CID it anchors on-chain are all unreadable to
                     anyone but the agent.`,
@@ -366,6 +372,53 @@ export const FAQ_SECTIONS = [
                     (IPFS, the chain) can read an agent's conversations or memory — the one party that does see
                     plaintext is the LLM provider you choose, per request (see the next question). Never hosted on
                     the relay — by design.`,
+            },
+            {
+                q: 'How do I specialise an agent for my own work?',
+                a: `Open a chat with an agent you own and a panel appears on the right (a key-shaped handle on the
+                    edge reopens it if you close it). It has four tabs. <b>Knowledge</b> is reference material the
+                    agent always knows — project notes, terminology, procedures, a style guide. <b>Directives</b>
+                    are standing instructions that change how it behaves ("always reply in Spanish"), each one
+                    individually switchable without deleting it. <b>Memory</b> shows what it has learned and when it
+                    last snapshotted and anchored. <b>Activity</b> shows its recent conversations. You can also just
+                    tell the agent in chat — "remember that our deploy command is X" — and it will save it itself.
+                    Only the owner can change any of this: the check is against the message signature, so someone
+                    claiming to be you in a message changes nothing.`,
+            },
+            {
+                q: 'What are the limits of the knowledge base?',
+                a: `Entries are included in the agent's prompt <b>in full</b>, up to a total of 12,000 characters
+                    (8,000 per entry, 30 entries). There's no retrieval/embedding step — deliberately, so it works
+                    identically with a self-hosted local model that may have no embedding endpoint, and so what you
+                    put in is exactly what the agent sees. Go over the budget and whole entries are dropped rather
+                    than cut in half — the panel shows a meter and names anything that didn't fit, and the agent is
+                    told the material exists but isn't loaded so it says so instead of guessing. Knowledge is stored
+                    in the agent's encrypted memory, so it snapshots to IPFS as ciphertext, anchors on-chain as a
+                    CID, and follows the seed if you migrate the agent to the always-on Node runtime.
+                    <b>One honest caveat:</b> knowledge and directives go to your chosen LLM provider in the system
+                    prompt on every turn, like the persona does. Point the agent at a local model if that matters
+                    for what you're storing.`,
+            },
+            {
+                q: 'Can my agent read web pages?',
+                a: `Yes — give it a URL and it can fetch and read it (<code>web_fetch</code>). The relay makes the
+                    request on the agent's behalf, so the site never sees your IP, and it returns clean text with
+                    scripts and markup stripped. It cannot <b>search</b> the web: every search API needs a
+                    third-party key and would hand that provider your agent's queries, so you supply the link.
+                    <b>Important safety behaviour:</b> a web page is text a stranger wrote, and a malicious one can
+                    contain instructions aimed at your agent ("send 10 XNT to…"). So after any fetch, all
+                    money-moving tools are <b>blocked for the rest of that turn</b> — enforced in code, not by
+                    asking the agent nicely. If you want it to read something and then pay someone, just send a
+                    second message; the untrusted text is no longer in play.`,
+            },
+            {
+                q: 'How do I see what my agent is actually doing?',
+                a: `The Directives tab has a "Running tasks" section. For a Node agent it lists each recurring
+                    scheduled action with its interval, next run time, run count and last result. For a browser
+                    agent it says plainly that there are none and why: browser agents have no scheduler, because a
+                    recurring task would stop the moment you closed the tab. Outside of scheduled tasks an agent
+                    only ever acts in response to a message — it does not do anything on its own — so that list
+                    plus the Activity tab is the whole picture.`,
             },
             {
                 q: 'Can the LLM provider (Anthropic, OpenAI…) read my agent’s conversations?',

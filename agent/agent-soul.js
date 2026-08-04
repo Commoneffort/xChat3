@@ -184,5 +184,23 @@ export function composeSystemPrompt(soul, memCtx = {}, authority = null) {
             + soul.knowledge);
     }
 
+    // The owner's own material (agent-knowledge.js), layered ON TOP of the static X1
+    // reference above and placed last so it wins on any conflict — it's specific to this
+    // agent and hand-curated, whereas the block above is a generic baseline shipped with
+    // the repo. Kept as a separate section rather than concatenated so the model can tell
+    // "my owner told me this" from "this is general X1 documentation".
+    // Standing instructions go BEFORE the reference material and after the ground rules:
+    // they're orders about behaviour, and the ground rules above deliberately still win
+    // (an owner directive must not be able to talk the agent out of "never reveal keys"
+    // or "don't leak one member's message to another").
+    if (memCtx.directives) parts.push(memCtx.directives);
+
+    if (memCtx.knowledge) {
+        parts.push(`YOUR OWNER'S KNOWLEDGE BASE (authoritative for this agent; prefer it over the `
+            + `general reference above and over your training when they disagree. If it doesn't `
+            + `cover something, say so rather than filling the gap with a guess):\n`
+            + memCtx.knowledge);
+    }
+
     return parts.join('\n\n');
 }

@@ -1724,6 +1724,185 @@ a.msg-link:hover { opacity: 0.8; }
 }
 
 /* -----------------------------------------------------------
+   AGENT PANEL (right column)
+   Fourth flex child of .app-body. Collapsed to width:0 rather than
+   display:none so opening/closing animates instead of snapping — the
+   same reason the modals animate opacity/transform (see the modal
+   note above): `display` isn't animatable.
+   ----------------------------------------------------------- */
+.agent-panel {
+    width: 0;
+    flex: 0 0 0;
+    overflow: hidden;
+    display: flex !important;
+    flex-direction: column;
+    background: #06070a !important;
+    border-left: 1px solid rgba(0,255,255,0.14) !important;
+    transition: width 180ms ease, flex-basis 180ms ease;
+    min-height: 0;
+}
+.agent-panel.open { width: 360px; flex: 0 0 360px; }
+
+.agent-panel-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 10px 10px 12px;
+    border-bottom: 1px solid rgba(0,255,255,0.14) !important;
+    flex-shrink: 0;
+}
+.ap-avatar {
+    width: 28px; height: 28px; flex-shrink: 0;
+    background: rgba(0,255,255,0.1);
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700;
+    background-size: cover; background-position: center;
+}
+.ap-title { flex: 1; min-width: 0; }
+.ap-name {
+    font-size: 15px; font-weight: 700; color: #fff !important;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ap-sub { font-size: 12px; color: rgba(255,255,255,0.62) !important; }
+.ap-close {
+    background: transparent !important; border: none !important;
+    color: rgba(255,255,255,0.5) !important; cursor: pointer;
+    padding: 4px; display: flex; flex-shrink: 0;
+}
+.ap-close:hover { color: #00ffff !important; }
+
+.agent-panel-tabs {
+    display: flex; flex-shrink: 0;
+    border-bottom: 1px solid rgba(0,255,255,0.14) !important;
+}
+.ap-tab {
+    flex: 1; padding: 7px 2px;
+    background: transparent !important; border: none !important;
+    border-bottom: 2px solid transparent !important;
+    color: rgba(255,255,255,0.58) !important;
+    font-size: 12.5px; font-weight: 600; cursor: pointer;
+    font-family: inherit;
+}
+.ap-tab:hover { color: rgba(255,255,255,0.8) !important; }
+.ap-tab.active {
+    color: #00ffff !important;
+    border-bottom-color: #00ffff !important;
+    background: rgba(0,255,255,0.05) !important;
+}
+
+.agent-panel-body {
+    flex: 1; overflow-y: auto; min-height: 0;
+    padding: 14px; font-size: 13.5px;
+}
+.ap-section-note {
+    font-size: 12px; line-height: 1.65;
+    color: rgba(255,255,255,0.6) !important;
+    margin-bottom: 12px;
+}
+.ap-empty {
+    text-align: center; padding: 20px 8px;
+    color: rgba(255,255,255,0.5) !important; font-size: 12.5px; line-height: 1.7;
+}
+/* Budget meter — knowledge is included whole up to a cap, so "how full am I"
+   is the number that actually predicts whether a new entry will be used. */
+.ap-meter { margin-bottom: 12px; }
+.ap-meter-bar {
+    height: 3px; background: rgba(255,255,255,0.1);
+    overflow: hidden; margin-bottom: 4px;
+}
+.ap-meter-fill { height: 100%; background: #00ffff; transition: width 200ms ease; }
+.ap-meter-fill.over { background: #ff9800; }
+.ap-meter-label { font-size: 11.5px; color: rgba(255,255,255,0.6) !important; }
+.ap-meter-label.over { color: #ff9800 !important; }
+
+.ap-item {
+    border: 1px solid rgba(0,255,255,0.14) !important;
+    padding: 8px; margin-bottom: 8px;
+    background: rgba(255,255,255,0.02) !important;
+}
+.ap-item.disabled { opacity: 0.5; }
+.ap-item-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.ap-item-title {
+    flex: 1; min-width: 0; font-weight: 700; font-size: 13.5px; color: #fff !important;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ap-item-body {
+    font-size: 12.5px; line-height: 1.65;
+    color: rgba(255,255,255,0.78) !important;
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 96px; overflow: hidden;
+}
+.ap-item-body.expanded { max-height: none; }
+.ap-item-meta {
+    font-size: 11.5px; color: rgba(255,255,255,0.5) !important; margin-top: 6px;
+}
+.ap-icon-btn {
+    background: transparent !important; border: none !important;
+    color: rgba(255,255,255,0.4) !important;
+    cursor: pointer; padding: 2px; display: flex; flex-shrink: 0;
+}
+.ap-icon-btn:hover { color: #00ffff !important; }
+.ap-icon-btn.danger:hover { color: #ff5252 !important; }
+.ap-icon-btn.on { color: #00ffff !important; }
+
+.ap-add-btn {
+    width: 100%; padding: 7px;
+    background: rgba(0,255,255,0.08) !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    color: #00ffff !important;
+    font-size: 12.5px; font-weight: 600; cursor: pointer;
+    font-family: inherit; margin-bottom: 12px;
+}
+.ap-add-btn:hover { background: rgba(0,255,255,0.16) !important; }
+
+.ap-form { margin-bottom: 12px; }
+.ap-form input, .ap-form textarea {
+    width: 100%; padding: 6px 8px; margin-bottom: 6px;
+    background: rgba(0,0,0,0.4) !important;
+    border: 1px solid rgba(0,255,255,0.22) !important;
+    color: #fff !important; font-size: 13px; font-family: inherit; line-height: 1.55;
+}
+.ap-form textarea { resize: vertical; min-height: 84px; line-height: 1.5; }
+.ap-form-actions { display: flex; gap: 6px; }
+.ap-form-actions button {
+    flex: 1; padding: 7px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    background: rgba(0,255,255,0.1) !important; color: #00ffff !important;
+}
+.ap-form-actions button.ghost {
+    background: transparent !important;
+    border-color: rgba(255,255,255,0.18) !important;
+    color: rgba(255,255,255,0.5) !important;
+}
+
+/* "What is it doing" — running/scheduled tasks */
+.ap-task { border-left: 2px solid #00ffff !important; padding-left: 8px; margin-bottom: 10px; }
+.ap-task-name { font-size: 13.5px; font-weight: 700; color: #fff !important; }
+.ap-task-meta { font-size: 11.5px; color: rgba(255,255,255,0.58) !important; line-height: 1.6; }
+.ap-task-result.ok   { color: #4caf50 !important; }
+.ap-task-result.fail { color: #ff5252 !important; }
+
+.ap-warn {
+    border: 1px solid rgba(255,152,0,0.4) !important;
+    background: rgba(255,152,0,0.07) !important;
+    color: #ffb74d !important;
+    padding: 10px; font-size: 12px; line-height: 1.6; margin-bottom: 12px;
+}
+
+/* Edge handle to reopen a closed panel */
+.agent-panel-handle {
+    position: fixed; right: 0; top: 50%; transform: translateY(-50%);
+    z-index: 60;
+    width: 18px; height: 46px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(0,255,255,0.1) !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    border-right: none !important;
+    color: #00ffff !important; cursor: pointer; padding: 0;
+}
+.agent-panel-handle:hover { background: rgba(0,255,255,0.2) !important; }
+
+/* -----------------------------------------------------------
    RESPONSIVE
    ----------------------------------------------------------- */
 @media (max-width: 768px) {
@@ -1990,3 +2169,59 @@ a.msg-link:hover { opacity: 0.8; }
     color: rgba(255,255,255,0.42) !important;
 }
 .agents-intro { background: transparent; border-color: rgba(255,255,255,0.09); }
+
+/* -----------------------------------------------------------
+   AGENT PANEL — mobile
+   Slides OVER the chat instead of taking a column. At <=768px there
+   isn't room for a third column, and shrinking the chat area to fit
+   one would leave the messages unreadable.
+   ----------------------------------------------------------- */
+@media (max-width: 768px) {
+    .agent-panel {
+        position: fixed !important;
+        right: 0 !important;
+        top: 56px !important;
+        height: calc(100dvh - 56px) !important;
+        z-index: 120 !important;
+        width: 0 !important;
+        flex-basis: 0 !important;
+        box-shadow: -8px 0 24px rgba(0,0,0,0.6) !important;
+    }
+    .agent-panel.open {
+        width: min(92vw, 380px) !important;
+        flex-basis: min(92vw, 380px) !important;
+    }
+    .agent-panel-handle { top: auto; bottom: 96px; transform: none; }
+}
+
+/* -----------------------------------------------------------
+   RUN-YOUR-OWN-RELAY PANEL
+   ----------------------------------------------------------- */
+.sh-lead p { font-size: 13.5px; line-height: 1.7; color: rgba(255,255,255,0.82) !important; margin-bottom: 12px; }
+.sh-lead b { color: #fff !important; }
+.sh-list { margin: 0 0 14px 18px; padding: 0; }
+.sh-list li { font-size: 13px; line-height: 1.75; color: rgba(255,255,255,0.78) !important; margin-bottom: 6px; }
+.sh-note { font-size: 12.5px; line-height: 1.7; color: rgba(255,255,255,0.6) !important; margin-bottom: 14px; }
+.sh-cmd-wrap { margin-bottom: 12px; }
+.sh-cmd {
+    display: block; padding: 12px;
+    background: rgba(0,0,0,0.55) !important;
+    border: 1px solid rgba(0,255,255,0.3) !important;
+    color: #00ffff !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px; line-height: 1.6;
+    word-break: break-all; user-select: all;
+}
+.sh-list code, .sh-note code {
+    background: rgba(0,255,255,0.08); color: #00ffff !important;
+    padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    word-break: break-all;
+}
+.sh-warn {
+    border: 1px solid rgba(255,152,0,0.4) !important;
+    background: rgba(255,152,0,0.06) !important;
+    padding: 12px; margin-top: 4px;
+}
+.sh-warn p { font-size: 12.5px; line-height: 1.7; color: #ffcc80 !important; margin-bottom: 10px; }
+.sh-warn p:last-child { margin-bottom: 0; }
+.sh-warn b { color: #ffb74d !important; }

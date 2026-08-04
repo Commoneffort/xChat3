@@ -213,31 +213,135 @@ async function sendSignal(toAddress, payload) {
     // Build wire payload — prefix identifies this as a call signal
     const wireText = CALL_SIGNAL_PREFIX + JSON.stringify({ ...payload, from: myId });
 
-    // Sign the signal with our Ed25519 identity key to prove we own 'from' contactId.
-    // The relay verifies this before forwarding — prevents spoofed call invitations and
-    // unauthenticated STUN IP extraction. Private key never leaves xchat.js (via window.xchat).
+    // Sign the signal with our Ed25519 identity key.
+    //
+    // TWO signatures, and the second is the one that matters:
+    //   sig   (v1) covers from:to:timestamp only. The relay checks it — that stops a
+    //         third party spoofing call invitations, but proves NOTHING against the relay
+    //         itself, which is the party we actually have to defend against.
+    //   sigV2 additionally covers a SHA-256 of the exact signal payload, and is forwarded
+    //         to the recipient so THEY can verify it against our pinned, on-chain-checked
+    //         key. This is what closes relay MITM.
+    //
+    // Why that matters more than "SDP isn't sensitive": WebRTC media is DTLS-SRTP
+    // encrypted, but the DTLS FINGERPRINT is carried inside the SDP. A relay that can
+    // rewrite unauthenticated SDP swaps in its own fingerprint and silently becomes a
+    // man-in-the-middle on the call's audio and video. Binding the signature to the
+    // payload is what prevents that; v1 alone did not.
     const timestamp = Math.floor(Date.now() / 1000);
-    let sig = null;
+    let sig = null, sigV2 = null;
     try {
-        const msgBytes = new TextEncoder().encode(`call-signal:${myId}:${toAddress}:${timestamp}`);
-        const sigBytes = await window.xchat?.signNonce(msgBytes);
+        const enc = new TextEncoder();
+        const sigBytes = await window.xchat?.signNonce(enc.encode(`call-signal:${myId}:${toAddress}:${timestamp}`));
         if (sigBytes) sig = btoa(String.fromCharCode(...sigBytes));
+        const bodyHash = await sha256Hex(wireText);
+        const v2Bytes = await window.xchat?.signNonce(
+            enc.encode(`call-signal-v2:${myId}:${toAddress}:${timestamp}:${bodyHash}`));
+        if (v2Bytes) sigV2 = btoa(String.fromCharCode(...v2Bytes));
     } catch (e) {
         console.warn('[Call] Could not sign signal:', e.message);
     }
 
-    // Call signals are WebRTC SDP/ICE — not sensitive content.
-    // Media itself is DTLS-SRTP encrypted end-to-end by the WebRTC stack.
     fetch(`${window.API_BASE || ''}/api/signal`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             from: myId, to: toAddress,
             signal: { type: payload.type, callId: payload.callId, text: wireText },
-            sig, timestamp,
+            sig, sigV2, timestamp,
         }),
     }).catch(e => console.warn('[Call] Signal send failed:', e.message));
 }
+
+async function sha256Hex(text) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Recipient-side integrity check for an incoming call signal.
+ *
+ * Returns true if the signal may be acted on. Refuses SDP-bearing signals (offer/answer/
+ * renegotiate) that fail verification, because those are the ones carrying the DTLS
+ * fingerprint — a forged one is a media MITM. ICE candidates alone cannot redirect media
+ * to an eavesdropper who does not also control the DTLS handshake, so a missing signature
+ * there is logged rather than fatal.
+ *
+ * A peer we have no pinned key for (or an older client that sends no sigV2) is currently
+ * allowed through with a loud warning, matching how the ML-DSA rollout handled unknown
+ * peers. Flip `REQUIRE_SIGNED_CALL_SIGNALS` to true once clients have updated.
+ */
+// Anti-downgrade by PINNING, not by a global switch.
+//
+// A single REQUIRE flag forces a bad choice: leave it off and a relay can strip sigV2 to
+// disable the protection at will; turn it on and every un-upgraded peer becomes uncallable.
+// Pinning avoids both. The FIRST time a peer sends a payload-bound signature we remember
+// it (per contactId, persisted), and from then on an unsigned SDP signal from them is
+// REFUSED. A relay cannot walk a peer back to unsigned once we have seen them signed,
+// which is the actual downgrade attack — and peers who genuinely have not upgraded keep
+// working until they do, at which point they are protected automatically and permanently.
+//
+// Same shape as the ML-DSA anti-downgrade rule in the message path.
+const SIGNED_CALLERS_KEY = 'xchat-signed-callers';
+function _loadSignedCallers() {
+    try { return new Set(JSON.parse(localStorage.getItem(SIGNED_CALLERS_KEY) || '[]')); }
+    catch { return new Set(); }
+}
+let _signedCallers = null;
+function peerHasSignedBefore(id) {
+    if (!_signedCallers) _signedCallers = _loadSignedCallers();
+    return _signedCallers.has(id);
+}
+function rememberPeerSigned(id) {
+    if (!_signedCallers) _signedCallers = _loadSignedCallers();
+    if (_signedCallers.has(id)) return;
+    _signedCallers.add(id);
+    try { localStorage.setItem(SIGNED_CALLERS_KEY, JSON.stringify([..._signedCallers].slice(-500))); } catch (_) {}
+}
+async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp) {
+    const carriesSdp = typeof wireText === 'string' && wireText.includes('"sdp"');
+    if (!sigV2 || typeof timestamp !== 'number') {
+        // If this peer has EVER sent a signed signal, an unsigned one is a downgrade
+        // attempt — a relay stripping the field — not an old client. Refuse it.
+        if (carriesSdp && peerHasSignedBefore(fromAddress)) {
+            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has signed call signals before, `
+                + `but this SDP arrived UNSIGNED — that is a downgrade attack. REFUSED.`);
+            showCallToast('Call refused — signature was stripped in transit (possible relay tampering)');
+            return false;
+        }
+        console.warn(`[Call] SECURITY: signal from ${String(fromAddress).slice(0, 8)} carries no payload-bound `
+            + `signature — an old client, or a relay that stripped it. Cannot rule out tampering.`);
+        return true;
+    }
+    if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 120) {
+        console.error('[Call] SECURITY: signal timestamp outside the replay window — REFUSED');
+        return false;
+    }
+    let res = 'bad';
+    try {
+        const bodyHash = await sha256Hex(wireText);
+        const myId = window.xchat?.getMyContactId();
+        const bytes = new TextEncoder().encode(`call-signal-v2:${fromAddress}:${myId}:${timestamp}:${bodyHash}`);
+        res = window.xchat?.verifyPeerSignal(fromAddress, bytes, sigV2) || 'bad';
+    } catch (e) {
+        console.warn('[Call] signal verification error:', e.message);
+        res = 'bad';
+    }
+    if (res === 'ok') {
+        rememberPeerSigned(fromAddress);   // from now on, unsigned SDP from them is refused
+        return true;
+    }
+    if (res === 'no-key') {
+        console.warn(`[Call] No pinned key for ${String(fromAddress).slice(0, 8)} — cannot verify this signal.`);
+        return true;
+    }
+    // 'bad' — the payload does not match what the sender signed. Someone altered it.
+    console.error(`[Call] SECURITY: signal from ${String(fromAddress).slice(0, 8)} FAILED verification — `
+        + `the payload was altered in transit. This is what a relay MITM looks like. REFUSED.`);
+    showCallToast('Call signal failed verification — refusing (possible relay tampering)');
+    return false;
+}
+window.verifyIncomingSignal = verifyIncomingSignal;
 
 // ============================================================================
 // CALL INITIATION
@@ -676,6 +780,10 @@ window.endCall = function(reason = 'local') {
 };
 
 function resetCallState() {
+    // Stop any screen capture first: its tracks are independent of localStream and would
+    // otherwise survive the call, leaving the browser's screen-sharing indicator on.
+    if (screenShareState.active) { try { stopScreenShare('call-ended'); } catch (_) {} }
+
     if (callState._disconnectTimeout) {
         clearTimeout(callState._disconnectTimeout);
         callState._disconnectTimeout = null;
@@ -730,6 +838,172 @@ window.toggleVideo = function() {
     const localVideo = document.getElementById('callLocalVideo');
     if (localVideo) localVideo.style.display = callState.videoOff ? 'none' : 'block';
 };
+
+// ── Screen sharing ──────────────────────────────────────────────────────────────
+// Replaces the outgoing VIDEO track with a display-capture track via
+// RTCRtpSender.replaceTrack(). replaceTrack swaps the media on an already-negotiated
+// sender WITHOUT triggering renegotiation, so in a video call (1:1 or group mesh) this
+// is a single local operation with no signalling and nothing for the far side to handle —
+// their existing <video> element simply starts showing the screen.
+//
+// A VOICE call has no video transceiver to swap, so the track has to be ADDED, which does
+// require renegotiation. That path exists for 1:1 (`call-renegotiate`, built for mobile
+// ICE restarts) and is reused here. It does NOT exist for group calls — adding it is a
+// real protocol addition across the mesh — so screen sharing from a group VOICE call is
+// refused with a clear reason rather than half-working.
+//
+// Screen AUDIO is deliberately not captured: adding an audio track needs renegotiation
+// even in a video call, and browser support for system-audio capture is inconsistent
+// (Chrome tab-audio only, Firefox none on Linux). Video only, honestly.
+const screenShareState = { active: false, stream: null, cameraTrack: null, addedToVoiceCall: false };
+
+function _screenIsGroup() { return groupCallState.status === 'active'; }
+
+// Every peer connection currently in the call — one for 1:1, N for a group mesh.
+function _screenPeerConnections() {
+    if (_screenIsGroup()) return [...groupCallState.peers.values()].map((p) => p.pc).filter(Boolean);
+    return callState.pc ? [callState.pc] : [];
+}
+
+// Senders that are actually transmitting video right now. A voice call has none.
+function _screenVideoSenders() {
+    return _screenPeerConnections()
+        .flatMap((pc) => pc.getSenders().filter((sn) => sn.track && sn.track.kind === 'video'));
+}
+
+window.toggleScreenShare = async function () {
+    if (screenShareState.active) return stopScreenShare('user');
+    return startScreenShare();
+};
+
+async function startScreenShare() {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+        showCallToast('Screen sharing is not supported in this browser (most mobile browsers cannot do it)');
+        return;
+    }
+    const isGroup = _screenIsGroup();
+    if (!isGroup && callState.status !== 'active') { showCallToast('Screen sharing needs an active call'); return; }
+
+    const senders = _screenVideoSenders();
+    const isVoiceOnly = senders.length === 0;
+    if (isVoiceOnly && isGroup) {
+        showCallToast('Start the Ark call with video to share your screen');
+        return;
+    }
+
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: { ideal: 15, max: 30 } },   // 15fps is plenty for a desk/IDE and far cheaper to encode
+            audio: false,
+        });
+    } catch (e) {
+        // The user cancelling the picker is not an error worth shouting about.
+        if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') {
+            console.warn('[Screen] getDisplayMedia failed:', e.name, e.message);
+            showCallToast(`Could not start screen sharing: ${e.message || e.name}`);
+        }
+        return;
+    }
+    const screenTrack = stream.getVideoTracks()[0];
+    if (!screenTrack) { stream.getTracks().forEach((t) => t.stop()); return; }
+
+    screenShareState.stream = stream;
+    screenShareState.addedToVoiceCall = false;
+
+    try {
+        if (isVoiceOnly) {
+            // 1:1 voice call — no video transceiver exists, so add one and renegotiate.
+            callState.pc.addTrack(screenTrack, stream);
+            screenShareState.addedToVoiceCall = true;
+            const offer = await callState.pc.createOffer();
+            await callState.pc.setLocalDescription(offer);
+            await sendSignal(callState.peerId, { type: 'call-renegotiate', callId: callState.callId, sdp: offer.sdp });
+        } else {
+            // Remember the camera track so it can be restored when sharing stops. Taken from
+            // a sender rather than from localStream, so it is the track actually on the wire.
+            screenShareState.cameraTrack = senders[0].track;
+            await Promise.all(senders.map((sn) => sn.replaceTrack(screenTrack)));
+        }
+    } catch (e) {
+        console.warn('[Screen] failed to attach screen track:', e.message);
+        showCallToast('Could not share the screen — ' + e.message);
+        stream.getTracks().forEach((t) => t.stop());
+        screenShareState.stream = null;
+        return;
+    }
+
+    screenShareState.active = true;
+    // The browser's own "Stop sharing" control ends the track without touching our UI —
+    // without this the app would keep claiming it is sharing a now-dead track.
+    screenTrack.addEventListener('ended', () => { stopScreenShare('track-ended'); });
+    // Show yourself what you are sharing, so you can tell at a glance.
+    if (!isGroup) attachLocalVideo(stream);
+    updateScreenShareButtons();
+    showCallToast('Sharing your screen');
+}
+
+async function stopScreenShare(reason = 'user') {
+    if (!screenShareState.active) return;
+    const senders = _screenPeerConnections()
+        .flatMap((pc) => pc.getSenders().filter((sn) => sn.track && sn.track.kind === 'video'));
+    try {
+        if (screenShareState.addedToVoiceCall) {
+            // Remove the transceiver we added for a voice call and renegotiate back down.
+            for (const pc of _screenPeerConnections()) {
+                for (const sn of pc.getSenders()) {
+                    if (sn.track && sn.track.kind === 'video') pc.removeTrack(sn);
+                }
+            }
+            if (callState.pc && callState.status === 'active') {
+                const offer = await callState.pc.createOffer();
+                await callState.pc.setLocalDescription(offer);
+                await sendSignal(callState.peerId, { type: 'call-renegotiate', callId: callState.callId, sdp: offer.sdp });
+            }
+        } else if (screenShareState.cameraTrack) {
+            // Put the camera back on every peer connection.
+            const cam = screenShareState.cameraTrack;
+            const live = cam.readyState === 'live' ? cam : null;
+            await Promise.all(senders.map((sn) => sn.replaceTrack(live).catch(() => {})));
+        }
+    } catch (e) {
+        console.warn('[Screen] stop failed:', e.message);
+    }
+
+    screenShareState.stream?.getTracks().forEach((t) => t.stop());
+    screenShareState.stream = null;
+    screenShareState.active = false;
+    screenShareState.addedToVoiceCall = false;
+    screenShareState.cameraTrack = null;
+
+    // Restore the local preview to the camera.
+    if (!_screenIsGroup() && callState.localStream && callState.isVideo) attachLocalVideo(callState.localStream);
+    // The camera is back on the senders but still carrying the screen-share encoding
+    // parameters (full resolution, low framerate) — retune to the right tier for the call.
+    applyAdaptiveVideoQuality('screen share ended').catch(() => {});
+    updateScreenShareButtons();
+    if (reason !== 'call-ended') showCallToast('Stopped sharing your screen');
+}
+window.stopScreenShare = stopScreenShare;
+
+function updateScreenShareButtons() {
+    // getDisplayMedia is absent on iOS Safari and most mobile browsers — showing a button
+    // that can only ever fail is worse than not offering it.
+    const supported = !!navigator.mediaDevices?.getDisplayMedia;
+    const inGroup = _screenIsGroup();
+    const inCall = inGroup || callState.status === 'active';
+    for (const [id, show] of [
+        ['callScreenBtn', supported && inCall && !inGroup],
+        ['groupCallScreenBtn', supported && inGroup && groupCallState.isVideo],
+    ]) {
+        const btn = document.getElementById(id);
+        if (!btn) continue;
+        btn.style.display = show ? 'flex' : 'none';
+        btn.classList.toggle('active', screenShareState.active);
+        btn.title = screenShareState.active ? 'Stop sharing your screen' : 'Share screen';
+    }
+}
+window.updateScreenShareButtons = updateScreenShareButtons;
 
 window.toggleSpeaker = function() {
     callState.speakerOff = !callState.speakerOff;
@@ -877,6 +1151,7 @@ function showActiveCallUI() {
 
     bar.classList.remove('call-hidden', 'call-minimized');
     bar.classList.add('call-visible');
+    updateScreenShareButtons();
 }
 
 function hideCallUI() {
@@ -1175,6 +1450,9 @@ window.leaveGroupCall = function() {
 };
 
 function resetGroupCallState() {
+    // Same reasoning as resetCallState: screen capture outlives the call otherwise.
+    if (screenShareState.active) { try { stopScreenShare('call-ended'); } catch (_) {} }
+
     if (groupCallState.timerInterval) clearInterval(groupCallState.timerInterval);
     for (const [, entry] of groupCallState.peers) {
         if (entry.disconnectTimeout) clearTimeout(entry.disconnectTimeout);
@@ -1197,6 +1475,78 @@ function resetGroupCallState() {
     groupCallState.pendingIce = new Map();
 }
 
+// ── Adaptive video quality for mesh calls ───────────────────────────────────────
+// In a mesh EVERY participant uploads one stream per peer, so uplink is (N-1) x bitrate.
+// At 720p/1.2 Mbps that is ~8.7 Mbps for eight people — past what most home connections
+// and virtually all mobile links can sustain, which is the real reason mesh calls fall
+// apart, not anything in the signalling.
+//
+// Scaling the encoder down as the call grows keeps total uplink roughly flat instead of
+// linear: eight people at 180p costs ~1.3 Mbps instead of 8.7. Applied via RTCRtpSender
+// encoding parameters, which take effect WITHOUT renegotiation, so it can be re-applied
+// every time someone joins or leaves with no signalling and no interruption.
+//
+// Screen share is deliberately exempt: legible text is the entire point of sharing a
+// screen, and downscaling it to 180p makes it useless. It stays at full resolution and
+// a low frame rate, which is the right trade for mostly-static content.
+const VIDEO_TIERS = [
+    { upTo: 2,        maxBitrate: 1_200_000, scaleDownBy: 1,   label: '720p' },
+    { upTo: 4,        maxBitrate:   600_000, scaleDownBy: 1.5, label: '480p' },
+    { upTo: 8,        maxBitrate:   300_000, scaleDownBy: 2.5, label: '288p' },
+    { upTo: 16,       maxBitrate:   150_000, scaleDownBy: 4,   label: '180p' },
+    { upTo: Infinity, maxBitrate:    80_000, scaleDownBy: 6,   label: '120p' },
+];
+function videoTierFor(participants) {
+    return VIDEO_TIERS.find((t) => participants <= t.upTo) || VIDEO_TIERS[VIDEO_TIERS.length - 1];
+}
+
+// Beyond this many participants, video is more likely to wreck the call than help it —
+// tell people plainly rather than letting it degrade into stutter and dropped audio.
+const MESH_VIDEO_SOFT_CAP = 16;
+
+/**
+ * Re-apply the right encoder settings to every outgoing video sender.
+ * Safe to call repeatedly; a no-op when nothing is sending video.
+ */
+async function applyAdaptiveVideoQuality(reason = '') {
+    // Screen share must keep its resolution — see the note above.
+    if (screenShareState.active) return;
+    const isGroup = groupCallState.status === 'active';
+    const participants = isGroup ? groupCallState.peers.size + 1 : 2;
+    const tier = videoTierFor(participants);
+    const pcs = isGroup
+        ? [...groupCallState.peers.values()].map((p) => p.pc).filter(Boolean)
+        : (callState.pc ? [callState.pc] : []);
+
+    let applied = 0;
+    for (const pc of pcs) {
+        for (const sender of pc.getSenders()) {
+            if (!sender.track || sender.track.kind !== 'video') continue;
+            try {
+                const params = sender.getParameters();
+                if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+                for (const e of params.encodings) {
+                    e.maxBitrate = tier.maxBitrate;
+                    e.scaleResolutionDownBy = tier.scaleDownBy;
+                    e.maxFramerate = participants > 8 ? 15 : 30;
+                }
+                await sender.setParameters(params);   // no renegotiation needed
+                applied++;
+            } catch (e) {
+                // Older browsers reject some encoding fields — degrade to whatever they accept
+                // rather than losing the video track entirely.
+                console.warn('[Call] could not apply video tier:', e.message);
+            }
+        }
+    }
+    if (applied) {
+        console.log(`[Call] video tier ${tier.label} @ ${(tier.maxBitrate / 1000) | 0}kbps `
+            + `for ${participants} participant(s)${reason ? ' (' + reason + ')' : ''}`);
+    }
+    return tier;
+}
+window.applyAdaptiveVideoQuality = applyAdaptiveVideoQuality;
+
 async function ensureGroupPeerConnection(peerId) {
     const existing = groupCallState.peers.get(peerId);
     if (existing?.pc) return existing.pc;
@@ -1210,6 +1560,9 @@ async function ensureGroupPeerConnection(peerId) {
 
     if (groupCallState.localStream) {
         groupCallState.localStream.getTracks().forEach(t => pc.addTrack(t, groupCallState.localStream));
+        // The call just got bigger: retune EVERY sender, not only this new one, so uplink
+        // stays roughly flat as people join. No renegotiation, so this is invisible.
+        applyAdaptiveVideoQuality('peer joined').catch(() => {});
     }
 
     pc.onicecandidate = ({ candidate }) => {
@@ -1283,6 +1636,8 @@ function removeGroupPeer(peerId, reason) {
         entry.pc.close();
     }
     groupCallState.peers.delete(peerId);
+    // Call shrank — everyone can afford more bitrate again.
+    applyAdaptiveVideoQuality('peer left').catch(() => {});
     groupCallState.greeted.delete(peerId); // allow re-greeting if they rejoin this same call
     renderGroupCallTiles();
     if (groupCallState.status === 'active') showCallToast(`${entry.name} left the call`);
@@ -1428,6 +1783,14 @@ function showGroupCallActiveUI() {
     if (videoBtn) videoBtn.style.display = groupCallState.isVideo ? 'flex' : 'none';
     bar.classList.remove('call-hidden', 'call-minimized');
     bar.classList.add('call-visible');
+    updateScreenShareButtons();
+    applyAdaptiveVideoQuality('call UI shown').catch(() => {});
+    // Be honest at the point it starts to matter rather than letting the call quietly
+    // stutter itself to death. Mesh uplink is (N-1) x bitrate — see VIDEO_TIERS.
+    if (groupCallState.isVideo && groupCallState.peers.size + 1 > MESH_VIDEO_SOFT_CAP) {
+        showCallToast(`Large call (${groupCallState.peers.size + 1}) — video quality is reduced. `
+            + `Turning cameras off will make it much more stable.`);
+    }
 }
 
 function hideGroupCallUI() {

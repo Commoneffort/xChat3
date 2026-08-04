@@ -36,6 +36,7 @@ import {
     encryptPayload, decryptPayload,
     signContent, verifyContent, computeKeyHash, buildAuthChallengeDigest,
     deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ,
+    mlDsaKeyHash,
     b58decode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 
@@ -48,11 +49,17 @@ import { ToolRegistry } from './agent-tools.js';
 import { AgentPermissions, buildPermissionTools } from './agent-permissions.js';
 import { AgentPolicy, buildPolicyTools } from './agent-policy.js';
 import { AgentSchedule, buildScheduleTools } from './agent-schedule.js';
-import { anchorMemoryCid, lookupMemoryAnchor, lookupIdentityAnchor } from './agent-anchor.js';
+import { AgentKnowledge, buildKnowledgeTools } from './agent-knowledge.js';
+import { AgentDirectives, buildDirectiveTools } from './agent-directives.js';
+import {
+    anchorMemoryCid, lookupMemoryAnchor, lookupIdentityAnchor,
+    anchorAgentPqSigningKey, lookupPqSigningAnchor,
+} from './agent-anchor.js';
 import { buildX1Tools } from './tools-x1.js';
 import { buildXdexTools } from './tools-xdex.js';
 import { buildBridgeTools } from './tools-bridge.js';
 import { buildWebTools } from './tools-web.js';
+import { buildBrowseTools } from './tools-browse.js';
 import { buildExecTools } from './tools-exec.js';
 import { connectMcpServers } from './tools-mcp.js';
 
@@ -79,6 +86,10 @@ const cfg = {
     character:  getArg('--character') || fileCfg.character || DEFAULT_CHARACTER,
     persona:    fileCfg.persona || '',
     groupReplyMode: fileCfg.groupReplyMode || 'mention',   // 'mention' | 'all'
+    // Who may DM this agent directly. Default CLOSED (owner only): a contactId is public,
+    // so otherwise anyone who learns it can burn the owner's LLM credits at will. Group
+    // messages are never gated by this — group membership is already an explicit decision.
+    allowPublicDms: !!fileCfg.allowPublicDms || hasFlag('--allow-public-dms'),
     llm: {
         provider:  getArg('--provider') || fileCfg.llm?.provider || process.env.AGENT_LLM_PROVIDER || 'anthropic',
         apiKey:    fileCfg.llm?.apiKey || process.env.AGENT_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || '',
@@ -234,6 +245,14 @@ if (cfg.tools.allowSigning && !cfg.owner) {
 } else if (cfg.owner) {
     console.log(`[Perms] owner: ${cfg.owner.slice(0, 12)}… (absolute); others spend only via owner grants`);
 }
+if (cfg.allowPublicDms) {
+    console.warn('[DMs] public DMs are ENABLED — anyone who learns this contactId can DM the agent and spend your LLM credits.');
+} else if (!cfg.owner) {
+    console.warn('[DMs] public DMs are off and no `owner` is set — ALL direct messages will be ignored.');
+    console.warn('[DMs]   Set "owner": "<your contactId>" to talk to it 1:1, or "allowPublicDms": true to open it up.');
+} else {
+    console.log('[DMs] owner-only (set "allowPublicDms": true to let anyone DM this agent)');
+}
 
 // ── Owner policy: runtime-enforced trading rules, persisted encrypted in memory ──
 const policy = new AgentPolicy({ memory, permissions });
@@ -249,6 +268,19 @@ function canonicalPreview(p) {
 const schedule = new AgentSchedule({ memory, permissions });
 if (schedule.list().filter((t) => t.active).length) {
     console.log(`[Schedule] ${schedule.list().filter((t) => t.active).length} active scheduled task(s) restored`);
+}
+
+// ── Owner knowledge base + standing directives ──────────────────────────────────
+// Both persist in the same encrypted memory as everything above, so they survive a
+// restart, snapshot to IPFS as ciphertext, and travel with the seed to another host.
+const knowledge  = new AgentKnowledge({ memory, permissions });
+const directives = new AgentDirectives({ memory, permissions, schedule });
+{
+    const k = knowledge.activeEntries().length, d = directives.activeDirectives().length;
+    if (k) console.log(`[Knowledge] ${k} entr${k === 1 ? 'y' : 'ies'} active (${knowledge.usedChars()} chars)`);
+    const over = knowledge.compose().dropped;
+    if (over.length) console.warn(`[Knowledge] ⚠ over budget — NOT in the prompt: ${over.join(', ')}`);
+    if (d) console.log(`[Directives] ${d} standing instruction${d === 1 ? '' : 's'} active`);
 }
 
 // ── Toolbelt (all runs in THIS process — on the user's machine, never the relay) ──
@@ -272,6 +304,14 @@ if (cfg.tools.x1) {
         registry.registerMany(buildScheduleTools(schedule));
     }
 }
+// Knowledge + directives are registered UNCONDITIONALLY — outside the `cfg.tools.x1`
+// and `allowSigning` gates above. Neither touches the wallet or the chain, and an agent
+// with no on-chain tools at all is precisely the case where curated knowledge and
+// standing instructions are the entire reason for running it. Mutations are still
+// owner-only, enforced inside the modules against the verified sender.
+registry.registerMany(buildBrowseTools({ apiBase: API_BASE, insecure: cfg.insecureTLS, identity: id }));
+registry.registerMany(buildKnowledgeTools(knowledge));
+registry.registerMany(buildDirectiveTools(directives));
 registry.registerMany(buildExecTools({ allowCodeExec: cfg.tools.allowCodeExec, timeoutMs: cfg.tools.execTimeoutMs, permissions }));
 let mcpClients = [];
 if (cfg.tools.mcpServers.length) {
@@ -549,6 +589,19 @@ async function handlePqMessage(msg) {
     if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return handleMemberChange(content, true);
     if (content.startsWith('__')) return; // reactions/edits/payments/call events — ignore for now
 
+    // ── Direct-message access control ────────────────────────────────────────────
+    // Parity with the browser runtime (xchat-browser-agent.js). A contactId is public,
+    // so ANYONE who learns this agent's ID can DM it, and every reply spends the OWNER's
+    // LLM credits. Default is therefore closed: only the owner may DM. Ark/group messages
+    // are unaffected — being in a group is already an explicit membership decision.
+    //
+    // Enforced against the Ed25519/ML-DSA-VERIFIED payload.from above, never against
+    // anything the message text claims, so it can't be talked around by prompt injection.
+    if (!isGroup && senderContactId !== cfg.owner && !cfg.allowPublicDms) {
+        if (cfg.verbose) console.log(`[Recv] ignored DM from ${senderContactId.slice(0, 8)} — public DMs are off (owner-only)`);
+        return;
+    }
+
     const convKey     = isGroup ? `group:${payload.groupId}` : senderContactId;
     const senderName  = senderKeys.x1nsName || (memory.getProfile(senderContactId)?.name) || senderContactId.slice(0, 8);
     memory.noteProfile(senderContactId, { name: senderName });
@@ -616,6 +669,8 @@ async function respondInConversation({ convKey, senderContactId, senderName, isG
     const memCtx = memory.getContext(convKey);
     const system = composeSystemPrompt(soul, {
         summary: memCtx.summary, longTerm: memCtx.longTerm, contextLabel: memCtx.contextLabel,
+        knowledge: knowledge.promptText(),
+        directives: directives.promptText(),
     }, {
         ownerContactId: cfg.owner || null,
         ownerName: cfg.owner ? (memory.getProfile(cfg.owner)?.name || null) : null,
@@ -865,5 +920,42 @@ async function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+// ── Post-quantum commitment catch-up ─────────────────────────────────────────────
+// registerAgentIdentity (which anchors) only runs under --keygen, so an agent created
+// before the ML-DSA upgrade — or migrated in from the browser runtime, which nested its
+// own PQ anchor inside a first-registration-only branch — would never get a commitment
+// at all, and peers verifying against the chain would silently fall back to TOFU. The
+// PDA is write-once and checked with a read before anything is sent, so this is a cheap
+// no-op once anchored. Fire-and-forget: never delay or block the connection.
+(async () => {
+    try {
+        const existing = await lookupPqSigningAnchor({
+            apiBase: API_BASE, insecure: cfg.insecureTLS, contactId: id.contactId,
+        });
+        const { mlDsaPubKey } = deriveMlDsaKeypair(id.signPrivKey);
+        const ourHash = mlDsaKeyHash(mlDsaPubKey);
+        if (existing.found) {
+            if (b64encode(existing.keyHash) !== b64encode(ourHash)) {
+                console.warn('[PQ] ⚠ SECURITY: the on-chain ML-DSA commitment for this contactId does NOT match '
+                    + 'the key this seed derives. Peers that verify against the chain will refuse this agent\'s PQ key.');
+            } else if (cfg.verbose) {
+                console.log('[PQ] ML-DSA commitment verified on-chain (anchored '
+                    + new Date(existing.anchoredAt * 1000).toISOString() + ')');
+            }
+            return;
+        }
+        const res = await anchorAgentPqSigningKey({
+            apiBase: API_BASE, insecure: cfg.insecureTLS,
+            identityFeePayerSeed: id.identityFeePayerSeed,
+            contactId: id.contactId, mlDsaKeyHash: ourHash,
+        });
+        console.log(res.alreadyAnchored
+            ? `[PQ] ML-DSA key already anchored on-chain (${res.pda})`
+            : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig.slice(0, 12)}`);
+    } catch (e) {
+        console.warn('[PQ] on-chain ML-DSA anchor skipped:', e.message);
+    }
+})();
 
 connect();

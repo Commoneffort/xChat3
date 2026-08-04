@@ -24,7 +24,7 @@ import { ed25519 }   from '@noble/curves/ed25519';
 import { hkdf }      from '@noble/hashes/hkdf';
 import { sha256 }    from '@noble/hashes/sha256';
 import { randomBytes } from 'crypto';
-import { deriveMlDsaKeypair, signRegistrationPQ } from '../webapp/public/xchat-pq-crypto.js';
+import { deriveMlDsaKeypair, signRegistrationPQ, mlDsaKeyHash } from '../webapp/public/xchat-pq-crypto.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname }   from 'path';
 
@@ -33,7 +33,10 @@ import {
     b58encode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 import { httpRequest } from './agent-http.js';
-import { anchorAgentIdentity, lookupIdentityAnchor } from './agent-anchor.js';
+import {
+    anchorAgentIdentity, lookupIdentityAnchor,
+    anchorAgentPqSigningKey, lookupPqSigningAnchor,
+} from './agent-anchor.js';
 
 const TE = new TextEncoder();
 const enc = (s) => TE.encode(s);
@@ -170,6 +173,7 @@ export function loadOrCreateSeed(file, createIfMissing = false) {
  * @returns {Promise<boolean>} true on success
  */
 export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure = false } = {}) {
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
     try {
         const already = await lookupIdentityAnchor({ apiBase, insecure, contactId: id.contactId }).catch(() => null);
         // SECURITY (round-3 audit): "an anchor exists" is not the same as "the anchor
@@ -205,13 +209,48 @@ export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure
         console.warn('[Keygen] identity anchor failed — registration may be rejected if this relay requires on-chain anchoring:', e.message);
     }
 
+    // Post-quantum key continuity — the Node runtime had NO equivalent of this at all
+    // until now, so peers verifying an agent's ML-DSA key against the chain found no
+    // commitment and silently fell back to trust-on-first-use.
+    //
+    // Deliberately OUTSIDE the `if (!already)` identity-anchor branch above: an agent
+    // registered before this existed (or first registered from the browser runtime,
+    // which anchored its identity but nested its own PQ anchor inside the same
+    // first-registration-only branch) already has an identity anchor and would
+    // otherwise never get here. The PDA is write-once and checked before sending, so
+    // running this on every registration is a cheap read once anchored.
+    try {
+        const pqExisting = await lookupPqSigningAnchor({ apiBase, insecure, contactId: id.contactId })
+            .catch(() => null);
+        const ourHash = mlDsaKeyHash(mlDsaPubKey);
+        if (pqExisting?.found) {
+            if (b64encode(pqExisting.keyHash) !== b64encode(ourHash)) {
+                console.warn('[Keygen] SECURITY: on-chain ML-DSA commitment for this contactId does NOT match '
+                    + 'the key this agent derived. Either the seed changed, or this contactId is anchored by '
+                    + 'someone else. Peers that verify against the chain will REFUSE this agent\'s PQ key.');
+            }
+        } else {
+            const pq = await anchorAgentPqSigningKey({
+                apiBase, insecure,
+                identityFeePayerSeed: id.identityFeePayerSeed,
+                contactId: id.contactId, mlDsaKeyHash: ourHash,
+            });
+            console.log(pq.alreadyAnchored
+                ? `[Keygen] ML-DSA key already anchored on-chain (${pq.pda})`
+                : `[Keygen] ML-DSA key anchored on-chain — PDA ${pq.pda} tx ${pq.sig.slice(0, 12)}`);
+        }
+    } catch (e) {
+        // Never fatal: the identity itself is already usable, and a missing PQ commitment
+        // degrades peers to TOFU rather than breaking anything.
+        console.warn('[Keygen] on-chain ML-DSA anchor skipped:', e.message);
+    }
+
     // `sig` keeps the ORIGINAL 3-field signing input so an agent still registers on an
     // un-upgraded relay. The ML-DSA key is bound by two extra fields old relays ignore:
     // mlDsaBindSig (Ed25519 over the extended message — stops a MITM swapping in their
     // own PQ key) and mlDsaSig (proof of possession of the ML-DSA secret key).
     const signMsg = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}`);
     const sig = ed25519.sign(signMsg, id.signPrivKey);
-    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
     const mlDsaPubKeyB64 = b64encode(mlDsaPubKey);
     const extMsg = enc(`${id.contactIdB58}:${id.mlKemPubKeyB64}:${id.signPubKeyB64}:${mlDsaPubKeyB64}`);
     const body = JSON.stringify({

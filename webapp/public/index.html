@@ -2358,7 +2358,7 @@
             .message { max-width: 85%; }
         }
     </style>
-    <link rel="stylesheet" href="styles-additions.css?v=20260803f">
+    <link rel="stylesheet" href="styles-additions.css?v=20260804c">
     <style>
         #loginRevealCanvas {
             position: fixed;
@@ -2462,6 +2462,13 @@
                         <line x1="9" y1="13" x2="9" y2="15"/><line x1="15" y1="13" x2="15" y2="15"/>
                     </svg>
                     <span class="nav-label">AI Agents</span>
+                </button>
+                <button class="nav-icon" id="navSelfHost" onclick="window.openSelfHostPanel()">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="3"/>
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                    </svg>
+                    <span class="nav-label">Run a Relay</span>
                 </button>
                 <button class="nav-icon" id="navFaq" onclick="window.openFaqPanel()">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2648,7 +2655,36 @@
                 </div>
             </div>
         </div>
+        <!-- ── Agent panel (right) ─────────────────────────────
+             Only rendered when the active chat is an agent YOU manage on THIS device.
+             Populated entirely by renderAgentPanel() in xchat.js — everything it shows
+             is read from the agent's own encrypted memory and decrypted locally. -->
+        <aside class="agent-panel" id="agentPanel">
+            <div class="agent-panel-head">
+                <div class="ap-avatar" id="apAvatar"></div>
+                <div class="ap-title">
+                    <div class="ap-name" id="apName">Agent</div>
+                    <div class="ap-sub" id="apSub"></div>
+                </div>
+                <button class="ap-close" id="apClose" onclick="toggleAgentPanel(false)" data-tooltip="Close panel" aria-label="Close agent panel">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                </button>
+            </div>
+            <div class="agent-panel-tabs" id="apTabs">
+                <button class="ap-tab active" data-aptab="knowledge" onclick="agentPanelTab('knowledge')">Knowledge</button>
+                <button class="ap-tab" data-aptab="directives" onclick="agentPanelTab('directives')">Directives</button>
+                <button class="ap-tab" data-aptab="memory" onclick="agentPanelTab('memory')">Memory</button>
+                <button class="ap-tab" data-aptab="activity" onclick="agentPanelTab('activity')">Activity</button>
+            </div>
+            <div class="agent-panel-body" id="agentPanelBody"></div>
+        </aside>
+
         </div><!-- /.app-body -->
+
+        <!-- Slim edge handle to reopen the panel once closed. Shown only for agent chats. -->
+        <button class="agent-panel-handle hidden" id="agentPanelHandle" onclick="toggleAgentPanel(true)" data-tooltip="Agent panel" aria-label="Open agent panel">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
     </div>
 
     <!-- Message Context Menu -->
@@ -3173,6 +3209,17 @@
 
     <!-- Vault Overlay -->
     <!-- Starred panel -->
+    <!-- ── Run-your-own-infrastructure panel ─────────────── -->
+    <div class="vault-overlay hidden" id="selfHostOverlay" onclick="if(event.target===this)window.closeSelfHostPanel()">
+        <div class="vault-panel" id="selfHostPanel">
+            <div class="vault-header">
+                <h2>Run Your Own Relay</h2>
+                <button class="vault-close" onclick="window.closeSelfHostPanel()">&times;</button>
+            </div>
+            <div class="vault-body" id="selfHostBody"></div>
+        </div>
+    </div>
+
     <!-- ── FAQ / help panel ─────────────────────────────── -->
     <div class="vault-overlay hidden" id="faqOverlay" onclick="if(event.target===this)window.closeFaqPanel()">
         <div class="vault-panel faq-panel">
@@ -3369,6 +3416,9 @@
             <button id="callVideoBtn" class="call-ctrl-btn" title="Camera" onclick="window.toggleVideo()" style="display:none;">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
             </button>
+            <button id="callScreenBtn" class="call-ctrl-btn" title="Share screen" onclick="window.toggleScreenShare()" style="display:none;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </button>
             <button id="callSpeakerBtn" class="call-ctrl-btn" title="Speaker" onclick="window.toggleSpeaker()">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 010 14.14M15.54 8.46a5 5 0 010 7.07"/></svg>
             </button>
@@ -3415,6 +3465,9 @@
             <button id="groupCallVideoBtn" class="call-ctrl-btn" title="Camera" onclick="window.toggleGroupVideo()" style="display:none;">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
             </button>
+            <button id="groupCallScreenBtn" class="call-ctrl-btn" title="Share screen" onclick="window.toggleScreenShare()" style="display:none;">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </button>
             <button id="groupCallMinimizeBtn" class="call-ctrl-btn" title="Minimize" onclick="window.toggleGroupCallMinimize()">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
             </button>
@@ -3424,7 +3477,7 @@
         </div>
     </div>
 
-    <script src="xchat-calls.js?v=20260726a"></script>
+    <script src="xchat-calls.js?v=20260804c"></script>
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
@@ -3509,7 +3562,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260804c"></script>
+    <script type="module" src="xchat.js?v=20260804j"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

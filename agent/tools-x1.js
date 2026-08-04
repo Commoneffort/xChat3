@@ -14,6 +14,7 @@
 
 import { Keypair, SystemProgram, Transaction, PublicKey } from '@solana/web3.js';
 import { httpRequest } from './agent-http.js';
+import { assertNoWebTaint } from './tools-browse.js';
 
 const LAMPORTS_PER_XNT = 1_000_000_000;
 
@@ -253,6 +254,10 @@ export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigni
                 required: ['to', 'amount'],
             },
             handler: async ({ to, amount }, ctx = {}) => {
+                // FIRST, before anything else: refuse if untrusted web content entered this
+                // turn. See tools-browse.js — a fetched page could contain text crafted to
+                // make the agent send funds, and it would run with the requester's authority.
+                assertNoWebTaint(ctx, 'to send XNT');
                 const toPk = new PublicKey(to);
                 const amt = Number(amount);
                 if (!(amt > 0)) throw new Error('amount must be > 0');

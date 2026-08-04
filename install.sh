@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # xChat Relay — One-Command Installer
 # Usage: curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo bash
+#   Everything (relay + IPFS + calls):
+#     curl -s .../install.sh | sudo WITH_IPFS=1 WITH_TURN=1 bash
 set -euo pipefail
 
 REPO="https://github.com/Commoneffort/xChat3.git"
@@ -240,6 +242,88 @@ else
     sleep 2
     ok "Relay started (PID $!)"
 fi
+
+# ── Optional: IPFS (Kubo) ─────────────────────────────────────────────────────
+# Both of the following are OPTIONAL. The relay works without either — it falls back to
+# vault.x1.xyz for storage and to public STUN for call setup. They are worth adding
+# because they remove those third parties from your users' paths.
+if [[ "${WITH_IPFS:-}" == "1" ]]; then
+    banner "Installing IPFS (Kubo)"
+    if command -v ipfs &>/dev/null; then
+        ok "ipfs already installed"
+    else
+        KUBO_VER="v0.29.0"
+        ARCH=$(uname -m); case "$ARCH" in x86_64) KARCH=amd64;; aarch64|arm64) KARCH=arm64;; *) KARCH="";; esac
+        if [[ -z "$KARCH" ]]; then
+            info "Unsupported architecture $ARCH — skipping IPFS"
+        else
+            TMPD=$(mktemp -d)
+            curl -fsSL "https://dist.ipfs.tech/kubo/${KUBO_VER}/kubo_${KUBO_VER}_linux-${KARCH}.tar.gz" \
+                | tar -xz -C "$TMPD" && (cd "$TMPD/kubo" && bash install.sh >/dev/null)
+            rm -rf "$TMPD"; ok "Kubo installed"
+        fi
+    fi
+    if command -v ipfs &>/dev/null; then
+        sudo -u "$SERVICE_USER" -H ipfs init >/dev/null 2>&1 || true
+        cat > /etc/systemd/system/ipfs.service <<EOF
+[Unit]
+Description=IPFS daemon (xChat relay content store)
+After=network.target
+[Service]
+User=$SERVICE_USER
+Environment=IPFS_PATH=/home/$SERVICE_USER/.ipfs
+ExecStart=$(command -v ipfs) daemon --enable-gc
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload && systemctl enable --now ipfs >/dev/null 2>&1 || true
+        grep -q '^IPFS_API_URL=' "$INSTALL_DIR/relay.env" 2>/dev/null \
+            || echo 'IPFS_API_URL=http://localhost:5001' >> "$INSTALL_DIR/relay.env"
+        ok "IPFS running; relay.env points at it"
+    fi
+fi
+
+# ── Optional: coturn (TURN/STUN for calls) ────────────────────────────────────
+if [[ "${WITH_TURN:-}" == "1" ]]; then
+    banner "Installing coturn (calls)"
+    if command -v turnserver &>/dev/null; then
+        ok "coturn already installed"
+    else
+        (apt-get update -qq && apt-get install -y -qq coturn) >/dev/null 2>&1 \
+            || info "Could not auto-install coturn — install it manually and re-run with WITH_TURN=1"
+    fi
+    if command -v turnserver &>/dev/null; then
+        TURN_SECRET_GEN=$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 40)
+        TURN_HOST="${PUBLIC_IP:-$(hostname -I | awk '{print $1}')}"
+        cat > /etc/turnserver.conf <<EOF
+listening-port=3478
+fingerprint
+use-auth-secret
+static-auth-secret=$TURN_SECRET_GEN
+realm=$TURN_HOST
+# Media relay only — coturn forwards encrypted SRTP and can never read call content.
+no-cli
+no-tlsv1
+no-tlsv1_1
+min-port=49160
+max-port=49200
+EOF
+        sed -i 's/^#TURNSERVER_ENABLED/TURNSERVER_ENABLED/' /etc/default/coturn 2>/dev/null || true
+        grep -q '^TURNSERVER_ENABLED=1' /etc/default/coturn 2>/dev/null \
+            || echo 'TURNSERVER_ENABLED=1' >> /etc/default/coturn 2>/dev/null || true
+        systemctl enable --now coturn >/dev/null 2>&1 || true
+        for kv in "TURN_SECRET=$TURN_SECRET_GEN" "TURN_DOMAIN=$TURN_HOST" "TURN_PORT=3478"; do
+            grep -q "^${kv%%=*}=" "$INSTALL_DIR/relay.env" 2>/dev/null || echo "$kv" >> "$INSTALL_DIR/relay.env"
+        done
+        if command -v ufw &>/dev/null; then
+            ufw allow 3478/udp >/dev/null 2>&1 || true
+            ufw allow 49160:49200/udp >/dev/null 2>&1 || true
+        fi
+        ok "coturn running; relay.env has TURN_SECRET/TURN_DOMAIN/TURN_PORT"
+    fi
+fi
+[[ "${WITH_IPFS:-}${WITH_TURN:-}" != "" ]] && systemctl restart xchat-relay >/dev/null 2>&1 || true
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 DOMAIN="${PUBLIC_IP:-<your-ip>}"

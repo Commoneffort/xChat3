@@ -27,6 +27,10 @@ import { b58encode, b58decode } from '../webapp/public/xchat-pq-crypto.js';
 export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8';
 const IX_STORE_MESSAGE_CID = sha256(new TextEncoder().encode('global:store_message_cid')).slice(0, 8);
 const IX_ANCHOR_IDENTITY = sha256(new TextEncoder().encode('global:anchor_identity')).slice(0, 8);
+const IX_ANCHOR_PQ_SIGNING = sha256(new TextEncoder().encode('global:anchor_pq_signing')).slice(0, 8);
+// Memo text is identical to the browser/human path (xchat-pq-chain.js) so the two
+// runtimes' PQ commitments are indistinguishable in an explorer.
+const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 
 // Same public user-faucet program the browser/human client uses to bootstrap a brand-new
 // soft wallet (xchat-pq-chain.js buildUserFaucetTx) — reused here to fund the disposable
@@ -241,4 +245,109 @@ export async function anchorAgentIdentity({ apiBase, insecure = false, identityF
         if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return sig;
     }
     throw new Error('identity anchor tx not confirmed after 60s');
+}
+
+// ── Post-quantum signing-key commitment ──────────────────────────────────────────
+// Node-runtime port of xchat-pq-chain.js's lookupPqSigningAnchor/anchorPqSigningKey.
+// This was missing entirely: the browser agent committed its ML-DSA-65 key on-chain,
+// the Node agent never did — so a peer verifying an agent's PQ key against the chain
+// (the check that makes a malicious relay unable to substitute a key it controls)
+// found nothing for a Node agent and fell back to trust-on-first-use. Worse, an agent
+// migrated browser→Node keeps the SAME contactId, so whether its PQ key was anchored
+// depended purely on which runtime happened to register it first.
+
+export function derivePqSigningPDA(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-pq-sign'), contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+
+/**
+ * Read the on-chain ML-DSA commitment for a contactId.
+ * Layout: [8 disc][32 contact_id][32 ml_dsa_key_hash][1 scheme][8 anchored_at i64][1 bump]
+ * @returns {{ found: boolean, keyHash: Uint8Array|null, anchoredAt: number|null }}
+ */
+export async function lookupPqSigningAnchor({ apiBase, insecure = false, contactId }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const pda = derivePqSigningPDA(contactId);
+    const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
+    const v = info?.value;
+    if (!v?.data) return { found: false, keyHash: null, anchoredAt: null };
+    const raw = Buffer.from(v.data[0], 'base64');
+    if (raw.length < 81) return { found: false, keyHash: null, anchoredAt: null };
+    return {
+        found: true,
+        keyHash: new Uint8Array(raw.subarray(40, 72)),
+        anchoredAt: Number(raw.readBigInt64LE(73)),
+    };
+}
+
+/**
+ * Commit SHA-256(mlDsaPubKey) on-chain in the write-once ["xchat-pq-sign", contactId] PDA.
+ *
+ * The VALUE is the timestamp: a commitment recorded while Ed25519 is still sound provably
+ * predates any future break, which is what later lets the real owner be told apart from
+ * someone who has cracked the Ed25519 key. It cannot be backdated, so it only has worth
+ * if done early — hence best-effort-but-always-attempted, on every boot, not just at first
+ * registration.
+ *
+ * Paid by the same disposable, faucet-funded identity fee-payer as the identity anchor —
+ * never the agent's publicly-disclosed trading wallet.
+ * @returns {{ alreadyAnchored: boolean, pda: string, sig: string|null }}
+ */
+export async function anchorAgentPqSigningKey({ apiBase, insecure = false, identityFeePayerSeed, contactId, mlDsaKeyHash }) {
+    const rpc = makeRpc({ apiBase, insecure });
+    const pda = derivePqSigningPDA(contactId);
+
+    // Write-once: a second call would fail with AlreadyAnchored, so check first.
+    const existing = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }])
+        .catch(() => null);
+    if (existing?.value) return { alreadyAnchored: true, pda: pda.toBase58(), sig: null };
+
+    const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
+    // 82-byte PDA rent (1,461,600) + the payer's own rent-exemption (890,880) + fees.
+    // The default 20k threshold is far too low here: it would report "funded" and then
+    // fail inside the runtime with the useless message `insufficient lamports 0`.
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, minLamports: 2_400_000 });
+    if (!funded) {
+        throw new Error(`PQ anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} with ~0.0025 XNT `
+            + `from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
+    }
+
+    const data = Buffer.alloc(72);
+    data.set(IX_ANCHOR_PQ_SIGNING, 0);
+    data.set(contactId, 8);
+    data.set(mlDsaKeyHash, 40);
+
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_PQ_V2_PROGRAM_ID),
+        keys: [
+            { pubkey: wallet.publicKey, isSigner: true,  isWritable: true },
+            { pubkey: pda,              isSigner: false, isWritable: true },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const memoIx = new TransactionInstruction({
+        programId: new PublicKey(MEMO_PROGRAM),
+        keys: [],
+        data: Buffer.from('Kryptark · Post-Quantum Signing Key · ML-DSA-65 (FIPS 204) commitment on X1', 'utf8'),
+    });
+
+    const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
+    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(ix).add(memoIx);
+    tx.sign(wallet);
+    const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false }]);
+
+    for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const s = await rpc('getSignatureStatuses', [[sig]]).catch(() => null);
+        const st = s?.value?.[0];
+        if (st?.err) throw new Error(`PQ anchor tx failed: ${JSON.stringify(st.err)}`);
+        if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) {
+            return { alreadyAnchored: false, pda: pda.toBase58(), sig };
+        }
+    }
+    throw new Error('PQ anchor tx not confirmed after 60s');
 }

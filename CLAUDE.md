@@ -727,7 +727,7 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current version: `?v=20260725c` (xchat.js — its internal module imports of
+Current version: `?v=20260804f` (xchat.js — its internal module imports of
 `xchat-browser-agent.js` and `xchat-faq.js` carry their own `?v=`, bump those import
 strings inside xchat.js when those files change — `xchat-browser-agent.js` is at
 `?v=20260725b` as of the 2026-07-26 security-audit fixes), `?v=20260725a`
@@ -1809,8 +1809,9 @@ identity rule, agent seed sharing and group fan-out. Revisit only as a scoped pr
 with that decision made first.
 
 **Tests:** `agent/test-mldsa.mjs` (48 checks incl. groups + passphrase),
-`agent/test-mldsa-relay.mjs` (13, needs a live relay: `BASE=<url> node ...`).
-Full suite 191. Browser verification via headless Chromium extracting the SHIPPING
+`agent/test-mldsa-relay.mjs` (13, needs a live relay: `BASE=<url> node ...`),
+`agent/test-pq-anchor-parity.mjs` (6 — PQ-signing PDA/discriminator parity across the Node
+agent, browser client and relay; no network). Full suite 197 offline. Browser verification via headless Chromium extracting the SHIPPING
 importmap from index.html — never hand-write one, that's how the CDN migration broke.
 
 **Hard-won gotchas from this session:**
@@ -1829,6 +1830,423 @@ importmap from index.html — never hand-write one, that's how the CDN migration
 - Buffered group messages bypass the control-marker filter — filter on merge or
   `__NAME__:` renders as a chat bubble.
 
+### PQ follow-up: gaps found reviewing the ML-DSA-65 upgrade (2026-08-04)
+
+Five real defects, all in the seams *around* the hybrid signing work rather than in the
+crypto itself. Each was verified by running, not by reading the diff.
+
+- **The relay dropped `mlDsaPubKey` on every restart.** `loadIdentities()` rebuilt each
+  entry from three hardcoded fields, so a restart silently downgraded the WHOLE relay to
+  Ed25519-only (WS auth stops demanding `sig2`, `/api/identity/contact` stops serving the
+  PQ key) and voided the write-once guard, since `existing` no longer had a key to compare
+  against. It dropped `x1nsName` too. **Any field written by `POST /api/identity` or
+  `/api/identity/claim-name` must be listed in that loader.** (This — not a debounced-save
+  race — is what the `catchUpPqAnchor` comment was actually describing.)
+- **`POST /api/identity` erased `x1nsName`.** The handler builds a fresh object that
+  REPLACES the entry, and the name is written by a different endpoint. The client
+  re-announces on every login, so a claimed name survived only until the owner next signed in.
+- **Anti-downgrade didn't survive a relay hop.** `federationKeyLookup` returned only the
+  Ed25519 key, so portable/federated WS auth had `identity.mlDsaPubKey` undefined and
+  accepted an Ed25519-only `auth_response`. Now carries the PQ key, verified two ways: the
+  peer's **v2** relay signature (`mlDsaRelaySig` — v1 does NOT cover the PQ key, so a MITM
+  on the deliberately TLS-relaxed peer hop could otherwise swap in its own), and the
+  on-chain commitment via the new `fetchPqSigningCommitment()`. A commitment on chain +
+  no matching key in the response = **refuse the peer**; that's what makes stripping
+  the field useless.
+- **`mlDsaRelaySig` was produced but never consumed.** Clients learned a peer's PQ key
+  ONLY from `__PQKEY__`, so anyone who missed that message (added while offline, restored
+  on a new device, added from a bundle) stayed Ed25519-only forever with no signal.
+  `lookupContactKey` now returns it and both contact-creation paths adopt it through the
+  new **`vetPeerPqKey()`** — the single place that does the length check, on-chain
+  verification and TOFU fallback. `__PQKEY__` was refactored onto it so the two can't drift.
+- **Node agent had no DM gate and no PQ anchor** (browser had both). `handlePqMessage` now
+  applies the same owner-only default, and `_buildNodeSetupScript` writes `allowPublicDms`
+  — omitting it made "Run Always-On", the documented migration path, silently reopen the
+  agent to public DMs. `agent-anchor.js` gained `derivePqSigningPDA`/`lookupPqSigningAnchor`/
+  `anchorAgentPqSigningKey` (PDA + discriminator parity with browser and relay proven by
+  `agent/test-pq-anchor-parity.mjs`), called from `registerAgentIdentity` AND as a
+  fire-and-forget boot catch-up in `xchat-agent.js` — `registerAgentIdentity` only runs
+  under `--keygen`, so without the catch-up no pre-existing agent would ever anchor.
+  **Both runtimes' PQ anchor must sit OUTSIDE the `if (!already)` identity-anchor branch**
+  — nesting it there (which the browser did) means any agent whose identity was already
+  anchored can never reach it.
+
+FAQ corrected in the same pass: it still claimed the Ed25519 signing layer was "not yet PQ,
+ML-DSA is the next milestone" (false since 2026-08-03), and stated agent PQ commitments are
+anchored without noting the anchor is best-effort and needs a funded throwaway fee-payer.
+
+**Verification** (repeatable): an isolated relay on a spare port with
+`REQUIRE_ONCHAIN_REGISTRATION=false` proved the x1ns/mlDsa persistence fixes across a real
+restart + re-announce (7 checks, 4 of which fail on the old code), plus that the v2 relay
+signature breaks when the PQ key is swapped. The DM gate was proven with a real Node agent
+against that relay: a non-owner DM logs "ignored DM … owner-only" and makes NO LLM call,
+while an owner DM reaches the LLM — same build, so the gate is demonstrably what stopped it.
+Reaching the gate needs `TEST_SKIP_ONCHAIN_KEY_CHECK`-style shimming of `getContactKeys`,
+since synthetic identities have no mainnet anchor and it fails closed first (correctly).
+
+**Careful with `pkill -f "webapp/server.js"`** — it matches the pm2-managed production
+relay (and the invoking shell). Identify by PID/env first; kill only the test process.
+
+### Agent knowledge base, directives, and the right-hand agent panel (2026-08-04)
+
+Owner-editable specialisation for agents, plus the first UI surface dedicated to them.
+
+**Two separate concepts, deliberately not merged** — both used to be buried in the single
+free-text `persona` field, which meant no way to disable one rule or see what was active:
+- **Knowledge** (`agent/agent-knowledge.js`, `BrowserAgentKnowledge`) — reference MATERIAL.
+  Changes what the agent KNOWS.
+- **Directives** (`agent/agent-directives.js`, `BrowserAgentDirectives`) — standing ORDERS.
+  Changes how it BEHAVES.
+
+**Knowledge is prompt-composition, NOT retrieval.** No embeddings, no vector store, no
+chunk ranking. Entries go into the system prompt whole under a character budget (30
+entries / 8,000 per entry / 12,000 total — the same cap as the pre-existing static
+`loadKnowledgeBase()`). Chosen so it works identically with a self-hosted local model
+that may expose no embedding endpoint, and so what you put in is what the model sees.
+**Over-budget entries are dropped WHOLE and named**, never truncated — a half entry reads
+as complete and gets answered from confidently, and a silent drop is undiagnosable. The
+prompt tells the model the material exists but isn't loaded, so it says so instead of
+guessing.
+
+**Directives are guidance, not enforcement** — stated in the module header, in the tool
+descriptions, in the prompt and in the panel UI. The genuinely enforced things stay where
+they were: `agent-permissions.js` (spend), `agent-policy.js` (trading), the owner-only DM
+gate. Anything that must not be bypassable belongs in the policy engine, not here.
+
+**Prompt order is load-bearing:** ground rules → directives → owner knowledge → generic
+X1 reference. Ground rules first so a directive can't talk the agent out of "never reveal
+keys"; owner material after the generic baseline so it wins on conflict.
+`test-knowledge.mjs` asserts the ordering.
+
+**Both runtimes must stay byte-identical.** The same seed runs in either, so a wording
+difference in a prompt block is a behaviour change the owner never asked for — that
+exact drift happened here (the two `promptText()` preambles differed by three words) and
+was caught only by the parity assertion. The budget constants are duplicated in
+`xchat-browser-agent.js` (`KB_MAX_*`/`DIR_MAX_*`) and **must be changed in both files**.
+
+**Persistence is free**: both live in `memory.state.knowledge` / `.directives`, exactly
+like `policy`/`permissions`/`schedule` — so they inherit AES-256-GCM at rest, IPFS
+ciphertext snapshots, the on-chain CID anchor, and seed portability with no new code.
+Same lazy-getter rule as the other modules (`get _k()`/`get _d()`): never cache a
+reference to `memory.state`, it is REPLACED wholesale by `load()`/`restoreFromIPFS()`.
+
+**Right agent panel** (`#agentPanel`, fourth flex child of `.app-body`): shown only when
+the active chat is an agent YOU manage on this device, four tabs (Knowledge / Directives /
+Memory / Activity), collapsed to `width:0` rather than `display:none` so it animates.
+Mobile (≤768px) slides it OVER the chat — there is no room for a third column and
+shrinking the chat makes messages unreadable. This reverses the earlier "one surface, not
+two competing UI surfaces" decision that put Activity in the manage modal; the modal
+stays, the panel links to it.
+- **Panel scope limit**: it reads the BROWSER agent's local encrypted memory via
+  `BrowserAgentManager.peek()`. An agent migrated to the Node runtime keeps its memory on
+  that machine and the panel cannot see it live. Reading it would mean fetching the latest
+  IPFS snapshot via the on-chain anchor and decrypting with the seed — possible (the
+  browser has the seed) but read-only and minutes stale, and it needs a conflict story
+  before allowing edits. Deliberately not attempted.
+- Panel mutations call the SAME owner-checked methods the chat tools use, passing our own
+  contactId — no UI-only authority.
+
+**Tools** (`agent_knowledge_*`, `agent_directive_*`) are registered UNCONDITIONALLY in
+both runtimes — outside the `tools.x1` and `allowSigning` gates. Neither touches the
+wallet, and an agent with no on-chain tools is exactly the case where a curated knowledge
+base is the whole reason it exists.
+
+**Gotcha that would have broken the whole app**: `AGENT_MEMORY_TOOLS` interpolates the
+budget constants, and `const` is not hoist-initialised — declaring them further down the
+file was a temporal-dead-zone `ReferenceError` at module load that killed
+`xchat-browser-agent.js` entirely, not just this feature. Constants now sit above their
+first use. Caught by running, not by reading.
+
+### Agent web browsing — `web_fetch` + the injection taint rule (2026-08-04)
+
+Agents had no way to read the web at all (only X1 RPC, IPFS, and one hardcoded x1scr.xyz
+market endpoint) — the agent was right when it said so.
+
+**`POST /api/agent/web-fetch`** (server.js), NOT a reuse of `/api/proxy`: that one is
+guarded by an Origin/Referer allow-list because it exists for the browser frontend, and a
+Node agent sends no Origin — letting it in would mean weakening that into an open proxy.
+The new endpoint authenticates like every other agent-facing write: Ed25519 signature over
+the domain-separated `agent-web-fetch:<contactId>:<url>:<timestamp>`, verified against
+`identityMap`, ±5-minute window, 20 fetches/min per identity. Fetching goes through the
+existing hardened `proxyFetch` (DNS re-resolution, private/loopback/metadata rejection,
+socket pinned to the validated IP), so the agent's IP never reaches the target — same
+property `/api/rpc` gives on-chain reads. Returns extracted TEXT, not HTML: server-side
+extraction keeps both runtimes identical and means script/style/markup never enters a
+model context. Non-text content types are refused rather than rendered as mojibake.
+
+**The taint rule is the security core.** Fetched pages are attacker-controlled text
+entering a model's context. Tool authority is bound to `ctx.senderContactId`, so a web
+page can never become the owner or grant itself permissions — but if the OWNER asks the
+agent to read a page, injected text runs with the owner's uncapped authority. So
+`web_fetch` sets `ctx.webContentSeen = true` on the **shared per-turn ctx** (agent-llm.js
+passes ONE `toolCtx` object through the whole tool loop), and `assertNoWebTaint()`
+(tools-browse.js, mirrored as `_assertNoWebTaint` in the browser) makes every fund-moving
+tool REFUSE for the rest of that turn — `x1_send_xnt`, `xdex_swap`, and both legs of
+`xdex_route_swap` (`skipAuth` skips the permission re-check, never the taint guard).
+- Called FIRST in each handler, before any balance read, pool read or signing.
+- **Refuses outright rather than asking to confirm**, deliberately: a confirmation is
+  answered by the same person the injection is trying to manipulate, in a context that
+  still contains the injection. Forcing a fresh turn removes the attacker's text entirely.
+- Enforced in CODE, not the prompt — a prompt rule is exactly what injected text overwrites.
+
+Registered unconditionally in both runtimes (outside the `tools.x1`/`allowSigning` gates):
+reading a public page needs no wallet and no chain access.
+
+**Not built: web SEARCH.** Every option needs a third-party API key, which is a new
+dependency and a new provider seeing the agent's queries. `web_fetch` handles "read this
+link" and "check this API"; searching still needs a URL from the user. Revisit only with
+a decision on which provider and whose key.
+
+#### ReDoS in the HTML extractor — found by attacking the relay, not by reading it
+The first `htmlToText` stripped tags with `/<[^>]+>/g`. Against input with many `<` and
+no `>` (400k of `a<a<a<…`) the engine rescans to end-of-input from every `<` — O(n²).
+Measured on a live relay: **157,122 ms of CPU for one request**. Node is single-threaded,
+so that is a full relay DoS from a single URL, and this endpoint fetches attacker-chosen
+pages by design. Now a **single linear pass** (`indexOf` only scans forward, each char
+consumed once, the lowercase copy built ONCE — building it inside the loop silently
+reintroduces the quadratic behaviour), plus a 1 MB pre-processing cap. Same input now
+takes **7 ms**.
+- Regression caught while fixing it: `head` was in `HTML_SKIP_ELEMENTS`, but `<title>`
+  lives inside `<head>` — every title came back empty. `<script>`/`<style>` are skipped
+  individually, so skipping `head` wholesale was unnecessary as well as wrong.
+- **Testing gotcha that nearly hid the fix**: the "fixed" run reported an identical
+  157 s. The old test relay still held the port, so the new process died with
+  `EADDRINUSE` and the attack hit unchanged code. Identical timings across a supposed
+  fix mean you are testing the old binary — check the port and the server log.
+
+**Tests:** `agent/test-web-fetch.mjs` (18 checks — taint refusal on both runtimes proven
+to fire BEFORE the permission/signing layer, route legs not exempt, URL scheme validation);
+`agent/test-html-extract.mjs` (27 — lifts the REAL `htmlToText` out of server.js rather
+than testing a copy; eight hostile inputs under a 2 s budget, extraction correctness,
+edge cases). Attack verification used a hostile origin bound to this box's **public** IP,
+since a loopback origin is (correctly) refused by the SSRF guard and would have tested
+nothing.
+Endpoint verified live against a running relay: bad/absent/stale signature and unregistered
+contactId all rejected; SSRF refusals confirmed for `127.0.0.1`, `localhost`,
+`169.254.169.254`, `10.0.0.1` and `[::1]`; real public fetch returns clean extracted text
+with no script bodies, CSS rules, comments or tags surviving.
+
+**Tests:** `agent/test-knowledge.mjs` (67 checks — owner-only enforcement incl. missing
+ctx failing closed, validation, budget-drop-not-truncate, disable/re-enable, prompt
+ordering, cross-runtime parity, tool-layer ctx spoofing, no seed in prompt). Offline suite
+now 309. Panel verified in headless Chromium against the REAL served `index.html` (module
+load, DOM, computed CSS, no horizontal overflow, engine usable in-page) — note the panel
+computes to **1px** when closed (border-box + 1px border-left) and `width` is transitioned,
+so assert `<=1px` and wait past 180ms before measuring the open width.
+
+
+### Second zero-trust audit — on-chain verification gap (2026-08-04)
+
+**FIXED — the browser client trusted keys served by its OWN relay (CRITICAL).** Both agent
+runtimes verified every contact's keys against the on-chain `key_hash` and failed closed;
+the browser client only did so for keys arriving via FEDERATION. Keys from your own home
+relay were adopted with no chain check at all. A hostile home relay could therefore serve
+substituted keys for a contact you had never spoken to and read the conversation from the
+first message. The `keyHash` TOFU pin does NOT cover this — it only detects a key that
+CHANGES later, never a first key that was already the attacker's.
+
+New `verifyContactKeysOnChain()` is now called on **every** path that adopts contact keys
+(`getOrCreateContact` and `startNewChat`'s local branch, alongside the pre-existing
+federated branch). **Fails closed on mismatch, on a missing anchor, AND on an unreachable
+chain** — a hostile relay proxies `/api/rpc`, so treating "RPC failed" as "probably fine"
+would hand it a one-line way to disable the check. Successes are cached 10 min; failures
+are deliberately NOT cached, so one RPC blip doesn't lock out a legitimate contact.
+
+**FIXED — call-signal downgrade, by PINNING rather than a global flag.** The rollout flag
+`REQUIRE_SIGNED_CALL_SIGNALS` forced a bad choice: off meant a relay could strip `sigV2` at
+will to disable the protection; on meant every un-upgraded peer became uncallable. Replaced
+with per-peer pinning (`SIGNED_CALLERS_KEY`, persisted): the first time a peer sends a
+verified payload-bound signature we remember them, and from then on an **unsigned SDP from
+that peer is REFUSED**. A relay cannot walk a peer back to unsigned — which is the actual
+downgrade attack — while peers who genuinely haven't upgraded keep working until they do.
+Same shape as the ML-DSA anti-downgrade rule in the message path.
+
+**Still open, unchanged and structural: a relay serves the client JavaScript.** Everything
+above is void if the app itself is backdoored. Out-of-band fixes only (PWA installed from a
+canonical origin, or an extension verifying a signed manifest). The self-hosting panel
+states this plainly.
+
+**Tests:** `agent/test-call-signal-integrity.mjs` now 18 (adds pinning: persistence across
+reload, per-peer isolation, idempotence). On-chain fail-closed verified in headless Chromium
+against the real page — an unanchored contactId is refused, the refusal explains why, and
+failures are not cached.
+
+### Zero-trust relay audit + self-hosting panel (2026-08-04)
+
+Audit lens: **every relay is hostile, including our own.** What can a malicious operator
+learn or do?
+
+**FIXED — link previews leaked shared URLs to the relay (HIGH).** `/api/og?url=` was called
+by BOTH sides: the sender before sending, and — worse — the recipient on RENDER, so merely
+*reading* a message disclosed the links it contained. URLs were E2E-encrypted inside the
+message and then handed to the relay in cleartext anyway, letting a hostile operator
+reconstruct conversation topics from OG lookups alone. Now **off by default**
+(`linkPreviewsEnabled()`, `window.setLinkPreviews()`); a sender who opts in embeds the
+preview in the encrypted payload, and recipients render THAT without ever contacting the
+relay. Opting in is a real disclosure, so it is a choice, not a default.
+
+**Verified sound (no change needed):** message/group content and files (E2E, relay sees
+ciphertext); contact keys (on-chain `key_hash` verified, fails closed); message forgery
+(hybrid Ed25519+ML-DSA signatures, fatal on mismatch); WS auth (challenge-response, relay
+cannot impersonate); federation key lookups (v2 relay signature + on-chain commitment,
+refuses on downgrade); call media (DTLS-SRTP, and the signalling MITM was closed earlier
+today — see the call-signal integrity section).
+
+**Known and accepted, documented not fixed:** the relay sees WHO talks to whom and when
+(routing metadata, inherent), read receipts and typing indicators are plaintext control
+frames, batch fan-out makes group sends explicit rather than timing-inferable, and
+`/api/rpc` sees which chain addresses a client queries.
+
+**THE structural gap — a relay serves the client JavaScript.** No amount of protocol
+hardening helps if the app itself is backdoored: a hostile relay can serve modified
+`index.html`/`xchat.js` and exfiltrate keys directly. `UPSTREAM_FRONTEND_URL` only helps
+*cooperative* operators. The real fixes are out-of-band (install once from a canonical
+origin as a PWA, or a browser extension verifying a signed manifest) and are NOT built.
+Until then this is the honest boundary: **use any relay for transport, but load the app
+from an origin you trust.** The self-hosting panel states this plainly rather than
+implying encryption alone makes an untrusted relay safe.
+
+**Self-hosting panel** (`#navSelfHost` gear icon, `#selfHostOverlay`): plain-language, no
+prior sysadmin knowledge assumed. Security argument first — "you can run it yourself" is
+what makes zero-trust meaningful rather than just a warning with no remedy. One command
+installs all three pieces:
+`curl -s .../install.sh | sudo WITH_IPFS=1 WITH_TURN=1 bash`
+- `install.sh` gained optional `WITH_IPFS=1` (Kubo + systemd unit + `IPFS_API_URL` in
+  relay.env) and `WITH_TURN=1` (coturn + generated `TURN_SECRET`, ufw rules, relay.env
+  wiring). Both default OFF, both genuinely optional — the relay falls back to
+  vault.x1.xyz and public STUN without them.
+- Panel is honest that coturn only forwards and cannot read call media, and that IPFS
+  stores ciphertext.
+
+### Call-signal integrity — closing relay MITM on calls (2026-08-04)
+
+**The hole:** `/api/signal` signed only `call-signal:from:to:timestamp`. The signal PAYLOAD
+was unauthenticated, and the relay never forwarded the signature to the recipient — so the
+recipient could not verify anything even in principle. The old code comment ("Call signals
+are WebRTC SDP/ICE — not sensitive content. Media itself is DTLS-SRTP encrypted end-to-end")
+was the reasoning error: **the DTLS fingerprint travels inside the SDP.** A relay able to
+rewrite unauthenticated SDP substitutes its own fingerprint and becomes a silent
+man-in-the-middle on call audio and video. Relay-side signature checking is irrelevant here
+— the relay is the adversary being defended against.
+
+**The fix — `sigV2`:** covers `SHA-256(payload)` as well as from/to/timestamp, and is
+FORWARDED to the recipient, who verifies it against the sender's locally pinned,
+on-chain-checked `signPubKey` (`window.xchat.verifyPeerSignal` → new `verifyRaw` in
+xchat-pq-crypto.js). End-to-end verification is the only kind that helps.
+- SDP-bearing signals that FAIL verification are refused outright.
+- Missing `sigV2` (old client / stripped field) currently warns loudly and proceeds —
+  same TOFU-during-rollout stance as the ML-DSA upgrade. **Flip
+  `REQUIRE_SIGNED_CALL_SIGNALS = true` in xchat-calls.js once clients have updated**;
+  until then the MITM window is open for un-upgraded peers.
+- The relay also verifies v2 when present (cheap, rejects obvious tampering early) but that
+  is not the protection — the recipient check is.
+- Replay bound: recipient enforces a ±120s window on top of the relay's ±30s.
+
+**Tests:** `agent/test-call-signal-integrity.mjs` (16 — the swapped-fingerprint attack is
+caught, a relay cannot re-sign, cross-recipient/sender/timestamp replay all fail, v1 cannot
+stand in for v2; plus a live-relay half via `BASE=<url>`).
+
+### Adaptive video quality for mesh calls (2026-08-04)
+
+Mesh uplink is `(N-1) x bitrate`, which is the actual reason group video calls fall apart —
+720p at 8 people is ~8.7 Mbps up, past most home links and every mobile one. `VIDEO_TIERS`
++ `applyAdaptiveVideoQuality()` scale the encoder down as the call grows, via
+`RTCRtpSender.setParameters()` — **no renegotiation**, so it re-applies invisibly on every
+join and leave.
+
+| N | tier | uplink before | uplink now |
+|---|---|---|---|
+| 2 | 720p | 1.2 Mbps | 1.2 Mbps |
+| 8 | 288p | 8.7 Mbps | **2.4 Mbps** |
+| 16 | 180p | 17.4 Mbps | **2.9 Mbps** |
+| 30 | 120p | 36.0 Mbps | **3.5 Mbps** |
+
+Uplink now stays under 4 Mbps at ANY size. Practical video ceiling moves from ~6-8 to ~16.
+- Re-applied on peer join, peer leave, call-UI show, and after screen share ends (the camera
+  returns to the senders still carrying the screen-share encoding parameters).
+- **Screen share is deliberately exempt** — legible text is the whole point, so it keeps
+  full resolution at a low frame rate.
+- `MESH_VIDEO_SOFT_CAP = 16` triggers an honest toast rather than letting the call stutter
+  itself to death.
+- Audio-only was already fine and untouched: 30 people is ~1.2 Mbps up.
+
+### Batched group fan-out — `POST /api/relay/batch` (2026-08-04)
+
+Removes the practical ~25-50 member ceiling on Arks. That ceiling was a **rate-limit wall,
+not a crypto one**: a group message is N individually KEM-encapsulated envelopes, and the
+client used to POST them one at a time — N round-trips AND N units of the per-IP budget
+from one sender, so a large Ark could trip 429s mid-fan-out and lose messages to whoever
+was late in the list.
+
+**Changes transport only.** Still one envelope per member, still no shared group key, member
+removal still needs no re-keying, relay still reads nothing.
+
+**`routeEnvelope()` is the whole safety story.** The single-envelope routing/federation/
+queueing logic was extracted from `/api/relay` into one function that BOTH endpoints call.
+A batch endpoint that reimplemented any of it would eventually drift into being the weaker
+way in — that is exactly how "alternative path" bypasses happen. There is one code path.
+
+**Anti-amplification (a batch endpoint is an amplifier by definition):**
+- `MAX_BATCH_ENVELOPES = 64` caps the multiplier per request.
+- `apiRateLimit` gained a `cost` param and the batch charges **one unit per envelope**.
+  Charging per request would make batching a rate-limit bypass — proven closed by the test
+  (three 40-envelope batches against a 100/min relay → 200, 429, 429).
+- Duplicate recipients in one batch are rejected: a real roster has none, so the only
+  reason to repeat a contactId is to inflate work.
+- One invalid recipient rejects the whole batch — no smuggling a bad envelope alongside
+  good ones.
+- Per-envelope results are returned so partial failure is visible; blanket success would
+  silently lose messages (see the delivery-ack work).
+
+**Client falls back automatically** (`sendEnvelopeFanOut`, xchat.js): a 404 from the batch
+endpoint sets `_batchUnsupported` and it reverts to per-member `sendDurableEnvelope` — and
+remembers, so it doesn't re-probe on every message. Federation means talking to a relay
+older than your client is normal; a hard dependency would silently break group chat there.
+Note the batch path relies on the relay's `delivered`/`queued` report rather than the
+durable ack+retry, which only the per-member path does.
+
+**Privacy tradeoff, stated plainly:** a batch tells the relay these N envelopes are one
+fan-out from one sender. It could already infer that from timing correlation (an
+already-documented, accepted traffic-analysis caveat) — now it is explicit. No content and
+no membership beyond the recipient list, which was already N visible `to` fields.
+
+**Tests:** `agent/test-batch-relay.mjs` (26 checks — needs a live throwaway relay with a low
+`API_RATE_LIMIT_PER_MIN`, since section [5] deliberately exhausts the budget:
+`BASE=<url> node agent/test-batch-relay.mjs`). Client fallback verified separately by
+lifting the real `sendEnvelopeFanOut` out of xchat.js against a stubbed 404 relay.
+
+### Screen sharing in calls (2026-08-04)
+
+`window.toggleScreenShare()` in `xchat-calls.js`, button in both the 1:1 and group call bars.
+
+**Mechanism: `RTCRtpSender.replaceTrack()`.** Swapping the media on an already-negotiated
+sender needs NO renegotiation and NO signalling — the far side's existing `<video>` just
+starts showing the screen. That is why this works across the group mesh unchanged: replace
+the track on each peer connection and every participant sees it.
+
+**The voice-call case is different and is handled honestly.** A voice call has no video
+transceiver to swap, so the track must be ADDED, which does require renegotiation. That
+path exists for 1:1 (`call-renegotiate`, originally built for mobile ICE restarts) and is
+reused. It does NOT exist for group calls — adding it is a real protocol addition across
+the mesh — so sharing from a group VOICE call is refused with a reason rather than
+half-working. Start the Ark call with video and it works.
+
+- **Screen audio deliberately not captured**: an added audio track needs renegotiation even
+  in a video call, and system-audio capture support is inconsistent (Chrome tab-audio only,
+  Firefox none on Linux). Video only.
+- `getDisplayMedia` is absent on iOS Safari and most mobile browsers, so the button is
+  hidden unless the API exists — a button that can only fail is worse than no button.
+- The browser's own "Stop sharing" control ends the track without touching app state, so
+  the track's `ended` event restores the camera. Without that the UI would claim to still
+  be sharing a dead track.
+- `resetCallState`/`resetGroupCallState` stop capture when a call ends — screen tracks are
+  independent of `localStream` and would otherwise keep the browser's sharing indicator lit
+  after the call is gone.
+- 15fps cap: plenty for a desk/IDE and much cheaper to encode than 30.
+
+Verified headlessly against the real served page (API exported, buttons present and hidden
+outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.js?v=20260804a`
+— it had sat at `?v=20260726a`.
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — legacy names)

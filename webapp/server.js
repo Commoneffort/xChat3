@@ -227,19 +227,35 @@ function loadIdentities() {
             const raw = JSON.parse(readFileSync(IDENTITY_FILE, 'utf8'));
             const map = new Map();
             for (const [key, val] of Object.entries(raw)) {
+                // Every field written by POST /api/identity and /api/identity/claim-name has
+                // to be listed here. This loader used to rebuild entries from three fields
+                // only, so a restart silently dropped BOTH mlDsaPubKey and x1nsName from
+                // every identity on disk:
+                //   - mlDsaPubKey gone → WS auth stops requiring an ML-DSA signature and
+                //     /api/identity/contact stops serving the PQ key, quietly downgrading
+                //     the whole relay to Ed25519-only until each user happens to re-register.
+                //     It also voids the write-once guard, since "existing" no longer has a key
+                //     to compare against.
+                //   - x1nsName gone → a claimed name disappears on the next restart.
                 if (val.contactId) {
                     // Old wallet-keyed format — migrate to contactId-keyed, drop wallet
                     map.set(val.contactId, {
                         mlKemPubKey: val.mlKemPubKey || null,
                         signPubKey:  val.signPubKey  || null,
+                        mlDsaPubKey: val.mlDsaPubKey || null,
                         relayDomain: val.relayDomain || null,
+                        x1nsName:    val.x1nsName    || null,
+                        onchainVerified: !!val.onchainVerified,
                     });
                 } else if (val.mlKemPubKey && val.signPubKey && !val.stealthId) {
                     // Already contactId-keyed (post-migration format)
                     map.set(key, {
                         mlKemPubKey: val.mlKemPubKey,
                         signPubKey:  val.signPubKey,
+                        mlDsaPubKey: val.mlDsaPubKey || null,
                         relayDomain: val.relayDomain || null,
+                        x1nsName:    val.x1nsName    || null,
+                        onchainVerified: !!val.onchainVerified,
                     });
                 }
                 // stealthId-only (no contactId): drop — cannot recover contactId, user will re-register
@@ -822,7 +838,48 @@ async function federationKeyLookup(contactId) {
                 // round — fail closed here too.
                 const onChainOk = await verifyOnChainIdentity(contactId, data.mlKemPubKey, data.signPubKey).catch(() => false);
                 if (!onChainOk) throw new Error(`${domain}: keys failed on-chain key_hash verification`);
-                return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey, relayDomain: data.relayDomain || domain };
+
+                // ── ML-DSA key, and the anti-downgrade rule ─────────────────────────
+                // This lookup used to return only the Ed25519 key, so a federated WS auth
+                // (identity portability — see the WS handler's `identity = remote`) had
+                // identity.mlDsaPubKey undefined and accepted an Ed25519-only auth_response.
+                // That silently voided the hybrid signing upgrade for every contact whose
+                // home relay isn't this one: an attacker who broke Ed25519 only had to make
+                // the target look federated to skip the PQ check entirely.
+                let mlDsaPubKey = null;
+                if (data.mlDsaPubKey) {
+                    // The v1 relaySig above doesn't cover mlDsaPubKey, so a MITM on the
+                    // (deliberately TLS-relaxed) peer connection could swap in their own PQ
+                    // key without invalidating it. The v2 signature does cover it.
+                    if (!data.mlDsaRelaySig) throw new Error(`${domain}: mlDsaPubKey present but not relay-signed (v2)`);
+                    const v2Input = buildIdentityContactSigningInputV2(
+                        contactId, data.mlKemPubKey, data.signPubKey, data.relayDomain || domain, data.mlDsaPubKey);
+                    if (!verifyEd25519(peerPubkey, v2Input, Buffer.from(data.mlDsaRelaySig, 'base64'))) {
+                        throw new Error(`${domain}: invalid v2 relay signature over mlDsaPubKey`);
+                    }
+                    if (Buffer.from(data.mlDsaPubKey, 'base64').length !== MLDSA_PUBKEY_LEN) {
+                        throw new Error(`${domain}: mlDsaPubKey wrong length`);
+                    }
+                    mlDsaPubKey = data.mlDsaPubKey;
+                }
+                // The chain is the trust root, exactly as for the Ed25519 key_hash above.
+                // If a commitment exists, the peer MUST have supplied a key hashing to it —
+                // otherwise this is either a stale/dishonest peer or a deliberate strip, and
+                // accepting it would drop this contact back to Ed25519-only. Fail closed.
+                // No commitment on chain (peer hasn't anchored yet) → carry whatever the peer
+                // vouched for, which is the same TOFU allowance the client applies to __PQKEY__.
+                const pqChain = await fetchPqSigningCommitment(contactId).catch(() => ({ found: false }));
+                if (pqChain.found) {
+                    if (!mlDsaPubKey) {
+                        throw new Error(`${domain}: contact has an on-chain ML-DSA commitment but the response carried no PQ key (downgrade)`);
+                    }
+                    const gotHash = crypto.createHash('sha256').update(Buffer.from(mlDsaPubKey, 'base64')).digest();
+                    if (!gotHash.equals(pqChain.keyHash)) {
+                        throw new Error(`${domain}: mlDsaPubKey does not match the on-chain commitment`);
+                    }
+                }
+                return { contactId, mlKemPubKey: data.mlKemPubKey, signPubKey: data.signPubKey,
+                         mlDsaPubKey, relayDomain: data.relayDomain || domain };
             })
         );
 
@@ -1445,6 +1502,54 @@ async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
     return computedKeyHash.equals(onChainKeyHash);
 }
 
+// Derive the on-chain PDA holding a contactId's ML-DSA-65 key commitment.
+function xchatPqSignPdaAddress(contactId) {
+    const contactIdBytes = b58decodeServer(contactId);
+    const [pda] = PublicKey.findProgramAddressSync(
+        [Buffer.from('xchat-pq-sign'), Buffer.from(contactIdBytes)],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
+/**
+ * Read a contactId's on-chain ML-DSA commitment.
+ * Layout: [8 disc][32 contact_id][32 ml_dsa_key_hash][1 scheme][8 anchored_at][1 bump]
+ *
+ * This is the anti-downgrade trust root for federated lookups. A peer relay can omit or
+ * substitute mlDsaPubKey in its response; the chain cannot be rewritten (the PDA is
+ * write-once), so a commitment that exists is proof the contact HAS a PQ key and any
+ * response lacking a matching one is a downgrade attempt.
+ *
+ * @returns {{ found: boolean, keyHash: Buffer|null }} — found:false on any RPC failure,
+ *          which deliberately degrades to the pre-existing Ed25519-only behaviour rather
+ *          than making federation depend on RPC availability.
+ */
+async function fetchPqSigningCommitment(contactId) {
+    let pdaAddress;
+    try { pdaAddress = xchatPqSignPdaAddress(contactId); } catch { return { found: false, keyHash: null }; }
+    try {
+        const rpcBody = Buffer.from(JSON.stringify({
+            jsonrpc: '2.0', id: 1,
+            method: 'getAccountInfo',
+            params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
+        }));
+        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
+            method: 'POST',
+            reqBody: rpcBody,
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            timeout: 8000,
+        });
+        if (statusCode !== 200) return { found: false, keyHash: null };
+        const parsed = JSON.parse(body.toString('utf8'));
+        const raw = parsed?.result?.value?.data?.[0];
+        if (!raw) return { found: false, keyHash: null };
+        const data = Buffer.from(raw, 'base64');
+        if (data.length < 81) return { found: false, keyHash: null };
+        return { found: true, keyHash: data.slice(40, 72) };
+    } catch { return { found: false, keyHash: null }; }
+}
+
 // POST /api/identity — register or refresh a contactId → keys mapping.
 // Body: { contactId, mlKemPubKey, signPubKey, sig, relayDomain? }
 // sig = Ed25519Sign(signPrivKey, Buffer.from(`${contactId}:${mlKemPubKey}:${signPubKey}`))
@@ -1563,6 +1668,12 @@ app.post('/api/identity', async (req, res) => {
         signPubKey,
         mlDsaPubKey: existing?.mlDsaPubKey || mlDsaPubKey || null,
         relayDomain: storedRelay,
+        // Preserve the claimed X1NS name. This whole object REPLACES the previous entry,
+        // and x1nsName is written by a completely separate endpoint (/api/identity/claim-name,
+        // which proves on-chain ownership), so omitting it here silently erased the name on
+        // the very next registration — and the client re-announces its identity on EVERY
+        // login. Net effect: a claimed name survived only until the owner next signed in.
+        x1nsName: existing?.x1nsName || null,
         onchainVerified,
     });
     console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${storedRelay ? ` relay:${storedRelay}` : ''}`);
@@ -2525,11 +2636,15 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
 // sharing an IP make this worse — see also INBOUND_RATE_LIMIT's federation counterpart).
 const API_RATE_LIMIT_PER_MIN = parseInt(process.env.API_RATE_LIMIT_PER_MIN || '', 10) || 400;
 const apiRateMap = new Map();
-function apiRateLimit(ip, limitPerMin = API_RATE_LIMIT_PER_MIN) {
+function apiRateLimit(ip, limitPerMin = API_RATE_LIMIT_PER_MIN, cost = 1) {
     const now = Date.now();
     let e = apiRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; apiRateMap.set(ip, e); }
-    e.count++;
+    // `cost` exists so a batch charges one unit PER ENVELOPE. Charging a batch a single
+    // unit would make it a rate-limit bypass and a free amplification primitive: one
+    // request, N deliveries, for the price of one. The budget must track work done, not
+    // requests received.
+    e.count += cost;
     return e.count <= limitPerMin;
 }
 
@@ -3132,38 +3247,28 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
 
 // POST /api/relay — route a message to a recipient by contactId.
 // Body: { to: contactId, type: 'pq_message'|'typing'|'call_signal'|'read_receipt', ...payload }
-app.post('/api/relay', async (req, res) => {
-    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { to, toRelay: _toRelayHint, ...payload } = req.body; // toRelay is a routing hint only — strip before forwarding
-    if (!to) return res.status(400).json({ error: 'Missing to' });
-    // Unlike /api/relay/inbound, this endpoint requires no sender authentication at all —
-    // without a format check, an attacker can queue pq_message payloads for an unbounded
-    // number of fabricated (never-registered) contactIds, growing msgQueueByContact/queue.json
-    // without bound (see MAX_QUEUE_CONTACTS below for the matching key-count cap).
+// Route ONE envelope. Extracted so /api/relay and /api/relay/batch share byte-for-byte
+// identical validation, federation and queueing — a batch endpoint that reimplemented any
+// of this would eventually drift into being the weaker way in, which is exactly how
+// "alternative path" bypasses happen. There is one code path; batch just calls it N times.
+// Returns the same shape the single endpoint reports to the client.
+async function routeEnvelope(to, payload, _toRelayHint) {
     if (typeof to !== 'string' || !CONTACT_ID_RE.test(to)) {
-        return res.status(400).json({ error: 'Invalid to field' });
+        return { ok: false, error: 'Invalid to field' };
     }
 
     const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1 /* OPEN */) {
-        ws.send(JSON.stringify(payload));
+        const wire = JSON.stringify(payload);
+        ws.send(wire);
         messagesRelayed++;
-        bytesRelayed += JSON.stringify(payload).length;
-        console.log(`[Relay] ${payload.type} → ${to.slice(0,8)}...`);
-        return res.json({ ok: true, delivered: true });
+        bytesRelayed += wire.length;
+        console.log(`[Relay] ${payload.type} \u2192 ${to.slice(0, 8)}...`);
+        return { ok: true, delivered: true };
     }
 
     if (payload.type === 'pq_message' || payload.type === 'delivery_ack') {
-        // Check if recipient is on a remote relay — forward instead of queuing.
-        // remoteKeyCache holds entries for contacts discovered via federation lookup.
-        // toRelay hint: client includes this when it fetched keys directly (e.g. bob@relay format),
-        // bypassing server-side federation lookup, so remoteKeyCache may be empty.
-        // delivery_ack rides the same federation path as pq_message — without this, an ack
-        // for a cross-relay message could never reach the original sender at all (it isn't
-        // pq_message, so it wouldn't otherwise get a federation lookup), making the sender's
-        // ack-timeout retry (see xchat.js sendDurableEnvelope) fire on every single cross-relay
-        // send even when delivery actually succeeded fine.
-        const identity  = identityMap.get(to) || remoteKeyCache.get(to);
+        const identity = identityMap.get(to) || remoteKeyCache.get(to);
         // toRelayHint is only trusted if it matches a known/cached relay — prevents SSRF where
         // an attacker-supplied domain causes the relay to make outbound requests to arbitrary hosts.
         const toRelayHint = typeof _toRelayHint === 'string' && _toRelayHint.length <= 128
@@ -3173,44 +3278,135 @@ app.post('/api/relay', async (req, res) => {
         let homeRelay = identity?.relayDomain || toRelayHint;
 
         // If homeRelay points here but recipient isn't connected, the stored relayDomain
-        // may be stale (e.g. backfilled from a remote contact cached locally). Do a fresh
-        // federation key lookup to find their actual home relay before queuing.
+        // may be stale — do a fresh federation lookup before queuing.
         if ((!homeRelay || homeRelay === RELAY_DOMAIN) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
             const remote = await federationKeyLookup(to);
             if (remote?.relayDomain && remote.relayDomain !== RELAY_DOMAIN) {
-                console.log(`[Federation] Routing correction: ${to.slice(0,8)}... is on ${remote.relayDomain}`);
+                console.log(`[Federation] Routing correction: ${to.slice(0, 8)}... is on ${remote.relayDomain}`);
                 homeRelay = remote.relayDomain;
-                // Update stored entry so future messages route correctly without a lookup
                 if (identity) identity.relayDomain = remote.relayDomain;
             }
         }
 
         if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
             const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
-            if (forwarded) return res.json({ ok: true, delivered: true, forwarded: true });
+            if (forwarded) return { ok: true, delivered: true, forwarded: true };
             console.warn(`[Federation] Forward to ${homeRelay} failed${payload.type === 'pq_message' ? ', queuing locally' : ''}`);
         }
 
         if (payload.type !== 'pq_message') {
-            // Acks aren't durable — no local queue fallback. A lost ack isn't catastrophic:
-            // the sender's own ack-timeout retry already covers it, no need to also queue.
-            return res.json({ ok: true, delivered: false, queued: false });
+            // Acks aren't durable — the sender's own ack-timeout retry covers a lost one.
+            return { ok: true, delivered: false, queued: false };
         }
 
         const didQueue = tryEnqueue(to, payload, 'Queue');
         if (didQueue) {
-            console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${msgQueueByContact.get(to).length} pending)`);
+            console.log(`[Queue] queued for cid:${to.slice(0, 8)}... (${msgQueueByContact.get(to).length} pending)`);
         }
         messagesRelayed++;
         bytesRelayed += JSON.stringify(payload).length;
-        // Report the TRUTH. The byte budgets make refusal a reachable outcome, and the
-        // sender's sendDurableEnvelope skips its ack-wait/retry entirely on queued:true —
-        // so claiming a dropped message was queued loses it silently.
-        return res.json({ ok: true, delivered: false, queued: didQueue });
+        // Report the TRUTH — the byte budgets make refusal reachable, and the sender skips
+        // its ack-wait/retry on queued:true, so a false "queued" loses the message silently.
+        return { ok: true, delivered: false, queued: didQueue };
     }
 
-    console.log(`[Relay] ${payload.type} → ${to.slice(0,8)}... (offline, not queued)`);
-    res.json({ ok: true, delivered: false, queued: false });
+    console.log(`[Relay] ${payload.type} \u2192 ${to.slice(0, 8)}... (offline, not queued)`);
+    return { ok: true, delivered: false, queued: false };
+}
+
+app.post('/api/relay', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { to, toRelay: _toRelayHint, ...payload } = req.body; // toRelay is a routing hint only — strip before forwarding
+    if (!to) return res.status(400).json({ error: 'Missing to' });
+    const r = await routeEnvelope(to, payload, _toRelayHint);
+    if (!r.ok) return res.status(400).json({ error: r.error });
+    res.json(r);
+});
+
+// ─── Batched group fan-out ────────────────────────────────────────────────────
+// POST /api/relay/batch — deliver N already-encrypted envelopes in one request.
+//
+// WHY: a group message is N individually KEM-encapsulated envelopes (no shared group key —
+// see CLAUDE.md "Group Chats"). The client used to POST them one at a time, so an Ark of 40
+// meant 40 requests and 40 round-trips from one IP, which is what put the practical ceiling
+// at ~25-50 members — a rate-limit wall, not a crypto one. This changes ONLY the transport.
+//
+// It changes NO cryptography and NO protocol semantics: still one envelope per member,
+// still no shared group key, member removal still needs no re-keying, and the relay still
+// cannot read anything. Every envelope goes through the exact same routeEnvelope() the
+// single endpoint uses.
+//
+// SECURITY — a batch endpoint is an amplification primitive by nature (one request, N
+// deliveries), so the limits are the feature:
+//   - MAX_BATCH_ENVELOPES caps the multiplier per request.
+//   - The rate limiter is charged PER ENVELOPE, so batching buys round-trips, never budget.
+//   - Duplicate recipients within one batch are rejected — the only reason to send the same
+//     contactId twice in a batch is to inflate work, and a real group roster has no dupes.
+//   - Each envelope is validated and queued individually, so the per-contact and global
+//     queue byte budgets apply exactly as before and cannot be bypassed by batching.
+//   - Per-envelope results are returned, so a partial failure is visible to the sender
+//     rather than being reported as blanket success (which would silently lose messages —
+//     see the delivery-ack work in CLAUDE.md).
+//
+// PRIVACY NOTE, stated plainly: a batch tells the relay these N envelopes are one fan-out
+// from one sender. Previously it could infer that from timing correlation (already
+// documented as an accepted traffic-analysis caveat) — now it is explicit. No message
+// CONTENT or membership beyond the recipient list is exposed, and the recipient list was
+// already visible as N separate `to` fields.
+const MAX_BATCH_ENVELOPES = 64;
+const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+app.post('/api/relay/batch', async (req, res) => {
+    const envelopes = req.body?.envelopes;
+    if (!Array.isArray(envelopes) || envelopes.length === 0) {
+        return res.status(400).json({ error: 'envelopes must be a non-empty array' });
+    }
+    if (envelopes.length > MAX_BATCH_ENVELOPES) {
+        return res.status(400).json({ error: `At most ${MAX_BATCH_ENVELOPES} envelopes per batch — split larger fan-outs` });
+    }
+    // Charge the real cost up front, before doing any work.
+    if (!apiRateLimit(getClientIp(req), API_RATE_LIMIT_PER_MIN, envelopes.length)) {
+        return res.status(429).json({ error: 'Rate limit exceeded' });
+    }
+    // Cheap structural pass before touching the network or the queue.
+    const seen = new Set();
+    let totalBytes = 0;
+    for (const e of envelopes) {
+        if (!e || typeof e !== 'object' || Array.isArray(e)) {
+            return res.status(400).json({ error: 'Each envelope must be an object' });
+        }
+        if (typeof e.to !== 'string' || !CONTACT_ID_RE.test(e.to)) {
+            return res.status(400).json({ error: 'Every envelope needs a valid `to`' });
+        }
+        if (seen.has(e.to)) {
+            return res.status(400).json({ error: `Duplicate recipient in batch: ${e.to.slice(0, 8)}...` });
+        }
+        seen.add(e.to);
+        totalBytes += JSON.stringify(e).length;
+        if (totalBytes > MAX_BATCH_BYTES) {
+            return res.status(413).json({ error: 'Batch too large' });
+        }
+    }
+
+    // Deliver concurrently — the whole point is removing N sequential round-trips. Each
+    // still runs the full single-envelope path, so per-recipient federation lookups,
+    // queue budgets and logging are unchanged.
+    const results = await Promise.all(envelopes.map(async (env) => {
+        const { to, toRelay: hint, ...payload } = env;
+        try {
+            const r = await routeEnvelope(to, payload, hint);
+            return { to, ...r };
+        } catch (err) {
+            console.warn(`[Batch] envelope to ${to.slice(0, 8)}... failed:`, err.message);
+            return { to, ok: false, error: 'Internal routing error' };
+        }
+    }));
+
+    const delivered = results.filter((r) => r.delivered).length;
+    const queued = results.filter((r) => r.queued).length;
+    const failed = results.filter((r) => !r.ok).length;
+    console.log(`[Batch] ${envelopes.length} envelope(s): ${delivered} delivered, ${queued} queued, ${failed} failed`);
+    res.json({ ok: true, count: envelopes.length, delivered, queued, failed, results });
 });
 
 // ─── Federation endpoints ──────────────────────────────────────────────────────
@@ -4951,7 +5147,7 @@ app.get('/api/turn-credentials', (req, res) => {
 
 app.post('/api/signal', async (req, res) => {
     if (!signalRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { from, to, signal, sig, timestamp } = req.body;
+    const { from, to, signal, sig, sigV2, timestamp } = req.body;
     if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
     if (typeof from !== 'string' || typeof to !== 'string' || typeof signal !== 'object')
         return res.status(400).json({ error: 'Invalid field types' });
@@ -4970,9 +5166,25 @@ app.post('/api/signal', async (req, res) => {
     if (sigBuf.length !== 64 || pubBuf.length !== 32) return res.status(401).json({ error: 'Invalid sig/pubkey length' });
     if (!verifyEd25519(pubBuf, message, sigBuf)) return res.status(401).json({ error: 'Signal signature invalid' });
 
+    // v2 additionally binds the signature to the payload. Verify it here when present —
+    // but the reason it exists is to be FORWARDED to the recipient, who verifies it
+    // against keys they pinned and checked on-chain. This relay checking its own
+    // forwarding is meaningless to a client defending against a malicious relay; only
+    // the end-to-end check is. Not required yet, so un-upgraded clients still work.
+    if (sigV2) {
+        if (typeof sigV2 !== 'string') return res.status(400).json({ error: 'Invalid sigV2' });
+        const v2Buf = Buffer.from(sigV2, 'base64');
+        if (v2Buf.length !== 64) return res.status(401).json({ error: 'Invalid sigV2 length' });
+        const bodyHash = crypto.createHash('sha256').update(String(signal?.text ?? ''), 'utf8').digest('hex');
+        const v2Msg = Buffer.from(`call-signal-v2:${from}:${to}:${timestamp}:${bodyHash}`);
+        if (!verifyEd25519(pubBuf, v2Msg, v2Buf)) {
+            return res.status(401).json({ error: 'Signal payload signature (v2) invalid' });
+        }
+    }
+
     const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'call_signal', from, signal }));
+        ws.send(JSON.stringify({ type: 'call_signal', from, signal, sigV2, timestamp }));
         return res.json({ ok: true, delivered: true });
     }
 
@@ -4997,7 +5209,7 @@ app.post('/api/signal', async (req, res) => {
         }
     }
     if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
-        const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal }, 1);
+        const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal, sigV2, timestamp }, 1);
         return res.json({ ok: true, delivered: forwarded });
     }
     res.json({ ok: true, delivered: false });
@@ -5259,6 +5471,173 @@ app.get('/api/proxy', async (req, res) => {
 function decodeHtmlEntities(s) {
     return s.replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&#x27;/g,"'");
 }
+
+// ─── Agent web fetch ──────────────────────────────────────────────────────────
+// POST /api/agent/web-fetch — let an AGENT read a public web page.
+//
+// Why a separate endpoint instead of reusing /api/proxy: that one is guarded by an
+// Origin/Referer allow-list because it exists for the browser frontend. A Node agent is
+// not a browser and sends no Origin, so it could only be let in by weakening that guard
+// into an open proxy. Instead this endpoint authenticates the way every other agent-facing
+// write does — an Ed25519 signature from a contactId registered on this relay — so it can
+// never be abused anonymously, and abuse is attributable to a specific identity.
+//
+// Same SSRF protection as everything else: proxyFetch resolves the host, rejects any
+// private/loopback/link-local/metadata address, and pins the socket to the validated IP.
+// The relay makes the request, so the agent's own IP is never exposed to the target — the
+// same IP-privacy property /api/rpc gives on-chain reads.
+//
+// Returns extracted TEXT, not HTML. Server-side extraction keeps both agent runtimes
+// simple and identical, and means script/style/markup never reaches a model context.
+const AGENT_WEB_FETCH_MAX_BYTES = 2 * 1024 * 1024;
+const AGENT_WEB_FETCH_MAX_CHARS = 20000;
+
+// Elements whose CONTENT is not prose and must never reach a model context.
+// NOTE: 'head' must NOT be here — <title> lives inside it, and skipping the element
+// wholesale silently produced empty titles. Its noisy children (script/style) are already
+// skipped individually; the rest (meta/link/base) are void tags that emit no text anyway.
+const HTML_SKIP_ELEMENTS  = new Set(['script', 'style', 'noscript', 'svg', 'template', 'iframe']);
+// Elements that imply a line break, so extracted text keeps readable structure.
+const HTML_BLOCK_ELEMENTS = new Set(['p', 'div', 'section', 'article', 'li', 'tr', 'blockquote', 'br',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'table', 'header', 'footer', 'nav', 'main', 'pre', 'hr']);
+const HTML_MAX_PROCESS_BYTES = 1024 * 1024;
+
+/**
+ * HTML -> readable text, in a SINGLE LINEAR PASS. No backtracking regexes.
+ *
+ * The previous version stripped tags with /<[^>]+>/g. Against input containing many `<`
+ * with no `>` (e.g. 400k of "a<a<a<...") the engine rescans to end-of-input from every
+ * `<` -- O(n^2). A crafted 400KB page burned **157 seconds of CPU** in a live test.
+ * Node is single-threaded, so that is a full relay denial-of-service from one URL, and
+ * this endpoint fetches attacker-chosen pages by design, so it was directly reachable.
+ * Found by pointing the relay at a hostile origin, not by reading the code.
+ *
+ * Everything here is linear: indexOf only scans forward, each character is consumed at
+ * most once, and the lowercase copy is built ONCE -- doing it inside the loop would
+ * silently reintroduce quadratic behaviour.
+ */
+function htmlToText(html) {
+    let s = String(html);
+    // Defence in depth: only ~20k characters are ever returned, so there is no reason to
+    // walk megabytes. Bounds worst-case work regardless of any future change below.
+    if (s.length > HTML_MAX_PROCESS_BYTES) s = s.slice(0, HTML_MAX_PROCESS_BYTES);
+    const lower = s.toLowerCase();
+    const n = s.length;
+
+    let title = '', out = '', i = 0, inTitle = false;
+    while (i < n) {
+        const lt = s.indexOf('<', i);
+        if (lt === -1) { out += s.slice(i); break; }
+        const text = s.slice(i, lt);
+        if (inTitle) title += text; else out += text;
+
+        if (lower.startsWith('<!--', lt)) {                  // comment
+            const end = s.indexOf('-->', lt + 4);
+            if (end === -1) break;                           // unterminated -> nothing usable follows
+            i = end + 3;
+            continue;
+        }
+        const gt = s.indexOf('>', lt + 1);
+        if (gt === -1) break;                                // unterminated tag -> stop, never rescan
+        const closing = s[lt + 1] === '/';
+        // Bounded slice before the name match, so a pathological tag body cannot drive it.
+        const nameMatch = lower.slice(lt + (closing ? 2 : 1), lt + 64).match(/^[a-z][a-z0-9-]*/);
+        const name = nameMatch ? nameMatch[0] : '';
+
+        if (name === 'title') { inTitle = !closing; i = gt + 1; continue; }
+
+        if (!closing && HTML_SKIP_ELEMENTS.has(name)) {
+            // Jump past the whole element. Void/self-closed forms fall through harmlessly.
+            const close = lower.indexOf('</' + name, gt);
+            if (close === -1) break;                         // unterminated -> discard the rest
+            const closeGt = s.indexOf('>', close);
+            i = closeGt === -1 ? n : closeGt + 1;
+            continue;
+        }
+        if (HTML_BLOCK_ELEMENTS.has(name)) out += '\n';
+        i = gt + 1;
+    }
+
+    title = decodeHtmlEntities(title).replace(/[^\S\n]+/g, ' ').trim().slice(0, 300);
+    // Whitespace normalisation, all linear -- note [^\S\n] (horizontal space only) rather
+    // than an \s*\n\s*\n+ style pattern, whose adjacent quantifiers can backtrack.
+    out = decodeHtmlEntities(out)
+        .replace(/[^\S\n]+/g, ' ')
+        .split('\n').map((l) => l.trim()).join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    return { title, text: out };
+}
+
+const agentFetchRateMap = new Map();
+function agentFetchRateLimit(key, perMin = 20) {
+    const now = Date.now();
+    const e = agentFetchRateMap.get(key);
+    if (!e || now - e.start > 60_000) { agentFetchRateMap.set(key, { start: now, n: 1 }); return true; }
+    if (e.n >= perMin) return false;
+    e.n++;
+    return true;
+}
+
+app.post('/api/agent/web-fetch', async (req, res) => {
+    if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const { from, url, timestamp, sig } = req.body || {};
+    if (!from || typeof from !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(from)) {
+        return res.status(400).json({ error: 'Invalid from contactId' });
+    }
+    if (!url || typeof url !== 'string' || url.length > 2048) return res.status(400).json({ error: 'Invalid url' });
+    if (typeof timestamp !== 'number' || Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) {
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+    }
+    if (!sig || typeof sig !== 'string') return res.status(400).json({ error: 'Missing sig' });
+
+    const identity = identityMap.get(from);
+    if (!identity?.signPubKey) return res.status(404).json({ error: 'contactId not registered on this relay' });
+    const sigBuf = Buffer.from(sig, 'base64');
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    // Domain-separated signing input — a signature made for any other purpose in this
+    // protocol can never be replayed as a fetch authorisation, and vice versa.
+    const msg = Buffer.from(`agent-web-fetch:${from}:${url}:${timestamp}`, 'utf8');
+    if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'), msg, sigBuf)) {
+        return res.status(401).json({ error: 'Invalid signature' });
+    }
+    // Per-identity budget, so one agent cannot burn the relay's bandwidth for everyone.
+    if (!agentFetchRateLimit(from)) return res.status(429).json({ error: 'Fetch rate limit exceeded (20/min per agent)' });
+
+    let targetUrl;
+    try {
+        targetUrl = new URL(url);
+        if (!['http:', 'https:'].includes(targetUrl.protocol)) throw new Error('bad protocol');
+    } catch { return res.status(400).json({ error: 'Invalid URL' }); }
+    if (isPrivateUrl(url)) return res.status(403).json({ error: 'Refusing to fetch a private address' });
+    for (const p of TRACKING_PARAMS) targetUrl.searchParams.delete(p);
+
+    try {
+        const { statusCode, headers, body } = await proxyFetch(targetUrl.toString(), {
+            timeout: 15000, maxBytes: AGENT_WEB_FETCH_MAX_BYTES,
+        });
+        const ctype = String(headers['content-type'] || '');
+        if (statusCode >= 400) return res.json({ ok: false, status: statusCode, error: `HTTP ${statusCode}`, url: targetUrl.toString() });
+        // Binary payloads have no useful text form and would just fill the model's
+        // context with mojibake — report the type instead of pretending to read it.
+        if (!/text\/|application\/(json|xml|xhtml)/i.test(ctype)) {
+            return res.json({ ok: false, url: targetUrl.toString(), contentType: ctype,
+                error: `Not a readable text document (${ctype || 'unknown type'})` });
+        }
+        const raw = body.toString('utf8');
+        const { title, text } = /json|xml(?!\+html)/i.test(ctype) && !/html/i.test(ctype)
+            ? { title: '', text: raw }
+            : htmlToText(raw);
+        const truncated = text.length > AGENT_WEB_FETCH_MAX_CHARS;
+        res.json({
+            ok: true, url: targetUrl.toString(), status: statusCode, contentType: ctype,
+            title, text: truncated ? text.slice(0, AGENT_WEB_FETCH_MAX_CHARS) : text,
+            truncated, chars: text.length,
+        });
+    } catch (e) {
+        res.status(e.message === 'timeout' ? 504 : 502).json({ ok: false, error: `Fetch failed: ${e.message}` });
+    }
+});
 
 function isYouTubeUrl(url) {
     try {

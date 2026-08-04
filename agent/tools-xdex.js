@@ -22,6 +22,7 @@
 
 import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { httpRequest } from './agent-http.js';
+import { assertNoWebTaint } from './tools-browse.js';
 
 export const XDEX_PROGRAM_ID = new PublicKey('sEsYH97wqmfnkzHedjNcw3zyJdPvUmsa9AixhS4b4fN');
 export const XDEX_AMM_CONFIG = new PublicKey('9Dpjw2pB5kXJr6ZTHiqzEMfJPic3om9jgNacnwpLCoaU');
@@ -383,6 +384,10 @@ export function buildXdexTools({ apiBase, insecure = false, walletSeed, allowSig
          * which can only call the registered tools below.
          */
         async function doSwap({ pool, inputMint, amountIn, slippageBps = 100, maxPriceImpactBps = 500 }, ctx = {}, { skipAuth = false, skipRecord = false } = {}) {
+                // FIRST, before any pool read or signing. Applies to route legs too
+                // (skipAuth only skips the permission re-check, never this) — see
+                // tools-browse.js for why untrusted web content blocks spending.
+                assertNoWebTaint(ctx, 'to swap');
                 const p = await fetchPool(pool);
                 const q = quoteFor(p, inputMint, amountIn);
 
