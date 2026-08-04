@@ -2869,6 +2869,10 @@ function connectRelay() {
                 renderMessages();
                 console.log('[Relay] Auth OK — connection live');
                 try { window.initBrowserAgents?.(); } catch (e) { console.warn('[Agent] init', e); }
+                // An invite link opened before the identity was ready is stashed by
+                // handleArkInviteLinkFromUrl; replay it here because EVERY login path
+                // converges on auth_success — wiring individual paths missed the common one.
+                replayPendingArkInvite().catch((e) => console.warn('[Ark] replay', e));
                 // Announce our ML-DSA key once per connected session so peers can begin
                 // requiring sig2 from us. Deferred slightly so it never competes with the
                 // queue flush that follows auth_success.
@@ -7950,7 +7954,7 @@ window.passkeyLogin = async function() {
         _completeSoftWalletLogin();
         connectSSE();
         initArchive();
-        replayPendingArkInvite().catch(() => {});
+       
         anchorPendingCids().catch(() => {});
     } catch (e) {
         console.error('[Passkey] Login failed:', e.message);
@@ -7996,7 +8000,7 @@ window.importRecoveryKey = async function() {
             passkeyOffer.dataset.seed = raw; // temporarily keep for passkeyOfferAccept
         } else {
             _completeSoftWalletLogin();
-            connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
+            connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
         }
     } catch (e) {
         showToast('Import failed: ' + e.message, 'error');
@@ -8017,13 +8021,13 @@ window.passkeyOfferAccept = async function() {
     if (ok) showToast('Account protected with biometrics ✓', 'success');
     else    showToast('Biometric setup skipped — using recovery key', 'info');
     _completeSoftWalletLogin();
-    connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
 };
 
 window.passkeyOfferSkip = function() {
     document.getElementById('passkeyOfferPanel').style.display = 'none';
     _completeSoftWalletLogin();
-    connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
 };
 
 // Enable Face ID / Fingerprint later, from the wallet menu, for anyone who skipped the
@@ -9205,12 +9209,25 @@ function _inviteTokenUsable(tok) {
 // ── Joiner side ─────────────────────────────────────────────────────────────
 // Parses #j=<token>.<creatorContactId> on load and sends the request.
 async function handleArkInviteLinkFromUrl() {
+    if (location.hash && location.hash.startsWith('#j=')) console.log('[Ark] invite link detected');
     const m = (location.hash || '').match(/^#j=([1-9A-HJ-NP-Za-km-z]{20,32})\.([1-9A-HJ-NP-Za-km-z]{32,44})$/);
-    if (!m) return;
+    if (!m) {
+        if (location.hash.startsWith('#j=')) {
+            console.warn('[Ark] invite link is malformed — ignoring');
+            showToast('That invite link looks malformed', 'error');
+        }
+        return;
+    }
     const [, token, creatorId] = m;
     // Clear it immediately so the token isn't left in the address bar or in history.
     history.replaceState(null, '', location.pathname + location.search);
-    if (!state.pqIdentity) { state._pendingArkInvite = { token, creatorId }; return; }
+    if (!state.pqIdentity) {
+        // Normal on page load: the identity is restored asynchronously afterwards.
+        // auth_success replays this.
+        console.log('[Ark] not signed in yet — invite stashed until login completes');
+        state._pendingArkInvite = { token, creatorId };
+        return;
+    }
     if (creatorId === state.pqIdentity.contactIdB58) { showToast('That is your own invite link', 'info'); return; }
 
     if (!confirm('Request to join an Ark?\n\nThis sends a join request to the person who created '
@@ -9316,7 +9333,10 @@ async function replayPendingArkInvite() {
     const pend = state._pendingArkInvite;
     if (!pend || !state.pqIdentity) return;
     state._pendingArkInvite = null;
-    if (pend.creatorId === state.pqIdentity.contactIdB58) return;
+    if (pend.creatorId === state.pqIdentity.contactIdB58) {
+        showToast('That is your own invite link — send it to someone else', 'info');
+        return;
+    }
     if (!confirm('You opened an Ark invite link before signing in.\n\nSend the join request now?')) return;
     const contact = await getOrCreateContact(pend.creatorId);
     if (!contact) { showToast('Could not verify the link creator — request not sent', 'error'); return; }
