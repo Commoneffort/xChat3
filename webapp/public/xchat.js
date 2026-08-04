@@ -1665,6 +1665,7 @@ window.openGroupMembersModal = function() {
     _groupMembersModalKey = groupKey;
 
     document.getElementById('groupMembersModalTitle').textContent = group.name;
+    try { renderArkInviteLinks(groupKey); } catch (e) { console.warn('[Ark] invite links', e); }
     const el = document.getElementById('groupMembersList');
     const myId = state.pqIdentity.contactIdB58;
     const memberRow = (label, contactId, avatarSeed, youTag) => `
@@ -2141,6 +2142,13 @@ async function processIncomingMessage(msg) {
         if (!isGroupMsg && window.tryHandleCallSignal?.(content, contactAddress)) return null;
 
         // ── Group membership control messages ──────────────────────────────────
+        if (content.startsWith('__ARK_JOIN_REQUEST__:')) {
+            try {
+                const req = JSON.parse(content.slice('__ARK_JOIN_REQUEST__:'.length));
+                if (req.token) handleArkJoinRequest(String(req.token), senderContactId);
+            } catch (_) {}
+            return null;   // never rendered as a chat bubble
+        }
         if (content.startsWith('__GROUP_INVITE__:')) {
             try {
                 const invite = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
@@ -7942,6 +7950,7 @@ window.passkeyLogin = async function() {
         _completeSoftWalletLogin();
         connectSSE();
         initArchive();
+        replayPendingArkInvite().catch(() => {});
         anchorPendingCids().catch(() => {});
     } catch (e) {
         console.error('[Passkey] Login failed:', e.message);
@@ -7987,7 +7996,7 @@ window.importRecoveryKey = async function() {
             passkeyOffer.dataset.seed = raw; // temporarily keep for passkeyOfferAccept
         } else {
             _completeSoftWalletLogin();
-            connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+            connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
         }
     } catch (e) {
         showToast('Import failed: ' + e.message, 'error');
@@ -8008,13 +8017,13 @@ window.passkeyOfferAccept = async function() {
     if (ok) showToast('Account protected with biometrics ✓', 'success');
     else    showToast('Biometric setup skipped — using recovery key', 'info');
     _completeSoftWalletLogin();
-    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
 };
 
 window.passkeyOfferSkip = function() {
     document.getElementById('passkeyOfferPanel').style.display = 'none';
     _completeSoftWalletLogin();
-    connectSSE(); initArchive(); anchorPendingCids().catch(() => {});
+    connectSSE(); initArchive(); anchorPendingCids().catch(() => {}); replayPendingArkInvite().catch(() => {});
 };
 
 // Enable Face ID / Fingerprint later, from the wallet menu, for anyone who skipped the
@@ -9105,6 +9114,219 @@ function _myAgentContactIds() {
 }
 
 // ============================================================================
+// ARK INVITE LINKS
+// ============================================================================
+// A link is a capability to REQUEST, never a capability to join.
+//
+// Why it cannot be auto-join: an Ark invite carries the FULL member roster (pairwise
+// fan-out means you need every member's contactId to send to the group). A link that
+// admitted its holder would therefore hand the complete membership list to anyone who
+// found it. Encryption does not help — the disclosure happens after joining, by design.
+//
+// So the link carries an opaque random token plus the creator's contactId, and nothing
+// else. No groupId, no name, no roster. Clicking it sends an ordinary encrypted 1:1
+// join request to the creator, who approves or ignores it. Only on approval does the
+// existing addGroupMember() path run and share the roster.
+//
+// The token is NOT derived from the groupId — the mapping exists only in the creator's
+// own client — so a leaked link does not even reveal which Ark it belongs to.
+//
+// The link uses a HASH FRAGMENT (#j=...), which browsers never send in the HTTP request.
+// The origin serving the app therefore never sees the token or who is being contacted,
+// even in its access logs.
+//
+// No relay involvement anywhere: a relay-hosted link store would hand the relay group
+// structure, which is exactly what this architecture exists to avoid.
+const INVITE_TOKEN_BYTES = 16;
+
+function _groupInviteTokens(group) {
+    if (!Array.isArray(group.inviteTokens)) group.inviteTokens = [];
+    return group.inviteTokens;
+}
+
+/** Creator-only: mint a link token for an Ark. */
+window.createArkInviteLink = function (groupKey, { maxUses = 0, expiresInDays = 0 } = {}) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return null;
+    if (group.createdBy !== state.pqIdentity?.contactIdB58) {
+        showToast('Only the Ark creator can make invite links', 'error');
+        return null;
+    }
+    const raw = crypto.getRandomValues(new Uint8Array(INVITE_TOKEN_BYTES));
+    const token = b58encode(raw);
+    _groupInviteTokens(group).push({
+        token,
+        createdAt: Date.now(),
+        expiresAt: expiresInDays > 0 ? Date.now() + expiresInDays * 86400000 : 0,
+        maxUses: Math.max(0, Number(maxUses) || 0),   // 0 = unlimited
+        uses: 0,
+        revoked: false,
+    });
+    persistGroup(groupKey, group);
+    // Fragment, not query — never transmitted to the server.
+    return `${location.origin}/#j=${token}.${state.pqIdentity.contactIdB58}`;
+};
+
+window.listArkInviteLinks = function (groupKey) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return [];
+    return _groupInviteTokens(group).map((t) => ({ ...t }));
+};
+
+window.revokeArkInviteLink = function (groupKey, token) {
+    const group = state.contacts.get(groupKey);
+    if (!group || group.type !== 'group') return false;
+    const t = _groupInviteTokens(group).find((x) => x.token === token);
+    if (!t) return false;
+    t.revoked = true;
+    persistGroup(groupKey, group);
+    showToast('Invite link revoked', 'success');
+    updateContactsList();
+    return true;
+};
+
+/** Resolve a token to one of MY Arks. Only the creator holds this mapping. */
+function _findArkByInviteToken(token) {
+    for (const [key, c] of state.contacts) {
+        if (!isGroupKey(key) || c?.type !== 'group') continue;
+        const t = (c.inviteTokens || []).find((x) => x.token === token);
+        if (t) return { groupKey: key, group: c, tok: t };
+    }
+    return null;
+}
+
+function _inviteTokenUsable(tok) {
+    if (!tok || tok.revoked) return 'this invite link has been revoked';
+    if (tok.expiresAt && Date.now() > tok.expiresAt) return 'this invite link has expired';
+    if (tok.maxUses && tok.uses >= tok.maxUses) return 'this invite link has already been used';
+    return null;
+}
+
+// ── Joiner side ─────────────────────────────────────────────────────────────
+// Parses #j=<token>.<creatorContactId> on load and sends the request.
+async function handleArkInviteLinkFromUrl() {
+    const m = (location.hash || '').match(/^#j=([1-9A-HJ-NP-Za-km-z]{20,32})\.([1-9A-HJ-NP-Za-km-z]{32,44})$/);
+    if (!m) return;
+    const [, token, creatorId] = m;
+    // Clear it immediately so the token isn't left in the address bar or in history.
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!state.pqIdentity) { state._pendingArkInvite = { token, creatorId }; return; }
+    if (creatorId === state.pqIdentity.contactIdB58) { showToast('That is your own invite link', 'info'); return; }
+
+    if (!confirm('Request to join an Ark?\n\nThis sends a join request to the person who created '
+        + 'the link. They must approve it before you are added, and before you can see who else is in it.')) return;
+
+    // Resolving the creator goes through the normal contact path, so their keys are
+    // verified against the blockchain exactly like any other contact.
+    const contact = await getOrCreateContact(creatorId);
+    if (!contact) { showToast('Could not verify the link creator — request not sent', 'error'); return; }
+    const ok = await xchatSendMessage(state.pqIdentity.contactIdB58, creatorId,
+        '__ARK_JOIN_REQUEST__:' + JSON.stringify({ token }), { type: 'text', silent: true });
+    showToast(ok ? 'Request sent — waiting for approval' : 'Could not send the request', ok ? 'success' : 'error');
+}
+window.handleArkInviteLinkFromUrl = handleArkInviteLinkFromUrl;
+
+// ── Creator side ────────────────────────────────────────────────────────────
+// Approval is CREATOR-ONLY. Enforced twice over: only the creator's client holds the
+// token->Ark mapping at all, and createdBy is re-checked before adding anyone.
+async function handleArkJoinRequest(token, fromContactId) {
+    const found = _findArkByInviteToken(token);
+    if (!found) return;                     // not our token — stay silent, no enumeration oracle
+    const { groupKey, group, tok } = found;
+    if (group.createdBy !== state.pqIdentity?.contactIdB58) return;
+
+    const problem = _inviteTokenUsable(tok);
+    if (problem) {
+        console.log('[Ark] join request refused —', problem);
+        return;                             // silent: a revoked link should reveal nothing
+    }
+    if (group.members.includes(fromContactId)) return;
+
+    const who = bestDisplayName(fromContactId);
+    if (!confirm(`Approve join request for "${group.name}"?\n\n${who}\n\n`
+        + 'Approving shares the Ark\'s member list with them.')) {
+        showToast('Join request ignored', 'info');
+        return;
+    }
+    tok.uses = (tok.uses || 0) + 1;
+    persistGroup(groupKey, group);
+    await window.addGroupMember(groupKey, fromContactId);   // existing path, unchanged
+    showToast(`${who} added to ${group.name}`, 'success');
+}
+window.handleArkJoinRequest = handleArkJoinRequest;
+
+// Invite-link UI inside the Ark info modal. Creator-only: everyone else sees nothing,
+// because only the creator can mint or approve.
+function renderArkInviteLinks(groupKey) {
+    const el = document.getElementById('arkInviteLinkSection');
+    if (!el) return;
+    const group = state.contacts.get(groupKey);
+    const amCreator = group && group.createdBy === state.pqIdentity?.contactIdB58;
+    if (!amCreator) { el.innerHTML = ''; return; }
+
+    const links = window.listArkInviteLinks(groupKey).filter((t) => !t.revoked);
+    let h = `<div class="agents-section-head" style="margin-top:14px">Invite link</div>
+      <div class="ap-section-note">Anyone with the link can <b>ask</b> to join — you approve each
+      request. Nobody sees the member list until you approve. The link does not reveal which Ark
+      it is for.</div>`;
+    if (!links.length) {
+        h += `<button class="ap-add-btn" onclick="arkMakeInviteLink()">Create invite link</button>`;
+    } else {
+        for (const t of links) {
+            const url = `${location.origin}/#j=${t.token}.${state.pqIdentity.contactIdB58}`;
+            const used = t.maxUses ? `${t.uses}/${t.maxUses} used` : `${t.uses} used`;
+            h += `<div class="ap-item">
+                <div class="sh-cmd" style="font-size:11px;padding:8px">${escapeHtml(url)}</div>
+                <div class="ap-item-meta">${used}${t.expiresAt ? ' · expires ' + formatTime(t.expiresAt) : ''}</div>
+                <div class="ap-form-actions" style="margin-top:8px">
+                  <button onclick="arkCopyInviteLink('${t.token}')">Copy</button>
+                  <button class="ghost" onclick="arkRevokeInviteLink('${t.token}')">Revoke</button>
+                </div>
+              </div>`;
+        }
+        h += `<button class="ap-add-btn" onclick="arkMakeInviteLink()">Create another link</button>`;
+    }
+    el.innerHTML = h;
+}
+window.renderArkInviteLinks = renderArkInviteLinks;
+
+window.arkMakeInviteLink = function () {
+    const url = window.createArkInviteLink(_groupMembersModalKey);
+    if (!url) return;
+    renderArkInviteLinks(_groupMembersModalKey);
+    navigator.clipboard?.writeText(url).then(
+        () => showToast('Invite link created and copied', 'success'),
+        () => showToast('Invite link created', 'success'));
+};
+window.arkCopyInviteLink = function (token) {
+    const url = `${location.origin}/#j=${token}.${state.pqIdentity.contactIdB58}`;
+    navigator.clipboard?.writeText(url).then(
+        () => showToast('Link copied', 'success'),
+        () => showToast('Copy failed — select it manually', 'error'));
+};
+window.arkRevokeInviteLink = function (token) {
+    if (!confirm('Revoke this link? Anyone still holding it will no longer be able to request to join.')) return;
+    window.revokeArkInviteLink(_groupMembersModalKey, token);
+    renderArkInviteLinks(_groupMembersModalKey);
+};
+
+// Replay an invite link that was clicked before sign-in. Called from every path that
+// completes a login, so the request is not silently lost.
+async function replayPendingArkInvite() {
+    const pend = state._pendingArkInvite;
+    if (!pend || !state.pqIdentity) return;
+    state._pendingArkInvite = null;
+    if (pend.creatorId === state.pqIdentity.contactIdB58) return;
+    if (!confirm('You opened an Ark invite link before signing in.\n\nSend the join request now?')) return;
+    const contact = await getOrCreateContact(pend.creatorId);
+    if (!contact) { showToast('Could not verify the link creator — request not sent', 'error'); return; }
+    const ok = await xchatSendMessage(state.pqIdentity.contactIdB58, pend.creatorId,
+        '__ARK_JOIN_REQUEST__:' + JSON.stringify({ token: pend.token }), { type: 'text', silent: true });
+    showToast(ok ? 'Request sent — waiting for approval' : 'Could not send the request', ok ? 'success' : 'error');
+}
+window.replayPendingArkInvite = replayPendingArkInvite;
+
+// ============================================================================
 // PWA — pin the app code to this origin
 // ============================================================================
 // See sw.js for the full reasoning. Short version: the protocol treats relays as hostile,
@@ -9203,6 +9425,7 @@ window.installApp = async function () {
 (function bootDeferred() {
     const run = () => {
         try { initPwa(); } catch (e) { console.warn('[PWA] init failed:', e); }
+        try { handleArkInviteLinkFromUrl(); } catch (e) { console.warn('[Ark] invite link', e); }
         try { updateLinkPreviewMenuItem(); } catch (_) {}
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
