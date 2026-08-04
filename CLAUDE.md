@@ -727,11 +727,32 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current version: `?v=20260804f` (xchat.js — its internal module imports of
-`xchat-browser-agent.js` and `xchat-faq.js` carry their own `?v=`, bump those import
-strings inside xchat.js when those files change — `xchat-browser-agent.js` is at
-`?v=20260725b` as of the 2026-07-26 security-audit fixes), `?v=20260725a`
-(styles-additions.css), `?v=20260707c` (xchat-calls.js)
+Current versions (verified against the files, 2026-08-04):
+
+| File | Version | Referenced from |
+|---|---|---|
+| `xchat.js` | `?v=20260804k` | `index.html`, `xchat.html` |
+| `styles-additions.css` | `?v=20260804d` | `index.html` |
+| `xchat-calls.js` | `?v=20260804c` | `index.html` |
+| `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
+| `xchat-pq-chain.js` | `?v=20260803g` | import inside `xchat.js` |
+| `xchat-archive.js` | `?v=20260803a` | import inside `xchat.js` |
+| `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
+| `xchat-faq.js` | `?v=20260804c` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804k` | service worker precache |
+
+**Two things bite here, both observed:**
+- `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
+  `ipfs-upload.js`, `xchat-browser-agent.js`). ES modules dedupe by resolved URL, so a
+  mismatched `?v=` loads TWO copies of the crypto module and breaks the app. Change all four.
+- **`sw.js` `CACHE_VERSION` must be bumped whenever any precached file changes.** An
+  installed client serves app code cache-first, so a stale cache version means users keep
+  running the OLD code no matter what the `?v=` says. This drifted within an hour of the PWA
+  shipping — treat it as part of the same edit, not a follow-up.
+
+Don't assume a file's query param is current just because others are; bump whichever file
+you actually changed.
 
 ## Known Limitations (Documented — Deferred)
 - **File transfers v1/v2 (legacy) use X25519 (classical)** — "harvest now, decrypt later" vulnerable for old transfers. New transfers use v3 (ML-KEM-768, PQ-safe). Live relay messages and message archives fully PQ-safe.
@@ -2035,6 +2056,45 @@ computes to **1px** when closed (border-box + 1px border-left) and `width` is tr
 so assert `<=1px` and wait past 180ms before measuring the open width.
 
 
+### White paper — `generate_xchat_pdf.py` (v6.0, 2026-08-04)
+
+`python3 generate_xchat_pdf.py` → `whitepaper.pdf` (ReportLab, currently 47 pages, 26
+sections). Needs `reportlab`; verify output with `pdftotext whitepaper.pdf -` rather than
+by reading the generator.
+
+**Editorial rules the maintainer set, and they are load-bearing:**
+- **Current state and future ONLY.** No version history, no audit narrative, no "since the
+  previous revision" framing — that belongs in this file, not in a document handed to
+  readers who want to know what the system *is*.
+- **Onboarding is described by PROPERTIES, not mechanism** (Section 6). Deliberately no
+  program ID, no endpoint name, no key-generation code, no rate limits. It states the
+  invariants — self-custodial from the first moment, no pre-existing balance needed,
+  hardware-backed where available, recovery independent of any server — and says outright
+  that the implementation is not documented in full. **Keep it that way when editing.**
+- The appendix lists protocol program IDs (public and verifiable on-chain) but NOT the
+  onboarding-assist program.
+
+**Section 25, "Client Integrity and the Trust Boundary"**, is the one that must not be
+quietly dropped: it states that every guarantee in the document assumes an honest client,
+describes application pinning and its origin-scoped limit, and explains why a self-check
+(circular) or a relay-reported version (trivially forged) cannot establish integrity.
+
+**Gotchas when regenerating:**
+- The version string appears in THREE places — cover, page footer (`make_header_footer`),
+  and PDF metadata `title=`. The footer was missed on the first pass and shipped a document
+  whose cover said v6.0 and whose every page said v5.0.
+- Section banners draw their number as a separate flowable, so extracted text does NOT show
+  "26 Roadmap" adjacently — grep the TOC lines instead when checking numbering.
+- Escaping: entries are single-quoted Python strings inside a heredoc; `\'` is needed in the
+  file, and over-escaping to `\\'` produces a syntax error at generation time.
+
+### UI: agents modal + sidebar gear (2026-08-04)
+- `.modal-x` — absolute-positioned close button, added to `#agentsModal`. That modal scrolls,
+  so its bottom Close button can sit off-screen; this one stays reachable.
+- The Run-a-Relay gear moved out of `.sidebar-nav` into `.sidebar-bottom`
+  (`margin-top:auto`, works because `.sidebar` is already `flex-direction: column`). Pinned
+  to the bottom-left corner, separated by a hairline border.
+
 ### PWA — pinning the app code to one origin (2026-08-04)
 
 The structural gap in the zero-trust model: **a relay serves the client JavaScript**, so a
@@ -2294,6 +2354,70 @@ half-working. Start the Ark call with video and it works.
 Verified headlessly against the real served page (API exported, buttons present and hidden
 outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.js?v=20260804a`
 — it had sat at `?v=20260726a`.
+
+## Test Suites (current counts, 2026-08-04)
+
+Offline (no network, no relay) — **327 checks**:
+
+| Suite | Checks | Covers |
+|---|---|---|
+| `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
+| `test-mldsa.mjs` | 48 | ML-DSA-65 hybrid signing, groups, passphrase |
+| `test-policy-anchor.mjs` | 38 | trading policy, hold/confirm, anchor PDA parity |
+| `test-permissions.mjs` | 36 | spend permissions, fail-closed, injection refusal |
+| `test-html-extract.mjs` | 27 | HTML→text extractor: ReDoS budget + correctness |
+| `test-browser-trading.mjs` | 26 | browser-agent permission port, signing gating |
+| `test-schedule.mjs` | 21 | scheduled actions, owner-only, caps |
+| `test-call-signal-integrity.mjs` | 18 | call-setup tampering, downgrade pinning |
+| `test-web-fetch.mjs` | 18 | web_fetch taint rule on both runtimes |
+| `test-exec.mjs` | 12 | sandboxed code exec limits |
+| `test-xdex-trading.mjs` | 10 | swap deny-paths, bridge decode |
+| `test-pq-anchor-parity.mjs` | 6 | PQ-signing PDA/discriminator parity across 3 runtimes |
+
+Require a live relay (`BASE=<url> node ...`):
+- `test-batch-relay.mjs` (26) — **run against a THROWAWAY relay with a low
+  `API_RATE_LIMIT_PER_MIN`**; section [5] deliberately exhausts the rate-limit budget.
+- `test-mldsa-relay.mjs` (13)
+- `test-call-signal-integrity.mjs` grows a live section (+3) when `BASE` is set.
+
+Run all offline suites:
+```bash
+for t in agent/test-*.mjs; do case "$t" in *relay*) continue;; esac; node "$t"; done
+```
+(`test-call-signal-integrity.mjs` runs its offline half without `BASE`, so the `*relay*`
+skip pattern only excludes the two genuinely relay-only suites.)
+
+## Deploying to the dev relay — VERIFY THE RESTART TOOK
+
+`pm2 restart ecosystem.config.cjs --update-env` (never `pm2 restart <id>` — that loses env
+vars on the next auto-restart).
+
+**Then confirm the process is actually newer than the file you edited.** A restart silently
+failed to take twice in one session, and both times the "fix" appeared not to work because
+the OLD binary was still serving:
+
+```bash
+ps -o lstart= -p $(pgrep -f 'QChat/webapp/server.js' | head -1)   # process start
+stat -c %y webapp/server.js                                       # file mtime
+```
+Process start MUST be after the mtime. Related trap: an isolated test relay left holding a
+port makes the next `node webapp/server.js` die with `EADDRINUSE` while the old one keeps
+answering — identical timings across a supposed fix mean you are testing the old binary.
+Check the port and the server log.
+
+Static files (`*.js`, `*.css`, `index.html`) are served from disk per request, so they need
+no restart — but installed PWA clients serve them from the service-worker cache, so bump
+`CACHE_VERSION` or those users keep the old code regardless.
+
+Sanity checks after a deploy:
+```bash
+curl -sk https://<relay>/api/relay/info                      # clients, queue depth
+curl -sk https://<relay>/index.html | grep -o 'xchat.js?v=[0-9a-z]*'
+node -e "const d=require('./data/identities.json');const k=Object.keys(d);
+  console.log('identities:',k.length,'| mlDsa preserved:',k.filter(x=>d[x].mlDsaPubKey).length)"
+```
+The last one matters: it catches the class of bug where a loader silently drops fields on
+restart (see the `loadIdentities` fix).
 
 ## Naming
 - Use "xchat" / "xChat" everywhere (not "qchat" / "QChat" — legacy names)
