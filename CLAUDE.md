@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804o` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804p` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804o` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804p` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2094,6 +2094,38 @@ describes application pinning and its origin-scoped limit, and explains why a se
 - The Run-a-Relay gear moved out of `.sidebar-nav` into `.sidebar-bottom`
   (`margin-top:auto`, works because `.sidebar` is already `flex-direction: column`). Pinned
   to the bottom-left corner, separated by a hairline border.
+
+### Unanchored identities are invisible — surface it (2026-08-04)
+
+**The failure mode that bit in production.** On-chain identity anchoring is best-effort: it
+needs a disposable payer funded from the public faucet. `xchatRegisterKey` returned success
+regardless, and the login catch-up only `console.warn`ed. Before contact keys were verified
+on-chain that was cosmetic. **Once verification fails closed it is fatal** — an unanchored
+account signs in, looks completely normal, and has every message it sends refused by the
+recipient, with nothing shown to either side. Observed exactly that: a new mobile signup
+could use the app but its Ark join request was refused by the owner with
+`[SECURITY] Refusing keys ... no on-chain anchor`.
+
+`checkMyIdentityAnchored()` now runs at `auth_success` and, if there is no anchor, shows a
+persistent warning naming the consequence plus a **Retry registration** button
+(`retryIdentityAnchor()`). A chain that is merely unreachable returns `null` and stays
+silent rather than crying wolf.
+
+**The retry message deliberately does NOT say "insufficient funds".** The shortfall is on
+the *disposable* payer, never the user's own wallet — funding their wallet does not help,
+and saying so sends people down a long wrong path.
+
+**Root cause when this happened:** the relay's faucet payer wallet was drained (0.005 XNT),
+and the on-chain faucet program was additionally failing with "Transfer: `from` must not
+carry data" — a bug in that program, not in this repo. Diagnose with:
+
+    pm2 logs qchat-server --lines 300 --nostream | grep -iE "faucet|anchor"
+    curl -sk -X POST https://<relay>/api/rpc -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["<faucet payer pubkey>"]}'
+
+**Operational rule: keep the faucet payer funded.** With `REQUIRE_ONCHAIN_REGISTRATION=false`
+(the dev relay) an unanchored identity still registers with the relay, so the relay looks
+healthy while every peer silently refuses those users.
 
 ### Ark invite links (2026-08-04)
 

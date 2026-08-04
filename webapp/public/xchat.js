@@ -2873,6 +2873,9 @@ function connectRelay() {
                 // handleArkInviteLinkFromUrl; replay it here because EVERY login path
                 // converges on auth_success — wiring individual paths missed the common one.
                 replayPendingArkInvite().catch((e) => console.warn('[Ark] replay', e));
+                // An unanchored identity is refused by every peer, so verify it is actually
+                // on-chain rather than assuming registration succeeded.
+                setTimeout(() => { checkMyIdentityAnchored().catch(() => {}); }, 4000);
                 // Announce our ML-DSA key once per connected session so peers can begin
                 // requiring sig2 from us. Deferred slightly so it never competes with the
                 // queue flush that follows auth_success.
@@ -9116,6 +9119,76 @@ function _myAgentContactIds() {
     try { return new Set(_getAgentManager().list().map((a) => a.contactId)); }
     catch { return new Set(); }
 }
+
+// ── Identity-anchor health ──────────────────────────────────────────────────────
+// An identity that is not anchored on X1 is INVISIBLE to everyone else: peers verify
+// contact keys against the chain and fail closed, so an unanchored account can sign in,
+// look completely normal, and have every message it sends refused by the recipient with
+// nothing shown to either side.
+//
+// Anchoring is best-effort (it needs a faucet-funded disposable payer), so it can fail for
+// reasons the user cannot see — an exhausted faucet, an unreachable chain. Registration
+// used to return success regardless and the login catch-up only console.warn'd, which is
+// why a broken signup was indistinguishable from a working one. Surface it loudly and
+// give a way to retry.
+let _anchorWarningShown = false;
+
+async function checkMyIdentityAnchored({ quiet = false } = {}) {
+    if (!state.pqIdentity) return null;
+    try {
+        const web3 = await getWeb3();
+        const anchor = await lookupIdentityAnchor(state.pqIdentity.contactIdB58, X1_MAINNET_RPC, web3);
+        const ok = !!anchor?.keyHash;
+        if (ok) { _anchorWarningShown = false; return true; }
+        if (!quiet) warnIdentityNotAnchored();
+        return false;
+    } catch (e) {
+        console.warn('[Anchor] could not check identity anchor:', e.message);
+        return null;   // chain unreachable — do not cry wolf
+    }
+}
+window.checkMyIdentityAnchored = checkMyIdentityAnchored;
+
+function warnIdentityNotAnchored() {
+    if (_anchorWarningShown) return;
+    _anchorWarningShown = true;
+    showToastHtml(
+        `<div style="line-height:1.6">
+           <b>Your identity is not registered on X1 yet.</b><br>
+           Until it is, other people cannot verify you — messages you send will be refused
+           by the recipient, and Ark join requests will be rejected.<br>
+           <button onclick="window.retryIdentityAnchor()" style="margin-top:8px;background:rgba(0,255,255,0.15);
+             border:1px solid rgba(0,255,255,0.5);color:#00ffff;padding:4px 12px;cursor:pointer;
+             font-family:inherit;font-size:12px;">Retry registration</button>
+         </div>`, 'error', 30000);
+}
+
+window.retryIdentityAnchor = async function () {
+    showToast('Registering your identity on X1…', 'info');
+    try {
+        await xchatAnchorIdentity(state.pqIdentity);
+    } catch (e) {
+        // Name the actual blocker. "Insufficient funds" here means the DISPOSABLE payer,
+        // not the user's own wallet — funding their wallet does not help, and saying so
+        // saves a long confusing detour.
+        const msg = /insufficient|unfunded|fund /i.test(e.message || '')
+            ? 'Registration needs a tiny on-chain fee that is normally covered automatically. '
+              + 'That automatic funding is unavailable right now — this is a relay-side issue, not your wallet. '
+              + 'Try again shortly, or ask the relay operator.'
+            : e.message;
+        showToastHtml(`<div style="line-height:1.6"><b>Registration failed.</b><br>${escapeHtml(msg)}</div>`, 'error', 20000);
+        return false;
+    }
+    const ok = await checkMyIdentityAnchored({ quiet: true });
+    if (ok) {
+        _anchorWarningShown = false;
+        showToast('Registered on X1 — others can verify you now', 'success');
+        try { await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity); } catch (_) {}
+    } else {
+        showToast('Still not registered — try again in a moment', 'error');
+    }
+    return ok;
+};
 
 // ============================================================================
 // ARK INVITE LINKS
