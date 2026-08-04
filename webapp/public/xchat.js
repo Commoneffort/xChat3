@@ -26,7 +26,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260803d';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260803a';
 import {
     encryptAndUpload, fetchAndDecrypt,

@@ -843,18 +843,40 @@ export class BrowserAgent {
             try { await this.snapshotMemory(); } catch (e) { this.log('IPFS snapshot failed (kept locally): ' + e.message); return; }
         }
         if (!this._meta.latestCid) return; // never snapshotted → nothing to anchor
-        // On by default (set config.anchorOnChain = false to disable) — see anchorMemory()
-        // above for why this signs with a disposable fee-payer, not the trading wallet.
-        if (this.config.anchorOnChain === false) return;
-        try { await this.anchorMemory({ force }); }
-        catch (e) {
-            // Usually an unfunded fee payer (see anchorMemory's error message for the
-            // address to fund) — IPFS + localStorage stay the durable layers regardless.
-            if (!this._anchorWarned) {
-                this.log('on-chain anchor failed: ' + e.message);
-                this._anchorWarned = true;
-                if (this.config.owner) this._sendTo(this.config.owner, `On-chain memory backup needs funding: ${e.message}`).catch(() => {});
+
+        // ── Anchoring is MANDATORY ────────────────────────────────────────────
+        // Memory is the most valuable thing an agent has, and localStorage is not
+        // durable storage: a cleared profile, a new device, or a different browser
+        // loses it entirely. IPFS holds the ciphertext but nothing records WHICH
+        // CID is current — without an on-chain pointer there is no way to find the
+        // latest snapshot again. So the chain anchor is what makes memory
+        // recoverable at all, and it is no longer opt-out.
+        //
+        // It is also retried rather than abandoned after one warning: the previous
+        // behaviour set _anchorWarned and then silently stopped trying for the rest
+        // of the session, so an agent that hit a transient RPC error or a briefly
+        // unfunded payer would keep accumulating memory that was never anchored.
+        try {
+            await this.anchorMemory({ force });
+            if (this._anchorFailures) {
+                this.log(`on-chain memory anchor recovered after ${this._anchorFailures} failed attempt(s)`);
+                this._anchorFailures = 0;
+                this._anchorWarned = false;
             }
+        } catch (e) {
+            this._anchorFailures = (this._anchorFailures || 0) + 1;
+            // Tell the owner once, then again only if it keeps failing — an agent
+            // whose memory silently stops being durable is the worst outcome here.
+            const shouldWarn = !this._anchorWarned || this._anchorFailures % 6 === 0;
+            this.log(`on-chain memory anchor FAILED (attempt ${this._anchorFailures}): ${e.message}`);
+            if (shouldWarn && this.config.owner) {
+                this._anchorWarned = true;
+                this._sendTo(this.config.owner,
+                    `⚠️ My memory is not being backed up on-chain (${this._anchorFailures} failed attempt`
+                    + `${this._anchorFailures === 1 ? '' : 's'}). Until this is fixed my memory only exists in this `
+                    + `browser and will be lost if you clear it or switch devices.\n\n${e.message}`).catch(() => {});
+            }
+            throw e;   // surface to the caller (e.g. an explicit "snapshot & anchor now")
         }
     }
     _conv(k) {

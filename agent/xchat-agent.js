@@ -767,7 +767,14 @@ function connect() {
 let lastAnchoredCid = null;
 let lastAnchorAt = 0;
 let anchorUnfundedWarned = false;
+let anchorFailures = 0;
 async function maybeAnchorMemory({ force = false } = {}) {
+    // Anchoring is MANDATORY. Memory is an agent's most valuable asset and the
+    // on-chain CID pointer is what makes it findable again — IPFS holds the
+    // ciphertext but nothing records which snapshot is current. `anchorOnChain:
+    // false` remains honoured for local testing, but it is no longer the path a
+    // normal deployment should take, and failures are now retried rather than
+    // warned about once and then silently abandoned for the rest of the process.
     if (!cfg.memory.anchorOnChain) return;
     const cid = memory.latestCid();
     if (!cid || cid === lastAnchoredCid) return;
@@ -780,14 +787,22 @@ async function maybeAnchorMemory({ force = false } = {}) {
         });
         lastAnchoredCid = cid;
         lastAnchorAt = Date.now();
+        if (anchorFailures) {
+            console.log(`[Memory] on-chain anchor recovered after ${anchorFailures} failed attempt(s)`);
+            anchorFailures = 0;
+            anchorUnfundedWarned = false;
+        }
         console.log(`[Memory] anchored CID on-chain (seq ${memory.state.seq}): ${sig.slice(0, 20)}…`);
     } catch (e) {
         // Most common cause: the anchor fee-payer has no XNT (the public faucet claim
         // failed, or ran dry) — anchor is best-effort, IPFS + local cache remain the
         // durable layers. Warn once, not every hour; tell the owner directly since nobody
         // is watching this process's console for a headless deployment.
-        if (!anchorUnfundedWarned) {
-            console.warn('[Memory] on-chain anchor failed:', e.message);
+        anchorFailures++;
+        // Re-warn periodically instead of once: an agent whose memory has quietly
+        // stopped being durable is the failure mode that actually loses data.
+        if (!anchorUnfundedWarned || anchorFailures % 6 === 0) {
+            console.warn(`[Memory] on-chain anchor FAILED (attempt ${anchorFailures}):`, e.message);
             anchorUnfundedWarned = true;
             if (cfg.owner) {
                 sendTo(cfg.owner, `On-chain memory backup needs funding: ${e.message}`).catch(() => {});
