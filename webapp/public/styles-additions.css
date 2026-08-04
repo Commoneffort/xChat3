@@ -2225,3 +2225,33 @@ a.msg-link:hover { opacity: 0.8; }
 .sh-warn p { font-size: 12.5px; line-height: 1.7; color: #ffcc80 !important; margin-bottom: 10px; }
 .sh-warn p:last-child { margin-bottom: 0; }
 .sh-warn b { color: #ffb74d !important; }
+
+/* -----------------------------------------------------------
+   MODAL CLOSE (X) + BOTTOM-PINNED SIDEBAR ICON
+   ----------------------------------------------------------- */
+/* The agents modal scrolls, so its bottom Close button can sit off-screen.
+   This X stays reachable regardless of scroll position. */
+.modal-x {
+    position: absolute; top: 10px; right: 10px; z-index: 2;
+    width: 26px; height: 26px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.04) !important;
+    border: 1px solid rgba(0,255,255,0.25) !important;
+    color: rgba(255,255,255,0.6) !important;
+    cursor: pointer;
+}
+.modal-x:hover { background: rgba(0,255,255,0.14) !important; color: #00ffff !important; }
+
+/* Push the gear to the bottom of the icon rail, separated from the nav list. */
+.sidebar-nav { flex: 1 1 auto; }
+.sidebar-bottom {
+    margin-top: auto;
+    padding-bottom: 10px;
+    border-top: 1px solid rgba(0,255,255,0.1);
+    padding-top: 10px;
+    flex-shrink: 0;
+}
+@media (max-width: 768px) {
+    /* The rail collapses to icons only on mobile; keep the gear pinned but compact. */
+    .sidebar-bottom { padding-bottom: 6px; padding-top: 6px; }
+}

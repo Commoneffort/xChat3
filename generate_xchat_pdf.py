@@ -3,15 +3,9 @@
 Kryptark — Technical White Paper PDF Generator
 Uses ReportLab to produce a polished, multi-section PDF.
 
-Version 5.0 — updated from the source code to reflect three weeks of major protocol
-additions since the prior revision: self-custodial in-group AI trading agents (owner
-authority, spend permissions, a runtime-enforced policy engine, XDEX trading, scheduled
-actions), group conversations ("Arks"), delivery acknowledgement and connection-health
-checks, and a corrected accounting of what the design's per-message key freshness does
-and does not guarantee (it is not forward secrecy -- that remains a roadmap item). Also
-corrects network/status claims that had drifted (the xchat-sovereign registry is live on
-X1 mainnet, not testnet; X1NS name-sync gossip is signed) and documents on-chain archive
-and agent-memory anchoring as the explicit opt-in, off-by-default feature it is.
+Describes the CURRENT state of the protocol and where it is going. It deliberately
+carries no version history and no audit narrative: a white paper should tell a reader
+what the system is today and what is planned, not how it got here.
 """
 
 from reportlab.lib.pagesizes import A4
@@ -301,7 +295,7 @@ def make_header_footer(canvas, doc):
     canvas.drawString(MARGIN, PAGE_H - 1.0*cm,
         'Kryptark  Post-Quantum Encrypted Chat on X1 Blockchain')
     canvas.setFillColor(PURPLE_LIGHT)
-    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v5.0')
+    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v6.0')
     canvas.setFillColor(BG_MID)
     canvas.rect(0, 0, PAGE_W, 1.2*cm, fill=1, stroke=0)
     canvas.setFillColor(PURPLE)
@@ -343,7 +337,7 @@ def build_story(styles, doc_w):
           S['cover_tagline']),
         SP(30),
         P('TECHNICAL WHITE PAPER', S['cover_meta']),
-        P('Version 5.0  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
+        P('Version 6.0  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
         SP(10),
         HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6),
     ]
@@ -405,7 +399,8 @@ def build_story(styles, doc_w):
         ('22', 'Comparison with Other Messaging Platforms',                  '38'),
         ('23', 'Quantum Threat Landscape and Sovereign Identity Implications','39'),
         ('24', 'Technical Significance and Innovation',                      '40'),
-        ('25', 'Roadmap and Next Steps + Conclusion',                        '41'),
+        ('25', 'Client Integrity and the Trust Boundary',                    '41'),
+        ('26', 'Roadmap and Next Steps + Conclusion',                        '43'),
     ]
     for num, title, pg in toc:
         dots = '.' * max(1, 68 - len(num) - len(title) - len(pg))
@@ -764,76 +759,44 @@ def build_story(styles, doc_w):
     # S6 MOBILE / NO-EXTENSION ONBOARDING (NEW)
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('6', 'Mobile and No-Extension Onboarding', S, doc_w))
+    story.append(banner('6', 'Onboarding Without a Browser Extension', S, doc_w))
     story += [SP(8), P(
-        'A browser-extension wallet is not available on most phones, and it is friction even on '
-        'desktop. Kryptark\'s soft wallet path generates a real Solana-format keypair inside the '
-        'browser, funds it with just enough XNT to register on-chain, and lets the user protect it '
-        'with a device passkey (Face ID, Touch ID, Windows Hello) instead of writing down a seed '
-        'phrase for daily use. The cryptographic identity produced this way is identical to the '
-        'extension-wallet path — same HKDF derivation, same on-chain anchor, same PQ guarantees.', S['body']),
-        P('6.1  Creating the Soft Wallet', S['h2']),
+        'A browser-extension wallet is unavailable on most phones and is friction even on desktop. '
+        'Kryptark therefore supports creating an identity entirely within the app, with no extension '
+        'and no prior on-chain balance. The resulting identity is not a lesser one: it uses the same '
+        'key derivation, the same on-chain anchor, and the same post-quantum guarantees as an '
+        'extension-wallet identity. Nothing downstream can tell the two apart, and neither can a relay.', S['body']),
+        SP(6),
+        P('6.1  Design Properties', S['h2']),
+        P('The onboarding path is specified here by the properties it must hold rather than by its '
+          'mechanism. The implementation is deliberately not documented in full.', S['body']),
     ]
-    for num, title, desc in [
-        ('1', 'Generate a fresh keypair',
-         'seed = crypto.getRandomValues(32 bytes); keypair = Solana Keypair.fromSeed(seed).\nThe seed, base58-encoded, is the entire recovery secret.'),
-        ('2', 'Show and confirm the seed',
-         'UI displays the seed and wallet address; a confirmation checkbox must be ticked before "Create Account" is enabled.'),
-        ('3', 'Fund the wallet (zero-balance bootstrap)',
-         'A brand-new keypair holds 0 XNT and cannot pay its own transaction fee. The client builds an\nunsigned claim_user_airdrop instruction (program stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2),\npartially signs it with the new keypair, and POSTs it to the relay.'),
-        ('4', 'Relay co-signs as fee payer',
-         'POST /api/faucet/claim: the relay validates exactly 1 instruction targeting the faucet program,\nchecks itself as feePayer, fetches a fresh blockhash, co-signs, submits, and confirms.\nRate-limited to 3 claims per IP per day. After this the user has ~0.04 XNT.'),
-        ('5', 'Derive identity and register',
-         'Same HKDF path as an extension wallet: sign "Kryptark Post-Quantum Identity" with the new keypair,\nderive ML-KEM-768 + Ed25519 keys, announce to the relay, then anchor on-chain — now self-funded.'),
-        ('6', 'Offer passkey protection',
-         'Non-blocking: the user can protect the seed with a passkey immediately, or skip and rely on the\nrecovery seed. Skipping does not block messaging.'),
+    for label, text in [
+        ('Self-custodial from the first moment',
+         'Key material is generated on the device and never transmitted. No server, including the relay '
+         'that assists with onboarding, ever holds or can reconstruct it.'),
+        ('No pre-existing balance required',
+         'A newly created identity cannot pay its own first transaction fee. Kryptark resolves this '
+         'without custody: the user retains sole control of the keys throughout, and the assistance is '
+         'strictly bounded, rate-limited, and cannot be redirected to any other purpose.'),
+        ('Hardware-backed protection where available',
+         'On devices with a platform authenticator, the recovery secret is protected by a key held in '
+         'secure hardware and released only on biometric or PIN verification. The protecting key is '
+         'never stored by the application and never leaves the device.'),
+        ('Recovery independent of any server',
+         'Recovery depends only on something the user holds. No relay, and no operator, participates in '
+         'or can block account recovery.'),
+        ('Cross-device by derivation, not by sync',
+         'Where the platform supports it, the same identity can be re-derived on a new device without any '
+         'server-held backup, because the identity is a deterministic function of a secret the user '
+         'controls rather than a record stored somewhere.'),
     ]:
-        story.append(step_tbl(num, title, desc))
-        story.append(SP(2))
-    story += [SP(8),
-        P('6.2  Passkey Protection (WebAuthn PRF)', S['h2']),
-        P('Where supported, the 32-byte seed is encrypted at rest using the output of the '
-          'WebAuthn PRF (pseudo-random function) extension — a hardware-bound secret derived '
-          'from the platform authenticator (Face ID, Touch ID, Windows Hello, or a security key). '
-          'The plaintext seed is deleted from localStorage once passkey protection succeeds.', S['body']),
-        code_block(
-            '// One-time setup\n'
-            'credential = navigator.credentials.create({ publicKey: {\n'
-            '  rp: { name: "Kryptark", id: location.hostname },\n'
-            '  authenticatorSelection: { residentKey: "required", userVerification: "required" },\n'
-            '  extensions: { prf: { eval: { first: fixedSalt } } },\n'
-            '  ... } })\n'
-            'prfKey = credential.getClientExtensionResults().prf.results.first\n'
-            'seedCiphertext = AES-256-GCM.encrypt(prfKey, iv, seed)\n'
-            '// stored: { credentialId, iv, ciphertext } — plaintext seed removed\n\n'
-            '// Every subsequent login\n'
-            'assertion = navigator.credentials.get({ publicKey: {\n'
-            '  allowCredentials: [{ id: credentialId }],\n'
-            '  extensions: { prf: { eval: { first: fixedSalt } } }, userVerification: "required" } })\n'
-            'prfKey = assertion.getClientExtensionResults().prf.results.first\n'
-            'seed   = AES-256-GCM.decrypt(prfKey, iv, seedCiphertext)', S),
-        P('Because passkeys are a platform credential, they typically sync across a user\'s '
-          'devices through the same ecosystem (iCloud Keychain, Google Password Manager) without '
-          'the seed ciphertext itself ever leaving the device unencrypted. If the authenticator '
-          'does not support the PRF extension, passkey protection is skipped gracefully and the '
-          'user continues on the plaintext recovery seed.', S['body']),
-        P('6.3  Recovery and Portability', S['h2']),
-    ]
-    for item in [
-        '<b>Recovery key:</b> the base58 seed can be copied at any time and re-imported on a new device or browser to fully restore the account — there is no other recovery path, exactly like a wallet mnemonic.',
-        '<b>Export to a real wallet:</b> the full 64-byte Solana secret key can be exported and imported into Phantom or any Solana-compatible wallet, letting a user "graduate" a soft wallet into an extension wallet without changing identity.',
-        '<b>Auto-reconnect:</b> a passkey-protected account shows a "Sign in with Face ID / Fingerprint" prompt on return visits; a plaintext-seed account resumes silently.',
-        '<b>Mobile-reliable confirmation:</b> the soft-wallet anchor path (anchorIdentityWithKeypair) polls getSignatureStatus over HTTP instead of subscribing over WebSocket, because WebSocket subscriptions are unreliable on mobile browsers that suspend background connections.',
-        '<b>Logout vs. full removal:</b> disconnecting keeps the encrypted/plaintext seed in place so the same soft wallet resumes on next visit; only an explicit account-removal path wipes the seed, passkey credential, and cached wallet address.',
-    ]:
-        story.append(B(item, S['bullet']))
-    story += [SP(8),
-        InfoBox('KEY PROPERTY', 'Soft-wallet identities are cryptographically identical to extension-wallet identities — same HKDF derivation, same on-chain PDA layout.', doc_w, GREEN),
-        PageBreak()]
-
-    # ════════════════════════════════════════════════════════════════════════
-    # S7 WEBSOCKET AUTHENTICATION
-    # ════════════════════════════════════════════════════════════════════════
+        story.append(P('<b>' + label + '.</b> ' + text, S['body']))
+        story.append(SP(4))
+    story += [SP(6), P(
+        'What matters for the security model is the invariant, not the mechanism: at no point does any '
+        'server hold key material, and at no point does the ability to message, recover, or move funds '
+        'depend on a relay behaving honestly.', S['body']), SP(10)]
 
     story.append(banner('7', 'WebSocket Authentication: Ed25519 Challenge-Response', S, doc_w))
     story += [SP(8), P(
@@ -939,6 +902,21 @@ def build_story(styles, doc_w):
     # ════════════════════════════════════════════════════════════════════════
     # S9 IPFS ARCHIVE
     # ════════════════════════════════════════════════════════════════════════
+
+    story += [SP(8),
+        P('8.6  Fan-Out at Scale', S['h2']),
+        P('Because there is no shared group key, a message to an Ark of N members is N independently '
+          'encapsulated envelopes. Delivering those as N separate requests made group size a transport '
+          'problem rather than a cryptographic one: a large Ark could exhaust a sender\'s request budget '
+          'part-way through a fan-out. Kryptark therefore submits a fan-out as a single batched request '
+          'that the relay expands.', S['body']),
+        P('This changes transport only. Each member still receives their own ciphertext, there is still '
+          'no shared key, and removing a member still requires no re-keying. The batch interface is '
+          'bounded by design -- a capped number of envelopes per request, duplicate recipients rejected, '
+          'and cost accounted per envelope rather than per request, so batching buys round-trips and '
+          'never additional budget. Per-envelope results are returned, so a partial failure is visible '
+          'to the sender rather than reported as success.', S['body']),
+        SP(10)]
 
     story.append(banner('9', 'IPFS Message Archive: Permanent Encrypted History', S, doc_w))
     story += [SP(8), P(
@@ -1187,6 +1165,31 @@ def build_story(styles, doc_w):
     # S15 SERVER ARCHITECTURE
     # ════════════════════════════════════════════════════════════════════════
 
+    story += [SP(8),
+        P('14.4  Call Setup Integrity', S['h2']),
+        P('Media is protected by DTLS-SRTP negotiated directly between participants, so a relay '
+          'forwards packets it cannot read. That guarantee depends on the session description being '
+          'authentic: the DTLS fingerprint travels inside it, so anything able to rewrite session '
+          'descriptions could substitute its own and place itself inside the handshake.', S['body']),
+        P('Kryptark therefore binds each signalling message to a signature covering the message body, '
+          'and the <b>recipient</b> verifies it against keys checked on-chain. Verification performed by '
+          'a relay is irrelevant here, because the relay is precisely the party being defended against. '
+          'Once a peer has been seen to sign, an unsigned session description from that peer is refused '
+          '-- so the signature cannot be stripped to disable the protection.', S['body']),
+        SP(6),
+        P('14.5  Screen Sharing and Adaptive Quality', S['h2']),
+        P('Participants can share a screen during a video call. The shared surface replaces the outgoing '
+          'video track on an already-negotiated sender, which requires no renegotiation and no additional '
+          'signalling, so it works across a group mesh unchanged. Shared screens keep full resolution at a '
+          'reduced frame rate, since legibility rather than motion is the point.', S['body']),
+        P('In a mesh, each participant uploads one stream per peer, so upload requirements grow with '
+          'group size -- the practical limit on group video is a participant\'s upload capacity, not the '
+          'protocol. Kryptark scales encoder output down as a call grows, applied through sender '
+          'parameters so it takes effect without renegotiation and re-tunes automatically as people join '
+          'and leave. Upload stays within a few megabits at any group size. Audio-only calls are '
+          'unaffected and scale considerably further.', S['body']),
+        SP(10)]
+
     story.append(banner('15', 'Server Architecture: The Thin Relay', S, doc_w))
     story += [SP(8), P(
         'server.js is intentionally minimal: a single Node.js file using Express and ws. '
@@ -1220,7 +1223,7 @@ def build_story(styles, doc_w):
         '<b>Relay frame injection:</b> conversation_cleared and message_deleted frames dropped client-side.',
         '<b>Key validation:</b> /api/identity validates mlKemPubKey length (1400-1700 chars) and signPubKey length (40-50 chars).',
         '<b>Key-update guard:</b> If existing signPubKey differs from submitted, registration is rejected.',
-        '<b>Faucet guard:</b> /api/faucet/claim rejects any claim tx with more than one instruction or a fee payer other than the relay itself, so a malicious client cannot smuggle a fund-draining instruction into the relay\'s co-signature.',
+        '<b>Onboarding-assist guard:</b> where the relay assists a new identity with its first on-chain step, the request is validated to be exactly that step and nothing else, so a malicious client cannot smuggle an unrelated instruction into the relay\'s signature.',
         '<b>PUBLIC_URL:</b> Set to canonical HTTPS URL when relay is behind a reverse proxy. X-Forwarded-Host is NOT trusted anywhere.',
     ]:
         story.append(B(item, S['bullet']))
@@ -1633,6 +1636,38 @@ def build_story(styles, doc_w):
     # S20 PRIVACY MODEL
     # ════════════════════════════════════════════════════════════════════════
 
+    story += [SP(8),
+        P('19.9  Specialisation: Knowledge and Directives', S['h2']),
+        P('An agent owner can give an agent two distinct kinds of instruction, deliberately kept apart. '
+          '<b>Knowledge</b> is reference material -- what the agent knows. <b>Directives</b> are standing '
+          'orders -- how it behaves. Both are held in the agent\'s encrypted memory, so they inherit its '
+          'encryption at rest, its snapshotting, and its portability: moving the agent to another host '
+          'carries them along with no export step.', S['body']),
+        P('Knowledge is composed into the agent\'s context in full, under a character budget, rather than '
+          'retrieved by similarity search. This keeps behaviour predictable and keeps the agent usable '
+          'with a locally hosted model that may expose no embedding capability at all. Material that '
+          'exceeds the budget is dropped whole and named, never truncated, and the agent is told that it '
+          'exists but is not loaded -- so it reports the gap instead of answering confidently from half '
+          'a document.', S['body']),
+        P('Directives are guidance to the model, and the protocol says so plainly rather than implying '
+          'more. The constraints that must not be bypassable -- spending limits, trading policy, and who '
+          'may address the agent at all -- are enforced in the runtime against a cryptographically '
+          'verified sender, not by instructions in a prompt.', S['body']),
+        SP(6),
+        P('19.10  Web Access and Untrusted Content', S['h2']),
+        P('Agents can read public web pages. The request is made on the agent\'s behalf rather than '
+          'directly, so the agent\'s address is never exposed to the site, and the same protections that '
+          'guard every outbound fetch apply. Pages are returned as extracted text, so markup and scripts '
+          'never enter a model context.', S['body']),
+        P('Fetched content is attacker-authored text entering an agent\'s context, which is a genuine '
+          'hazard when that agent can move funds. Tool authority is bound to the verified sender, so a '
+          'web page can never become an owner or grant itself permissions. But an owner asking an agent '
+          'to read a page would otherwise lend that page the owner\'s authority. Kryptark closes this in '
+          'code rather than in prompt text: after any web fetch, fund-moving tools are refused for the '
+          'remainder of that turn. Reading and spending are separated into different turns, and a fresh '
+          'message clears the untrusted content entirely.', S['body']),
+        SP(10)]
+
     story.append(banner('20', 'Privacy Model: What Leaks and What Does Not', S, doc_w))
     story.append(SP(8))
     priv_data = [
@@ -1643,7 +1678,7 @@ def build_story(styles, doc_w):
         ['X1 Blockchain\n(identity anchor, one-time)',
          'This wallet funded this contactId\'s identity anchor (fee payer is public on any transaction)\nkey_hash (a hash, not the keys themselves)',
          'Any message or file\nWhich other contactIds this identity talks to\nPayment parties (stealth path)'],
-        ['X1 Blockchain\n(archive/memory anchor -- opt-in, off by default)',
+        ['X1 Blockchain\n(identity, PQ key commitment,\narchive + agent-memory anchors)',
          'If enabled: this wallet anchors pdaSeed-based archive pointers, correlatable across every contact this identity has ever anchored',
          'Message or file content (still just an encrypted CID pointer)\nAnything at all, if left off (Section 21)'],
         ['IPFS (vault.x1.xyz)',
@@ -1693,7 +1728,7 @@ def build_story(styles, doc_w):
          'On-chain archive and agent-memory anchoring (Sections 9 and 19) is the one place a '
          'PDA-locating seed has to travel inside an on-chain transaction\'s own data for the '
          'program to find the right account -- which is why, unlike every other feature in this '
-         'stack, it is an <b>explicit opt-in, off by default</b>. The default path -- periodic '
+         'stack, it is <b>on by default</b>, paid by a disposable one-use address so no anchor is traceable to the user\'s wallet. The periodic path -- '
          'encrypted IPFS archiving plus the relay-backed archive-hint fallback (Section 11) -- '
          'gives the same cross-device message recovery without any on-chain transaction at all. '
          'Anchoring on top of that is available for anyone who wants the extra durability of a '
@@ -1858,7 +1893,12 @@ def build_story(styles, doc_w):
         'AES-256-GCM: Grover halves effective key length to 128 bits -- still computationally infeasible.',
         'Message archive keys (v2) are pure HKDF-SHA256, not Diffie-Hellman -- no discrete-log assumption anywhere in that path.',
         'Ed25519 signatures live inside AES-GCM ciphertext: an attacker must break AES-GCM first to reach a signature.',
-        '<b>Known gap:</b> Ed25519 itself (identity signing, WebRTC/websocket auth, X1NS claims, wallet-level Solana signing) is classical and quantum-vulnerable. Full migration to ML-DSA (FIPS 204) message and identity signing is the next major PQ milestone -- see Section 25. Wallet-level Solana signing is out of scope until the chain itself adopts PQ signatures.',
+        '<b>Signature layer:</b> message signing, WebSocket authentication and relay registration are '
+        '<b>hybrid Ed25519 + ML-DSA-65 (FIPS 204)</b>. Both signatures must verify, and once a peer\'s '
+        'post-quantum key is known a valid ML-DSA signature becomes mandatory from them -- so an attacker '
+        'who breaks Ed25519 cannot simply omit it and be mistaken for an older client. Each signing '
+        'purpose carries its own domain tag, so a signature made for one can never be replayed as another.',
+        '<b>Remaining classical element:</b> wallet-level transaction signing is defined by the chain, not by this protocol, and is out of scope until X1 itself adopts post-quantum signatures.',
         '<b>Known gap:</b> legacy v1/v2 file transfers and the personal vault still use X25519-derived keys; only newly-created v3 file transfers are fully post-quantum.',
         'Module-LWE (basis of ML-KEM) has been studied since 2005 with no known quantum speedup.',
     ]:
@@ -1969,7 +2009,52 @@ def build_story(styles, doc_w):
     # S25 ROADMAP + CONCLUSION
     # ════════════════════════════════════════════════════════════════════════
 
-    story.append(banner('25', 'Roadmap and Next Steps + Conclusion', S, doc_w))
+    story.append(banner('25', 'Client Integrity and the Trust Boundary', S, doc_w))
+    story += [SP(8), P(
+        'Kryptark treats every relay as hostile. Identity keys are checked against the blockchain '
+        'rather than accepted from a relay; messages carry signatures a relay cannot forge; call setup '
+        'is bound to a signature the recipient verifies. A relay that misbehaves is caught by the user\'s '
+        'own device rather than by any moderator.', S['body']),
+        P('All of that rests on one assumption worth stating explicitly: <b>the client itself is honest.</b> '
+          'A modified client can read a message before it is encrypted and can exfiltrate keys directly. '
+          'No protocol design defends against this, because the client is the trusted computing base. '
+          'Any system that delivers its own application code over the network inherits this problem, and '
+          'a white paper that omitted it would be describing a weaker guarantee than it claims.', S['body']),
+        SP(6),
+        P('25.1  Pinning the Application', S['h2']),
+        P('Kryptark is installable. Once installed, the application runs from its own pinned copy of the '
+          'code -- including the vendored cryptographic library -- rather than re-fetching it. A relay '
+          'connected to afterwards therefore cannot alter the application; it carries ciphertext and '
+          'nothing more. Live data is never served from that pinned copy, so relay responses remain '
+          'current while the code does not change underneath the user.', S['body']),
+        P('The honest limit: an installed application is bound to the origin it was installed from. This '
+          'reduces "trust every relay you ever open the application from" to "trust one origin, once". '
+          'That is a substantial reduction rather than an elimination, and the install step names the '
+          'origin being pinned, because only the user can judge whether it deserves that trust.', S['body']),
+        SP(6),
+        P('25.2  Independent Verification', S['h2']),
+        P('The remaining step is verification that does not depend on the code being verified. A '
+          'self-check performed by the application is circular: modified code can report whatever it '
+          'likes. A relay-reported version number is worse than useless, since a hostile relay simply '
+          'reports the expected value.', S['body']),
+        P('The direction that resolves this is a canonical build measurement published on-chain and '
+          'checked by something outside the page -- a browser extension, or a user comparing once by '
+          'hand. A relay controls what it serves; it controls neither the measurement a device computes '
+          'from what it received, nor the chain. This is planned work rather than shipped behaviour, and '
+          'is listed as such in the roadmap.', S['body']),
+        SP(6),
+        P('25.3  Running Your Own Relay', S['h2']),
+        P('The strongest position is to be your own origin. Kryptark ships a single-command installer '
+          'covering the relay, an optional content node for encrypted storage, and an optional media '
+          'assistant for calls. Both optional components are exactly that: without them the relay falls '
+          'back to public alternatives and continues to work.', S['body']),
+        P('This matters beyond convenience. A design that treats relays as untrusted is only meaningful '
+          'if running one is genuinely accessible -- otherwise "any relay could be hostile" is a warning '
+          'with no remedy attached. Independent relays also reduce what any single operator can observe, '
+          'since routing metadata is the one thing encryption cannot hide.', S['body']),
+        SP(10), PageBreak()]
+
+    story.append(banner('26', 'Roadmap and Next Steps + Conclusion', S, doc_w))
     story.append(SP(8))
 
     roadmap = [
@@ -1980,7 +2065,7 @@ def build_story(styles, doc_w):
             'Mobile / no-extension onboarding: soft wallet + relay-funded bootstrap; optional WebAuthn passkey protection, or a passkey-direct account with no locally-stored seed at all',
             'Direct XNT payments plus optional stealth address payments (X25519 ECDH, two-tx unlinkability)',
             'Per-payment selective disclosure receipts (3 modes)',
-            'IPFS encrypted message archive — self-derived HKDF keys (v2), no DH/KEM in the archive path; on-chain CID anchoring is an explicit opt-in on top (Section 21)',
+            'IPFS encrypted message archive — self-derived HKDF keys (v2), no DH/KEM in the archive path; the CID chain is anchored on-chain so history is recoverable from the blockchain alone (Section 21)',
             'Delivery-acknowledgement + one retry on every message, closing the "relay said delivered but it never arrived" gap; WebSocket heartbeat detects a silently-dropped connection within seconds',
             'Relay-backed archive-hint fallback (POST /api/archive-hint) for cross-device recovery without a prior clean logout',
             'File transfer v3 (ML-KEM-768, post-quantum); v1/v2 (X25519) kept for backward compatibility only',
@@ -1996,14 +2081,24 @@ def build_story(styles, doc_w):
             'Self-custodial in-group AI agents with their own PQ identity and wallet: owner/granted-member spend permissions, an owner-signed and runtime-enforced trading policy, XDEX swaps, scheduled recurring actions, and read-only bridge monitoring — see Section 19',
             'Bootstrap AI Agent Protocol: .well-known manifest, agent registry, on-chain airdrop funding',
             'On-chain relay registry v2 and identity v3 relay-pubkey trust chain',
+            'Hybrid Ed25519 + ML-DSA-65 (FIPS 204) signing across messages, WebSocket authentication and relay registration, with a write-once on-chain commitment to each identity\'s post-quantum key',
+            'Contact keys verified against the blockchain on every path that adopts them, failing closed rather than trusting a relay\'s answer',
+            'Signed call setup verified by the recipient, with per-peer pinning so the signature cannot be stripped',
+            'Batched Ark fan-out: bounded, per-envelope accounted, removing group size as a transport limit',
+            'Screen sharing, and adaptive video quality that keeps upload within a few megabits at any group size',
+            'Installable client that pins application code and the cryptographic library to a single origin',
+            'Single-command self-hosting for a relay, with optional encrypted content storage and call assistance',
+            'Agent knowledge bases and standing directives, held in encrypted agent memory and portable with the agent',
+            'Agent web access with fund-moving tools disabled for the remainder of any turn that read untrusted content',
         ]),
         ('Near Term', '#f59e0b', [
             'TURN server integration for calls behind symmetric NAT is live where an operator configures it; broadening default coverage as more relays adopt it',
             'Multi-relay redundancy for identity registration (register on more than one relay)',
-            'A stable, unlinked funding path for on-chain archive/agent-memory anchoring, so opting in no longer means the anchoring wallet is the same one used elsewhere (Section 21)',
+            'Canonical build measurement published on-chain, and independent verification of the loaded application against it from outside the page -- the remaining step described in Section 25',
+            'Requiring signed call setup unconditionally, once clients have broadly updated',
+            'A published client library for identity derivation, envelope encryption and on-chain verification, so third-party clients and agents cannot get these subtly wrong',
         ]),
         ('Medium Term', '#a78bfa', [
-            'ML-DSA (FIPS 204) message and identity signing: closes the last classical-signature gap described in Section 23',
             'A post-quantum ratchet for true forward secrecy, layered on top of today\'s per-message key freshness (Section 4.2)',
             'Confidential Transfers (SPL Token-2022) for amount-hiding payments on a wrapped asset, alongside the existing stealth-address native-XNT path -- design complete, mint and client wiring not yet built',
             'Multi-device support with device key attestation',
@@ -2057,7 +2152,7 @@ def build_story(styles, doc_w):
         ['Live Application',    'https://kryptark.com\nX1 Mainnet  Browser-native  No pre-existing wallet required'],
         ['Federation',          'Deployable across any number of independently-operated relays; each installation federates via the xCFP protocol (Section 16)'],
         ['Cryptographic Stack', 'ML-KEM-768 (FIPS 203)  Ed25519 (RFC 8032)  AES-256-GCM  HKDF-SHA256  X25519 (legacy paths)'],
-        ['On-Chain Programs',   'xchat_pq_v2: F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8  (identity + archive, mainnet)\nxchat-sovereign: DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8  (relay registry + hosting names, mainnet)\nX1NS: nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq  (SPL Name Service, mainnet)\nAgent airdrop: 9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR  (mainnet)\nUser faucet: stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2  (mainnet)'],
+        ['On-Chain Programs',   'xchat_pq_v2: F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8  (identity + archive, mainnet)\nxchat-sovereign: DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8  (relay registry + hosting names, mainnet)\nX1NS: nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq  (SPL Name Service, mainnet)\nAgent airdrop: 9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR  (mainnet)'],
         ['Libraries',           '@noble/post-quantum  @noble/curves  @noble/hashes\n@noble/ciphers  @solana/web3.js'],
         ['Onboarding',          'Wallet extension, or in-browser soft wallet protected by a WebAuthn passkey — no extension required'],
     ]
@@ -2093,7 +2188,7 @@ def main():
         rightMargin=MARGIN,
         topMargin=1.8*cm,
         bottomMargin=1.6*cm,
-        title='Kryptark  Technical White Paper v5.0',
+        title='Kryptark  Technical White Paper v6.0',
         author='Kryptark Project',
         subject='Post-Quantum Encrypted Chat on X1 Blockchain: Mobile Onboarding, X1NS Aliasing, Federation, X1 Sovereign Stack, Self-Custodial AI Trading Agents, Group Conversations, Stealth Payments, IPFS Archive',
         creator='ReportLab / Kryptark',
