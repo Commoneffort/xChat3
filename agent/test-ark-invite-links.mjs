@@ -168,21 +168,32 @@ console.log('\n[4] A token only resolves for the client that minted it');
 
 console.log('\n[5] Wire format and handler wiring (source-level)');
 {
+    // Extract whole function bodies rather than matching within a fixed character window —
+    // a window silently breaks the moment a line is added, which reports a passing feature
+    // as a failure (or worse, the reverse).
+    const joinReq = cut('handleArkJoinRequest', 'async function');
+    const fromUrl = cut('handleArkInviteLinkFromUrl', 'async function');
     t('join request is a control marker, never a chat bubble',
         src.includes("if (content.startsWith('__ARK_JOIN_REQUEST__:'))")
         && /__ARK_JOIN_REQUEST__[\s\S]{0,400}?return null;/.test(src));
     t('approval path re-checks createdBy',
-        /handleArkJoinRequest[\s\S]{0,900}?group\.createdBy !== state\.pqIdentity/.test(src));
+        /group\.createdBy !== state\.pqIdentity/.test(joinReq));
     t('approval requires explicit confirmation before sharing the roster',
-        /handleArkJoinRequest[\s\S]{0,1600}?confirm\(/.test(src));
+        /confirm\(/.test(joinReq));
     t('approval reuses the existing addGroupMember path',
-        /handleArkJoinRequest[\s\S]{0,2000}?window\.addGroupMember\(/.test(src));
+        /window\.addGroupMember\(/.test(joinReq));
     t('an unknown token is answered with silence (no enumeration oracle)',
-        /if \(!found\) return;/.test(src));
+        /if \(!found\) return;/.test(joinReq));
     t('the URL fragment is cleared from history immediately',
-        /history\.replaceState\(null, '', location\.pathname/.test(src));
+        /history\.replaceState\(null, '', location\.pathname/.test(fromUrl));
     t('joiner resolves the creator through the on-chain-verified contact path',
-        /handleArkInviteLinkFromUrl[\s\S]{0,1200}?getOrCreateContact\(creatorId\)/.test(src));
+        /getOrCreateContact\(creatorId\)/.test(fromUrl));
+    // Regression guard for the bug this file did NOT catch: replay must hang off the one
+    // point every login path converges on, not individual signup paths.
+    t('replay is wired at auth_success (covers every login path)',
+        /auth_success[\s\S]{0,900}?replayPendingArkInvite\(\)/.test(src));
+    t('own-link case gives feedback rather than returning silently',
+        /your own invite link/.test(cut('replayPendingArkInvite', 'async function')));
     t('no relay endpoint is involved in link resolution',
         !/\/api\/[a-z-]*(invite|join|link)/i.test(src));
 }

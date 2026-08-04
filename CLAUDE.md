@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804n` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804o` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804n` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804o` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2147,9 +2147,23 @@ can add people unilaterally — the same property that would let the relay know 
 your Arks. Letting any member approve would improve availability at no privacy cost; it was
 deliberately left creator-only per the maintainer's call.
 
-**Tests:** `agent/test-ark-invite-links.mjs` (29 — link carries no group data, token
+**The bug that shipped first, and why the tests missed it:** `replayPendingArkInvite` was
+wired into four call sites, all of them soft-wallet SIGNUP. It was absent from
+`connectWallet` and `tryAutoReconnect` — the ordinary "reload while already signed in"
+path, which is precisely how an invite link is opened. The invite was stashed and never
+replayed: no request sent, no feedback, owner saw nothing. It now hangs off the
+**`auth_success` handler**, where every login path converges. Hook session-start work
+there, not on individual login paths. `test-ark-invite-links.mjs` guards this explicitly.
+
+Two smaller lessons from the same fix: the own-link case returned silently, so clicking
+your own link produced no output at all — every early return on a user-initiated action
+needs to say something. And the source-level assertions used fixed character windows
+(`{0,1200}`) which broke the moment logging was added, reporting working code as failing;
+they now extract whole function bodies instead.
+
+**Tests:** `agent/test-ark-invite-links.mjs` (31 — link carries no group data, token
 resolves only in the minting client, revoke/expiry/use-limit, creator-only gating, silence
-on unknown tokens, no relay endpoint involved). Offline suite now 356.
+on unknown tokens, no relay endpoint involved). Offline suite now 358.
 
 ### PWA — pinning the app code to one origin (2026-08-04)
 
