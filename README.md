@@ -9,11 +9,28 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 ## How it works
 
 - **ML-KEM-768** (post-quantum KEM) for key encapsulation — quantum-resistant
-- **Ed25519** for message signing and relay authentication
+- **Ed25519 + ML-DSA-65** hybrid signing for messages, WebSocket auth and relay registration. Both signatures must verify, and once a peer's post-quantum key is known a valid ML-DSA signature becomes mandatory from them — so an attacker who breaks Ed25519 cannot simply omit it
 - **AES-256-GCM** for message encryption
+- **Contact keys are verified against the blockchain**, not taken from a relay. Verification fails closed: a mismatch, a missing anchor, or an unreachable chain all refuse the keys
 - The relay routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
 - Message history backed up to IPFS, anchored on X1 blockchain — recoverable even if your relay goes down
 - Payments route through stealth addresses — your real wallet never appears on-chain as recipient
+
+### Install it as an app
+
+Kryptark is installable, and that is a security feature rather than a convenience. Every
+relay is treated as untrusted — but a relay also serves you the app itself, and a modified
+app could read messages before they are encrypted. Encryption cannot protect you from a
+tampered client.
+
+Installing pins the app's code, including the cryptography library, to the origin you
+installed from. Relays you connect to afterwards carry your encrypted traffic but can no
+longer change the app. Use **Install App** on the home page or in the wallet menu; on
+iPhone/iPad use Share → Add to Home Screen.
+
+The honest limit: an installed app is tied to the origin it came from, so this turns "trust
+every relay you open the app from" into "trust one origin, once". Install from an origin you
+actually trust — kryptark.com, or your own relay.
 
 ---
 
@@ -158,6 +175,18 @@ Anyone can run a relay. Relays automatically federate — messages route between
 ```bash
 curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo bash
 ```
+
+Or install the relay together with encrypted storage and call support:
+
+```bash
+curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh \
+  | sudo WITH_IPFS=1 WITH_TURN=1 bash
+```
+
+`WITH_IPFS=1` adds an IPFS node so encrypted files and chat backups don't depend on anyone
+else's storage. `WITH_TURN=1` adds coturn so calls connect through home routers; it only
+forwards packets and cannot read call media. Both are optional — without them the relay
+falls back to a public store and public STUN.
 
 That's the whole install. It:
 - Installs Node.js 20 (Debian/Ubuntu, Alpine, Fedora, or macOS via Homebrew — auto-detected)

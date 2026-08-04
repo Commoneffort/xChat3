@@ -31,7 +31,7 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20260804s';
+const CACHE_VERSION = 'kryptark-v20260804t';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.
@@ -70,7 +70,14 @@ function isNeverCached(url) {
     return url.pathname.startsWith('/api/')
         || url.pathname.startsWith('/ws')
         || url.pathname.startsWith('/x1dns/')
-        || url.pathname.startsWith('/.well-known/');
+        || url.pathname.startsWith('/x1/')
+        || url.pathname.startsWith('/.well-known/')
+        // Published sites are served at root short-paths (/alice.x1, /alice.x1/page — see
+        // the resolver in server.js). This is OTHER PEOPLE'S content, verified per-request
+        // against its signed manifest. Caching it cache-first would pin a third party's
+        // site on this device indefinitely, serve it again WITHOUT that verification, and
+        // keep showing it after the author updated or withdrew it. Never cache it.
+        || /^\/[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)(\/|$)/i.test(url.pathname);
 }
 
 self.addEventListener('install', (event) => {

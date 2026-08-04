@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804s` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804t` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804s` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804t` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2095,6 +2095,36 @@ describes application pinning and its origin-scoped limit, and explains why a se
   (`margin-top:auto`, works because `.sidebar` is already `flex-direction: column`). Pinned
   to the bottom-left corner, separated by a hairline border.
 
+### Security audit — this session's new surface (2026-08-04)
+
+Scope: everything added or changed in this session. Deliberately NOT a line-by-line audit
+of all ~25k lines — see the note under the second zero-trust audit about what a real full
+review costs.
+
+**FIXED — the service worker cached other people's published sites (MEDIUM).** Published
+sites are served at root short-paths (`/alice.x1`, `/alice.x1/page`) by the resolver in
+`server.js`, and `isNeverCached()` did not exclude them. Cache-first meant a third party's
+content was pinned on the device indefinitely, re-served **without** the per-request
+verification against its signed manifest, and kept being shown after the author updated or
+withdrew it. Now excluded, along with `/x1/`. Predicate verified against 14 real paths.
+
+**Checked and sound:**
+- `__ARK_JOIN_REQUEST__` is handled at line ~2145, AFTER hybrid signature verification at
+  ~2070, and an invalid signature returns null. A relay cannot forge a join request.
+- Invite tokens are 128-bit random; guessing is infeasible, and an unknown token is met
+  with silence rather than an error (no enumeration oracle).
+- `/api/agent/web-fetch` — rate-limited AND Ed25519-authenticated per identity.
+- `/api/relay/batch` — rate-limited **per envelope**, so batching never buys budget;
+  unauthenticated by design, exactly like `/api/relay`, since envelopes are
+  self-authenticating inside the ciphertext.
+- CSP additions (`manifest-src 'self'`, `worker-src 'self'`) are strictly restrictive —
+  `default-src 'none'` still denies everything not explicitly allowed.
+- Secret hygiene re-verified: nothing sensitive tracked, all ignores effective.
+
+**Rule worth keeping:** when adding a service worker cache rule, enumerate what the origin
+serves that ISN'T your own app. Anything user-published, per-relay, or verified-per-request
+must be excluded — cache-first silently converts "verified each time" into "verified once".
+
 ### The connect/replace loop — one tab, two sockets (2026-08-04)
 
 **Symptom:** an Ark owner never received join requests. The relay log showed a tight
@@ -2513,7 +2543,7 @@ outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.
 
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **327 checks**:
+Offline (no network, no relay) — **358 checks**:
 
 | Suite | Checks | Covers |
 |---|---|---|
