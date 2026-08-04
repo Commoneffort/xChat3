@@ -2035,6 +2035,53 @@ computes to **1px** when closed (border-box + 1px border-left) and `width` is tr
 so assert `<=1px` and wait past 180ms before measuring the open width.
 
 
+### PWA — pinning the app code to one origin (2026-08-04)
+
+The structural gap in the zero-trust model: **a relay serves the client JavaScript**, so a
+hostile relay owns the client outright and every protocol guarantee is void. This is the
+first real mitigation.
+
+`manifest.json` + `sw.js` + install flow. Once installed, app code is served **cache-first
+from the worker's own precache**, so the running client stops re-fetching its own code and
+a relay cannot substitute it. Relays go back to being pipes for ciphertext.
+
+**Caching rules ARE the security argument:**
+- App code + **vendored crypto** (`/vendor/@noble/*`) → cache-first. Pinning the crypto
+  library is the point — a relay cannot swap the code that does the encryption.
+- `/api/*`, `/ws`, `/x1dns/`, `/.well-known/`, cross-origin → **never cached**. Live
+  per-relay data and user content; caching would break correctness and leave
+  message-adjacent data at rest.
+- `caches.match(..., {ignoreSearch:true})` so a bumped `?v=` still hits the pinned copy —
+  without it every version bump falls through to the network and defeats the pinning.
+
+**Honest limit, stated in the install dialog:** a service worker is scoped to the ORIGIN it
+was installed from. This converts "trust every relay you open the app from" into "trust one
+origin, once" — a large reduction, not elimination. The confirm dialog names
+`location.origin` because only the user can judge whether it deserves the pin.
+
+- Precache adds entries **individually**, not via `addAll()` — one 404 in `addAll` aborts
+  the whole precache and the worker silently never installs.
+- Registration is skipped on non-HTTPS (except localhost): pinning over plain HTTP is
+  meaningless since the code can be rewritten in transit.
+- Update path: bump `CACHE_VERSION` in sw.js. New worker precaches, activates, deletes old
+  caches, and the page offers a Reload toast. **Bump it whenever app files change**, same
+  discipline as the `?v=` query params.
+- iOS Safari never fires `beforeinstallprompt`; `installApp()` explains Share → Add to Home
+  Screen instead of leaving a dead button.
+
+**Two bugs found by RUNNING it, both invisible to code review:**
+1. The boot hook was placed inside `if (document.readyState === 'loading')`. `xchat.js` is
+   a **module**, so it executes after parsing — readyState is never `'loading'` and that
+   branch is dead code. The service worker silently never registered.
+2. Moving the hook earlier then hit a **temporal dead zone**: `function initPwa` hoists but
+   `let _pwaInstallPrompt` does not, so calling it before the declaration threw
+   `ReferenceError`. Same class as the `AGENT_MEMORY_TOOLS` constants bug. Boot now sits
+   below the declarations it depends on.
+
+Verified in headless Chromium: worker activates, precache holds the crypto and app code, no
+`/api/` responses cached, and **Chrome fired `beforeinstallprompt`** — the browser's own
+judgement that the manifest and worker meet install criteria.
+
 ### Second zero-trust audit — on-chain verification gap (2026-08-04)
 
 **FIXED — the browser client trusted keys served by its OWN relay (CRITICAL).** Both agent

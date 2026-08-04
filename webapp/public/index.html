@@ -2359,6 +2359,12 @@
         }
     </style>
     <link rel="stylesheet" href="styles-additions.css?v=20260804c">
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#00ffff">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black">
+    <meta name="apple-mobile-web-app-title" content="Kryptark">
+    <link rel="apple-touch-icon" href="/icon-192.png">
     <style>
         #loginRevealCanvas {
             position: fixed;
@@ -2393,6 +2399,8 @@
                 <div class="wallet-dropdown hidden" id="walletDropdown">
                     <div class="drop-item" onclick="toggleQrPanel(); closeWalletDropdown()">QR Code</div>
                     <div class="drop-item" onclick="copyXchatId(); closeWalletDropdown()">Kryptark ID</div>
+                    <div class="drop-item hidden" id="installAppItem" onclick="window.installApp(); closeWalletDropdown()">Install App</div>
+                    <div class="drop-item" id="linkPreviewItem" onclick="window.setLinkPreviews(!window.linkPreviewsEnabled())">Link Previews: OFF</div>
                     <div class="drop-item hidden" id="enablePasskeyItem" onclick="window.enablePasskeyForCurrentAccount()">Enable Face ID / Fingerprint</div>
                     <div class="drop-item hidden" id="retryArchiveBackupItem" onclick="window.retryArchiveBackup(); closeWalletDropdown()">Retry On-Chain Archive Backup</div>
                     <div class="drop-item" onclick="window.openProfileModal(); closeWalletDropdown()">Profile Picture</div>
@@ -3530,6 +3538,8 @@
         var dd = document.getElementById('walletDropdown');
         if (!dd) return;
         window.updateEnablePasskeyMenuItem?.();
+        window.updateInstallMenuItem?.();
+        window.updateLinkPreviewMenuItem?.();
         window.updateRetryArchiveBackupMenuItem?.();
         dd.classList.toggle('hidden');
     };
@@ -3562,7 +3572,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260804j"></script>
+    <script type="module" src="xchat.js?v=20260804k"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

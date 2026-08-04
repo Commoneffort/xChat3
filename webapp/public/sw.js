@@ -1,0 +1,145 @@
+/**
+ * sw.js — Kryptark service worker.
+ *
+ * WHY THIS EXISTS, AND WHY IT IS A SECURITY FEATURE, NOT A PERFORMANCE ONE:
+ *
+ * Kryptark's protocol treats every relay as hostile — keys are verified against the
+ * blockchain, messages are signed, call setup is signed. All of that is void if the relay
+ * hands you a modified copy of the APP, because the app is the trusted computing base: a
+ * backdoored client can read messages before they are encrypted and exfiltrate keys
+ * directly. No amount of protocol hardening fixes that.
+ *
+ * Once installed, this worker serves app code CACHE-FIRST from its own precache. The
+ * running client therefore stops re-fetching its own code on every load, and a relay you
+ * later connect to cannot substitute it. Relays become what they should be — dumb pipes
+ * for ciphertext.
+ *
+ * THE HONEST LIMIT: a service worker is scoped to the ORIGIN it was installed from. This
+ * converts "trust every relay you ever open the app from" into "trust one origin, once."
+ * That is a large reduction, not elimination — install from an origin you actually trust
+ * (kryptark.com, or your own relay). The install UI says exactly this.
+ *
+ * CACHING RULES, which are the whole security argument:
+ *   - App code + vendored crypto  -> CACHE FIRST. The point. Never silently replaced.
+ *   - /api/*, /ws, cross-origin   -> NETWORK ONLY, never cached. This is live per-relay
+ *                                    data and user content; caching it would both break
+ *                                    correctness and leave plaintext-adjacent data at rest.
+ *   - Navigations                 -> cache-first on the app shell, network fallback.
+ *
+ * UPDATES: bump CACHE_VERSION. The browser re-fetches this file (at most every 24h, and on
+ * navigation), the new worker precaches into a new cache, activates, and deletes the old
+ * one. Users get updates without the relay being able to push code at will.
+ */
+
+const CACHE_VERSION = 'kryptark-v20260804j';
+
+// Everything needed to run. Vendored crypto is included deliberately: pinning
+// @noble/* means a relay cannot swap the library that does the encryption.
+const PRECACHE = [
+    '/index.html',
+    '/styles.css',
+    '/styles-additions.css',
+    '/xchat.js',
+    '/xchat-pq-crypto.js',
+    '/xchat-pq-chain.js',
+    '/xchat-archive.js',
+    '/xchat-browser-agent.js',
+    '/xchat-calls.js',
+    '/xchat-faq.js',
+    '/xchat-payments.js',
+    '/xchat-qr.js',
+    '/ipfs-upload.js',
+    '/msg-animation.js',
+    '/handshake-utils.js',
+    '/manifest.json',
+    '/icon-192.png',
+    '/icon-512.png',
+    '/favicon.svg',
+    '/vendor/buffer.min.js',
+    '/vendor/solana-web3.iife.min.js',
+    '/vendor/@noble/curves/ed25519.js',
+    '/vendor/@noble/curves/abstract/edwards.js',
+    '/vendor/@noble/curves/abstract/montgomery.js',
+    '/vendor/@noble/curves/abstract/weierstrass.js',
+    '/vendor/@noble/hashes/hkdf.js',
+];
+
+// Never cached. Live relay data and user content — caching would break correctness and
+// leave message-adjacent data sitting in a cache on disk.
+function isNeverCached(url) {
+    return url.pathname.startsWith('/api/')
+        || url.pathname.startsWith('/ws')
+        || url.pathname.startsWith('/x1dns/')
+        || url.pathname.startsWith('/.well-known/');
+}
+
+self.addEventListener('install', (event) => {
+    event.waitUntil((async () => {
+        const cache = await caches.open(CACHE_VERSION);
+        // Add individually: one 404 in addAll() aborts the ENTIRE precache and the worker
+        // silently never installs. A missing optional asset must not cost us the pinning.
+        await Promise.all(PRECACHE.map(async (path) => {
+            try {
+                const res = await fetch(path, { cache: 'reload' });   // bypass HTTP cache on install
+                if (res.ok) await cache.put(path, res);
+                else console.warn('[SW] precache skipped', path, res.status);
+            } catch (e) {
+                console.warn('[SW] precache failed', path, e.message);
+            }
+        }));
+        // Take over promptly so the first load after install is already pinned.
+        await self.skipWaiting();
+    })());
+});
+
+self.addEventListener('activate', (event) => {
+    event.waitUntil((async () => {
+        const keys = await caches.keys();
+        await Promise.all(keys.filter((k) => k !== CACHE_VERSION).map((k) => caches.delete(k)));
+        await self.clients.claim();
+    })());
+});
+
+self.addEventListener('fetch', (event) => {
+    const req = event.request;
+    if (req.method !== 'GET') return;
+
+    let url;
+    try { url = new URL(req.url); } catch { return; }
+
+    // Cross-origin (IPFS gateways, RPC, a federated relay) — always straight to network.
+    // Caching another origin's responses here would be both wrong and a privacy problem.
+    if (url.origin !== self.location.origin) return;
+    if (isNeverCached(url)) return;
+
+    event.respondWith((async () => {
+        const cached = await caches.match(req, { ignoreSearch: true });
+        // ignoreSearch so a bumped ?v= query still resolves to the pinned copy — otherwise
+        // every version bump would fall through to the network and defeat the pinning.
+        if (cached) return cached;
+
+        try {
+            const res = await fetch(req);
+            // Only same-origin, successful, basic responses are worth keeping.
+            if (res && res.ok && res.type === 'basic') {
+                const copy = res.clone();
+                caches.open(CACHE_VERSION).then((c) => c.put(req, copy)).catch(() => {});
+            }
+            return res;
+        } catch (e) {
+            // Offline: fall back to the app shell for navigations so the app still opens.
+            if (req.mode === 'navigate') {
+                const shell = await caches.match('/index.html');
+                if (shell) return shell;
+            }
+            throw e;
+        }
+    })());
+});
+
+// Lets the page ask which build is pinned, for the version indicator.
+self.addEventListener('message', (event) => {
+    if (event.data === 'get-version') {
+        event.source?.postMessage({ type: 'sw-version', version: CACHE_VERSION });
+    }
+});

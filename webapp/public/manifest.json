@@ -1,0 +1,17 @@
+{
+  "name": "Kryptark",
+  "short_name": "Kryptark",
+  "description": "Post-quantum encrypted messaging, calls and payments on X1. Installing pins the app code to this origin, so relays carry messages without being able to change the app.",
+  "start_url": "/index.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#00ffff",
+  "categories": ["social", "productivity", "utilities"],
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

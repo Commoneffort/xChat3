@@ -9105,6 +9105,111 @@ function _myAgentContactIds() {
 }
 
 // ============================================================================
+// PWA — pin the app code to this origin
+// ============================================================================
+// See sw.js for the full reasoning. Short version: the protocol treats relays as hostile,
+// but a relay that serves you the APP owns your client outright — encryption cannot help
+// against a backdoored client. Installing makes the app run from its own pinned copy, so
+// relays go back to being dumb pipes for ciphertext.
+//
+// Registered on whatever origin the page was loaded from, because that is the only origin
+// a service worker CAN control. That is exactly why the install UI names the origin: the
+// guarantee is "this code, from this origin, from now on" — worth nothing if you installed
+// from somewhere you shouldn't have.
+let _pwaInstallPrompt = null;
+
+function initPwa() {
+    if (!('serviceWorker' in navigator)) return;
+    // Only meaningful over HTTPS (or localhost) — a downgraded origin can be rewritten in
+    // transit, which would defeat the entire point of pinning.
+    if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+        console.warn('[PWA] insecure origin — not registering (pinning would be meaningless over plain HTTP)');
+        return;
+    }
+    navigator.serviceWorker.register('/sw.js', { scope: '/' })
+        .then((reg) => {
+            console.log('[PWA] app code pinned to', location.origin);
+            reg.addEventListener('updatefound', () => {
+                const sw = reg.installing;
+                sw?.addEventListener('statechange', () => {
+                    // controller present => this is an UPDATE, not a first install.
+                    if (sw.state === 'installed' && navigator.serviceWorker.controller) {
+                        showToastHtml(`<div style="line-height:1.6">A new version of Kryptark has been downloaded.
+                            <button onclick="location.reload()" style="margin-left:8px;background:rgba(0,255,255,0.15);
+                            border:1px solid rgba(0,255,255,0.5);color:#00ffff;padding:3px 10px;cursor:pointer;
+                            font-family:inherit;font-size:12px;">Reload</button></div>`, 'info', 20000);
+                    }
+                });
+            });
+        })
+        .catch((e) => console.warn('[PWA] registration failed:', e.message));
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        _pwaInstallPrompt = e;
+        window.__pwaPromptFired = true;   // observable for tests / diagnostics
+        updateInstallMenuItem();
+    });
+    window.addEventListener('appinstalled', () => {
+        _pwaInstallPrompt = null;
+        updateInstallMenuItem();
+        showToast('Installed — the app now runs from its own pinned copy', 'success');
+    });
+    updateInstallMenuItem();
+}
+
+function isPwaInstalled() {
+    return window.matchMedia?.('(display-mode: standalone)').matches
+        || window.navigator.standalone === true;
+}
+window.isPwaInstalled = isPwaInstalled;
+
+function updateInstallMenuItem() {
+    const el = document.getElementById('installAppItem');
+    if (!el) return;
+    // Hidden when already installed, or when the browser has not offered a prompt
+    // (Firefox desktop, and iOS Safari, which requires the manual Share > Add to Home Screen).
+    const canOffer = !!_pwaInstallPrompt && !isPwaInstalled();
+    el.classList.toggle('hidden', !canOffer);
+}
+window.updateInstallMenuItem = updateInstallMenuItem;
+
+window.installApp = async function () {
+    if (isPwaInstalled()) { showToast('Kryptark is already installed', 'info'); return; }
+    if (!_pwaInstallPrompt) {
+        // iOS Safari never fires beforeinstallprompt — tell people the manual route
+        // rather than leaving a dead button.
+        showToastHtml(`<div style="line-height:1.6"><b>Install from this browser's menu</b><br>
+            iPhone/iPad: Share → Add to Home Screen.<br>Desktop: the install icon in the address bar.</div>`,
+            'info', 15000);
+        return;
+    }
+    // Name the origin. Installing pins THIS code — that is only a good thing if the origin
+    // deserves it, and the user is the only one who can judge that.
+    if (!confirm(`Install Kryptark from ${location.origin}?\n\n`
+        + `This pins the app's code to this origin, so relays you connect to later cannot `
+        + `change the app. Only install from an origin you trust.`)) return;
+    _pwaInstallPrompt.prompt();
+    const { outcome } = await _pwaInstallPrompt.userChoice;
+    console.log('[PWA] install', outcome);
+    _pwaInstallPrompt = null;
+    updateInstallMenuItem();
+};
+
+// NOT inside the readyState check above. This file is a MODULE, so it executes only after
+// the document has been parsed — readyState is already 'interactive'/'complete' and the
+// 'loading' branch never runs. Anything registered there is silently dead code, which is
+// exactly how the service worker ended up never registering.
+(function bootDeferred() {
+    const run = () => {
+        try { initPwa(); } catch (e) { console.warn('[PWA] init failed:', e); }
+        try { updateLinkPreviewMenuItem(); } catch (_) {}
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
+    else run();
+})();
+
+// ============================================================================
 // RUN YOUR OWN RELAY (self-hosting panel)
 // ============================================================================
 // Deliberately written for someone who has never run a server. The security argument
