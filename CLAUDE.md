@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804p` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804r` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804p` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804r` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2094,6 +2094,41 @@ describes application pinning and its origin-scoped limit, and explains why a se
 - The Run-a-Relay gear moved out of `.sidebar-nav` into `.sidebar-bottom`
   (`margin-top:auto`, works because `.sidebar` is already `flex-direction: column`). Pinned
   to the bottom-left corner, separated by a hairline border.
+
+### The connect/replace loop — one tab, two sockets (2026-08-04)
+
+**Symptom:** an Ark owner never received join requests. The relay log showed a tight
+`Auth OK → Disconnected` cycle, and the client reported
+`code 1001 — Replaced by new connection, clean`.
+
+**Cause:** `connectRelay()` guarded only on `state.relayWs`, which is assigned on
+`auth_success` — deliberately, since an unauthenticated socket must never count as live.
+That leaves a window between `new WebSocket()` and auth completing during which another
+call opens a SECOND socket for the same contactId. Both authenticate, the relay's
+one-connection-per-identity rule closes the first with 1001, its reconnect timer fires,
+and the loop never ends. Messages delivered during it land in sockets about to die, which
+is why the owner saw nothing while the relay believed delivery succeeded.
+
+**Fix:** guard on `state.relayWs || state._relayConnecting`, set the flag at socket
+creation and release it on auth_success, close AND error. A stuck flag would deadlock every
+future reconnect — strictly worse than the bug — hence releasing it in all three places.
+
+**Diagnostic lesson:** `ws.onclose = () => {}` took no event parameter, so the disconnect
+log could never say WHY. A reconnect loop with no close code is undiagnosable; the code
+named the cause instantly once logged. Always log close code, reason and clean flag.
+
+**Note:** genuine multi-tab or multi-device use of one identity still displaces by design.
+The fix removes only the self-inflicted case.
+
+**Tests:** `agent/test-relay-connect-guard.mjs` (12 — lifts the real `connectRelay`; three
+calls during the handshake open one socket, a live socket blocks a new one, and a genuine
+reconnect after close still works).
+
+### CSP blocked the PWA manifest (2026-08-04)
+`default-src 'none'` with no `manifest-src` meant the browser refused `manifest.json`, so
+the PWA could not install anywhere. Added `manifest-src 'self'` and `worker-src 'self'`.
+**Any new browser-loaded resource type needs its own CSP directive** — `default-src 'none'`
+denies by default, which is correct but silent apart from a console violation.
 
 ### Unanchored identities are invisible — surface it (2026-08-04)
 

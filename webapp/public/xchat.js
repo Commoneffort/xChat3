@@ -2802,7 +2802,15 @@ window.doX1nsClaim = async function() {
 // ============================================================================
 
 function connectRelay() {
-    if (state.relayWs) return;
+    // GUARD BOTH STATES. state.relayWs is only assigned on auth_success (deliberately —
+    // an unauthenticated socket must never be treated as live), which leaves a window
+    // between `new WebSocket()` and auth completing where this function could be called
+    // again and open a SECOND socket for the same contactId. Both then authenticate, and
+    // the relay's one-connection-per-identity rule closes the first with
+    // "1001 Replaced by new connection" — producing an endless connect/replace loop in a
+    // single tab, during which messages are delivered into sockets that are about to die.
+    // Observed in production as an owner never receiving Ark join requests.
+    if (state.relayWs || state._relayConnecting) return;
     if (!state.wallet) return;
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -2828,6 +2836,8 @@ function connectRelay() {
         url = `${proto}//${location.host}${basePath}/ws?contactId=${encodeURIComponent(cid)}`;
     }
     console.log('[Relay] Connecting to:', url);
+
+    state._relayConnecting = true;
 
     const ws = new WebSocket(url);
 
@@ -2863,6 +2873,7 @@ function connectRelay() {
                 // Auth verified — now register as live connection
                 ws._authComplete = true;
                 state.relayWs = ws;
+                state._relayConnecting = false;   // handshake finished; guard released
                 updateConnectionStatus(true);
                 state.historyLoaded = true;
                 updateContactsList();
@@ -2937,9 +2948,12 @@ function connectRelay() {
         }
     };
 
-    ws.onerror = () => updateConnectionStatus(false);
+    // onerror is always followed by onclose per spec, but a stuck guard would deadlock
+    // every future reconnect — strictly worse than the duplicate-socket bug it prevents.
+    ws.onerror = () => { state._relayConnecting = false; updateConnectionStatus(false); };
 
     ws.onclose = (event) => {
+        state._relayConnecting = false;   // release the guard or reconnects deadlock
         updateConnectionStatus(false);
         if (state.relayWs === ws) state.relayWs = null;
 
