@@ -44,3 +44,7 @@ programs/xchat-sovereign/target/
 .vscode/
 *.swp
 webapp/data/
+
+# ── Scratch/probe scripts (never commit) ─────────────────────────────────────
+_*.mjs
+webapp/public/_*.mjs
