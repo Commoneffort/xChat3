@@ -1337,6 +1337,11 @@ app.use((req, res, next) => {
     // substituted crypto code; CSP is the enforcement backstop for that guarantee.
     res.setHeader('Content-Security-Policy', [
         "default-src 'none'",
+        // Without an explicit manifest-src, default-src 'none' blocks manifest.json
+        // and the PWA cannot install — the browser reports it as a CSP violation.
+        "manifest-src 'self'",
+        // Same reasoning for the service worker that pins the app code.
+        "worker-src 'self'",
         "script-src 'self' 'unsafe-inline'",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",

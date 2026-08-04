@@ -2939,7 +2939,7 @@ function connectRelay() {
 
     ws.onerror = () => updateConnectionStatus(false);
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
         updateConnectionStatus(false);
         if (state.relayWs === ws) state.relayWs = null;
 
@@ -2960,10 +2960,11 @@ function connectRelay() {
         state._relayFailures.push(now);
 
         if (state._relayFailures.length >= 3) {
-            console.log('[Relay] Repeated disconnect — attempting failover...');
+            console.log(`[Relay] Repeated disconnect (code ${event?.code ?? '?'}`
+                + `${event?.reason ? ' — ' + event.reason : ''}) — attempting failover...`);
             performRelayFailover();
         } else {
-            console.log('[Relay] Disconnected — reconnecting in 3s...');
+            console.log(`[Relay] Disconnected (code ${event?.code ?? '?'}${event?.reason ? ' — ' + event.reason : ''}${event?.wasClean ? ', clean' : ', unclean'}) — reconnecting in 3s...`);
             setTimeout(() => { if (state.wallet && !state.relayWs) connectRelay(); }, 3000);
         }
     };
