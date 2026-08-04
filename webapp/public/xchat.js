@@ -26,7 +26,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804a';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804b';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260803a';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -8275,7 +8275,11 @@ window.connectWallet = async function() {
             state.pqIdentity = identity;
             saveIdentityToSession(identity);
             // Record ONLY that this wallet uses a passphrase — never the value itself.
-            setWalletUsesPassphrase(walletAddress, !!_pp);
+            // NEVER clear it: a returning user whose field happened to be empty this
+            // attempt would otherwise derive the empty-passphrase identity AND lose the
+            // hint that prompts them next time, silently orphaning their real account.
+            // Once set, only an explicit account reset should remove it.
+            if (_pp) setWalletUsesPassphrase(walletAddress, true);
             const _ppEl = document.getElementById('walletPassphrase');
             if (_ppEl) _ppEl.value = '';   // don't leave it sitting in the DOM
         }
@@ -9560,6 +9564,10 @@ function _wizChrome(show) {
     if (!modal) return;
     for (const el of modal.children) {
         if (el.id === 'agentWizard') continue;
+        // agentCreatePanel is the LEGACY one-shot form. openAgentsModal hides it whenever
+        // the wizard exists; blanket-unhiding here resurrected it after Cancel/Create,
+        // leaving two competing creation paths on screen.
+        if (el.id === 'agentCreatePanel') { el.classList.add('hidden'); continue; }
         el.classList.toggle('hidden', !show);
     }
     if (!show) document.getElementById('agentWizard')?.classList.remove('hidden');

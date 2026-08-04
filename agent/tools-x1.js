@@ -175,7 +175,11 @@ export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigni
                 const sortKey = ({ volume: 'volume', change: 'change24h', price: 'priceUsd' })[String(sort || 'volume')] || 'volume';
                 const res = await httpRequest(`https://x1scr.xyz/api/tokens?limit=${n}&sort=${encodeURIComponent(sortKey)}`,
                     { method: 'GET', timeout: 12000 });
-                let data; try { data = JSON.parse(res.body); } catch { return { error: 'x1scr returned malformed JSON' }; }
+                // httpRequest resolves { status, ok, buffer, text(), json() } — there is no
+                // `body`, so JSON.parse(res.body) threw on every call and this tool always
+                // returned "malformed JSON". Match the other call sites in this file.
+                if (!res.ok) return { error: `x1scr HTTP ${res.status}` };
+                let data; try { data = await res.json(); } catch { return { error: 'x1scr returned malformed JSON' }; }
                 return {
                     xntUsd: data.xntUsd,
                     unverified: true,

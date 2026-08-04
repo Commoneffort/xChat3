@@ -61,6 +61,19 @@ const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
 // Direct-transfer fallback when the on-chain faucet program fails. Set to 0 to disable.
 // Deliberately small — just enough for a handful of anchor/archive transactions.
 const FAUCET_DIRECT_FALLBACK_LAMPORTS = parseInt(process.env.FAUCET_DIRECT_FALLBACK_LAMPORTS || '10000000', 10);
+// The fallback pays out to a client-chosen address whenever the on-chain program fails —
+// and a client can provoke that failure (e.g. a stale blockhash), so the per-IP claim limit
+// alone does not bound spend for anyone with IP diversity. Cap total fallback payout per
+// UTC day; the on-chain faucet path is unaffected by this budget.
+const FAUCET_FALLBACK_DAILY_LAMPORTS = parseInt(process.env.FAUCET_FALLBACK_DAILY_LAMPORTS || '2000000000', 10);
+let _fallbackDay = '', _fallbackSpent = 0;
+function fallbackBudgetOk(amount) {
+    const day = new Date().toISOString().slice(0, 10);
+    if (day !== _fallbackDay) { _fallbackDay = day; _fallbackSpent = 0; }
+    if (_fallbackSpent + amount > FAUCET_FALLBACK_DAILY_LAMPORTS) return false;
+    _fallbackSpent += amount;
+    return true;
+}
 // Official X1NS — SPL Name Service (mainnet)
 const SPL_NAME_SERVICE_ID    = 'nameQyUhZQQgnirGbbJRR9ECWSdq1W7mMaNUZZTBvtq';
 const X1_TLD_ROOTS           = {
@@ -2383,6 +2396,9 @@ app.post('/api/faucet/claim', async (req, res) => {
                 const bal = await mainnetConn.getBalance(recipient).catch(() => 0);
                 if (bal >= FAUCET_DIRECT_FALLBACK_LAMPORTS) {
                     faucetTxSig = null;   // already funded, nothing to do
+                } else if (!fallbackBudgetOk(FAUCET_DIRECT_FALLBACK_LAMPORTS)) {
+                    console.warn('[Faucet] daily direct-fallback budget exhausted — refusing');
+                    return res.status(503).json({ error: 'Faucet temporarily exhausted — try again tomorrow' });
                 } else {
                     const { blockhash: bh2, lastValidBlockHeight: lvh2 } = await mainnetConn.getLatestBlockhash('confirmed');
                     const tx2 = new Transaction({ feePayer: faucetPayerKeypair.publicKey, recentBlockhash: bh2 })
@@ -3181,12 +3197,16 @@ app.post('/api/relay', async (req, res) => {
             return res.json({ ok: true, delivered: false, queued: false });
         }
 
-        if (tryEnqueue(to, payload, 'Queue')) {
+        const didQueue = tryEnqueue(to, payload, 'Queue');
+        if (didQueue) {
             console.log(`[Queue] queued for cid:${to.slice(0,8)}... (${msgQueueByContact.get(to).length} pending)`);
         }
         messagesRelayed++;
         bytesRelayed += JSON.stringify(payload).length;
-        return res.json({ ok: true, delivered: false, queued: true });
+        // Report the TRUTH. The byte budgets make refusal a reachable outcome, and the
+        // sender's sendDurableEnvelope skips its ack-wait/retry entirely on queued:true —
+        // so claiming a dropped message was queued loses it silently.
+        return res.json({ ok: true, delivered: false, queued: didQueue });
     }
 
     console.log(`[Relay] ${payload.type} → ${to.slice(0,8)}... (offline, not queued)`);

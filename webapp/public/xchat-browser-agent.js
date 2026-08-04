@@ -2358,6 +2358,9 @@ export class BrowserAgentManager {
         if (patch.apiKey) next.apiKey = String(patch.apiKey);
         if (patch.groupReplyMode === 'mention' || patch.groupReplyMode === 'all') next.groupReplyMode = patch.groupReplyMode;
         if (patch.allowSigning !== undefined) next.allowSigning = !!patch.allowSigning;
+        // Security-relevant: without this the manage panel reported 'saved'
+        // while the DM gate kept blocking (or allowing) the old value.
+        if (patch.allowPublicDms !== undefined) cfg.allowPublicDms = !!patch.allowPublicDms;
         if (patch.maxXntPerTx !== undefined && Number(patch.maxXntPerTx) > 0) next.maxXntPerTx = Number(patch.maxXntPerTx);
         list[idx] = next;
         this._persist(list);
