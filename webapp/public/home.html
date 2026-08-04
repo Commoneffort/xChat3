@@ -5,11 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Kryptark — Your digital life. Without surveillance.</title>
 <meta name="description" content="Kryptark is a sovereign operating system built on X1. Chat privately, trade on-chain, run AI agents, publish websites, and own a cryptographic identity that no company controls.">
+<script>
+// Ark invite links land on whatever origin they were created from. The site root serves
+// this landing page, which never loads the app, so a join fragment arriving here would be
+// silently ignored. Forward it to the app before anything else runs — this also rescues
+// links that were issued before generation was corrected to point at /index.html.
+// The fragment is preserved across the redirect and is never sent to the server.
+(function () {
+    if (/^#j=/.test(location.hash)) location.replace('/index.html' + location.hash);
+})();
+</script>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="home.css?v=20260804a">
+<link rel="stylesheet" href="home.css?v=20260804b">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#00ffff">
 <link rel="apple-touch-icon" href="/icon-192.png">

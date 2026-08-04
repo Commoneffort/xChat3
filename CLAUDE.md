@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804m` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804n` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -740,7 +740,7 @@ Current versions (verified against the files, 2026-08-04):
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804m` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804n` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -2103,7 +2103,7 @@ contactId), so a link that admitted its holder would hand the membership list to
 who found it. Encryption does not help — the disclosure happens *after* joining, by design.
 Any future "just make it a normal invite link" request runs into this same wall.
 
-**Shape:** `https://<origin>/#j=<token>.<creatorContactId>` — an opaque random token plus
+**Shape:** `https://<origin>/index.html#j=<token>.<creatorContactId>` — an opaque random token plus
 the creator's contactId, which is already public (it is the routing identity meant to be
 shared). No groupId, no name, no roster.
 - **Hash fragment, not a query param.** Browsers never send fragments in the HTTP request,
@@ -2113,6 +2113,18 @@ shared). No groupId, no name, no roster.
   own client, so a leaked link does not reveal which Ark it belongs to.
 - **No relay involvement at all.** A relay-hosted link store would hand the relay group
   structure — exactly what this architecture exists to avoid.
+
+**The link must target `/index.html`, not the site root.** `/` serves `home.html`, the
+landing page, which never loads `xchat.js` — so a root-targeted link silently did nothing
+but show the marketing page. `home.html` also carries a `<head>` forwarder that redirects
+any `#j=` fragment to the app, which rescues links issued before this was corrected. The
+forwarder sits first in `<head>` so the landing page never renders before redirecting, and
+it does nothing when there is no join fragment. `test-ark-invite-links.mjs` asserts the
+target explicitly so this cannot regress.
+
+Note when testing locally: a plain static server (`http-server`) serves `index.html` at
+`/`, whereas the relay routes `/` to `home.html`. Exercise the forwarder at `/home.html`
+directly, or the test proves nothing.
 
 **Flow:** clicking sends `__ARK_JOIN_REQUEST__:{token}` as an ordinary encrypted 1:1
 message (the creator is resolved through `getOrCreateContact`, so their keys are on-chain
@@ -2135,9 +2147,9 @@ can add people unilaterally — the same property that would let the relay know 
 your Arks. Letting any member approve would improve availability at no privacy cost; it was
 deliberately left creator-only per the maintainer's call.
 
-**Tests:** `agent/test-ark-invite-links.mjs` (28 — link carries no group data, token
+**Tests:** `agent/test-ark-invite-links.mjs` (29 — link carries no group data, token
 resolves only in the minting client, revoke/expiry/use-limit, creator-only gating, silence
-on unknown tokens, no relay endpoint involved). Offline suite now 355.
+on unknown tokens, no relay endpoint involved). Offline suite now 356.
 
 ### PWA — pinning the app code to one origin (2026-08-04)
 

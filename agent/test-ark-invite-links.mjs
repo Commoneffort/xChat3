@@ -116,9 +116,13 @@ console.log('\n[2] The link leaks nothing beyond an already-public identity');
     t('link contains NO Ark name', !url.toLowerCase().includes('test'));
     t('link contains NO member contactId', !url.includes('SecretMember1111111111111111111111111111111'));
     t('link contains the creator contactId (public routing id by design)', url.includes(CREATOR));
-    t('token is carried in the HASH FRAGMENT, never sent to a server', url.includes('/#j='));
-    t('nothing precedes the fragment but the origin',
-        url.split('#')[0] === 'https://kryptark.com/');
+    t('token is carried in the HASH FRAGMENT, never sent to a server', url.includes('#j='));
+    // REGRESSION GUARD: the link must point at the APP, not the site root. The root serves
+    // the landing page, which never loads xchat.js, so a root link silently did nothing.
+    t('link points at the app entry point, not the site root',
+        url.split('#')[0] === 'https://kryptark.com/index.html');
+    t('only a path precedes the fragment — no query string could carry the token to a server',
+        !url.split('#')[0].includes('?'));
     const token = url.split('#j=')[1].split('.')[0];
     t('token is not derived from the groupId', !token.includes(g.groupId) && !g.groupId.includes(token));
 }

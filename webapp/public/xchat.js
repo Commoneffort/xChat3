@@ -9164,7 +9164,7 @@ window.createArkInviteLink = function (groupKey, { maxUses = 0, expiresInDays = 
     });
     persistGroup(groupKey, group);
     // Fragment, not query — never transmitted to the server.
-    return `${location.origin}/#j=${token}.${state.pqIdentity.contactIdB58}`;
+    return `${location.origin}/index.html#j=${token}.${state.pqIdentity.contactIdB58}`;
 };
 
 window.listArkInviteLinks = function (groupKey) {
@@ -9273,7 +9273,7 @@ function renderArkInviteLinks(groupKey) {
         h += `<button class="ap-add-btn" onclick="arkMakeInviteLink()">Create invite link</button>`;
     } else {
         for (const t of links) {
-            const url = `${location.origin}/#j=${t.token}.${state.pqIdentity.contactIdB58}`;
+            const url = `${location.origin}/index.html#j=${t.token}.${state.pqIdentity.contactIdB58}`;
             const used = t.maxUses ? `${t.uses}/${t.maxUses} used` : `${t.uses} used`;
             h += `<div class="ap-item">
                 <div class="sh-cmd" style="font-size:11px;padding:8px">${escapeHtml(url)}</div>
@@ -9299,7 +9299,7 @@ window.arkMakeInviteLink = function () {
         () => showToast('Invite link created', 'success'));
 };
 window.arkCopyInviteLink = function (token) {
-    const url = `${location.origin}/#j=${token}.${state.pqIdentity.contactIdB58}`;
+    const url = `${location.origin}/index.html#j=${token}.${state.pqIdentity.contactIdB58}`;
     navigator.clipboard?.writeText(url).then(
         () => showToast('Link copied', 'success'),
         () => showToast('Copy failed — select it manually', 'error'));
