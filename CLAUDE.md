@@ -731,7 +731,7 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804k` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260804l` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20260804c` | `index.html` |
 | `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
@@ -739,8 +739,8 @@ Current versions (verified against the files, 2026-08-04):
 | `xchat-archive.js` | `?v=20260803a` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
-| `xchat-faq.js` | `?v=20260804c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804k` | service worker precache |
+| `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260804l` | service worker precache |
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,

@@ -9,7 +9,10 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="home.css?v=20260803a">
+<link rel="stylesheet" href="home.css?v=20260804a">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#00ffff">
+<link rel="apple-touch-icon" href="/icon-192.png">
 </head>
 <body>
 
@@ -286,10 +289,20 @@
     <li>Your data.</li>
     <li>Your future.</li>
   </ul>
-  <a href="/index.html" class="btn btn-primary btn-lg reveal">
-    <span>Launch Kryptark</span>
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-  </a>
+  <div class="final-actions reveal">
+    <a href="/index.html" class="btn btn-primary btn-lg">
+      <span>Launch Kryptark</span>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+    </a>
+    <button id="installBtn" class="btn btn-ghost btn-lg" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      <span>Install App</span>
+    </button>
+  </div>
+  <p class="install-note reveal" id="installNote" hidden>
+    Installing pins the app's code to this site, so relays carry your messages without being
+    able to change the app itself.
+  </p>
 </section>
 
 <footer class="site-footer">
@@ -303,5 +316,44 @@
 </footer>
 
 <script src="home.js?v=20260725a" type="module"></script>
+<script>
+// Install prompt for the landing page. Deliberately standalone — the landing page must not
+// depend on the app bundle. The button stays hidden unless the browser actually offers an
+// install, so it can never be a dead control.
+(function () {
+    var prompt = null;
+    var btn = document.getElementById('installBtn');
+    var note = document.getElementById('installNote');
+    var standalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+    if (!btn || standalone) return;
+
+    window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        prompt = e;
+        btn.hidden = false;
+        if (note) note.hidden = false;
+    });
+    window.addEventListener('appinstalled', function () {
+        prompt = null;
+        btn.hidden = true;
+        if (note) note.hidden = true;
+    });
+    btn.addEventListener('click', function () {
+        if (!prompt) return;
+        prompt.prompt();
+        prompt.userChoice.then(function () { prompt = null; btn.hidden = true; });
+    });
+    // iOS Safari never fires beforeinstallprompt, so surface the manual route instead of
+    // leaving people with no way in.
+    var iOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+    if (iOS) {
+        btn.hidden = false;
+        if (note) { note.hidden = false; note.textContent = 'On iPhone or iPad: tap Share, then Add to Home Screen. Installing pins the app\u2019s code to this site.'; }
+        btn.addEventListener('click', function () {
+            alert('On iPhone or iPad:\n\nTap the Share button, then "Add to Home Screen".');
+        });
+    }
+})();
+</script>
 </body>
 </html>

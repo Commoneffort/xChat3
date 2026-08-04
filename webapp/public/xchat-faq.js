@@ -399,7 +399,27 @@ export const FAQ_SECTIONS = [
                     prompt on every turn, like the persona does. Point the agent at a local model if that matters
                     for what you're storing.`,
             },
+                        {
+                q: 'Should I install Kryptark as an app?',
+                a: `<b>Yes, and it is a security feature rather than a convenience one.</b> Kryptark's whole
+                    design assumes relays are untrusted — but a relay also serves you the app itself, and a
+                    modified app could read your messages before they are encrypted. Encryption cannot protect
+                    you from a tampered client.<br><br>
+                    Installing pins the app's code — including the cryptography library — to the site you
+                    installed from. Relays you connect to afterwards carry your encrypted messages but can no
+                    longer change the app. Look for <b>Install App</b> on the home page or in the wallet menu;
+                    on iPhone or iPad use Share &rarr; Add to Home Screen.<br><br>
+                    <b>The honest limit:</b> an installed app is tied to the site you installed it from, so this
+                    turns "trust every relay you open the app from" into "trust one site, once". Install from a
+                    site you actually trust — kryptark.com, or your own relay if you run one.`,
+            },
             {
+                q: 'How do I update after installing?',
+                a: `Automatically. When a new version is published, the app downloads it in the background and
+                    offers you a Reload. Nothing is pushed to you by a relay — updates come only from the site
+                    you installed from.`,
+            },
+{
                 q: 'Can my agent read web pages?',
                 a: `Yes — give it a URL and it can fetch and read it (<code>web_fetch</code>). The relay makes the
                     request on the agent's behalf, so the site never sees your IP, and it returns clean text with
