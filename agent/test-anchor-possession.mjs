@@ -318,6 +318,40 @@ console.log('\n[5] NO REGRESSION: the pre-existing instructions still work');
     t('store_message_cid still works', c.ok, c.ok ? '' : c.err.slice(0, 160));
 }
 
+console.log('\n[5b] THE LOAD-BEARING ASSUMPTION: the runtime verifies the precompile');
+{
+    // The program checks only WHICH key signed and WHAT message — it never verifies the
+    // signature itself, because the Solana runtime verifies every Ed25519 precompile
+    // instruction before any program runs and fails the whole transaction if one is bad.
+    // If that were NOT enforced on this chain, the entire possession proof would be
+    // worthless: an attacker would attach a precompile instruction carrying the victim's
+    // public key, the correct message, and 64 bytes of garbage where the signature goes,
+    // and the program would happily accept it. This asserts the assumption rather than
+    // trusting it.
+    const me = makeIdentity();
+    const msg = Buffer.concat([SIGN_BIND_PREFIX, me.contactId]);
+
+    const forged = proofIx(me.signPriv, msg);
+    // Corrupt the signature bytes in place; pubkey and message stay correct, so every check
+    // the PROGRAM performs still passes. Only the runtime can catch this.
+    const SIG_OFF = 16 + 32;
+    forged.data[SIG_OFF] ^= 0xff;
+    const r = await send(payer, [forged, bindIx(payer.publicKey, me.contactId, me.signPub)]);
+    t('a precompile instruction with a CORRUPTED signature is rejected', !r.ok,
+      r.ok ? '  <-- THE RUNTIME IS NOT VERIFYING; the whole proof is void' : '');
+
+    // A signature that is valid but by a key OTHER than the one named in the instruction.
+    const other = makeIdentity();
+    const mismatched = proofIx(me.signPriv, msg);
+    Buffer.from(ed25519.getPublicKey(other.signPriv)).copy(mismatched.data, 16);
+    const r2 = await send(payer, [mismatched, bindIx(payer.publicKey, me.contactId, other.signPub)]);
+    t('a signature that does not match the named public key is rejected', !r2.ok);
+
+    // And the account really was not created by either attempt.
+    const acc = await conn.getAccountInfo(signKeyPda(me.contactId));
+    t('  …and no binding was written by the forged attempts', acc === null);
+}
+
 console.log('\n[6] the REAL client functions, end to end');
 {
     // Not a reimplementation — these are the functions xchat.js actually calls, so a

@@ -2077,9 +2077,37 @@ cannot parse a transitive `edition2024` dep). Test validator: use `--rpc-port 18
 --gossip-port 18001 --dynamic-port-range 18010-18100` — the operator's mainnet validator
 holds 8899 AND gossip 8000, and the default collides.
 
-**NOT DEPLOYED.** Upgrade authority is `FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` =
-`~/.config/solana/kryptark-pq.json`. Deploy is a separate, authorised step:
-`anchor deploy --provider.cluster https://rpc.mainnet.x1.xyz --provider.wallet ~/.config/solana/kryptark-pq.json`
+**DEPLOYED to X1 mainnet 2026-08-05**, tx `5oW5BK99DGcf…d5Xa`. Upgrade authority is
+`FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` = `~/.config/solana/kryptark-pq.json`.
+- **The program grew past its allocated space and needed extending first.** 231824 →
+  274720 bytes, while the ProgramData account held 231869. Without
+  `solana program extend F3ydf… 60000` the upgrade fails on account size. Check
+  `getAccountInfo(<ProgramData>).space` against `.so size + 45` before any future deploy.
+  Note the RPC served a stale slot right after the extend — re-read before concluding it
+  failed.
+- Deployed bytecode was **dumped back and hashed against the tested artifact**
+  (`541b2171f1bd1120…`) — identical, so what runs on mainnet is exactly what the suite ran.
+- **Live mainnet verification** (throwaway identity, funded from the deploy wallet and swept
+  back): a forged signature is rejected, the real flow anchors and reads back as v2, a
+  squatter signing with their own key is refused, the real owner still succeeds, and legacy
+  v1 still works for unbound identities. 12/12 pre-existing anchored identities re-verified
+  with their 81-byte layout intact.
+
+**THE LOAD-BEARING ASSUMPTION, now tested rather than assumed.** The program never verifies
+the signature itself — it checks only WHICH key signed and WHAT message, because the Solana
+runtime verifies every Ed25519 precompile instruction before any program runs. If X1 did not
+enforce that, the entire proof would be worthless: an attacker would attach a precompile
+carrying the victim's public key, the correct message, and 64 bytes of garbage. A test now
+sends exactly that (right pubkey, right message, one flipped signature byte — so every check
+the PROGRAM makes still passes) and asserts the transaction is rejected, both on a local
+validator and on mainnet. **Any future change to this proof must keep that test.**
+
+**A note on the new failure mode, which is softer than the old one.** Squatting the binding
+is possible for an unclaimed contactId (same structural first-come-first-served limit).
+But where a squatted v1 made `vetPeerPqKey` compare the real peer's key against an
+attacker's hash and REFUSE the contact outright — a hard, permanent DoS — a squatted binding
+with no v2 makes the reader report "no commitment", which degrades to TOFU. Messaging keeps
+working; only the on-chain PQ guarantee is lost. Strictly better than what it replaced.
 
 **Payments — FIXED (Medium): a payment card vouched for an unverified claim.**
 `__PAYMENT_CONFIRM__:` is an ordinary chat message; its signature proves who SENT it and
@@ -2119,8 +2147,9 @@ one in the browser agent that manual inspection had missed.
   claim), then policy, then signing; `recordSpend` is ledger-only and does not double-count.
   Fails closed on an unknown sender, an undefined sender, and a missing owner.
 
-**New tests**: `test-anchor-possession.mjs` (31, validator — skips loudly without one),
+**New tests**: `test-anchor-possession.mjs` (34, validator — skips loudly without one),
 `test-payment-integrity.mjs` (29), `test-spend-accounting.mjs` (18). Suite now 21 files.
+Deployed and re-verified live on mainnet — see the deploy note above.
 
 ### FIXED (see above) — the two defects that were open here (2026-08-04/05)
 
@@ -2860,12 +2889,12 @@ outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.
 
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **490 checks across 21 files**:
+Offline (no network, no relay) — **493 checks across 21 files**:
 
 | Suite | Checks | Covers |
 |---|---|---|
 | `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
-| `test-anchor-possession.mjs` | 31 | on-chain possession proof (needs a validator; skips without) |
+| `test-anchor-possession.mjs` | 34 | on-chain possession proof + runtime precompile enforcement (needs a validator) |
 | `test-payment-integrity.mjs` | 29 | payment cards verified on-chain; amount guards |
 | `test-spend-accounting.mjs` | 18 | spend reservation/release is idempotent |
 | `test-message-integrity.mjs` | 19 | `__EDIT__` authorship, replay-cache exhaustion, PQ-key fail-closed |
