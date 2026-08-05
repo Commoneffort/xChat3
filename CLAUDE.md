@@ -2006,14 +2006,29 @@ the same bytes — verified, they only *look* different); Ark invite links; `rou
 as the single path shared by `/api/relay` and `/api/relay/batch`; roster-change
 authorisation; queue byte budgets.
 
-**Operational note, NOT changed (needs your decision):** this dev relay runs
-`REQUIRE_ONCHAIN_REGISTRATION: 'false'` (`ecosystem.config.cjs`) while being publicly
-reachable and listed in `KNOWN_RELAYS`. Any contactId can register keys here without an
-on-chain anchor. The documented consequence still applies: such identities register fine
-and look healthy, while **every peer silently refuses them** (`vetPeerPqKey` /
-`verifyContactKeysOnChain` fail closed). Flipping it to `true` is the correct production
-setting but would cut off whichever of the 130 stored identities never anchored — a data
-decision, not a code one.
+**`REQUIRE_ONCHAIN_REGISTRATION` turned ON (2026-08-05).** This relay was running `'false'`
+while publicly reachable and listed in `KNOWN_RELAYS`, so any contactId could register keys
+with no on-chain anchor. That was not merely permissive — it was *misleading*: peers verify
+contact keys against the chain and fail closed, so an unanchored identity registered fine,
+looked healthy, and had every message to it silently refused by everyone.
+
+Measured before flipping (do this again before any similar change): of 130 stored
+identities **31 are genuinely anchored, 99 are not**, and 0 carried `onchainVerified`
+(the flag was never on, so that field was never set — meaning all 130 get re-checked on
+their next announce, not just new ones). 72 of the 99 sit on the retired
+`193.34.212.186:9443` domain and are almost certainly stale `tools/loadtest.js` data.
+Three of six recently-active identities were unanchored.
+
+Turning it on strands nobody: the login flow is announce → anchor → re-announce,
+`relayAnnounceIdentity` already swallows the first 403 by design, `xchatAnchorIdentity` is
+non-blocking for returning users, and a failed anchor surfaces the persistent "identity not
+anchored" warning plus its **Retry registration** button. It converts an invisible,
+permanent breakage into a visible, self-healing one.
+
+Verified live: a **correctly signed** but unanchored synthetic identity now gets
+`403 Identity not anchored on-chain` (it was accepted outright before), while all four
+connected clients reconnected normally — WS auth only requires the identity to exist in
+`identityMap`, so existing sessions are not interrupted by the flip.
 
 ### OPEN: two unfixed defects in the on-chain anchor program (found 2026-08-04/05)
 
