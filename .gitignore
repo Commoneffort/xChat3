@@ -21,6 +21,7 @@ agent/agent.config.json
 
 # ── Live configuration (contains local paths / operator settings) ─────────────
 relay.env
+relay.env*
 .env
 *.env.local
 ecosystem.config.cjs

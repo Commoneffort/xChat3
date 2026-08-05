@@ -31,10 +31,25 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20260804t';
+const CACHE_VERSION = 'kryptark-v20260805c';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.
+//
+// THIS LIST MUST BE THE FULL TRANSITIVE MODULE CLOSURE, not just the entry points.
+// It previously named six @noble files and stopped there — which left ml-kem.js (the
+// key exchange), ml-dsa.js (the post-quantum signatures), ciphers/aes.js (the message
+// encryption) and ciphers/webcrypto.js (randomBytes — every IV and every ephemeral
+// key) unpinned, along with sha256/hmac/scrypt. Thirty-two modules in total were still
+// fetched from the network on first use. An unpinned module is served by the relay, so
+// the guarantee this whole file exists to provide did not actually hold for any of the
+// primitives that matter: a hostile origin could ship a webcrypto.js whose randomBytes
+// is predictable, and the runtime-caching branch in the fetch handler below would then
+// pin THAT copy permanently.
+//
+// Regenerate after any import change by walking `from '...'` specifiers from
+// /xchat.js through the importmap in index.html (including its `scopes`, which is why
+// the @noble-v2 files appear here) — do not hand-edit entries in isolation.
 const PRECACHE = [
     '/index.html',
     '/styles.css',
@@ -57,11 +72,49 @@ const PRECACHE = [
     '/favicon.svg',
     '/vendor/buffer.min.js',
     '/vendor/solana-web3.iife.min.js',
+
+    // ── Post-quantum: ML-KEM-768 key exchange + ML-DSA-65 signatures ──────────
+    '/vendor/@noble/post-quantum/ml-kem.js',
+    '/vendor/@noble/post-quantum/ml-dsa.js',
+    '/vendor/@noble/post-quantum/_crystals.js',
+    '/vendor/@noble/post-quantum/utils.js',
+    // Resolved through the importmap's /vendor/@noble/post-quantum/ scope.
+    '/vendor/@noble-v2/hashes/sha3.js',
+    '/vendor/@noble-v2/hashes/utils.js',
+    '/vendor/@noble-v2/hashes/_u64.js',
+    '/vendor/@noble-v2/curves/utils.js',
+    '/vendor/@noble-v2/curves/abstract/fft.js',
+
+    // ── Symmetric: AES-256-GCM and the CSPRNG behind every IV/ephemeral key ───
+    '/vendor/@noble/ciphers/aes.js',
+    '/vendor/@noble/ciphers/webcrypto.js',
+    '/vendor/@noble/ciphers/crypto.js',
+    '/vendor/@noble/ciphers/utils.js',
+    '/vendor/@noble/ciphers/_assert.js',
+    '/vendor/@noble/ciphers/_polyval.js',
+
+    // ── Hashes / KDFs: HKDF, SHA-256/512, HMAC, scrypt (passphrase stretching) ─
+    '/vendor/@noble/hashes/hkdf.js',
+    '/vendor/@noble/hashes/hmac.js',
+    '/vendor/@noble/hashes/sha256.js',
+    '/vendor/@noble/hashes/sha512.js',
+    '/vendor/@noble/hashes/scrypt.js',
+    '/vendor/@noble/hashes/pbkdf2.js',
+    '/vendor/@noble/hashes/crypto.js',
+    '/vendor/@noble/hashes/utils.js',
+    '/vendor/@noble/hashes/_assert.js',
+    '/vendor/@noble/hashes/_md.js',
+    '/vendor/@noble/hashes/_u64.js',
+
+    // ── Ed25519 / X25519: identity signing and stealth-address derivation ─────
     '/vendor/@noble/curves/ed25519.js',
     '/vendor/@noble/curves/abstract/edwards.js',
     '/vendor/@noble/curves/abstract/montgomery.js',
     '/vendor/@noble/curves/abstract/weierstrass.js',
-    '/vendor/@noble/hashes/hkdf.js',
+    '/vendor/@noble/curves/abstract/curve.js',
+    '/vendor/@noble/curves/abstract/modular.js',
+    '/vendor/@noble/curves/abstract/utils.js',
+    '/vendor/@noble/curves/abstract/hash-to-curve.js',
 ];
 
 // Never cached. Live relay data and user content — caching would break correctness and
@@ -127,8 +180,14 @@ self.addEventListener('fetch', (event) => {
 
         try {
             const res = await fetch(req);
-            // Only same-origin, successful, basic responses are worth keeping.
-            if (res && res.ok && res.type === 'basic') {
+            // Only same-origin, successful, basic responses are worth keeping — and never
+            // a /vendor/ module that PRECACHE forgot. Runtime-caching an unpinned crypto
+            // file would take whatever the relay happened to serve on ONE load and pin it
+            // permanently, turning an omission from this file's list into a silent, durable
+            // compromise. Going to the network every time is no worse per load and leaves
+            // the mistake visible instead of frozen in.
+            const isUnpinnedVendor = url.pathname.startsWith('/vendor/');
+            if (res && res.ok && res.type === 'basic' && !isUnpinnedVendor) {
                 const copy = res.clone();
                 caches.open(CACHE_VERSION).then((c) => c.put(req, copy)).catch(() => {});
             }

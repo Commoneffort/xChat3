@@ -731,16 +731,21 @@ Current versions (verified against the files, 2026-08-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260804t` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20260805b` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
-| `xchat-calls.js` | `?v=20260804c` | `index.html` |
-| `xchat-pq-crypto.js` | `?v=20260804a` | **four** importers, must match |
+| `xchat-calls.js` | `?v=20260804a` | `index.html` |
+| `xchat-pq-crypto.js` | `?v=20260805a` | **four** importers, must match |
 | `xchat-pq-chain.js` | `?v=20260803g` | import inside `xchat.js` |
-| `xchat-archive.js` | `?v=20260803a` | import inside `xchat.js` |
-| `ipfs-upload.js` | `?v=20260803a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20260804e` | import inside `xchat.js` |
+| `xchat-archive.js` | `?v=20260805a` | import inside `xchat.js` |
+| `ipfs-upload.js` | `?v=20260805a` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20260805a` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260804t` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20260805b` | service worker precache |
+
+**Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
+import line in each of its four importers, so those files' OWN versions must be bumped too —
+otherwise a cached `xchat.js` keeps importing the previous crypto version and the mismatch
+loads two module instances. Verified against the files 2026-08-05.
 
 **Two things bite here, both observed:**
 - `xchat-pq-crypto.js` is imported by FOUR files (`xchat.js`, `xchat-archive.js`,
@@ -1908,6 +1913,160 @@ since synthetic identities have no mainnet anchor and it fails closed first (cor
 **Careful with `pkill -f "webapp/server.js"`** — it matches the pm2-managed production
 relay (and the invoking shell). Identify by PID/env first; kill only the test process.
 
+### Full-protocol security audit — five fixed defects (2026-08-05)
+
+Whole-protocol pass: on-chain program, relay, federation, crypto layer, client message
+handling, PWA pinning. Everything below was fixed and proven by running, not by reading
+a diff — each new test was confirmed to FAIL against the pre-fix source.
+
+**1. FIXED (High) — every per-IP limit was one global bucket behind the reverse proxy.**
+`getClientIp` read `req.socket.remoteAddress` unconditionally, correct only for a
+directly-exposed relay. The documented deployment is nginx → backend, so every request
+arrived from `127.0.0.1` and each "per-IP" limit applied **relay-wide**:
+- `WS_MAX_PER_IP = 20` → **20 concurrent WebSocket clients for the entire relay**; user 21
+  is closed with "Too many connections from this IP". A hard scaling ceiling.
+- `FAUCET_CLAIMS_PER_DAY = 3` → three claims per day for everyone combined. **This is the
+  real cause of the "faucet exhausted" incidents** previously attributed to one IP testing
+  heavily — it was never per-user.
+- `identityRateLimit` 20/min → relay-wide cap on registrations; any one client could
+  exhaust the API/RPC budget for all others.
+
+Fixed with `TRUSTED_PROXY_IPS` (default loopback): `X-Real-IP`/`X-Forwarded-For` are
+believed **only** when the peer is a configured proxy, so a directly-exposed relay still
+cannot be spoofed. `X-Forwarded-For` uses the **rightmost** hop — everything left of it is
+client-supplied and forgeable. A proxy that forwards nothing now logs a loud warning
+instead of silently degrading. nginx here was **also** missing `proxy_set_header X-Real-IP`
+entirely — the server fix alone changes nothing without it. README + relay.env.example
+updated; **any new relay deployment must set that header.**
+Verified live both ways: distinct `X-Real-IP` values now get separate budgets, and forged
+headers sent *through* nginx are overwritten by `$remote_addr` and collapse to one bucket.
+
+**2. FIXED (High) — the service worker pinned the app but not the crypto it claims to pin.**
+`sw.js` exists so a relay cannot substitute client code, and its own comment says pinning
+`@noble/*` means "a relay cannot swap the library that does the encryption." `PRECACHE`
+named six `@noble` files. The real transitive closure is **40 modules; 32 were unpinned** —
+including `ml-kem.js` (the key exchange), `ml-dsa.js` (the PQ signatures), `ciphers/aes.js`
+(message encryption) and `ciphers/webcrypto.js` (**randomBytes — every IV and every
+ephemeral key**), plus sha256/hmac/scrypt. Worse, the runtime-caching branch then pinned
+whatever the relay served on the first load, **permanently**. A hostile origin shipping a
+`webcrypto.js` with predictable `randomBytes` would have been frozen in and invisible.
+- `PRECACHE` is now the full closure, resolved through the importmap **including its
+  `scopes`** (that is why the `@noble-v2` files appear).
+- The fetch handler now refuses to runtime-cache any `/vendor/` path: an omission costs one
+  network fetch per load rather than becoming a durable compromise, and stays visible.
+- `agent/test-sw-precache.mjs` recomputes the closure and fails on any unpinned module, so
+  adding an import without updating the list breaks the suite. **Do not hand-edit entries.**
+
+**3. FIXED (High) — `__EDIT__:` let any peer rewrite any message, including your own.**
+An edit rewrites *stored* message text, and the rewritten text is never re-verified: the
+original message's signature covered the ORIGINAL content, and the edit's signature only
+proves who sent the edit. The single check was "same conversation." So a peer could rewrite
+messages **you** sent in your own history, and any Ark member could rewrite any other
+member's words — turning an end-to-end authenticated transcript into an attacker-editable
+one while the UI still presented it as authentic. Now only the AUTHOR may edit
+(`direction === 'received'`, plus an exact `senderContactId` match in a group), with
+type/length guards, and the edit is persisted (it was silently lost on reload before).
+
+**4. FIXED (Medium) — replay protection was exhaustible by strangers.**
+`POST /api/relay` is unauthenticated by design, so anyone who knows your contactId — i.e.
+everyone you have talked to — can push envelopes at you. `msg.id` was recorded in the
+bounded 5000-entry cache *before* anything proved the envelope was even encrypted to you,
+so a flood evicted the `mid:` entries providing inner replay protection. Recording now
+happens **after** the match-tag check, which cannot be produced without the KEM shared
+secret. Separately, `persistSeenId` capped only the persisted array while the in-memory Set
+grew unbounded, so the two drifted and a reload forgot ids the session still considered seen.
+
+**5. FIXED (Medium) — `vetPeerPqKey` conflated "not anchored" with "could not check".**
+Both fell through to TOFU, and `/api/rpc` is proxied by the relay being defended against —
+so it could answer the identity-anchor query honestly (satisfying the fail-closed
+`verifyContactKeysOnChain`) while erroring **only** on the PQ-signing PDA, then supply its
+own ML-DSA key. That key is write-once-pinned locally, so the real peer's genuine `sig2`
+stops verifying: persistent silent DoS against that contact plus permanent loss of the PQ
+guarantee. `lookupPqSigningAnchor` returns `{found:false}` for a genuinely absent PDA and
+**throws** on RPC failure, so the two are distinguishable — now refuses on failure, TOFU
+only on the definitive "not anchored yet".
+
+**New tests** (all fail against pre-fix source, which is the point):
+`agent/test-message-integrity.mjs` (19 — includes two working exploits: rewriting your own
+"pay 1 XNT" into "pay 1000 XNT", and one Ark member rewriting another's words),
+`agent/test-sw-precache.mjs` (18), `agent/test-client-ip.mjs` (17). Offline suite now
+**18 files**. All previously-passing suites still green.
+
+**Gotcha, cost real time:** a block-comment-stripping regex over `server.js` silently ate
+real code, because the file contains `'*/*'` as a MIME type and that `*/` terminated a
+bogus comment. The check "passed" by finding **zero** occurrences of what it was counting.
+Filter comment LINES; never regex-strip block comments over this file.
+
+**Reviewed and sound, no change needed:** hybrid Ed25519+ML-DSA verification and its
+anti-downgrade rule; WS challenge-response and its domain separation; the federation
+signing envelopes (`buildRelaySigningInput`/name-sync/announce) and `fetchRelayPubkey`'s
+chain-wins-over-TOFU rule; `proxyFetch`'s SSRF defence (DNS re-resolution + socket
+pinning); `escapeHtml`/`safeUrl`/`linkifyHtml`; call-signal `sigV2` (client and server hash
+the same bytes — verified, they only *look* different); Ark invite links; `routeEnvelope`
+as the single path shared by `/api/relay` and `/api/relay/batch`; roster-change
+authorisation; queue byte budgets.
+
+**Operational note, NOT changed (needs your decision):** this dev relay runs
+`REQUIRE_ONCHAIN_REGISTRATION: 'false'` (`ecosystem.config.cjs`) while being publicly
+reachable and listed in `KNOWN_RELAYS`. Any contactId can register keys here without an
+on-chain anchor. The documented consequence still applies: such identities register fine
+and look healthy, while **every peer silently refuses them** (`vetPeerPqKey` /
+`verifyContactKeysOnChain` fail closed). Flipping it to `true` is the correct production
+setting but would cut off whichever of the 130 stored identities never anchored — a data
+decision, not a code one.
+
+### OPEN: two unfixed defects in the on-chain anchor program (found 2026-08-04/05)
+
+Both verified against `programs/xchat_pq_v2/src/lib.rs` (the source IS in this repo — it was
+claimed twice that it wasn't). **Not fixed** — this is a live mainnet program and the change
+is not trivial; see the transaction-size finding below before anyone builds it.
+
+**1. No possession proof on either anchor instruction.** `anchor_pq_signing` (line 108) and
+`anchor_identity` (line 62) take `contact_id` and the key hash as plain caller-supplied
+arguments, and the ONLY signer is `wallet` — the disposable, faucet-funded fee payer, which
+is deliberately unrelated to the identity. Nothing ties the caller to the contactId. Combined
+with write-once (`require!(anchored_at == 0)`), **anyone can permanently anchor any hash under
+any not-yet-anchored contactId.** The existing doc comment reasons correctly about why
+rewrites must be refused, but the gap is the FIRST write, not rewrites.
+- **Today's severity: lockout/DoS.** `vetPeerPqKey()` verifies peer keys against the chain and
+  fails closed, so a front-run victim's real key mismatches and every peer refuses them.
+- **Post-quantum severity: full impersonation.** The squatter holds an ML-DSA key the chain
+  says is yours; once Ed25519 falls they forge `sig` and hold a genuine `sig2`.
+- **Exposure window is exactly "identity created but anchor failed"** — i.e. the drained-faucet
+  incident. Once legitimately anchored, write-once protects it. This is why keeping the faucet
+  payer funded is a security control, not just an availability one.
+
+**The fix proposed on 4 Aug does NOT fit in a transaction — measured, not assumed.** The idea
+was to pass both public keys and re-derive the identity PDA's `key_hash = SHA-256(mlKemPub ‖
+signPub)`. But **ML-KEM-768 public keys are 1184 bytes** and Solana's hard transaction limit is
+1232 bytes *total* (signature + header + account keys + blockhash + instruction data). With one
+signer and four accounts the overhead is ~236 bytes, leaving ~996 for instruction data. It is
+short by ~190 bytes before the Ed25519 precompile instruction is even added. Do not start here.
+
+**What does work — add `sign_pub` to `XChatIdentity`:** have `anchor_identity` store the
+32-byte Ed25519 `sign_pub` directly, then `anchor_pq_signing` takes the identity PDA as a
+read-only account, checks `identity.sign_pub`, and verifies an Ed25519 **precompile**
+instruction in the same transaction signing a domain-separated `contact_id ‖ ml_dsa_key_hash`.
+Instruction data ≈ 96 bytes. Fits comfortably.
+- **Only protects identities anchored AFTER the upgrade.** Existing `XChatIdentity` accounts
+  have no `sign_pub` and are write-once, so there is no retroactive path. Nothing can fix the
+  already-anchored set; that is a permanent property of having shipped write-once first.
+- `anchor_identity` itself **cannot** be given a possession proof: `contactId =
+  HKDF(signPrivKey, 'xchat-contact-id-v1')` is one-way, so no program can verify that a given
+  `sign_pub` corresponds to a given contactId. Making it verifiable would mean redefining
+  contactId (e.g. `SHA-256(signPub)`) and breaking every existing identity. First-come-
+  first-served on `anchor_identity` is therefore structural, not an oversight to fix.
+
+**2. No scheme-migration path.** `XChatPqKey` has a `scheme` byte but `anchor_pq_signing`
+hardcodes `PQ_SCHEME_ML_DSA_65` and the account is write-once with no update instruction — so
+if ML-DSA-65 is ever superseded, scheme 2 can never be anchored for an existing identity.
+**Do not make the account mutable** to fix this; that reintroduces defect 1's overwrite risk
+for every identity at once. Add a new instruction with a versioned PDA seed prefix
+(`b"xchat-pq-sign-v2"`) instead — each scheme keeps its own write-once account, the timestamps
+stay independently meaningful, and the newest anchored scheme wins.
+
+Upgrade authority is `FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` (moved 2026-08-03).
+
 ### Agent knowledge base, directives, and the right-hand agent panel (2026-08-04)
 
 Owner-editable specialisation for agents, plus the first UI surface dedicated to them.
@@ -2210,6 +2369,57 @@ carry data" — a bug in that program, not in this repo. Diagnose with:
 **Operational rule: keep the faucet payer funded.** With `REQUIRE_ONCHAIN_REGISTRATION=false`
 (the dev relay) an unanchored identity still registers with the relay, so the relay looks
 healthy while every peer silently refuses those users.
+
+### The on-chain faucet never worked — fixed and deployed 2026-08-05
+
+**244 logged failures, zero successes, from deployment (30 Mar) until this fix.** Every user
+ever funded got it from the relay's *direct fallback* — out of the operator's own wallet, at
+0.01 XNT each against a 2 XNT/day cap — while 10 XNT sat unused in the faucet pool. The
+fallback was so effective at masking the breakage that the faucet appeared merely
+"rate-limited" rather than categorically broken.
+
+Source: `/home/owlx1/agent_economy/user_faucet_economy/program` (a SEPARATE repo from QChat —
+program `stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2`, upgrade authority
+`DtZz8J1VHtVkAUBvKsh5oibb3wVeqn3B3EHR3unXnRkh` = `~/.config/solana/id.json`).
+
+**Root cause:** `claim_user_airdrop` created the User PDA with
+`system_instruction::create_account(&pool_key, …)` — naming the **faucet_pool PDA as payer**.
+The System Program refuses to move lamports out of an account carrying data
+(`Transfer: from must not carry data`), and the pool is a program-owned account holding
+`FaucetPool` state. This can never succeed; it is not a funding or config issue.
+
+**Fix:** `allocate` + `assign` signed by the user PDA's own seeds, then move rent by direct
+lamport mutation — the pattern the same instruction already used correctly for the claim
+payout. All guards untouched.
+
+**ORDERING IS LOAD-BEARING and cost a full test cycle to find.** Funding *before* the CPIs
+fails with `UnbalancedInstruction` ("sum of account balances before and after instruction do
+not match") — the runtime snapshots account state across a cross-program invocation, and an
+account whose lamports were mutated directly and is *then* handed to a CPI breaks that
+accounting. Allocate and assign FIRST, fund LAST. Allocating a zero-lamport account is fine:
+rent-exemption is only enforced at end of transaction.
+
+**Verification method worth reusing** — `solana-test-validator` with `--clone` of the REAL
+mainnet pool account and `--bpf-program` pointing at the candidate `.so`, running the same
+claim against **two** validators (baseline vs patched) so the fix is demonstrably what changed
+the outcome. Baseline reproduced the exact mainnet error; patched succeeded, created a
+correctly rent-exempt 160-byte PDA, still refused a double-claim (`AlreadyClaimed`, 6000), and
+still allowed a different wallet to claim. Then verified on mainnet: deployed bytecode hashed
+against the tested `.so` (`3630850b4b3624d9…`, match), and a real claim through the relay's
+own `/api/faucet/claim` returned an on-chain sig with the pool debited exactly 0.042004 XNT.
+- **Port collisions matter here.** The operator runs a mainnet validator on `localhost:8899`
+  AND its gossip on **8000** — `solana-test-validator` defaults to gossip 8000 and panics with
+  `Address already in use`. Use `--gossip-port`/`--dynamic-port-range` in the 18000s.
+- **Never `pkill -f` a validator pattern** — it matched and killed the invoking shell here
+  (exit 144), exactly as the warning elsewhere in this file predicts. Kill by PID resolved
+  from `pgrep -af solana-test-validator | grep "rpc-port <N>"`.
+- The build toolchain had drifted: `anchor build` selects platform-tools **v1.51** (cargo
+  1.84) which cannot parse a transitive `edition2024` dependency. Build with
+  `cargo-build-sbf --tools-version v1.53` (cargo 1.89) instead. Anchor also *uninstalled* the
+  working `1.89.0-sbpf-solana-v1.53` rustup toolchain on first run.
+
+**Claim amount is 0.04 XNT** (from pool state), 4x the old fallback — so a real signup now
+gets meaningfully more than before, and it comes from the pool rather than the relay operator.
 
 ### Ark invite links (2026-08-04)
 
@@ -2543,11 +2753,14 @@ outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.
 
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **358 checks**:
+Offline (no network, no relay) — **412 checks across 18 files**:
 
 | Suite | Checks | Covers |
 |---|---|---|
 | `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
+| `test-message-integrity.mjs` | 19 | `__EDIT__` authorship, replay-cache exhaustion, PQ-key fail-closed |
+| `test-sw-precache.mjs` | 18 | service worker pins the FULL module closure (regenerates it) |
+| `test-client-ip.mjs` | 17 | per-IP limits are per IP; forwarding headers unspoofable |
 | `test-mldsa.mjs` | 48 | ML-DSA-65 hybrid signing, groups, passphrase |
 | `test-policy-anchor.mjs` | 38 | trading policy, hold/confirm, anchor PDA parity |
 | `test-permissions.mjs` | 36 | spend permissions, fail-closed, injection refusal |

@@ -18,15 +18,15 @@ import {
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260804a';
+} from './xchat-pq-crypto.js?v=20260805a';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
          anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260803a';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260804e';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260805a';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260805a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804d';
 import {
     encryptAndUpload, fetchAndDecrypt,
@@ -34,7 +34,7 @@ import {
     encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
-} from './ipfs-upload.js?v=20260803a';
+} from './ipfs-upload.js?v=20260805a';
 import { edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
@@ -52,16 +52,21 @@ const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 // Privacy note: contactId@relay routing uses on-chain lookupHomeRelay() — this
 // list is only for displaying relay options in the settings UI.
 const KNOWN_RELAYS = [
-    // kryptark.com is DELIBERATELY NOT LISTED. It is a separate deployment running a
-    // ~4-month-old build with none of the post-quantum work, an /api/rpc that rejects the
-    // solana-client header (CORS), and no knowledge of identities registered here. Leaving
-    // it in this list meant performRelayFailover could silently relocate a working client
-    // onto it — where auth loops forever and contact lookup reports "no user found",
-    // because the identity simply does not exist in that relay's registry. Re-add only
-    // once it actually runs current code.
+    // kryptark.com was removed from this list while it ran a ~4-month-old build with none
+    // of the post-quantum work — failover onto it left clients in an auth loop, because
+    // identities registered against current code simply did not exist there. Re-added
+    // 2026-08-05: it now serves the same build as this file (verified by comparing the
+    // ?v= of the assets it returns), so the original reason no longer applies.
+    //
+    // Leaving it out had a cost that only showed up later: it was the ONLY entry, so every
+    // kryptark.com user had exactly one failover target — the dev relay — and no route
+    // back, since a relay absent from this list can never win a failover comparison. A
+    // single restart blip stranded them on someone else's box permanently.
+    //
     // Port 443 (nginx, valid cert) — NOT :12443, which serves the relay's self-signed
     // cert directly and fails every fetch with ERR_CERT_AUTHORITY_INVALID. nginx proxies
     // 443 -> 12443, so this is the same relay with a cert browsers actually accept.
+    { domain: 'kryptark.com',                   url: 'https://kryptark.com',                    name: 'Kryptark' },
     { domain: '193-34-212-186.sslip.io',        url: 'https://193-34-212-186.sslip.io',         name: 'xChat Dev Relay' },
 ];
 
@@ -1069,22 +1074,38 @@ async function vetPeerPqKey(contactId, keyB64) {
         console.warn('[PQ] Ignoring ML-DSA key with wrong length', raw.length, 'for', contactId.slice(0, 8));
         return null;
     }
+    // A LOOKUP FAILURE IS NOT A "NO COMMITMENT" ANSWER. These two outcomes used to share
+    // one catch block and both fell through to TOFU, which handed a hostile relay a
+    // one-line bypass: /api/rpc is proxied by that same relay, so it can answer the
+    // identity-anchor query honestly (satisfying verifyContactKeysOnChain, which fails
+    // closed) while erroring out only on the PQ-signing PDA — and then supply an ML-DSA
+    // key of its own. That key becomes write-once-pinned locally, so the real peer's
+    // genuine sig2 stops verifying from then on: a persistent, silent denial of service
+    // against that contact, and a permanent loss of the post-quantum guarantee.
+    //
+    // lookupPqSigningAnchor returns { found:false } for a PDA that genuinely does not
+    // exist and THROWS when the RPC call itself fails, so the two are distinguishable.
+    // Refuse on failure (matching verifyContactKeysOnChain); keep TOFU only for the
+    // definitive "not anchored yet" answer, which is the documented rollout allowance.
+    let chain;
     try {
         const web3v = await getWeb3();
-        const chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
-        if (chain.found) {
-            if (b64encode(mlDsaKeyHash(raw)) !== b64encode(chain.keyHash)) {
-                console.error('[PQ] REJECTED ML-DSA key for', contactId.slice(0, 8),
-                              '— does NOT match the on-chain commitment. Possible relay key substitution.');
-                return null;
-            }
-            console.log('[PQ] ML-DSA key VERIFIED on-chain for', contactId.slice(0, 8),
-                        '(anchored', new Date(chain.anchoredAt * 1000).toISOString() + ')');
-        } else {
-            console.log('[PQ] no on-chain commitment yet for', contactId.slice(0, 8), '— accepting TOFU');
-        }
+        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
     } catch (e) {
-        console.warn('[PQ] on-chain verification unavailable:', e.message, '— accepting TOFU');
+        console.error('[PQ] REFUSING ML-DSA key for', contactId.slice(0, 8),
+                      '— could not reach the blockchain to check its commitment:', e.message);
+        return null;
+    }
+    if (chain.found) {
+        if (b64encode(mlDsaKeyHash(raw)) !== b64encode(chain.keyHash)) {
+            console.error('[PQ] REJECTED ML-DSA key for', contactId.slice(0, 8),
+                          '— does NOT match the on-chain commitment. Possible relay key substitution.');
+            return null;
+        }
+        console.log('[PQ] ML-DSA key VERIFIED on-chain for', contactId.slice(0, 8),
+                    '(anchored', new Date(chain.anchoredAt * 1000).toISOString() + ')');
+    } else {
+        console.log('[PQ] no on-chain commitment yet for', contactId.slice(0, 8), '— accepting TOFU');
     }
     return keyB64;
 }
@@ -1983,8 +2004,15 @@ async function processIncomingMessage(msg) {
     // Validate msg.id format: UUID-like or base58/hex up to 128 chars
     if (!msg.id || typeof msg.id !== 'string' || msg.id.length > 128 || !/^[a-zA-Z0-9_\-]+$/.test(msg.id)) return null;
     if (state.seenMessageIds.has(msg.id)) return null;
-    state.seenMessageIds.add(msg.id);
-    persistSeenId(msg.id);
+    // NOTE: recording msg.id is deliberately deferred until after the match-tag check
+    // below. POST /api/relay is unauthenticated by design, so anyone who knows your
+    // contactId — i.e. everyone you have ever talked to — can push arbitrary envelopes at
+    // you. Recording the outer id here, before anything proves the envelope was even
+    // encrypted to you, let such a flood evict real entries from the 5000-entry cap,
+    // including the `mid:` records that provide inner replay protection. That is a
+    // remotely-triggerable way to re-open the replay window. The match tag cannot be
+    // produced without the KEM shared secret, so gating on it means only envelopes
+    // genuinely encapsulated to our public key can consume cache space.
 
     if (!state.pqIdentity) return null;
 
@@ -2004,6 +2032,11 @@ async function processIncomingMessage(msg) {
             console.log('[Process] match_tag mismatch for msg', msg.id);
             return null;
         }
+
+        // Proven encapsulated to our key — only now does this envelope get to occupy a
+        // slot in the bounded replay cache. See the note at the top of this function.
+        state.seenMessageIds.add(msg.id);
+        persistSeenId(msg.id);
 
         let payload;
         try {
@@ -2323,10 +2356,35 @@ async function processIncomingMessage(msg) {
         if (content.startsWith('__EDIT__:')) {
             try {
                 const { id: targetId, content: newContent } = JSON.parse(content.slice(9));
-                // Only allow edits of messages in this specific conversation (not cross-conversation)
+                // A non-string here would be written straight into stored history; the cap
+                // is generous (file cards are JSON and can be long) but bounded.
+                if (typeof newContent !== 'string' || newContent.length > 100000) return null;
+                // Scoped to this conversation — but that was the ONLY check, and it is not
+                // enough. An edit rewrites stored message text, and the rewritten text is
+                // never re-verified against anything: the original message's signature
+                // covered the ORIGINAL content, and this control message's signature only
+                // proves who sent the edit, not that they wrote what is being edited. So
+                // any peer could rewrite ANY message in the thread — including the ones YOU
+                // sent, in your own history — and inside an Ark any member could rewrite
+                // any other member's words. That silently turns an end-to-end authenticated
+                // transcript into an attacker-editable one, which is worse than having no
+                // edit feature at all, because the UI still presents it as authentic.
+                //
+                // Only the AUTHOR may edit their own message. In a 1:1 thread every
+                // 'received' message came from this contact. In a group, messages carry the
+                // true sender in senderContactId, so require an exact match there.
                 const msgs = state.messages.get(contactAddress) || [];
                 const m = msgs.find(m => m.id === targetId);
-                if (m) { m.content = newContent; m.text = newContent; m.edited = true; }
+                if (!m) return null;
+                const isAuthor = m.direction === 'received'
+                    && (!isGroupMsg || m.senderContactId === senderContactId);
+                if (!isAuthor) {
+                    console.warn('[Process] Refused edit of a message', senderContactId?.slice(0, 8),
+                                 'did not author — possible transcript-tampering attempt');
+                    return null;
+                }
+                m.content = newContent; m.text = newContent; m.edited = true;
+                persistMessages(contactAddress);
                 if (state.activeChat === contactAddress) renderMessages();
             } catch (_) {}
             return null;
@@ -3471,11 +3529,23 @@ function loadSeenIds() {
     const arr = lsGet(seenIdsKey(), []);
     return new Set(arr);
 }
+const SEEN_IDS_MAX = 5000;
 function persistSeenId(id) {
     if (!state.wallet) return;
-    const arr = [...state.seenMessageIds];
-    // Cap at 5000 to bound storage; keep newest (larger cap shrinks replay window)
-    lsSet(seenIdsKey(), arr.length > 5000 ? arr.slice(-5000) : arr);
+    // Trim the in-memory Set too, not just the persisted copy. Previously only the
+    // written array was capped, so the Set itself grew without bound for the life of the
+    // tab while the two drifted apart — a reload silently forgot ids the running session
+    // still considered seen. Set preserves insertion order, so dropping from the front
+    // discards the oldest, matching the slice(-N) semantics this always intended.
+    if (state.seenMessageIds.size > SEEN_IDS_MAX) {
+        const overflow = state.seenMessageIds.size - SEEN_IDS_MAX;
+        let i = 0;
+        for (const k of state.seenMessageIds) {
+            if (i++ >= overflow) break;
+            state.seenMessageIds.delete(k);
+        }
+    }
+    lsSet(seenIdsKey(), [...state.seenMessageIds]);
 }
 
 /**

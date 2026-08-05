@@ -31,7 +31,7 @@ import {
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260804a';
+} from './xchat-pq-crypto.js?v=20260805a';
 import {
     storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor,

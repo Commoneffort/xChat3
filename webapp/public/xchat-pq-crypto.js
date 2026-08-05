@@ -463,6 +463,27 @@ export function verifyContent(signPubKey, sigB64, content, timestamp, recipientS
 }
 
 function buildSignDigest(content, timestamp, recipientStealthId) {
+    // HARD TYPE CHECK — this is the recipient/group binding, and losing it silently is
+    // the worst failure this file could have.
+    //
+    // `buf.set(x, off)` accepts any array-like. A base58 STRING is array-like, so passing
+    // one does not throw: each character coerces to NaN -> 0, the 32-byte binding slot
+    // stays zeroed, and every signature becomes bound to nobody. Two messages to different
+    // recipients would then produce identical digests, making a signature captured for one
+    // recipient replayable at another — with sign and verify agreeing perfectly, so no
+    // test that only checks "correct input verifies" would ever notice.
+    //
+    // All six current call sites correctly pass Uint8Array(32) (b58decode(...) or
+    // identity.contactId, which deriveIdentity returns as bytes and session-restore
+    // b64decodes back to bytes). This guard exists so a future refactor that passes
+    // `contactIdB58` instead fails loudly and immediately rather than quietly disabling
+    // the binding for everyone.
+    if (!(recipientStealthId instanceof Uint8Array) || recipientStealthId.length !== 32) {
+        throw new TypeError(
+            'buildSignDigest: bindId must be a 32-byte Uint8Array (recipient contactId or ' +
+            `groupId), got ${recipientStealthId instanceof Uint8Array
+                ? `Uint8Array(${recipientStealthId.length})` : typeof recipientStealthId}`);
+    }
     const cb  = enc(content);
     const ts  = new Uint8Array(8);
     new DataView(ts.buffer).setBigUint64(0, BigInt(timestamp), false);

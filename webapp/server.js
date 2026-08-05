@@ -1315,7 +1315,16 @@ app.use((req, res, next) => {
         res.header('Access-Control-Allow-Origin', origin);
     }
     res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime');
+    // `solana-client` is sent by @solana/web3.js on EVERY RPC request. Omitting it here
+    // does not fail loudly — the browser's preflight simply rejects the request before it
+    // is ever sent, so /api/rpc silently stops working the moment a client's relay is not
+    // its own origin (relay failover, a PWA installed from one origin talking to another).
+    // Same-origin requests skip preflight entirely, which is why this stayed invisible.
+    // Every on-chain action goes through that proxy — identity anchoring, balance reads,
+    // payments, archive anchoring — so the failure looks like "the chain is broken", not
+    // like a CORS problem. The origin allow-list above is what actually restricts access;
+    // permitting a benign informational header costs nothing.
+    res.header('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime, solana-client');
     if (req.method === 'OPTIONS') return res.sendStatus(200);
     next();
 });
@@ -2428,7 +2437,9 @@ function faucetRateLimit(ip) {
 app.post('/api/faucet/claim', async (req, res) => {
     if (!faucetPayerKeypair) return res.status(503).json({ error: 'Faucet not configured on this relay' });
 
-    const ip = req.socket.remoteAddress;
+    // getClientIp, not req.socket.remoteAddress — behind a reverse proxy the latter is
+    // always the proxy, which made FAUCET_CLAIMS_PER_DAY a relay-wide budget of 3.
+    const ip = getClientIp(req);
     if (!faucetRateLimit(ip)) return res.status(429).json({ error: 'Too many requests — try again tomorrow' });
 
     const { faucetTx: faucetTxB64 } = req.body || {};
@@ -2715,10 +2726,67 @@ setInterval(() => {
     for (const [ip, e] of faucetRateMap)   if (e.date !== today) faucetRateMap.delete(ip);
 }, 60_000);
 
+// ── Real client IP behind a reverse proxy ─────────────────────────────────────
+//
+// X-Forwarded-For is attacker-controlled and must never be trusted blindly. But the
+// opposite — reading req.socket.remoteAddress unconditionally — is just as broken the
+// moment the relay sits behind nginx/Caddy, which is the documented deployment: every
+// request then arrives from 127.0.0.1, so EVERY "per-IP" limit in this file silently
+// becomes ONE GLOBAL BUCKET shared by all users. Concretely, with the previous code:
+//   - WS_MAX_PER_IP = 20 capped the relay at 20 concurrent WebSocket clients TOTAL;
+//     user 21 was closed with "Too many connections from this IP".
+//   - FAUCET_CLAIMS_PER_DAY = 3 meant three faucet claims per day for the whole relay,
+//     not per user — which is exactly the "faucet exhausted" symptom seen in production.
+//   - identityRateLimit (20/min) capped new registrations relay-wide.
+//   - Any single client could exhaust apiRateLimit/rpcProxyRateLimit for everyone else.
+//
+// The safe middle ground is to trust forwarding headers ONLY from a proxy we know is
+// ours. Default: loopback. A relay exposed directly to the internet never sees a
+// loopback peer address, so nothing changes for it and nothing can be spoofed; a relay
+// behind a local reverse proxy gets real per-client limits back. Set TRUSTED_PROXY_IPS
+// (comma-separated) if the proxy is on another host, or to an empty string to disable
+// header trust entirely.
+const TRUSTED_PROXY_IPS = new Set(
+    (process.env.TRUSTED_PROXY_IPS ?? '127.0.0.1,::1')
+        .split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+);
+
+// Compare addresses in a canonical form so ::ffff:127.0.0.1 matches 127.0.0.1 and an
+// IPv6 zone id (fe80::1%eth0) doesn't defeat the comparison.
+function canonIp(ip) {
+    if (typeof ip !== 'string') return '';
+    let a = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+    const m = a.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    return m ? m[1] : a;
+}
+
+let _warnedNoProxyHeader = false;
 function getClientIp(req) {
-    // Do NOT trust X-Forwarded-For — it can be forged to bypass rate limits.
-    // Use the direct socket address only.
-    return req.socket.remoteAddress || 'unknown';
+    const direct = req.socket.remoteAddress || 'unknown';
+    if (!TRUSTED_PROXY_IPS.has(canonIp(direct))) return direct;
+
+    // The peer IS our proxy, so its forwarding headers are the only source of the real
+    // client address. X-Real-IP is a single value the proxy sets itself. For
+    // X-Forwarded-For take the RIGHTMOST entry: everything to its left was supplied by
+    // the client and is forgeable; the last hop is the one our own proxy appended.
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) return canonIp(realIp);
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+        const hops = xff.split(',').map(s => s.trim()).filter(Boolean);
+        if (hops.length) return canonIp(hops[hops.length - 1]);
+    }
+    // Behind a proxy that forwards NOTHING — every client looks identical and all
+    // per-IP limits degrade to global ones. Say so loudly once; it is a real
+    // availability bug, not a cosmetic one.
+    if (!_warnedNoProxyHeader) {
+        _warnedNoProxyHeader = true;
+        console.warn('[SECURITY] Requests arrive from a trusted proxy but carry no X-Real-IP / ' +
+            'X-Forwarded-For header. Every client is being counted as one IP, so per-IP rate ' +
+            'limits and WS_MAX_PER_IP apply relay-wide. Add `proxy_set_header X-Real-IP ' +
+            '$remote_addr;` to your reverse-proxy config.');
+    }
+    return direct;
 }
 
 // ─── Federation helpers ────────────────────────────────────────────────────────
@@ -5882,8 +5950,10 @@ function attachWss(server) {
             return;
         }
 
-        // Per-IP connection limit
-        const ip    = req.socket.remoteAddress || 'unknown';
+        // Per-IP connection limit. MUST use getClientIp: behind a reverse proxy every
+        // upgrade request comes from the proxy's own address, so this cap applied to the
+        // whole relay at once and hard-limited it to WS_MAX_PER_IP concurrent users.
+        const ip    = getClientIp(req);
         const count = (wsConnectionsByIp.get(ip) || 0) + 1;
         if (count > WS_MAX_PER_IP) {
             ws.close(1008, 'Too many connections from this IP');

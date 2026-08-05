@@ -286,6 +286,17 @@ If your relay runs on a backend port but is served publicly through a proxy, you
 
 2. **Proxy both `/api/` AND `/.well-known/` to the relay.** Proxying only `/.well-known/` is not enough — federation key lookups use `/api/identity/contact/...` and cross-relay messaging uses `/api/relay/inbound`. Leaving `/api/` unproxied will break federation.
 
+3. **Forward the real client IP with `X-Real-IP`.** This is not optional. The relay applies
+   every rate limit — and `WS_MAX_PER_IP` — per client address. Without this header every
+   request looks like it came from the proxy, so those limits silently become *relay-wide*:
+   the relay accepts at most 20 concurrent WebSocket clients in total, the faucet allows 3
+   claims per day for everybody combined, and any single user can exhaust the API budget for
+   all the others.
+
+   The relay only reads `X-Real-IP` / `X-Forwarded-For` when the connection comes from an
+   address in `TRUSTED_PROXY_IPS` (default: loopback), so a directly-exposed relay still
+   cannot be spoofed. Set `TRUSTED_PROXY_IPS` if your proxy is on a different host.
+
 > **Note:** The relay does NOT trust `X-Forwarded-Host`. Do not set it — it has no effect and could be attacker-controlled. Set `PUBLIC_URL` in `relay.env` instead.
 
 **nginx:**
@@ -295,6 +306,8 @@ location /api/ {
     proxy_pass https://127.0.0.1:9443;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP         $remote_addr;   # required — see note 3 above
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
     proxy_ssl_verify off;  # relay uses self-signed cert internally
 }
 
@@ -302,6 +315,7 @@ location /.well-known/ {
     proxy_pass https://127.0.0.1:9443;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP         $remote_addr;
     proxy_ssl_verify off;
 }
 
@@ -310,6 +324,7 @@ location /ws {
     proxy_http_version 1.1;
     proxy_set_header Upgrade    $http_upgrade;
     proxy_set_header Connection "upgrade";
+    proxy_set_header X-Real-IP  $remote_addr;   # WS_MAX_PER_IP depends on this
     proxy_ssl_verify off;
 }
 ```
