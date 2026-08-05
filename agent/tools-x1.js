@@ -287,7 +287,16 @@ export function buildX1Tools({ apiBase, insecure = false, walletSeed, allowSigni
                         if (pc.needsConfirmation) {
                             // Held for later confirmation, not failed — release now; the
                             // eventual agent_confirm_action re-dispatch reserves fresh.
+                            // Clearing `reserved` is load-bearing, not tidiness: the
+                            // ctx.scheduled branch below throws from inside this try, and the
+                            // catch releases again on `reserved`. Releasing twice subtracts
+                            // the amount from the member's daily counter twice, handing back
+                            // budget that was never spent. Currently unreachable (schedules
+                            // are owner-only and releaseSpend is a no-op for the owner), but
+                            // it becomes a budget-evasion primitive the moment a non-owner
+                            // can trigger a scheduled run.
                             if (reserved) permissions.releaseSpend(ctx.senderContactId, amt);
+                            reserved = false;
                             if (ctx.scheduled) throw new Error(`policy requires owner confirmation above ${policy.policy?.confirmAboveXnt} XNT — scheduled runs cannot be confirmed interactively; lower the per-run amount or raise the threshold`);
                             return policy.hold({ tool: 'x1_send_xnt', args: { to, amount: amt }, xntValue: amt, requestedBy: ctx.senderContactId });
                         }

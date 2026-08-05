@@ -432,7 +432,16 @@ export function buildXdexTools({ apiBase, insecure = false, walletSeed, allowSig
                     }
                 }
                 }
-                const releaseIfReserved = () => { if (reserved) permissions.releaseSpend(ctx.senderContactId, xntValue); };
+                // Idempotent by design: it clears `reserved` after releasing. Several paths
+                // below release and then throw, and a future refactor that puts one of those
+                // throws inside a catch which also releases would silently hand the member
+                // back budget they never spent. Making a double call a no-op removes that
+                // whole failure mode rather than relying on the control flow staying put.
+                const releaseIfReserved = () => {
+                    if (!reserved) return;
+                    reserved = false;
+                    permissions.releaseSpend(ctx.senderContactId, xntValue);
+                };
 
                 let slip = Math.min(Math.max(1, Number(slippageBps) | 0), 1000);
                 let impactCap = Math.min(Math.max(10, Number(maxPriceImpactBps) | 0), 3000);
@@ -633,7 +642,12 @@ export function buildXdexTools({ apiBase, insecure = false, walletSeed, allowSig
                 } else if (midXnt > maxXntPerTx) {
                     throw new Error(`swap refused: cap ${maxXntPerTx} XNT (no permission layer configured)`);
                 }
-                const releaseIfReserved = () => { if (reserved) permissions.releaseSpend(ctx.senderContactId, midXnt); };
+                // Idempotent, same reasoning as the single-swap helper above.
+                const releaseIfReserved = () => {
+                    if (!reserved) return;
+                    reserved = false;
+                    permissions.releaseSpend(ctx.senderContactId, midXnt);
+                };
                 let slip = Math.min(Math.max(1, Number(slippageBps) | 0), 1000);
                 let impactCap = Math.min(Math.max(10, Number(maxPriceImpactBps) | 0), 3000);
                 if (policy) {

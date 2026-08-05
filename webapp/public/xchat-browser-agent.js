@@ -1798,7 +1798,12 @@ export class BrowserAgent {
                 throw new Error(`XNT value ${xntValue} exceeds the agent's global cap of ${maxPerTx} XNT/tx`);
             }
         }
-        const releaseIfReserved = () => { if (reserved) this.permissions.releaseSpend(ctx.senderContactId, xntValue); };
+        // Idempotent, same reasoning as the transfer path — a second call must be a no-op.
+        const releaseIfReserved = () => {
+            if (!reserved) return;
+            reserved = false;
+            this.permissions.releaseSpend(ctx.senderContactId, xntValue);
+        };
         let slip = Math.min(Math.max(1, Number(input.slippageBps ?? 100) | 0), 1000);
         let impactCap = Math.min(Math.max(10, Number(input.maxPriceImpactBps ?? 500) | 0), 3000);
         // Owner-set policy binds everyone (owner included). Route legs skip it —
@@ -2168,7 +2173,15 @@ export class BrowserAgent {
                 // comment in BrowserAgentPermissions above.
                 const check = this.permissions.reserveSpend(ctx.senderContactId, amt);
                 if (!check.allowed) throw new Error(`spend refused: ${check.reason}`);
-                const releaseIfReserved = () => this.permissions.releaseSpend(ctx.senderContactId, amt);
+                // Idempotent, matching the Node runtime: several paths below release and then
+                // throw or return, and an unguarded helper hands back budget twice the moment
+                // one of those throws lands inside a catch that also releases.
+                let reserved = true;
+                const releaseIfReserved = () => {
+                    if (!reserved) return;
+                    reserved = false;
+                    this.permissions.releaseSpend(ctx.senderContactId, amt);
+                };
                 const maxPerTx = Number(this.config.maxXntPerTx || 1);
                 if (!this.permissions.isOwner(ctx.senderContactId) && amt > maxPerTx) {
                     releaseIfReserved();
@@ -2248,7 +2261,12 @@ export class BrowserAgent {
                         throw new Error(`XNT value ${midXnt} exceeds the agent's global cap of ${maxPerTx} XNT/tx`);
                     }
                 }
-                const releaseIfReserved = () => { if (reserved) this.permissions.releaseSpend(ctx.senderContactId, midXnt); };
+                // Idempotent, same reasoning as the other two release helpers.
+                const releaseIfReserved = () => {
+                    if (!reserved) return;
+                    reserved = false;
+                    this.permissions.releaseSpend(ctx.senderContactId, midXnt);
+                };
                 let slip = Math.min(Math.max(1, Number(input.slippageBps ?? 100) | 0), 1000);
                 let impactCap = Math.min(Math.max(10, Number(input.maxPriceImpactBps ?? 500) | 0), 3000);
                 {

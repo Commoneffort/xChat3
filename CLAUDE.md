@@ -2030,7 +2030,99 @@ Verified live: a **correctly signed** but unanchored synthetic identity now gets
 connected clients reconnected normally — WS auth only requires the identity to exist in
 `identityMap`, so existing sessions are not interrupted by the flip.
 
-### OPEN: two unfixed defects in the on-chain anchor program (found 2026-08-04/05)
+### FIXED: the on-chain possession proof + payments/agent pass (2026-08-05)
+
+Closes BOTH defects listed as OPEN below, and adds a line-by-line pass over the payments
+path and the agent spending chain. Everything verified by running.
+
+**On-chain: `anchor_sign_key` + `anchor_pq_signing_v2`.** Purely additive — no existing
+instruction, account layout or client call changes shape, which is deliberate: this program
+is live on mainnet with real anchored accounts.
+- `anchor_sign_key(contact_id, sign_pub)` — write-once PDA `["xchat-sign-v1", contact_id]`,
+  requiring an Ed25519 **precompile** proof of possession of `sign_pub`. This is the
+  authoritative "which key owns this contactId" record the program previously lacked.
+- `anchor_pq_signing_v2(contact_id, ml_dsa_key_hash)` — write-once PDA
+  `["xchat-pq-sign-v2", contact_id]`, requiring a precompile signature by the BOUND key over
+  that exact pair. A squatter cannot produce it. The versioned seed also fixes the
+  scheme-migration defect: each generation gets its own write-once account, so the account
+  never has to become mutable (which would reintroduce the overwrite risk for everyone).
+- **Why not widen `XChatIdentity`**: already-anchored 81-byte accounts would stop
+  deserializing, and adding an argument to `anchor_identity` breaks every un-updated client.
+- **Why not re-derive `key_hash` on chain** (the obvious fix): ML-KEM-768 public keys are
+  1184 bytes against a 1232-byte transaction limit — short by ~190 bytes before the
+  precompile instruction is even added. Measured, not assumed. Do not start there.
+- **Still not fixed, and cannot be**: first-come-first-served on an *unclaimed* contactId.
+  `contactId = HKDF(signPrivKey, …)` is one-way, so no program can verify a sign_pub
+  corresponds to a contactId. What v2 guarantees is that once bound, only the key holder can
+  ever anchor that contactId's PQ commitment — closing the gap between "the real owner
+  registered" and "an attacker stole the slot afterwards".
+
+**THE READER RULE IS WHAT MAKES IT WORK.** All three runtimes (browser, Node agent, relay)
+prefer v2 and **refuse to fall back to v1 once a binding exists** — otherwise an attacker
+who cannot write v2 simply squats the unauthenticated v1 account and is believed anyway.
+Identities with no binding still resolve via v1 unchanged. `lookupPqSigningAnchor` returns
+`version` and `downgradeRefused` so the refusal is observable rather than silent.
+
+**Verification** (`agent/test-anchor-possession.mjs`, 31 checks, needs a validator):
+the squat is refused, the real owner still succeeds, the SAME squat is **reproduced as
+succeeding against v1**, cross-purpose signature replay between the two domains fails, every
+pre-existing instruction still works with an identical 81-byte layout, and the shipped
+client functions are exercised end to end. `test-pq-anchor-parity.mjs` (16) asserts both new
+PDAs and both domain prefixes agree across all four implementations — a prefix typo does not
+throw, it derives an address that never exists, reads as "no commitment", and silently turns
+the anti-downgrade rule off.
+
+Build with `cargo build-sbf --tools-version v1.53` (plain `anchor build` picks v1.51, which
+cannot parse a transitive `edition2024` dep). Test validator: use `--rpc-port 18899
+--gossip-port 18001 --dynamic-port-range 18010-18100` — the operator's mainnet validator
+holds 8899 AND gossip 8000, and the default collides.
+
+**NOT DEPLOYED.** Upgrade authority is `FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` =
+`~/.config/solana/kryptark-pq.json`. Deploy is a separate, authorised step:
+`anchor deploy --provider.cluster https://rpc.mainnet.x1.xyz --provider.wallet ~/.config/solana/kryptark-pq.json`
+
+**Payments — FIXED (Medium): a payment card vouched for an unverified claim.**
+`__PAYMENT_CONFIRM__:` is an ordinary chat message; its signature proves who SENT it and
+nothing about whether the payment happened. Every field is sender-chosen, so the card
+rendered "Payment Received — 1000 XNT" for a transfer that never occurred — in exactly the
+situations payments matter (trading, settling up). Now `paymentVerifyState` looks the
+transaction up and confirms the stealth address really gained at least the stated amount
+before the card says "Received"; until then it reads "unconfirmed" with a warning.
+- A **balance** check would have been wrong: sweeping the stealth address (the intended end
+  state) empties it, so every genuinely claimed payment would start reading as forged.
+  Already-claimed short-circuits to verified — we moved those funds ourselves.
+- Failing verification is NOT proof of fraud (RPC down, not yet propagated), so it never
+  says "fake".
+- Cache is set to `pending` BEFORE the async call, or the re-render re-enters it forever.
+
+**Payments — FIXED (Low): the send path had no amount guard.** The request-pay path already
+refused amounts past `Number.MAX_SAFE_INTEGER`; `sendDirectXNT` did a bare
+`Math.round(amountXnt * 1e9)`. `parseFloat('Infinity')` passes a `> 0` check, and past
+~9,007,199 XNT the lamport count leaves the exact-integer range, so the amount transferred
+stops matching the amount displayed. Both paths now go through `xntToLamports`.
+- **Reviewed and sound**: the claim path derives the stealth key from the recipient's OWN
+  identity key, refuses a mismatched `stealthAddress`, sweeps only the real on-chain balance
+  (never `conf.amount`) and only to `state.wallet` — it cannot be redirected. The explorer
+  URL is already `safeUrl`-filtered, so `javascript:` is blocked.
+
+**Agent runtime — FIXED (Low, latent): double-release of a spend reservation.**
+`reserveSpend` reserves against the daily budget before signing and `releaseSpend` rolls it
+back — correct only if it happens exactly once. In `tools-x1.js` the confirm-above-threshold
+path released and then threw from inside a try whose catch released **again** on the same
+still-true `reserved` flag, handing back budget never spent. Unreachable today (schedules
+are owner-only, and `releaseSpend` is a no-op for the owner) but a budget-evasion primitive
+the moment a non-owner can trigger a scheduled run. The flag is now cleared on release, and
+every `releaseIfReserved` helper in both runtimes is idempotent — the test found a **third**
+one in the browser agent that manual inspection had missed.
+- **Reviewed and sound**: the enforcement chain is correct — `assertNoWebTaint` fires FIRST,
+  then `reserveSpend` against the Ed25519-verified `ctx.senderContactId` (never the model's
+  claim), then policy, then signing; `recordSpend` is ledger-only and does not double-count.
+  Fails closed on an unknown sender, an undefined sender, and a missing owner.
+
+**New tests**: `test-anchor-possession.mjs` (31, validator — skips loudly without one),
+`test-payment-integrity.mjs` (29), `test-spend-accounting.mjs` (18). Suite now 21 files.
+
+### FIXED (see above) — the two defects that were open here (2026-08-04/05)
 
 Both verified against `programs/xchat_pq_v2/src/lib.rs` (the source IS in this repo — it was
 claimed twice that it wasn't). **Not fixed** — this is a live mainnet program and the change
@@ -2768,11 +2860,14 @@ outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.
 
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **412 checks across 18 files**:
+Offline (no network, no relay) — **490 checks across 21 files**:
 
 | Suite | Checks | Covers |
 |---|---|---|
 | `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
+| `test-anchor-possession.mjs` | 31 | on-chain possession proof (needs a validator; skips without) |
+| `test-payment-integrity.mjs` | 29 | payment cards verified on-chain; amount guards |
+| `test-spend-accounting.mjs` | 18 | spend reservation/release is idempotent |
 | `test-message-integrity.mjs` | 19 | `__EDIT__` authorship, replay-cache exhaustion, PQ-key fail-closed |
 | `test-sw-precache.mjs` | 18 | service worker pins the FULL module closure (regenerates it) |
 | `test-client-ip.mjs` | 17 | per-IP limits are per IP; forwarding headers unspoofable |

@@ -3911,6 +3911,64 @@ function reactionsStorageKey() {
  * Receipt fields are in deterministic order for stable JSON signing.
  * No-op if pqIdentity is unavailable.
  */
+// ── Incoming payment verification ─────────────────────────────────────────────
+//
+// A `__PAYMENT_CONFIRM__:` message is an ordinary chat message. Its signature proves WHO
+// sent it — it proves nothing about whether the payment described actually happened. Every
+// field (amount, txSignature, stealthAddress) is chosen by the sender, so a card rendered
+// straight from it will state "Payment Received — 1000 XNT" for a transfer that never
+// occurred. In the situations payments matter at all — trading, settling up, anything where
+// one side acts on the other having paid — that is a claim the recipient's own client
+// should not be making on an attacker's behalf.
+//
+// So the card only says "Received" once the chain agrees. Verification looks up the
+// transaction and confirms the stealth address really gained at least the stated amount.
+// A balance check would be wrong here: sweeping the stealth address (the normal, intended
+// end state) empties it, which would make every genuinely claimed payment start reading as
+// forged.
+//
+// Failing verification is NOT proof of fraud — the RPC may be unreachable, or the
+// transaction may not have propagated yet — so an unverified card reads as "unconfirmed",
+// never as "fake". Only a positive on-chain match promotes it.
+const _payVerifyCache = new Map();   // txSignature -> 'pending' | 'ok' | 'unconfirmed'
+
+function paymentVerifyState(conf) {
+    if (!conf?.txSignature || conf.txSignature === 'pending') return 'unconfirmed';
+    // A payment we already swept was necessarily real — we moved the funds ourselves.
+    if (state.claimedStealthTxs.has(conf.txSignature)) return 'ok';
+    const cached = _payVerifyCache.get(conf.txSignature);
+    if (cached) return cached;
+    _payVerifyCache.set(conf.txSignature, 'pending');   // set BEFORE the async call, so a
+    verifyIncomingPayment(conf);                        // re-render cannot re-enter it
+    return 'pending';
+}
+
+async function verifyIncomingPayment(conf) {
+    let verdict = 'unconfirmed';
+    try {
+        const web3 = await getWeb3();
+        const conn = new web3.Connection(X1_MAINNET_RPC, 'confirmed');
+        const tx = await conn.getTransaction(conf.txSignature, {
+            maxSupportedTransactionVersion: 0, commitment: 'confirmed',
+        });
+        if (tx && !tx.meta?.err && conf.stealthAddress) {
+            const msg = tx.transaction.message;
+            const keys = msg.getAccountKeys
+                ? msg.getAccountKeys().staticAccountKeys
+                : msg.accountKeys;
+            const idx = keys.findIndex(k => k.toBase58() === conf.stealthAddress);
+            if (idx >= 0) {
+                const gained = BigInt(tx.meta.postBalances[idx]) - BigInt(tx.meta.preBalances[idx]);
+                // >= rather than ===: the stealth address is fresh, but a sender paying
+                // more than stated is not a reason to call a real payment fake.
+                if (gained >= BigInt(conf.amount)) verdict = 'ok';
+            }
+        }
+    } catch (_) { /* leave as unconfirmed — see the note above on why that is not "fake" */ }
+    _payVerifyCache.set(conf.txSignature, verdict);
+    renderMessages();
+}
+
 function attachPaymentReceipt(conf) {
     if (!state.pqIdentity || !conf.txSignature || conf.txSignature === 'pending') return;
     try {
@@ -4187,7 +4245,18 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
             const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
             const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
-            const label = isSent ? 'Payment Sent' : 'Payment Received';
+            // Only OUR OWN sent-payment card is self-evidently true; an incoming one is the
+            // counterparty's unverified claim until the chain confirms it (see
+            // paymentVerifyState). Saying "Received" before then would make this client
+            // vouch for an attacker's assertion.
+            const vstate = isSent ? 'ok' : paymentVerifyState(conf);
+            const label = isSent ? 'Payment Sent'
+                : vstate === 'ok'      ? 'Payment Received'
+                : vstate === 'pending' ? 'Payment Received · checking…'
+                                       : 'Payment claimed · unconfirmed';
+            const unverifiedNote = (!isSent && vstate === 'unconfirmed')
+                ? `<div style="font-size:12px;color:#f0b429;margin-top:4px;line-height:1.4;">Not found on-chain yet. Do not treat this as paid until it confirms.</div>`
+                : '';
             const memoLine = conf.memo ? `<div style="${PAY_MEMO}">${escapeHtml(conf.memo)}</div>` : '';
             const paidLine = `<div style="font-size:13px;color:rgba(255,255,255,0.55);margin-top:2px;">Paid ${new Date(conf.paidAt).toLocaleString()}</div>`;
             const confB64 = btoa(JSON.stringify(conf));
@@ -4221,6 +4290,7 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
         <div style="position:absolute;top:0;left:0;right:0;height:1px;background:linear-gradient(90deg,transparent,${shimmerColor},transparent);"></div>
         <div style="${hdr}">${label}</div>
         <div style="${PAY_AMOUNT}">${xnt}</div>
+        ${unverifiedNote}
         ${memoLine}
         ${paidLine}
         ${claimBtn}
@@ -5929,6 +5999,18 @@ async function confirmWithPolling(connection, signature, { timeout = 120000, int
     throw new Error(`Transaction not confirmed after ${timeout/1000}s. TX: ${signature}`);
 }
 
+/** Convert a user-entered XNT amount to lamports, refusing anything that cannot be
+ *  represented exactly. parseFloat happily yields Infinity or a value whose ×1e9 exceeds
+ *  Number.MAX_SAFE_INTEGER, at which point the number actually transferred stops matching
+ *  the number displayed. The request-payment path already refused oversized amounts; the
+ *  direct-send path did not, so the same guard belongs here. */
+function xntToLamports(amountXnt) {
+    if (!Number.isFinite(amountXnt) || amountXnt <= 0) return null;
+    const lamports = Math.round(amountXnt * 1_000_000_000);
+    if (!Number.isSafeInteger(lamports) || lamports <= 0) return null;
+    return lamports;
+}
+
 async function sendDirectXNT(recipientAddress, amountXnt, memo) {
     try {
         if (!state.wallet || (!state.walletProvider && !state.walletKeypair)) {
@@ -5954,7 +6036,11 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
         const fromPubkey = new PublicKey(state.wallet);
         const toPubkey   = new PublicKey(stealthAddress);   // ← stealth, not real wallet
-        const lamports = Math.round(amountXnt * 1_000_000_000);
+        const lamports = xntToLamports(amountXnt);
+        if (lamports === null) {
+            showToast('Enter a valid amount', 'error');
+            return;
+        }
 
         // Pre-flight balance check — wallet simulation will fail if insufficient
         const balance = await connection.getBalance(fromPubkey);
@@ -6001,7 +6087,7 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
 
         const conf = {
             txSignature: txSig,
-            amount: BigInt(Math.round(amountXnt * 1_000_000_000)).toString(),
+            amount: BigInt(lamports).toString(),
             memo: memo || '',
             fromContactId: state.pqIdentity?.contactIdB58 || null,
             stealthAddress,
