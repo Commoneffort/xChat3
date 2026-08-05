@@ -24,7 +24,8 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidWithKeypair, ensureFeePayerFunded,
-         anchorPqSigningKey, lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260803g';
+         anchorSignKey, anchorPqSigningKeyV2,
+         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260805a';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260805a';
 import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260805a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804d';
@@ -714,14 +715,7 @@ async function xchatAnchorIdentity(identity) {
         // and write-once, while Ed25519 still holds. Best-effort — a failure here must
         // never block login, since the identity itself is already anchored above.
         try {
-            const { mlDsaPubKey } = deriveMlDsaKeypair(identity.signPrivKey);
-            const res = await anchorPqSigningKey({
-                rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
-                contactId: contactIdBytes, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
-            });
-            console.log(res.alreadyAnchored
-                ? `[PQ] ML-DSA key already anchored on-chain (${res.pda})`
-                : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig}`);
+            await anchorPqCommitment(feePayer, contactIdBytes, identity.signPrivKey, web3);
         } catch (pqErr) {
             console.warn('[PQ] on-chain ML-DSA anchor skipped:', pqErr.message);
         }
@@ -930,18 +924,46 @@ async function catchUpPqAnchor() {
             _pqAnchorChecked = false;   // allow a retry on the next login
             return;
         }
-        const { mlDsaPubKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
-        const res = await anchorPqSigningKey({
-            rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
-            contactId: state.pqIdentity.contactId, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3,
-        });
-        console.log(res.alreadyAnchored
-            ? `[PQ] ML-DSA key already anchored on-chain — PDA ${res.pda}`
-            : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig}`);
+        await anchorPqCommitment(feePayer, state.pqIdentity.contactId,
+                                 state.pqIdentity.signPrivKey, web3);
     } catch (e) {
         _pqAnchorChecked = false;   // transient (RPC/funding) — retry next login
         console.warn('[PQ] on-chain ML-DSA anchor skipped:', e.message);
     }
+}
+
+/**
+ * Anchor the ML-DSA commitment WITH a possession proof (v2).
+ *
+ * Two transactions, in order: bind this identity's Ed25519 signing key to its contactId,
+ * then anchor the PQ commitment with a signature by that bound key. v1 could be written by
+ * anyone for any not-yet-anchored contactId — a lockout today, impersonation after a
+ * quantum break — and v2 refuses anything not signed by the bound key.
+ *
+ * Deliberately does NOT fall back to writing v1 on failure. A v1 record is unauthenticated,
+ * updated readers ignore it once a binding exists, and planting one would only create a
+ * record nobody should trust. Writing nothing leaves readers on their normal TOFU path,
+ * which is exactly the pre-existing behaviour.
+ *
+ * Shared by the fresh-registration and login-catch-up paths so the two cannot drift.
+ */
+async function anchorPqCommitment(feePayer, contactIdBytes, signPrivKey, web3) {
+    const { mlDsaPubKey } = deriveMlDsaKeypair(signPrivKey);
+    const bind = await anchorSignKey({
+        rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+        contactId: contactIdBytes, signPrivKey, web3,
+    });
+    console.log(bind.alreadyAnchored
+        ? `[PQ] signing key already bound on-chain (${bind.pda})`
+        : `[PQ] signing key bound on-chain — PDA ${bind.pda} tx ${bind.sig}`);
+    const res = await anchorPqSigningKeyV2({
+        rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+        contactId: contactIdBytes, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), signPrivKey, web3,
+    });
+    console.log(res.alreadyAnchored
+        ? `[PQ] ML-DSA key already anchored on-chain (${res.pda})`
+        : `[PQ] ML-DSA key anchored on-chain — PDA ${res.pda} tx ${res.sig}`);
+    return res;
 }
 
 async function relayAnnounceIdentity(contactId, identity) {

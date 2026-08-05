@@ -24,6 +24,10 @@
  */
 
 use anchor_lang::prelude::*;
+use anchor_lang::solana_program::ed25519_program;
+use anchor_lang::solana_program::sysvar::instructions::{
+    load_instruction_at_checked, ID as INSTRUCTIONS_SYSVAR_ID,
+};
 
 declare_id!("F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8");
 
@@ -34,9 +38,104 @@ pub const XCHAT_IDENTITY_SIZE:    usize = 8 + 32 + 32 + 8 + 1; // 81
 pub const XCHAT_MSG_ARCHIVE_SIZE: usize = 8 + 32 + 34 + 8 + 8 + 1; // 91
 // discriminator(8) + contact_id(32) + ml_dsa_key_hash(32) + scheme(1) + anchored_at(8) + bump(1)
 pub const XCHAT_PQ_KEY_SIZE:      usize = 8 + 32 + 32 + 1 + 8 + 1; // 82
+// discriminator(8) + contact_id(32) + sign_pub(32) + anchored_at(8) + bump(1)
+pub const XCHAT_SIGN_KEY_SIZE:    usize = 8 + 32 + 32 + 8 + 1; // 81
 /// Scheme identifier, so a future PQ algorithm can be added without ambiguity about
 /// what an existing commitment refers to.
 pub const PQ_SCHEME_ML_DSA_65:    u8 = 1;
+
+// ── Domain-separated signing prefixes ─────────────────────────────────────────
+// One per purpose, so a signature produced for one can never be replayed as the other,
+// and neither can collide with anything else this identity key signs elsewhere in the
+// protocol (WS auth and message content both sign a bare 32-byte digest; every other
+// purpose has its own distinct ASCII prefix — see CLAUDE.md "Domain-separate every
+// signature purpose").
+pub const SIGN_BIND_PREFIX: &[u8] = b"xchat-sign-bind-v1:";
+pub const PQ_ANCHOR_PREFIX: &[u8] = b"xchat-pq-anchor-v2:";
+
+/// Header of an Ed25519 precompile instruction: num_signatures(1) + padding(1) + a
+/// 14-byte offsets struct.
+const ED25519_HEADER_LEN: usize = 16;
+/// In the Ed25519 precompile's offsets struct, an instruction index of u16::MAX means
+/// "this same instruction". Requiring it for all three fields forces the pubkey,
+/// signature and message to live INSIDE the precompile instruction we are inspecting —
+/// otherwise the offsets could point into a different instruction whose bytes we never
+/// examine, and the check would verify nothing.
+const IX_INDEX_CURRENT: u16 = u16::MAX;
+
+/// Confirm the transaction contains an Ed25519 precompile instruction proving that
+/// `expected_pubkey` signed exactly `expected_message`.
+///
+/// The Solana runtime verifies every Ed25519 precompile instruction in a transaction
+/// before any program runs, and fails the whole transaction if one does not check out.
+/// So the signature's VALIDITY is guaranteed by the runtime; what this function has to
+/// establish is that the verified signature is over the message and by the key WE mean —
+/// otherwise a caller could attach a precompile instruction for some unrelated key and
+/// message and satisfy a naive "is there a precompile instruction?" test.
+fn require_ed25519_proof(
+    ix_sysvar: &AccountInfo,
+    expected_pubkey: &[u8; 32],
+    expected_message: &[u8],
+) -> Result<()> {
+    // Scan the whole instruction list rather than only earlier entries: precompiles are
+    // verified by the runtime regardless of their position, so requiring a particular
+    // ordering would reject otherwise-valid transactions for no security benefit.
+    // Bounded so a pathological transaction cannot spin here.
+    let mut i: usize = 0;
+    while i < 32 {
+        let ix = match load_instruction_at_checked(i, ix_sysvar) {
+            Ok(ix) => ix,
+            Err(_) => break, // past the end of the instruction list
+        };
+        if ix.program_id == ed25519_program::ID
+            && ed25519_ix_proves(&ix.data, expected_pubkey, expected_message)
+        {
+            return Ok(());
+        }
+        i = i.saturating_add(1);
+    }
+    err!(XChatError::MissingSignatureProof)
+}
+
+/// True if this Ed25519 precompile instruction's data verifies exactly one signature,
+/// by `pubkey`, over `message`, with every field held inside this same instruction.
+fn ed25519_ix_proves(data: &[u8], pubkey: &[u8; 32], message: &[u8]) -> bool {
+    if data.len() < ED25519_HEADER_LEN {
+        return false;
+    }
+    // Exactly one signature. Allowing several would mean scanning them all; refusing is
+    // simpler and nothing legitimate needs more than one here.
+    if data[0] != 1 {
+        return false;
+    }
+    let u16_at = |o: usize| -> u16 { u16::from_le_bytes([data[o], data[o + 1]]) };
+    let sig_offset   = u16_at(2) as usize;
+    let sig_ix_index = u16_at(4);
+    let pk_offset    = u16_at(6) as usize;
+    let pk_ix_index  = u16_at(8);
+    let msg_offset   = u16_at(10) as usize;
+    let msg_size     = u16_at(12) as usize;
+    let msg_ix_index = u16_at(14);
+
+    if sig_ix_index != IX_INDEX_CURRENT
+        || pk_ix_index != IX_INDEX_CURRENT
+        || msg_ix_index != IX_INDEX_CURRENT
+    {
+        return false;
+    }
+    // Every bounds check uses checked arithmetic: these offsets are fully attacker-
+    // controlled, and a wrapping add would turn an out-of-range slice into a panic.
+    let pk_end = match pk_offset.checked_add(32) { Some(v) => v, None => return false };
+    let sig_end = match sig_offset.checked_add(64) { Some(v) => v, None => return false };
+    let msg_end = match msg_offset.checked_add(msg_size) { Some(v) => v, None => return false };
+    if pk_end > data.len() || sig_end > data.len() || msg_end > data.len() {
+        return false;
+    }
+    if msg_size != message.len() {
+        return false;
+    }
+    &data[pk_offset..pk_end] == pubkey.as_slice() && &data[msg_offset..msg_end] == message
+}
 
 #[program]
 pub mod xchat_pq_v2 {
@@ -121,6 +220,125 @@ pub mod xchat_pq_v2 {
         Ok(())
     }
 
+    /// Bind an Ed25519 signing public key to a contactId — the missing link that makes a
+    /// possession proof possible at all.
+    ///
+    /// THE PROBLEM THIS SOLVES. `anchor_pq_signing` (v1, above) takes contact_id and the
+    /// key hash as plain caller-supplied arguments, and its only signer is the disposable,
+    /// faucet-funded fee payer, which is deliberately unrelated to the identity. Nothing
+    /// ties the caller to the contactId, so combined with write-once, ANYONE could
+    /// permanently anchor any hash under any not-yet-anchored contactId. Today that is a
+    /// lockout (peers verify against the chain and fail closed, so the real owner's key
+    /// mismatches and everyone refuses them); after a quantum break it is full
+    /// impersonation, because the squatter holds an ML-DSA key the chain says is yours.
+    ///
+    /// WHY A SEPARATE ACCOUNT rather than a `sign_pub` field on XChatIdentity: this
+    /// program is live on mainnet with real users and real anchored accounts. Widening
+    /// XChatIdentity changes its layout, so already-anchored 81-byte accounts would no
+    /// longer deserialize, and adding an argument to `anchor_identity` would break every
+    /// client that has not been updated. This instruction is purely additive: nothing
+    /// existing changes shape or behaviour.
+    ///
+    /// WHY THE OBVIOUS FIX DOES NOT FIT — measured, not assumed. Re-deriving
+    /// `key_hash = SHA-256(ml_kem_pub ‖ sign_pub)` inside the program would prove the
+    /// binding against data already on chain, but ML-KEM-768 public keys are 1184 bytes
+    /// and Solana's hard transaction limit is 1232 bytes TOTAL. With one signer and four
+    /// accounts the overhead is ~236 bytes, leaving ~996 for instruction data — short by
+    /// ~190 bytes before the Ed25519 precompile instruction is even added. Do not start
+    /// there.
+    ///
+    /// WHAT THIS DOES NOT FIX, stated plainly: it cannot stop first-come-first-served on
+    /// the contactId itself. `contactId = HKDF(signPrivKey, 'xchat-contact-id-v1')` is
+    /// one-way, so NO program can verify that a given sign_pub corresponds to a given
+    /// contactId — a squatter can always bind their own key to an unclaimed contactId.
+    /// Making that verifiable would mean redefining contactId (e.g. SHA-256(signPub)) and
+    /// breaking every existing identity. What this DOES guarantee is that once a
+    /// contactId's signing key is bound, only the holder of that key can ever anchor its
+    /// post-quantum commitment — which closes the gap between "the real owner registered
+    /// successfully" and "an attacker stole the PQ slot afterwards". Since binding happens
+    /// during normal registration, the exposure window shrinks to exactly the same
+    /// "identity created but anchoring failed" case the identity anchor already has.
+    ///
+    /// Write-once, for the same reason everything else here is: the PDA is computable by
+    /// anyone from the public contact_id, and a rewritable binding would let an attacker
+    /// simply replace the key and re-open the hole this exists to close.
+    pub fn anchor_sign_key(
+        ctx:        Context<AnchorSignKey>,
+        contact_id: [u8; 32],
+        sign_pub:   [u8; 32],
+    ) -> Result<()> {
+        let k = &mut ctx.accounts.xchat_sign_key;
+        require!(k.anchored_at == 0, XChatError::AlreadyAnchored);
+
+        // Proof that whoever is writing this actually holds sign_pub's private key —
+        // otherwise the binding could name a key the writer does not control (e.g. the
+        // victim's real, publicly-known signing key), producing a state where the
+        // recorded key and the recorded key_hash disagree about who the owner is.
+        let mut msg = [0u8; 19 + 32];
+        msg[..19].copy_from_slice(SIGN_BIND_PREFIX);
+        msg[19..].copy_from_slice(&contact_id);
+        require_ed25519_proof(&ctx.accounts.instructions_sysvar, &sign_pub, &msg)?;
+
+        k.contact_id  = contact_id;
+        k.sign_pub    = sign_pub;
+        k.anchored_at = Clock::get()?.unix_timestamp;
+        k.bump        = ctx.bumps.xchat_sign_key;
+        emit!(XChatSignKeyAnchored { contact_id, sign_pub, timestamp: k.anchored_at });
+        Ok(())
+    }
+
+    /// Anchor a post-quantum signing-key commitment, PROVEN to come from the identity's
+    /// own signing key. The authenticated replacement for `anchor_pq_signing` (v1).
+    ///
+    /// Two things differ from v1, and both matter:
+    ///
+    ///   1. POSSESSION. The `xchat_sign_key` binding must already exist for this
+    ///      contactId, and the transaction must carry an Ed25519 precompile signature by
+    ///      that bound key over this exact (contact_id, ml_dsa_key_hash) pair. A squatter
+    ///      cannot produce it without the identity's private signing key.
+    ///
+    ///   2. A VERSIONED SEED PREFIX. v1's account is write-once with a `scheme` byte that
+    ///      is hardcoded, so if ML-DSA-65 is ever superseded there is no way to record
+    ///      scheme 2 for an existing identity. Making the account mutable would reintroduce
+    ///      the overwrite risk for every identity at once, so instead each scheme
+    ///      generation gets its own write-once account under its own seed prefix. The
+    ///      timestamps stay independently meaningful and the newest anchored scheme wins.
+    ///
+    /// READERS MUST PREFER v2 AND REFUSE TO FALL BACK once a binding exists — otherwise an
+    /// attacker who cannot write v2 simply squats the unauthenticated v1 account and gets
+    /// believed anyway. That is the same anti-downgrade rule the message path already
+    /// applies to `sig2`, and it is what makes this fix effective rather than decorative.
+    pub fn anchor_pq_signing_v2(
+        ctx:             Context<AnchorPqSigningV2>,
+        contact_id:      [u8; 32],
+        ml_dsa_key_hash: [u8; 32],
+    ) -> Result<()> {
+        // The binding is a typed account under seeds derived from contact_id, so Anchor
+        // has already proven it exists, belongs to this program, and is for THIS
+        // contactId. Re-check the stored field anyway: it costs nothing and means a future
+        // change to the account constraints cannot silently detach the two.
+        let bound = &ctx.accounts.xchat_sign_key;
+        require!(bound.contact_id == contact_id, XChatError::SignKeyMismatch);
+        require!(bound.anchored_at != 0, XChatError::SignKeyNotAnchored);
+
+        let k = &mut ctx.accounts.xchat_pq_key;
+        require!(k.anchored_at == 0, XChatError::AlreadyAnchored);
+
+        let mut msg = [0u8; 19 + 32 + 32];
+        msg[..19].copy_from_slice(PQ_ANCHOR_PREFIX);
+        msg[19..51].copy_from_slice(&contact_id);
+        msg[51..].copy_from_slice(&ml_dsa_key_hash);
+        require_ed25519_proof(&ctx.accounts.instructions_sysvar, &bound.sign_pub, &msg)?;
+
+        k.contact_id      = contact_id;
+        k.ml_dsa_key_hash = ml_dsa_key_hash;
+        k.scheme          = PQ_SCHEME_ML_DSA_65;
+        k.anchored_at     = Clock::get()?.unix_timestamp;
+        k.bump            = ctx.bumps.xchat_pq_key;
+        emit!(XChatPqKeyAnchored { contact_id, ml_dsa_key_hash, scheme: k.scheme, timestamp: k.anchored_at });
+        Ok(())
+    }
+
     /// Store the latest IPFS CID for a conversation's encrypted message archive.
     ///
     /// The CID points to an AES-256-GCM encrypted batch of messages on IPFS.
@@ -191,6 +409,64 @@ pub struct AnchorIdentity<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(contact_id: [u8; 32])]
+pub struct AnchorSignKey<'info> {
+    /// Fee payer — as everywhere else here, the disposable faucet-funded key, never the
+    /// user's real wallet. It is NOT the authority: authority comes from the Ed25519
+    /// precompile proof, which is what makes signing with a throwaway key safe.
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = XCHAT_SIGN_KEY_SIZE,
+        seeds = [b"xchat-sign-v1", contact_id.as_ref()],
+        bump
+    )]
+    pub xchat_sign_key: Account<'info, XChatSignKey>,
+
+    /// CHECK: address-constrained to the instructions sysvar; read only via
+    /// load_instruction_at_checked, never deserialized as program data.
+    #[account(address = INSTRUCTIONS_SYSVAR_ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(contact_id: [u8; 32])]
+pub struct AnchorPqSigningV2<'info> {
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+
+    /// The binding proving which Ed25519 key owns this contactId. Read-only, and required
+    /// to exist — an identity that never bound a key cannot use v2, which is precisely the
+    /// legacy case that keeps v1 around.
+    #[account(
+        seeds = [b"xchat-sign-v1", contact_id.as_ref()],
+        bump = xchat_sign_key.bump
+    )]
+    pub xchat_sign_key: Account<'info, XChatSignKey>,
+
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = XCHAT_PQ_KEY_SIZE,
+        seeds = [b"xchat-pq-sign-v2", contact_id.as_ref()],
+        bump
+    )]
+    pub xchat_pq_key: Account<'info, XChatPqKey>,
+
+    /// CHECK: address-constrained to the instructions sysvar; read only via
+    /// load_instruction_at_checked, never deserialized as program data.
+    #[account(address = INSTRUCTIONS_SYSVAR_ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 #[instruction(pda_seed: [u8; 32], contact_id: [u8; 32])]
 pub struct StoreMessageCid<'info> {
     /// Fee payer — stored as PDA seed (pda_seed), not as account data.
@@ -250,6 +526,24 @@ pub struct XChatPqKey {
     pub bump:            u8,
 }
 
+/// Binds an Ed25519 signing public key to a contactId. Write-once. This is the account
+/// that gives `anchor_pq_signing_v2` something authoritative to check a possession proof
+/// against — without it the program has no way to know which key owns a contactId.
+#[account]
+pub struct XChatSignKey {
+    pub contact_id:  [u8; 32],
+    pub sign_pub:    [u8; 32],
+    pub anchored_at: i64,
+    pub bump:        u8,
+}
+
+#[event]
+pub struct XChatSignKeyAnchored {
+    pub contact_id: [u8; 32],
+    pub sign_pub:   [u8; 32],
+    pub timestamp:  i64,
+}
+
 #[event]
 pub struct XChatPqKeyAnchored {
     pub contact_id:      [u8; 32],
@@ -273,4 +567,10 @@ pub enum XChatError {
     SeqNotIncreasing,
     #[msg("Identity already anchored — key_hash is write-once and cannot be rotated")]
     AlreadyAnchored,
+    #[msg("Transaction is missing a matching Ed25519 signature proof for this contactId")]
+    MissingSignatureProof,
+    #[msg("The bound signing key account is for a different contactId")]
+    SignKeyMismatch,
+    #[msg("No signing key is bound to this contactId — call anchor_sign_key first")]
+    SignKeyNotAnchored,
 }

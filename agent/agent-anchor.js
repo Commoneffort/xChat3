@@ -268,19 +268,51 @@ export function derivePqSigningPDA(contactId) {
  * Layout: [8 disc][32 contact_id][32 ml_dsa_key_hash][1 scheme][8 anchored_at i64][1 bump]
  * @returns {{ found: boolean, keyHash: Uint8Array|null, anchoredAt: number|null }}
  */
+export function deriveSignKeyPDA(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-sign-v1'), contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+export function derivePqSigningPDAV2(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-pq-sign-v2'), contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+
 export async function lookupPqSigningAnchor({ apiBase, insecure = false, contactId }) {
     const rpc = makeRpc({ apiBase, insecure });
-    const pda = derivePqSigningPDA(contactId);
-    const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
-    const v = info?.value;
-    if (!v?.data) return { found: false, keyHash: null, anchoredAt: null };
-    const raw = Buffer.from(v.data[0], 'base64');
-    if (raw.length < 81) return { found: false, keyHash: null, anchoredAt: null };
-    return {
+    const info = await rpc('getMultipleAccounts', [[
+        deriveSignKeyPDA(contactId).toBase58(),
+        derivePqSigningPDAV2(contactId).toBase58(),
+        derivePqSigningPDA(contactId).toBase58(),
+    ], { encoding: 'base64', commitment: 'confirmed' }]);
+    const vals = info?.value;
+    if (!Array.isArray(vals) || vals.length !== 3) return { found: false, keyHash: null, anchoredAt: null };
+    const decode = (v) => {
+        if (!v?.data) return null;
+        const raw = Buffer.from(v.data[0], 'base64');
+        return raw.length >= 81 ? raw : null;
+    };
+    const [bind, v2, v1] = vals.map(decode);
+    const shape = (raw, version) => ({
         found: true,
         keyHash: new Uint8Array(raw.subarray(40, 72)),
         anchoredAt: Number(raw.readBigInt64LE(73)),
-    };
+        version,
+    });
+
+    // v2 required an Ed25519 possession proof by the key bound to this contactId — the
+    // only self-authenticating record. Prefer it.
+    if (v2) return shape(v2, 2);
+    // ANTI-DOWNGRADE: v1 is writable by anyone for any contactId, so once a binding exists
+    // a v1 record is stale or planted. Report no commitment (TOFU) rather than trusting it.
+    // Must stay identical to the browser client and the relay — all three gate the same
+    // decision, and a runtime that still trusted v1 here would be the weak link.
+    if (bind) return { found: false, keyHash: null, anchoredAt: null, version: 2 };
+    if (v1) return shape(v1, 1);
+    return { found: false, keyHash: null, anchoredAt: null, version: 0 };
 }
 
 /**

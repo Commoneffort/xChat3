@@ -8,6 +8,7 @@
  */
 
 import { sha256 } from '@noble/hashes/sha256';
+import { ed25519 } from '@noble/curves/ed25519';
 
 /**
  * Confirm a transaction by HTTP polling (getSignatureStatus) instead of the WebSocket
@@ -65,6 +66,17 @@ function anchorDisc(name) { return sha256(TE.encode(`global:${name}`)).slice(0, 
 const IX_ANCHOR_IDENTITY   = anchorDisc('anchor_identity');
 const IX_STORE_MESSAGE_CID = anchorDisc('store_message_cid');
 const IX_ANCHOR_PQ_SIGNING = anchorDisc('anchor_pq_signing');
+const IX_ANCHOR_SIGN_KEY      = anchorDisc('anchor_sign_key');
+const IX_ANCHOR_PQ_SIGNING_V2 = anchorDisc('anchor_pq_signing_v2');
+
+// Domain-separated proof messages. Must match SIGN_BIND_PREFIX / PQ_ANCHOR_PREFIX in
+// programs/xchat_pq_v2/src/lib.rs byte for byte — a mismatch does not fail loudly, it
+// just makes every proof unverifiable on chain.
+const SIGN_BIND_PREFIX = TE.encode('xchat-sign-bind-v1:');
+const PQ_ANCHOR_PREFIX = TE.encode('xchat-pq-anchor-v2:');
+
+const ED25519_PROGRAM = 'Ed25519SigVerify111111111111111111111111111';
+const SYSVAR_INSTRUCTIONS = 'Sysvar1nstructions1111111111111111111111111';
 
 // Account discriminators (for reading account data)
 const DISC_XCHAT_IDENTITY = new Uint8Array([52, 150, 233, 149, 123, 199, 177, 246]);
@@ -176,16 +188,191 @@ export async function anchorIdentity(params) {
 export async function lookupPqSigningAnchor(contactIdBytes, { rpcUrl, web3 }) {
     const { Connection, PublicKey } = web3;
     const programPk = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
-    const [pdaPk] = PublicKey.findProgramAddressSync(
-        [TE.encode('xchat-pq-sign'), contactIdBytes], programPk);
-    const acc = await new Connection(rpcUrl, 'confirmed').getAccountInfo(pdaPk);
-    if (!acc || acc.data.length < 81) return { found: false, keyHash: null, anchoredAt: null };
-    const d = new Uint8Array(acc.data);
-    return {
-        found: true,
-        keyHash: d.slice(40, 72),
-        anchoredAt: Number(new DataView(d.buffer, d.byteOffset).getBigInt64(73, true)),
+    const conn = new Connection(rpcUrl, 'confirmed');
+
+    const parse = (acc) => {
+        if (!acc || acc.data.length < 81) return null;
+        const d = new Uint8Array(acc.data);
+        return {
+            found: true,
+            keyHash: d.slice(40, 72),
+            anchoredAt: Number(new DataView(d.buffer, d.byteOffset).getBigInt64(73, true)),
+        };
     };
+
+    // Fetch the binding and both anchor generations together — one round trip, and the
+    // downgrade decision needs all three to be consistent with each other.
+    const [bindAcc, v2Acc, v1Acc] = await conn.getMultipleAccountsInfo([
+        deriveSignKeyPDA(contactIdBytes, web3),
+        derivePqSigningPDAV2(contactIdBytes, web3),
+        PublicKey.findProgramAddressSync([TE.encode('xchat-pq-sign'), contactIdBytes], programPk)[0],
+    ]);
+
+    // v2 is authenticated: writing it required an Ed25519 proof by the key bound to this
+    // contactId. Always prefer it.
+    const v2 = parse(v2Acc);
+    if (v2) return { ...v2, version: 2 };
+
+    // THE ANTI-DOWNGRADE RULE. v1 is unauthenticated — anyone can write it for any
+    // contactId. If this identity has bound a signing key, it is a v2-capable identity, so
+    // a v1 record for it is either stale or planted by a squatter. Refusing to fall back is
+    // what makes the possession proof worth anything; without it an attacker who cannot
+    // write v2 simply writes v1 and gets believed anyway. Report "no commitment" so the
+    // caller applies its normal TOFU path rather than trusting an unverifiable record.
+    if (bindAcc && bindAcc.data.length >= 81) {
+        return { found: false, keyHash: null, anchoredAt: null, version: 2, downgradeRefused: !!parse(v1Acc) };
+    }
+
+    // No binding — a legacy identity that predates v2. v1 is all there is.
+    const v1 = parse(v1Acc);
+    return v1 ? { ...v1, version: 1 } : { found: false, keyHash: null, anchoredAt: null, version: 0 };
+}
+
+// ── Possession-proof anchoring (v2) ───────────────────────────────────────────
+//
+// v1's anchor_pq_signing takes contact_id and the hash as plain arguments signed only by
+// the disposable fee payer, so ANYONE could permanently anchor any hash under any
+// not-yet-anchored contactId — a lockout today, full impersonation once Ed25519 falls.
+// v2 requires an Ed25519 precompile signature by the key bound to that contactId via
+// anchor_sign_key, which a squatter cannot produce.
+
+export function deriveSignKeyPDA(contactId, web3) {
+    const { PublicKey } = web3;
+    return PublicKey.findProgramAddressSync(
+        [TE.encode('xchat-sign-v1'), contactId], new PublicKey(XCHAT_PQ_V2_PROGRAM_ID))[0];
+}
+export function derivePqSigningPDAV2(contactId, web3) {
+    const { PublicKey } = web3;
+    return PublicKey.findProgramAddressSync(
+        [TE.encode('xchat-pq-sign-v2'), contactId], new PublicKey(XCHAT_PQ_V2_PROGRAM_ID))[0];
+}
+
+/**
+ * Build the Ed25519 precompile instruction proving `signPrivKey` signed `message`.
+ *
+ * Laid out by hand rather than via Ed25519Program.createInstructionWithPrivateKey because
+ * the identity signing key is a raw 32-byte seed, not a Solana Keypair, and that helper
+ * demands the 64-byte expanded form. The layout is the precompile's documented one:
+ * num_signatures(1) padding(1) then seven u16 offsets, then pubkey, signature, message.
+ * All three instruction-index fields are 0xFFFF ("this instruction") so every field lives
+ * inside this instruction — the program requires exactly that, otherwise the offsets could
+ * point into another instruction it never inspects.
+ */
+function buildEd25519ProofIx(signPrivKey, message, web3) {
+    const { PublicKey, TransactionInstruction } = web3;
+    const pub = ed25519.getPublicKey(signPrivKey);
+    const sig = ed25519.sign(message, signPrivKey);
+
+    const PK_OFF  = 16;
+    const SIG_OFF = PK_OFF + 32;
+    const MSG_OFF = SIG_OFF + 64;
+    const data = new Uint8Array(MSG_OFF + message.length);
+    const dv = new DataView(data.buffer);
+    data[0] = 1;                       // one signature
+    data[1] = 0;                       // padding
+    dv.setUint16(2,  SIG_OFF, true);
+    dv.setUint16(4,  0xffff,  true);   // signature lives in this instruction
+    dv.setUint16(6,  PK_OFF,  true);
+    dv.setUint16(8,  0xffff,  true);
+    dv.setUint16(10, MSG_OFF, true);
+    dv.setUint16(12, message.length, true);
+    dv.setUint16(14, 0xffff,  true);
+    data.set(pub, PK_OFF);
+    data.set(sig, SIG_OFF);
+    data.set(message, MSG_OFF);
+
+    return new TransactionInstruction({
+        programId: new PublicKey(ED25519_PROGRAM), keys: [], data,
+    });
+}
+
+/**
+ * Bind this identity's Ed25519 signing key to its contactId on-chain (write-once).
+ * Must exist before anchorPqSigningKeyV2 can be used.
+ *
+ * Honest limit: this cannot stop someone claiming an UNUSED contactId first, because
+ * contactId = HKDF(signPrivKey, …) is one-way and no program can check the correspondence.
+ * What it does guarantee is that once bound, only the holder of that key can ever anchor
+ * the contactId's post-quantum commitment.
+ */
+export async function anchorSignKey({ rpcUrl, keypair, contactId, signPrivKey, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const pdaPk      = deriveSignKeyPDA(contactId, web3);
+
+    const existing = await connection.getAccountInfo(pdaPk).catch(() => null);
+    if (existing) return { alreadyAnchored: true, pda: pdaPk.toBase58(), sig: null };
+
+    const signPub = ed25519.getPublicKey(signPrivKey);
+    const data = new Uint8Array(8 + 32 + 32);
+    data.set(IX_ANCHOR_SIGN_KEY, 0);
+    data.set(contactId, 8);
+    data.set(signPub, 40);
+
+    const msg = new Uint8Array(SIGN_BIND_PREFIX.length + 32);
+    msg.set(SIGN_BIND_PREFIX, 0);
+    msg.set(contactId, SIGN_BIND_PREFIX.length);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: keypair.publicKey,                 isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,                             isSigner: false, isWritable: true  },
+            { pubkey: new PublicKey(SYSVAR_INSTRUCTIONS), isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId,           isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(buildEd25519ProofIx(signPrivKey, msg, web3))
+        .add(ix);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize());
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
+}
+
+/** Anchor the ML-DSA commitment with a possession proof. Requires anchorSignKey first. */
+export async function anchorPqSigningKeyV2({ rpcUrl, keypair, contactId, mlDsaKeyHash, signPrivKey, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const pdaPk      = derivePqSigningPDAV2(contactId, web3);
+
+    const existing = await connection.getAccountInfo(pdaPk).catch(() => null);
+    if (existing) return { alreadyAnchored: true, pda: pdaPk.toBase58(), sig: null };
+
+    const data = new Uint8Array(8 + 32 + 32);
+    data.set(IX_ANCHOR_PQ_SIGNING_V2, 0);
+    data.set(contactId, 8);
+    data.set(mlDsaKeyHash, 40);
+
+    const msg = new Uint8Array(PQ_ANCHOR_PREFIX.length + 64);
+    msg.set(PQ_ANCHOR_PREFIX, 0);
+    msg.set(contactId, PQ_ANCHOR_PREFIX.length);
+    msg.set(mlDsaKeyHash, PQ_ANCHOR_PREFIX.length + 32);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: keypair.publicKey,                  isSigner: true,  isWritable: true  },
+            { pubkey: deriveSignKeyPDA(contactId, web3),  isSigner: false, isWritable: false },
+            { pubkey: pdaPk,                              isSigner: false, isWritable: true  },
+            { pubkey: new PublicKey(SYSVAR_INSTRUCTIONS), isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId,            isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(buildEd25519ProofIx(signPrivKey, msg, web3))
+        .add(ix);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize());
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
 }
 
 export async function anchorPqSigningKey({ rpcUrl, keypair, contactId, mlDsaKeyHash, web3 }) {

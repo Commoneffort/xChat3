@@ -1526,6 +1526,24 @@ function xchatPqSignPdaAddress(contactId) {
     return pda.toBase58();
 }
 
+// Seed prefixes must match programs/xchat_pq_v2/src/lib.rs exactly. A mismatch does not
+// fail loudly — it silently derives an address that will never exist, which reads as
+// "no commitment" and quietly disables the anti-downgrade check.
+function xchatSignKeyPdaAddress(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [Buffer.from('xchat-sign-v1'), Buffer.from(b58decodeServer(contactId))],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+function xchatPqSignV2PdaAddress(contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [Buffer.from('xchat-pq-sign-v2'), Buffer.from(b58decodeServer(contactId))],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID)
+    );
+    return pda.toBase58();
+}
+
 /**
  * Read a contactId's on-chain ML-DSA commitment.
  * Layout: [8 disc][32 contact_id][32 ml_dsa_key_hash][1 scheme][8 anchored_at][1 bump]
@@ -1540,13 +1558,17 @@ function xchatPqSignPdaAddress(contactId) {
  *          than making federation depend on RPC availability.
  */
 async function fetchPqSigningCommitment(contactId) {
-    let pdaAddress;
-    try { pdaAddress = xchatPqSignPdaAddress(contactId); } catch { return { found: false, keyHash: null }; }
+    let bindPda, v2Pda, v1Pda;
+    try {
+        bindPda = xchatSignKeyPdaAddress(contactId);
+        v2Pda   = xchatPqSignV2PdaAddress(contactId);
+        v1Pda   = xchatPqSignPdaAddress(contactId);
+    } catch { return { found: false, keyHash: null }; }
     try {
         const rpcBody = Buffer.from(JSON.stringify({
             jsonrpc: '2.0', id: 1,
-            method: 'getAccountInfo',
-            params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
+            method: 'getMultipleAccounts',
+            params: [[bindPda, v2Pda, v1Pda], { encoding: 'base64', commitment: 'confirmed' }],
         }));
         const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
             method: 'POST',
@@ -1556,11 +1578,31 @@ async function fetchPqSigningCommitment(contactId) {
         });
         if (statusCode !== 200) return { found: false, keyHash: null };
         const parsed = JSON.parse(body.toString('utf8'));
-        const raw = parsed?.result?.value?.data?.[0];
-        if (!raw) return { found: false, keyHash: null };
-        const data = Buffer.from(raw, 'base64');
-        if (data.length < 81) return { found: false, keyHash: null };
-        return { found: true, keyHash: data.slice(40, 72) };
+        const vals = parsed?.result?.value;
+        if (!Array.isArray(vals) || vals.length !== 3) return { found: false, keyHash: null };
+        const decode = (v) => {
+            const raw = v?.data?.[0];
+            if (!raw) return null;
+            const data = Buffer.from(raw, 'base64');
+            return data.length >= 81 ? data : null;
+        };
+        const [bind, v2, v1] = vals.map(decode);
+
+        // v2 required a possession proof by the key bound to this contactId, so it is the
+        // only self-authenticating record. Prefer it unconditionally.
+        if (v2) return { found: true, keyHash: v2.slice(40, 72), version: 2 };
+
+        // ANTI-DOWNGRADE. v1 is unauthenticated — anyone can write it for any contactId
+        // (that is the defect anchor_pq_signing_v2 exists to fix). Once an identity has
+        // bound a signing key it is v2-capable, so a v1 record for it is stale or planted.
+        // Reporting "no commitment" is correct here: it degrades to the same TOFU allowance
+        // used before any of this existed, rather than treating an attacker-writable record
+        // as the trust root that federation downgrade checks depend on.
+        if (bind) return { found: false, keyHash: null, version: 2 };
+
+        // No binding — a legacy identity predating v2, where v1 is all there is.
+        if (v1) return { found: true, keyHash: v1.slice(40, 72), version: 1 };
+        return { found: false, keyHash: null, version: 0 };
     } catch { return { found: false, keyHash: null }; }
 }
 
