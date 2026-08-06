@@ -228,7 +228,7 @@ if (restored) {
     // decrypt with our seed. This is what makes memory survive the loss of the original
     // machine with nothing but the seed file.
     try {
-        const anchor = await lookupMemoryAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, anchorSeed: id.anchorSeed, contactId: id.contactId });
+        const anchor = await lookupMemoryAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, anchorSeed: id.anchorSeed, archiveAuthSeed: id.archiveAuthSeed, contactId: id.contactId });
         if (anchor?.cid) {
             restored = await memory.restoreFromIPFS(anchor.cid);
             if (restored) console.log(`[Memory] Restored from on-chain anchor (seq ${anchor.seq}, CID ${anchor.cid.slice(0, 12)}…).`);
@@ -837,7 +837,8 @@ async function maybeAnchorMemory({ force = false } = {}) {
     try {
         const sig = await anchorMemoryCid({
             apiBase: API_BASE, insecure: cfg.insecureTLS,
-            anchorFeePayerSeed: id.anchorFeePayerSeed, anchorSeed: id.anchorSeed, contactId: id.contactId,
+            anchorFeePayerSeed: id.anchorFeePayerSeed, anchorSeed: id.anchorSeed,
+            archiveAuthSeed: id.archiveAuthSeed, contactId: id.contactId,
             cid, seq: memory.state.seq,
         });
         lastAnchoredCid = cid;

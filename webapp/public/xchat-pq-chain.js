@@ -584,6 +584,80 @@ export async function storeMessageCid(params) {
  * @param {object} params - { rpcUrl, keypair, pdaSeed, contactId, cid, seq, web3 }
  * @returns {string} transaction signature
  */
+const IX_STORE_MESSAGE_CID_V2 = anchorDisc('store_message_cid_v2');
+const ARCHIVE_PREFIX = TE.encode('xchat-archive-v2:');
+
+/** PDA for the authenticated (v2) archive anchor. Located by the archive AUTH public key
+ *  rather than the old opaque pdaSeed — same privacy, but the program can verify a
+ *  signature against it. */
+export function deriveMessageArchivePDAV2(authPub, contactId, web3) {
+    const { PublicKey } = web3;
+    return PublicKey.findProgramAddressSync(
+        [TE.encode('xchat-msg-v2'), authPub, contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID))[0];
+}
+
+/**
+ * Anchor an archive CID with a possession proof (v2). Used by humans for conversation
+ * archives and by the browser agent for its encrypted memory — both wrote through the
+ * unauthenticated v1 instruction before.
+ *
+ * v1 published `pdaSeed` in plain instruction data, so from the first anchor onward anyone
+ * who read that transaction could overwrite the pointer at a higher `seq`. Here the archive
+ * is located by `authPub`, whose private half never leaves the device, and every write
+ * carries a fresh Ed25519 precompile signature binding this exact (authPub, contactId, cid,
+ * seq) — so an old proof cannot be replayed to roll the pointer back either.
+ *
+ * @param {Uint8Array} params.archiveAuthSeed - 32-byte seed from deriveArchiveAuthSeed()
+ */
+export async function storeMessageCidV2({ rpcUrl, keypair, archiveAuthSeed, contactId, cid, seq, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const programPk  = new PublicKey(XCHAT_PQ_V2_PROGRAM_ID);
+    const authPub    = ed25519.getPublicKey(archiveAuthSeed);
+    const pdaPk      = deriveMessageArchivePDAV2(authPub, contactId, web3);
+
+    const cidBytes = b58decodeSimple(cid);
+    if (cidBytes.length !== 34) throw new Error(`Expected 34-byte CIDv0, got ${cidBytes.length}`);
+    const seqBytes = new Uint8Array(8);
+    new DataView(seqBytes.buffer).setBigUint64(0, BigInt(seq), true);
+
+    const data = new Uint8Array(114);
+    data.set(IX_STORE_MESSAGE_CID_V2, 0);
+    data.set(authPub,   8);
+    data.set(contactId, 40);
+    data.set(cidBytes,  72);
+    data.set(seqBytes,  106);
+
+    // Must match ARCHIVE_PREFIX + field order in the program byte for byte.
+    const msg = new Uint8Array(ARCHIVE_PREFIX.length + 32 + 32 + 34 + 8);
+    let o = 0;
+    msg.set(ARCHIVE_PREFIX, o); o += ARCHIVE_PREFIX.length;
+    msg.set(authPub, o);   o += 32;
+    msg.set(contactId, o); o += 32;
+    msg.set(cidBytes, o);  o += 34;
+    msg.set(seqBytes, o);
+
+    const ix = new TransactionInstruction({
+        programId: programPk,
+        keys: [
+            { pubkey: keypair.publicKey,                  isSigner: true,  isWritable: true  },
+            { pubkey: pdaPk,                              isSigner: false, isWritable: true  },
+            { pubkey: new PublicKey(SYSVAR_INSTRUCTIONS), isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId,            isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(buildEd25519ProofIx(archiveAuthSeed, msg, web3))
+        .add(ix);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize());
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return { pda: pdaPk.toBase58(), sig };
+}
+
 export async function storeMessageCidWithKeypair(params) {
     const { rpcUrl, keypair, pdaSeed, contactId, cid, seq, web3 } = params;
     const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
@@ -642,7 +716,35 @@ export async function storeMessageCidWithKeypair(params) {
  * @param {string}     rpcUrl
  * @param {object}     web3
  */
-export async function lookupMessageArchive(pdaSeedBytes, contactIdBytes, rpcUrl, web3) {
+export async function lookupMessageArchive(pdaSeedBytes, contactIdBytes, rpcUrl, web3, archiveAuthPub = null) {
+    // PREFER v2. It is the only self-authenticating record: writing it required an Ed25519
+    // proof by the archive's own key, so nobody but the owner can have set it. v1 is
+    // writable by anyone who has read a single past anchor transaction (pdaSeed travels in
+    // the clear as instruction data), so it is trusted only as a legacy fallback — for
+    // archives written before v2 existed, which is the only reason to keep reading it.
+    // Reads need only the PUBLIC half, so the archive's private key never has to leave
+    // xchat.js — same reason deriveConvKey is not imported into xchat-archive.js.
+    if (archiveAuthPub) {
+        try {
+            const authPub = archiveAuthPub;
+            const v2 = await rpcCall(rpcUrl, 'getAccountInfo', [
+                deriveMessageArchivePDAV2(authPub, contactIdBytes, web3).toBase58(),
+                { encoding: 'base64', commitment: 'confirmed' },
+            ]);
+            const v2info = v2?.result?.value;
+            if (v2info?.data) {
+                const raw = base64ToBytes(v2info.data[0]);
+                if (raw.length >= 91) {
+                    return {
+                        cid: b58encodeSimple(raw.slice(40, 74)),
+                        seq: Number(new DataView(raw.buffer, raw.byteOffset).getBigUint64(74, true)),
+                        version: 2,
+                    };
+                }
+            }
+        } catch (_) { /* fall through to the legacy record */ }
+    }
+
     const pdaAddress = deriveMessageArchivePDA(pdaSeedBytes, contactIdBytes, web3);
 
     const resp = await rpcCall(rpcUrl, 'getAccountInfo', [

@@ -52,6 +52,7 @@ pub const PQ_SCHEME_ML_DSA_65:    u8 = 1;
 // signature purpose").
 pub const SIGN_BIND_PREFIX: &[u8] = b"xchat-sign-bind-v1:";
 pub const PQ_ANCHOR_PREFIX: &[u8] = b"xchat-pq-anchor-v2:";
+pub const ARCHIVE_PREFIX:   &[u8] = b"xchat-archive-v2:";
 
 /// Header of an Ed25519 precompile instruction: num_signatures(1) + padding(1) + a
 /// 14-byte offsets struct.
@@ -339,6 +340,71 @@ pub mod xchat_pq_v2 {
         Ok(())
     }
 
+    /// Store an archive CID, PROVEN to come from whoever owns the archive.
+    /// The authenticated replacement for `store_message_cid`, used by humans for
+    /// conversation archives and by agents for their encrypted memory alike.
+    ///
+    /// THE DEFECT IN v1. `store_message_cid` takes `pda_seed` as a plain instruction
+    /// argument, so it is written into the transaction in the clear and is PUBLIC ON CHAIN
+    /// FOREVER from the very first anchor. Its only check is `seq > archive.seq`, and its
+    /// only signer is the disposable fee payer, which is deliberately unrelated to the
+    /// owner. So anyone who reads a single past anchor transaction learns the seed and can
+    /// then overwrite that archive pointer with any CID at any higher sequence number.
+    /// They cannot READ the archive — the batch is AES-256-GCM under a key that never
+    /// leaves the owner's device — but they can permanently destroy cross-device message
+    /// history recovery, for humans and for agent memory alike.
+    ///
+    /// WHY `auth_pub` REPLACES `pda_seed`, and why the obvious fix would have leaked.
+    /// A possession proof needs a PUBLIC KEY the program can check a signature against;
+    /// `pda_seed` is an opaque secret and can never serve that role. The tempting fix —
+    /// look up the owner's `xchat-sign-v1` binding and verify against their identity key —
+    /// requires passing the OWNER's contactId in instruction data, next to the conversation
+    /// partner's contactId that is already there. That would publish "identity A archives a
+    /// conversation with identity B" on chain: the social graph, which is precisely what
+    /// this program's PDA-seed design exists to hide. An Ed25519 precompile also publishes
+    /// the signing key itself, so proving with the identity key would leak the same link by
+    /// a second route.
+    ///
+    /// So the archive gets its own dedicated keypair, derived from the same root seed under
+    /// a distinct HKDF info and published NOWHERE else. Its public half takes over the
+    /// PDA-locating role `pda_seed` used to play — equally opaque, equally unlinkable, and
+    /// additionally verifiable. Only the holder of the matching private key can ever write
+    /// that archive, and an observer learns exactly what they learned before: an opaque
+    /// value and a partner contactId.
+    ///
+    /// Not write-once, unlike the anchors above — an archive pointer is *meant* to advance.
+    /// `seq` must strictly increase, and every write must carry a fresh proof binding this
+    /// exact (auth_pub, contact_id, cid, seq), so an old proof cannot be replayed to roll
+    /// the pointer back to a stale CID.
+    pub fn store_message_cid_v2(
+        ctx:        Context<StoreMessageCidV2>,
+        auth_pub:   [u8; 32],
+        contact_id: [u8; 32],
+        cid:        [u8; 34],
+        seq:        u64,
+    ) -> Result<()> {
+        let archive = &mut ctx.accounts.msg_archive;
+        require!(seq > archive.seq, XChatError::SeqNotIncreasing);
+
+        // Binds every field that determines what gets written. Without `seq` in here an
+        // observer could replay an earlier proof; without `cid` they could swap the target.
+        let mut msg = [0u8; 17 + 32 + 32 + 34 + 8];
+        msg[..17].copy_from_slice(ARCHIVE_PREFIX);
+        msg[17..49].copy_from_slice(&auth_pub);
+        msg[49..81].copy_from_slice(&contact_id);
+        msg[81..115].copy_from_slice(&cid);
+        msg[115..].copy_from_slice(&seq.to_le_bytes());
+        require_ed25519_proof(&ctx.accounts.instructions_sysvar, &auth_pub, &msg)?;
+
+        archive.contact_id = contact_id;
+        archive.cid        = cid;
+        archive.seq        = seq;
+        archive.updated_at = Clock::get()?.unix_timestamp;
+        archive.bump       = ctx.bumps.msg_archive;
+        emit!(XChatCidStored { contact_id, seq, timestamp: archive.updated_at });
+        Ok(())
+    }
+
     /// Store the latest IPFS CID for a conversation's encrypted message archive.
     ///
     /// The CID points to an AES-256-GCM encrypted batch of messages on IPFS.
@@ -457,6 +523,34 @@ pub struct AnchorPqSigningV2<'info> {
         bump
     )]
     pub xchat_pq_key: Account<'info, XChatPqKey>,
+
+    /// CHECK: address-constrained to the instructions sysvar; read only via
+    /// load_instruction_at_checked, never deserialized as program data.
+    #[account(address = INSTRUCTIONS_SYSVAR_ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(auth_pub: [u8; 32], contact_id: [u8; 32])]
+pub struct StoreMessageCidV2<'info> {
+    /// Fee payer only — the disposable, faucet-funded key. Authority comes from the
+    /// Ed25519 precompile proof, which is what makes paying with a throwaway key safe.
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+
+    /// Located by `auth_pub` rather than the old opaque `pda_seed`: same privacy (an
+    /// opaque value derived from the owner's root seed, published nowhere else), but the
+    /// program can verify a signature against it.
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = XCHAT_MSG_ARCHIVE_SIZE,
+        seeds = [b"xchat-msg-v2", auth_pub.as_ref(), contact_id.as_ref()],
+        bump
+    )]
+    pub msg_archive: Account<'info, MessageArchive>,
 
     /// CHECK: address-constrained to the instructions sysvar; read only via
     /// load_instruction_at_checked, never deserialized as program data.

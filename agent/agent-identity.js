@@ -30,6 +30,7 @@ import { dirname }   from 'path';
 
 import {
     deriveContactId, computeKeyHash, deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed,
+    deriveAgentArchiveAuthSeed,
     b58encode, b64encode, b64decode,
 } from '../webapp/public/xchat-pq-crypto.js';
 import { httpRequest } from './agent-http.js';
@@ -104,6 +105,11 @@ export function deriveAgentIdentity(seed) {
     // anchorFeePayerSeed above, which pays for recurring memory-CID anchors) — see
     // deriveAgentIdentityFeePayerSeed's doc comment in xchat-pq-crypto.js.
     const identityFeePayerSeed = deriveAgentIdentityFeePayerSeed(seed);
+    // AUTHORISES memory-CID anchor writes. anchorSeed cannot: it is an opaque secret that
+    // travels as plain instruction data, so it is public from the first anchor and any
+    // reader of that transaction could overwrite the pointer. Verifying possession needs a
+    // public key, so the archive gets its own keypair, published nowhere else.
+    const archiveAuthSeed = deriveAgentArchiveAuthSeed(seed);
 
     const keyHash = computeKeyHash(mlKemPubKey, signPubKey);
 
@@ -112,7 +118,7 @@ export function deriveAgentIdentity(seed) {
         mlKemPubKey, mlKemSecretKey,
         signPrivKey, signPubKey,
         contactId, contactIdB58,
-        memoryKey, anchorSeed, walletSeed, anchorFeePayerSeed, identityFeePayerSeed,
+        memoryKey, anchorSeed, walletSeed, anchorFeePayerSeed, identityFeePayerSeed, archiveAuthSeed,
         keyHash,
         mlKemPubKeyB64: b64encode(mlKemPubKey),
         signPubKeyB64:  b64encode(signPubKey),

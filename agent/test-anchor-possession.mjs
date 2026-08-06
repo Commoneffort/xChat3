@@ -352,6 +352,66 @@ console.log('\n[5b] THE LOAD-BEARING ASSUMPTION: the runtime verifies the precom
     t('  …and no binding was written by the forged attempts', acc === null);
 }
 
+console.log('\n[5c] ARCHIVE CID ANCHOR — the v1 defect, and v2 closing it');
+{
+    const chain = await import('../webapp/public/xchat-pq-chain.js');
+    const web3mod = await import('@solana/web3.js');
+    const { deriveArchiveAuthSeed } = await import('../webapp/public/xchat-pq-crypto.js');
+
+    const p = await fundedPayer();
+    const ownerSign  = crypto.randomBytes(32);
+    const authSeed   = deriveArchiveAuthSeed(new Uint8Array(ownerSign));
+    const partner    = crypto.randomBytes(32);
+    const cid1 = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG';
+    const cid2 = 'QmTudJSaoKxtbEnTddJ9vh8hbN84ZLVvD5pNpUaSbxwGoa';
+
+    const w = await chain.storeMessageCidV2({
+        rpcUrl: RPC, keypair: p, archiveAuthSeed: authSeed, contactId: partner, cid: cid1, seq: 1, web3: web3mod });
+    t('an owner can anchor an archive CID (v2)', !!w.sig);
+
+    const authPub = ed25519.getPublicKey(authSeed);
+    const read = await chain.lookupMessageArchive(crypto.randomBytes(32), partner, RPC, web3mod, authPub);
+    t('  …and it reads back as v2', read?.version === 2 && read.cid === cid1, read?.cid || '');
+
+    // THE ATTACK v1 allowed: overwrite someone else's archive pointer at a higher seq.
+    // Under v2 the attacker holds no archive key, so no proof can be produced.
+    const attackerSeed = crypto.randomBytes(32);
+    let hijacked = false;
+    try {
+        await chain.storeMessageCidV2({ rpcUrl: RPC, keypair: p, archiveAuthSeed: attackerSeed,
+            contactId: partner, cid: cid2, seq: 99, web3: web3mod });
+        hijacked = true;
+    } catch (_) {}
+    // A different key derives a DIFFERENT PDA, so it cannot even address the victim's
+    // record — belt and braces on top of the proof.
+    const still = await chain.lookupMessageArchive(crypto.randomBytes(32), partner, RPC, web3mod, authPub);
+    t('a foreign key cannot overwrite the archive pointer', still.cid === cid1,
+      still.cid === cid1 ? '' : '  <-- HIJACKED');
+
+    // Replay: an old, genuine proof must not roll the pointer backwards.
+    const adv = await chain.storeMessageCidV2({
+        rpcUrl: RPC, keypair: p, archiveAuthSeed: authSeed, contactId: partner, cid: cid2, seq: 2, web3: web3mod });
+    t('the owner can advance the pointer', !!adv.sig);
+    let rolledBack = false;
+    try {
+        await chain.storeMessageCidV2({ rpcUrl: RPC, keypair: p, archiveAuthSeed: authSeed,
+            contactId: partner, cid: cid1, seq: 1, web3: web3mod });
+        rolledBack = true;
+    } catch (_) {}
+    t('a stale seq is refused (no roll-back to an old CID)', !rolledBack);
+
+    // v1 is still reachable for legacy archives, and still shows the defect.
+    const legacySeed = crypto.randomBytes(32);
+    const v1 = await chain.storeMessageCidWithKeypair({
+        rpcUrl: RPC, keypair: p, pdaSeed: legacySeed, contactId: partner, cid: cid1, seq: 1, web3: web3mod });
+    t('legacy v1 anchoring still works (old archives keep resolving)', !!v1);
+    // Anyone who read that transaction now holds legacySeed and can overwrite it.
+    const attackerPayer = await fundedPayer();
+    const stolen = await chain.storeMessageCidWithKeypair({
+        rpcUrl: RPC, keypair: attackerPayer, pdaSeed: legacySeed, contactId: partner, cid: cid2, seq: 2, web3: web3mod });
+    t('v1 IS hijackable by anyone holding the leaked seed — the defect, reproduced', !!stolen);
+}
+
 console.log('\n[6] the REAL client functions, end to end');
 {
     // Not a reimplementation — these are the functions xchat.js actually calls, so a

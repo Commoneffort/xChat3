@@ -22,8 +22,10 @@
  * CORS need the Node agent instead — surfaced as an error, not a silent failure.
  */
 
+import { ed25519 } from '@noble/curves/ed25519';
 import {
     deriveIdentity, deriveStorageKey, deriveAgentWalletSeed, deriveAgentAnchorSeed,
+    deriveAgentArchiveAuthSeed,
     deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
@@ -31,9 +33,9 @@ import {
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260806a';
+} from './xchat-pq-crypto.js?v=20260806b';
 import {
-    storeMessageCidWithKeypair, lookupMessageArchive, ensureFeePayerFunded,
+    storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor,
   anchorPqSigningKey,
 } from './xchat-pq-chain.js?v=20260803g';
@@ -1081,9 +1083,12 @@ export class BrowserAgent {
         const rpcUrl = this._rpcUrl();
         const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
         if (!funded.funded) throw new Error(`anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}`);
-        const sig = await storeMessageCidWithKeypair({
+        // v2: authenticated. v1 published anchorSeed as plain instruction data, so from the
+        // first anchor onward anyone who read that transaction could overwrite this agent's
+        // memory pointer at a higher seq and destroy its durable memory.
+        const { sig } = await storeMessageCidV2({
             rpcUrl, keypair: feePayer,
-            pdaSeed: deriveAgentAnchorSeed(b64decode(this.config.seedB64)),
+            archiveAuthSeed: deriveAgentArchiveAuthSeed(b64decode(this.config.seedB64)),
             contactId: this.identity.contactId,
             cid: meta.latestCid, seq: meta.seq, web3: w3,
         });
@@ -1100,7 +1105,10 @@ export class BrowserAgent {
             const w3 = await this._web3();
             const anchor = await lookupMessageArchive(
                 deriveAgentAnchorSeed(b64decode(this.config.seedB64)), this.identity.contactId,
-                this._rpcUrl(), w3);
+                this._rpcUrl(), w3,
+                // Prefer the authenticated v2 record; v1 remains only for memory anchored
+                // before v2 existed. Reads need the PUBLIC half only.
+                ed25519.getPublicKey(deriveAgentArchiveAuthSeed(b64decode(this.config.seedB64))));
             if (!anchor?.cid) return false;
             const ciphertext = await this._ipfsGet(anchor.cid);
             const j = decryptFromStorage(this.memKey, ciphertext.trim());

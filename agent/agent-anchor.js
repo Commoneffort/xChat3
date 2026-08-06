@@ -21,11 +21,40 @@
 
 import { Keypair, PublicKey, Transaction, TransactionInstruction, SystemProgram } from '@solana/web3.js';
 import { sha256 } from '@noble/hashes/sha256';
+import { ed25519 } from '@noble/curves/ed25519';
 import { httpRequest } from './agent-http.js';
 import { b58encode, b58decode } from '../webapp/public/xchat-pq-crypto.js';
 
 export const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8';
 const IX_STORE_MESSAGE_CID = sha256(new TextEncoder().encode('global:store_message_cid')).slice(0, 8);
+const IX_STORE_MESSAGE_CID_V2 = sha256(new TextEncoder().encode('global:store_message_cid_v2')).slice(0, 8);
+// Must match ARCHIVE_PREFIX in programs/xchat_pq_v2/src/lib.rs byte for byte.
+const ARCHIVE_PREFIX = new TextEncoder().encode('xchat-archive-v2:');
+const SYSVAR_INSTRUCTIONS_PUBKEY = new PublicKey('Sysvar1nstructions1111111111111111111111111');
+const ED25519_PROGRAM_PUBKEY = new PublicKey('Ed25519SigVerify111111111111111111111111111');
+
+/**
+ * Ed25519 precompile instruction proving `seed`'s key signed `message`. Hand-built rather
+ * than via Ed25519Program.createInstructionWithPrivateKey because our keys are raw 32-byte
+ * seeds, not Solana Keypairs, and that helper wants the 64-byte expanded form. All three
+ * instruction-index fields are 0xFFFF ("this instruction"), which the program requires so
+ * the offsets cannot point into another instruction it never inspects.
+ * Byte-identical to buildEd25519ProofIx in xchat-pq-chain.js — the two runtimes must agree.
+ */
+function buildEd25519ProofIx(seed, message) {
+    const pub = ed25519.getPublicKey(seed);
+    const sig = ed25519.sign(message, seed);
+    const PK = 16, SIG = PK + 32, MSG = SIG + 64;
+    const data = Buffer.alloc(MSG + message.length);
+    data[0] = 1; data[1] = 0;
+    data.writeUInt16LE(SIG, 2);  data.writeUInt16LE(0xffff, 4);
+    data.writeUInt16LE(PK, 6);   data.writeUInt16LE(0xffff, 8);
+    data.writeUInt16LE(MSG, 10); data.writeUInt16LE(message.length, 12); data.writeUInt16LE(0xffff, 14);
+    Buffer.from(pub).copy(data, PK);
+    Buffer.from(sig).copy(data, SIG);
+    Buffer.from(message).copy(data, MSG);
+    return new TransactionInstruction({ programId: ED25519_PROGRAM_PUBKEY, keys: [], data });
+}
 const IX_ANCHOR_IDENTITY = sha256(new TextEncoder().encode('global:anchor_identity')).slice(0, 8);
 const IX_ANCHOR_PQ_SIGNING = sha256(new TextEncoder().encode('global:anchor_pq_signing')).slice(0, 8);
 // Memo text is identical to the browser/human path (xchat-pq-chain.js) so the two
@@ -63,8 +92,29 @@ function makeRpc({ apiBase, insecure }) {
 /**
  * Read the current on-chain memory anchor. Returns { cid, seq, updatedAt } or null.
  */
-export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed, contactId }) {
+export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed, contactId, archiveAuthSeed = null }) {
     const rpc = makeRpc({ apiBase, insecure });
+    const decode = (v) => {
+        if (!v?.data) return null;
+        const raw = Buffer.from(v.data[0], 'base64');
+        if (raw.length < 91) return null;
+        return {
+            cid: b58encode(new Uint8Array(raw.subarray(40, 74))),
+            seq: Number(raw.readBigUInt64LE(74)),
+            updatedAt: Number(raw.readBigInt64LE(82)),
+        };
+    };
+    // PREFER v2: it is the only record that required a possession proof to write. v1 is
+    // writable by anyone who has read a single past anchor transaction (anchorSeed travels
+    // as plain instruction data), so it is a legacy fallback only.
+    if (archiveAuthSeed) {
+        try {
+            const pdaV2 = deriveMemoryAnchorPDAV2(ed25519.getPublicKey(archiveAuthSeed), contactId);
+            const v2 = await rpc('getAccountInfo', [pdaV2.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
+            const got = decode(v2?.value);
+            if (got) return { ...got, version: 2 };
+        } catch (_) { /* fall through to legacy */ }
+    }
     const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
     const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
     const v = info?.value;
@@ -135,34 +185,63 @@ async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLampo
  * agent has ever anchored (see deriveAgentAnchorFeePayerSeed's doc comment).
  * @returns {string} transaction signature
  */
-export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePayerSeed, anchorSeed, contactId, cid, seq }) {
+export function deriveMemoryAnchorPDAV2(authPub, contactId) {
+    const [pda] = PublicKey.findProgramAddressSync(
+        [new TextEncoder().encode('xchat-msg-v2'), authPub, contactId],
+        new PublicKey(XCHAT_PQ_V2_PROGRAM_ID));
+    return pda;
+}
+
+/**
+ * Anchor the agent's memory CID with a possession proof (v2).
+ *
+ * The agent's memory anchor used the SAME unauthenticated instruction as human archives:
+ * `anchorSeed` travelled as plain instruction data, so from the first anchor onward anyone
+ * who read that transaction could overwrite the pointer at a higher seq and destroy the
+ * agent's durable memory. v2 locates the record by an archive key whose private half never
+ * leaves the agent process, and every write carries a fresh Ed25519 proof binding this
+ * exact (authPub, contactId, cid, seq).
+ */
+export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePayerSeed, archiveAuthSeed, anchorSeed, contactId, cid, seq }) {
     const rpc = makeRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(anchorFeePayerSeed.slice(0, 32));
     const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
     if (!funded) throw new Error(`anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
-    const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
+    const authPub = ed25519.getPublicKey(archiveAuthSeed);
+    const pda = deriveMemoryAnchorPDAV2(authPub, contactId);
 
     const cidBytes = b58decode(cid);
     if (cidBytes.length !== 34) throw new Error(`expected 34-byte CIDv0, got ${cidBytes.length}`);
     const data = Buffer.alloc(114);
-    data.set(IX_STORE_MESSAGE_CID, 0);
-    data.set(anchorSeed, 8);
+    data.set(IX_STORE_MESSAGE_CID_V2, 0);
+    data.set(authPub, 8);
     data.set(contactId, 40);
     data.set(cidBytes, 72);
     data.writeBigUInt64LE(BigInt(seq), 106);
+
+    const msg = Buffer.alloc(ARCHIVE_PREFIX.length + 32 + 32 + 34 + 8);
+    let o = 0;
+    msg.set(ARCHIVE_PREFIX, o); o += ARCHIVE_PREFIX.length;
+    msg.set(authPub, o);   o += 32;
+    msg.set(contactId, o); o += 32;
+    msg.set(cidBytes, o);  o += 34;
+    msg.writeBigUInt64LE(BigInt(seq), o);
 
     const ix = new TransactionInstruction({
         programId: new PublicKey(XCHAT_PQ_V2_PROGRAM_ID),
         keys: [
             { pubkey: wallet.publicKey, isSigner: true,  isWritable: true },
             { pubkey: pda,              isSigner: false, isWritable: true },
+            { pubkey: SYSVAR_INSTRUCTIONS_PUBKEY, isSigner: false, isWritable: false },
             { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
         ],
         data,
     });
 
     const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
-    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(ix);
+    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash })
+        .add(buildEd25519ProofIx(archiveAuthSeed, msg))
+        .add(ix);
     tx.sign(wallet);
     const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false }]);
 

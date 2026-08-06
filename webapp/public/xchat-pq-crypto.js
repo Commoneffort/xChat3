@@ -252,6 +252,42 @@ export function deriveCoreIdentityFeePayerSeed(signPrivKey) {
  * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
  * @returns {Uint8Array(32)}
  */
+/**
+ * Ed25519 keypair seed that AUTHORISES writes to a human's archive-CID anchor.
+ *
+ * v1's `store_message_cid` located the archive by `pdaSeed`, an opaque secret passed as
+ * plain instruction data — so from the first anchor onward it was public on chain, and
+ * anyone who read that transaction could overwrite the archive pointer at a higher `seq`.
+ * A seed cannot fix that: verifying possession needs a PUBLIC KEY.
+ *
+ * Proving with the identity signing key would have worked cryptographically and leaked
+ * badly: an Ed25519 precompile publishes the signing key, and the program would also need
+ * the owner's contactId to find their key binding — together publishing "identity A
+ * archives a conversation with identity B", i.e. the social graph the pdaSeed design exists
+ * to hide. So the archive gets its OWN keypair, derived here, published nowhere else. Its
+ * public half takes over the PDA-locating role pdaSeed played: equally opaque to an
+ * observer, and additionally verifiable.
+ *
+ * @param {Uint8Array} signPrivKey - 32-byte Ed25519 seed
+ * @returns {Uint8Array(32)}
+ */
+export function deriveArchiveAuthSeed(signPrivKey) {
+    return hkdf(sha256, signPrivKey, new Uint8Array(0), enc('xchat-archive-auth-v1'), 32);
+}
+
+/**
+ * Agent-runtime counterpart of deriveArchiveAuthSeed — authorises writes to an agent's
+ * MEMORY-CID anchor, which used the very same vulnerable v1 instruction. Derived from the
+ * agent's root seed (like deriveAgentAnchorSeed) so browser and Node agents holding the
+ * same seed authorise the same archive.
+ *
+ * @param {Uint8Array} seed - agent identity seed (32 or 64 bytes)
+ * @returns {Uint8Array(32)}
+ */
+export function deriveAgentArchiveAuthSeed(seed) {
+    return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-archive-auth-v1'), 32);
+}
+
 export function deriveAgentAnchorFeePayerSeed(seed) {
     return hkdf(sha256, seed, new Uint8Array(0), enc('xchat-agent-anchor-feepayer-v1'), 32);
 }

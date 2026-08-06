@@ -14,16 +14,16 @@ import {
     MLDSA_PUBKEY_LEN,
     derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw,
     deriveStealthAddress, claimStealthAddress,
-    deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveCoreIdentityFeePayerSeed,
+    deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveArchiveAuthSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260806a';
+} from './xchat-pq-crypto.js?v=20260806b';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
-         storeMessageCidWithKeypair, ensureFeePayerFunded,
+         storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260805a';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260805a';
@@ -36,7 +36,7 @@ import {
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
 } from './ipfs-upload.js?v=20260805a';
-import { edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
+import { ed25519, edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
 // CONSTANTS
@@ -9265,6 +9265,15 @@ document.addEventListener('DOMContentLoaded', () => {
 // ── Narrow cross-module interface (does NOT expose private keys) ──────────────
 // xchat-archive.js and xchat-calls.js use this instead of accessing state directly.
 window.xchat = Object.freeze({
+    // PUBLIC half of the archive-authorisation key, for reading v2 archive anchors.
+    // Deliberately the public key only: xchat-archive.js needs it to derive the v2 PDA,
+    // and handing it the seed would put a signing secret on window for the same reason
+    // signPrivKey is kept out of here.
+    getArchiveAuthPub() {
+        if (!state.pqIdentity?.signPrivKey) return null;
+        try { return ed25519.getPublicKey(deriveArchiveAuthSeed(state.pqIdentity.signPrivKey)); }
+        catch { return null; }
+    },
     // Derive conversation archive key for a contact without exposing signPrivKey.
     // Uses deriveConvKeyV2 (HKDF-SHA256 only — post-quantum safe).
     getConvKey(theirSignPubKeyB64OrBytes) {
@@ -9338,8 +9347,17 @@ window.xchat = Object.freeze({
                 console.warn('[Archive] Fee payer not funded — skipping on-chain anchor:', funded.error || 'insufficient balance');
                 return { sig: null, unfunded: true, error: funded.error || 'insufficient balance' };
             }
-            const sig = await storeMessageCidWithKeypair({ rpcUrl, keypair: feePayer, pdaSeed, contactId, cid, seq, web3 });
-            return { sig, unfunded: false, error: null };
+            // v2: authenticated. v1 published pdaSeed as plain instruction data, so from the
+            // first anchor onward anyone who read that transaction could overwrite this
+            // pointer at a higher seq and destroy cross-device history recovery. v2 locates
+            // the archive by a key whose private half never leaves this device and demands a
+            // fresh proof binding this exact (cid, seq).
+            const r = await storeMessageCidV2({
+                rpcUrl, keypair: feePayer,
+                archiveAuthSeed: deriveArchiveAuthSeed(state.pqIdentity.signPrivKey),
+                contactId, cid, seq, web3,
+            });
+            return { sig: r.sig, unfunded: false, error: null };
         } catch (e) {
             console.warn('[Archive] anchorArchiveCid failed:', e.message);
             return { sig: null, unfunded: false, error: e.message };

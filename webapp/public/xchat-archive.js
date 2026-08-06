@@ -21,7 +21,7 @@
  *   stopArchive()        — called on disconnect; clears timer
  */
 
-import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806a';
+import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806b';
 // deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 // On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs
@@ -151,7 +151,10 @@ export async function anchorPendingCids() {
                 state.pqIdentity.pdaSeed,
                 b58decode(contactId),
                 `${window.API_BASE || ''}/api/rpc`,
-                web3
+                web3,
+                // Prefer the authenticated v2 record; v1 is writable by anyone who read a
+                // past anchor tx, so it is only a legacy fallback.
+                window.xchat?.getArchiveAuthPub?.() || null
             );
 
             // Only anchor if local seq is ahead of on-chain
@@ -386,7 +389,8 @@ export async function tryRestoreFromIPFS(contactId) {
             state.pqIdentity.pdaSeed,
             b58decode(contactId),
             'https://rpc.mainnet.x1.xyz',
-            web3
+            web3,
+            window.xchat?.getArchiveAuthPub?.() || null
         );
     } catch (e) {
         console.warn('[Archive] Chain lookup failed:', e.message);
