@@ -2384,15 +2384,57 @@ app.get('/api/agent/balance/:account', (req, res) => {
     res.json({ account: acct, credits: a.credits, spent: a.spent, requests: a.requests });
 });
 
-// POST /api/agent/topup — { account, txSig } : verify an on-chain XNT transfer to the
-// treasury and credit the account. Idempotent per txSig (can't double-redeem).
+// Reserved key in the billing map for the GLOBAL set of redeemed transaction signatures.
+// A base58 account is 32-44 chars, so this cannot collide with one.
+const REDEEMED_KEY = '__redeemed__';
+function alreadyRedeemed(txSig) {
+    const r = agentBilling.get(REDEEMED_KEY);
+    return !!(r && r.txSigs && r.txSigs[txSig]);
+}
+function markRedeemed(txSig, account) {
+    let r = agentBilling.get(REDEEMED_KEY);
+    if (!r || !r.txSigs) { r = { txSigs: {} }; agentBilling.set(REDEEMED_KEY, r); }
+    // Never trimmed. A redeemed-transaction record that expires is a record that lets the
+    // same payment be redeemed twice — the one thing this structure exists to prevent.
+    r.txSigs[txSig] = { account, at: Date.now() };
+}
+
+// POST /api/agent/topup — { account, txSig, sig } : verify an on-chain XNT transfer to the
+// treasury and credit the account.
+//
+// AUTHENTICATED, and globally idempotent. Three compounding defects lived here:
+//
+//   1. No proof the caller controlled `account`. Anyone could watch the chain for a
+//      payment to the treasury and call this first with their OWN account, taking credit
+//      for someone else's money.
+//   2. Idempotency was checked per-account — billingAccount(account).redeemed — so the
+//      SAME transaction could be redeemed once by every distinct account, without limit.
+//   3. The per-account list was trimmed to the last 500 entries, so even for one account
+//      an old signature eventually fell out and became redeemable again.
+//
+// Dormant while AGENT_BILLING_ENABLED is false, but this is the payment rail: it has to be
+// correct before it is ever switched on, not after.
 app.post('/api/agent/topup', async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 10)) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!AGENT_TREASURY) return res.status(503).json({ error: 'Top-ups not configured (no treasury set)' });
-    const { account, txSig } = req.body || {};
+    const { account, txSig, sig } = req.body || {};
     if (!B58_RE.test(account || '')) return res.status(400).json({ error: 'Invalid account' });
     if (typeof txSig !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(txSig)) return res.status(400).json({ error: 'Invalid txSig' });
-    if (billingAccount(account).redeemed.includes(txSig)) return res.status(409).json({ error: 'Transaction already redeemed' });
+
+    // The account must prove it is itself, exactly like every other authenticated write on
+    // this relay. Domain-separated so a signature made for another purpose cannot be
+    // replayed as a credit claim.
+    const identity = identityMap.get(account);
+    if (!identity?.signPubKey) return res.status(404).json({ error: 'account is not a contactId registered on this relay' });
+    if (typeof sig !== 'string') return res.status(401).json({ error: 'sig required' });
+    let sigBuf;
+    try { sigBuf = Buffer.from(sig, 'base64'); } catch { return res.status(400).json({ error: 'Invalid sig encoding' }); }
+    if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'),
+                       Buffer.from(`agent-topup:${account}:${txSig}`, 'utf8'), sigBuf)) {
+        return res.status(401).json({ error: 'Invalid signature' });
+    }
+    if (alreadyRedeemed(txSig)) return res.status(409).json({ error: 'Transaction already redeemed' });
 
     try {
         const conn = new Connection(X1_MAINNET_RPC_INTERNAL, 'confirmed');
@@ -2408,8 +2450,7 @@ app.post('/api/agent/topup', async (req, res) => {
 
         const acct = billingAccount(account);
         acct.credits += xnt;
-        acct.redeemed.push(txSig);
-        if (acct.redeemed.length > 500) acct.redeemed = acct.redeemed.slice(-500);
+        markRedeemed(txSig, account);   // global, permanent — see the note above
         acct.updatedAt = Date.now();
         saveBilling();
         res.json({ ok: true, account, credited: xnt, credits: acct.credits });
@@ -2426,9 +2467,27 @@ app.post('/api/agent/topup', async (req, res) => {
 app.post('/api/agent/llm', express.json({ limit: '256kb' }), async (req, res) => {
     if (!apiRateLimit(getClientIp(req), 60)) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!AGENT_HOSTED_LLM_URL) return res.status(503).json({ error: 'Hosted inference is not enabled on this relay. Use your own provider key, or the local Node agent.' });
-    const { account, messages, system, temperature, max_tokens, model } = req.body || {};
+    const { account, messages, system, temperature, max_tokens, model, timestamp, sig } = req.body || {};
     if (!B58_RE.test(account || '')) return res.status(400).json({ error: 'Invalid account' });
     if (!Array.isArray(messages)) return res.status(400).json({ error: 'messages required' });
+
+    // Spending someone's credits requires being them. Unauthenticated, anyone who learned
+    // an account id — it is a public contactId — could drain its balance, or just burn the
+    // operator's hosted-inference budget under someone else's name. Timestamped and
+    // domain-separated so a captured request cannot be replayed indefinitely.
+    const llmIdentity = identityMap.get(account);
+    if (!llmIdentity?.signPubKey) return res.status(404).json({ error: 'account is not a contactId registered on this relay' });
+    if (typeof timestamp !== 'number' || Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 300) {
+        return res.status(400).json({ error: 'timestamp out of ±5-minute window' });
+    }
+    if (typeof sig !== 'string') return res.status(401).json({ error: 'sig required' });
+    let llmSigBuf;
+    try { llmSigBuf = Buffer.from(sig, 'base64'); } catch { return res.status(400).json({ error: 'Invalid sig encoding' }); }
+    if (llmSigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
+    if (!verifyEd25519(Buffer.from(llmIdentity.signPubKey, 'base64'),
+                       Buffer.from(`agent-llm:${account}:${timestamp}`, 'utf8'), llmSigBuf)) {
+        return res.status(401).json({ error: 'Invalid signature' });
+    }
 
     const acct = billingAccount(account);
     // Billing gate — only when explicitly enabled AND a price is set.
