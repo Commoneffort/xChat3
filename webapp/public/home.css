@@ -68,6 +68,25 @@ svg{ display:block; }
 .nav-links a:hover{ color:var(--white); }
 @media (max-width:820px){ .nav-links{ display:none; } }
 
+/* Right-hand nav group: Install + Enter App. Kept as ONE flex child of .site-nav so the
+   bar stays a three-item space-between layout and the centre links stay centred. */
+.nav-actions{ display:flex; align-items:center; gap:10px; }
+/* Install is secondary to Enter App — same size, quieter fill, so the primary CTA still
+   reads as the primary CTA. */
+.btn-nav-install{
+  display:inline-flex; align-items:center; gap:7px;
+  background:transparent;
+  border:1px solid var(--line);
+  color:var(--grey);
+}
+.btn-nav-install:hover{ color:var(--white); border-color:var(--accent); }
+/* Narrow screens: keep the icon (it is self-explanatory) and drop the word, so the two
+   buttons never wrap or crowd the logo. */
+@media (max-width:560px){
+  .btn-nav-install span{ display:none; }
+  .btn-nav-install{ padding-left:10px; padding-right:10px; }
+}
+
 /* ===================== BUTTONS ===================== */
 .btn{
   position:relative; display:inline-flex; align-items:center; gap:10px;

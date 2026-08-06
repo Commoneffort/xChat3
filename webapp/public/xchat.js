@@ -12,13 +12,13 @@ import {
     deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
     signAuthChallengePQ, signRegistrationPQ,
     MLDSA_PUBKEY_LEN,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signRaw, verifyRaw,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw,
     deriveStealthAddress, claimStealthAddress,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260805a';
+} from './xchat-pq-crypto.js?v=20260806a';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
@@ -3969,6 +3969,36 @@ async function verifyIncomingPayment(conf) {
     renderMessages();
 }
 
+/**
+ * Render the post-quantum half of a receipt attestation.
+ *
+ * Emits the ML-DSA-65 signature, the full public key (so the receipt stays verifiable
+ * OFFLINE by someone who was never in the conversation — that is the whole point of a
+ * receipt), and SHA-256 of that key, which is the value committed on-chain. The hash lets a
+ * verifier confirm the key against the blockchain rather than taking the document's word
+ * for it; the full key lets them verify without a chain lookup at all. Both are useful, and
+ * neither is secret.
+ *
+ * Returns empty markup when no PQ signature is present, so a receipt regenerated from an
+ * older stored payment simply shows its Ed25519 attestation instead of a broken row.
+ */
+function pqAttestationRows(sigPqB64) {
+    if (!sigPqB64 || !state.pqIdentity) return { rows: '', note: '' };
+    let pubB64 = '', hashHex = '';
+    try {
+        const { mlDsaPubKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+        pubB64  = b64encode(mlDsaPubKey);
+        hashHex = Array.from(mlDsaKeyHash(mlDsaPubKey)).map(b => b.toString(16).padStart(2, '0')).join('');
+    } catch { return { rows: '', note: '' }; }
+    return {
+        rows: `
+<div class="row"><span class="label">ML-DSA-65 Signature</span><span class="value mono">${escapeHtml(sigPqB64)}</span></div>
+<div class="row"><span class="label">ML-DSA-65 Public Key</span><span class="value mono">${escapeHtml(pubB64)}</span></div>
+<div class="row"><span class="label">ML-DSA Key Hash (on-chain)</span><span class="value mono">${escapeHtml(hashHex)}</span></div>`,
+        note: '',
+    };
+}
+
 function attachPaymentReceipt(conf) {
     if (!state.pqIdentity || !conf.txSignature || conf.txSignature === 'pending') return;
     try {
@@ -3987,6 +4017,14 @@ function attachPaymentReceipt(conf) {
         conf.receiptIv  = b64encode(iv);
         conf.receiptCt  = b64encode(ct);
         conf.receiptSig = b64encode(sig);
+        // Hybrid attestation. A receipt is the longest-lived artifact this protocol
+        // produces — its entire purpose is being verifiable later, possibly to a third
+        // party who was never in the conversation — so an Ed25519-only signature is the
+        // weakest thing in the document, not the strongest. Both must verify.
+        try {
+            const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+            conf.receiptSigPq = signReceiptPQ(mlDsaSecretKey, receiptObj);
+        } catch (e) { console.warn('[Receipt] ML-DSA attestation skipped:', e.message); }
         // receiptPub intentionally omitted — recipient uses contact.signPubKey they already hold
     } catch (e) {
         console.warn('[Receipt] Failed to attach encrypted receipt:', e);
@@ -6276,7 +6314,8 @@ window.downloadPaymentReceipt = function(mode, confB64) {
 <div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${conf.receiptCt}</span></div>
 <div class="row"><span class="label">Ed25519 Signature</span><span class="value mono">${conf.receiptSig || '\u2014'}</span></div>
 <div class="row"><span class="label">Signing Public Key</span><span class="value mono">${pubB64}</span></div>
-<p class="note" style="margin-top:12px;">Key: HKDF-SHA256(senderSignPrivKey, txSig, "xchat-payment-receipt-v1") &bull; Verify: Ed25519(sha256(json), sig, pubkey)</p>`;
+${pqAttestationRows(conf.receiptSigPq).rows}
+<p class="note" style="margin-top:12px;">Key: HKDF-SHA256(senderSignPrivKey, txSig, "xchat-payment-receipt-v1")<br>Verify (BOTH must pass): Ed25519(sha256(json), sig, pubkey) &bull; ML-DSA-65(utf8("xchat-mldsa-receipt-v1") || sha256(json), sigPq, mlDsaPubKey)</p>`;
         } catch(e) { console.warn('[Receipt] Sender decryption failed:', e); }
     } else if (!isSenderView && state.pqIdentity && tx2Sig) {
         // Recipient generates a fresh signed attestation keyed to Tx2 (claim tx)
@@ -6295,6 +6334,11 @@ window.downloadPaymentReceipt = function(mode, confB64) {
             const claimKey = derivePaymentKey(state.pqIdentity.signPrivKey, tx2Sig);
             const { iv, ct } = encryptReceipt(claimKey, recReceiptObj);
             const sig = signReceipt(state.pqIdentity.signPrivKey, recReceiptObj);
+            let recSigPq = null;
+            try {
+                const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+                recSigPq = signReceiptPQ(mlDsaSecretKey, recReceiptObj);
+            } catch (e) { console.warn('[Receipt] ML-DSA attestation skipped:', e.message); }
             const keyHex = Array.from(claimKey).map(b => b.toString(16).padStart(2,'0')).join('');
             const ivHex  = Array.from(iv).map(b => b.toString(16).padStart(2,'0')).join('');
             const ctB64  = b64encode(ct);
@@ -6308,7 +6352,8 @@ window.downloadPaymentReceipt = function(mode, confB64) {
 <div class="row"><span class="label">Ciphertext (base64)</span><span class="value mono">${ctB64}</span></div>
 <div class="row"><span class="label">Ed25519 Signature</span><span class="value mono">${sigB64}</span></div>
 <div class="row"><span class="label">Signing Public Key</span><span class="value mono">${pubB64}</span></div>
-<p class="note" style="margin-top:12px;">Key: HKDF-SHA256(recipientSignPrivKey, claimTxSig, "xchat-payment-receipt-v1") &bull; Verify: Ed25519(sha256(json), sig, pubkey)</p>`;
+${pqAttestationRows(recSigPq).rows}
+<p class="note" style="margin-top:12px;">Key: HKDF-SHA256(recipientSignPrivKey, claimTxSig, "xchat-payment-receipt-v1")<br>Verify (BOTH must pass): Ed25519(sha256(json), sig, pubkey) &bull; ML-DSA-65(utf8("xchat-mldsa-receipt-v1") || sha256(json), sigPq, mlDsaPubKey)</p>`;
         } catch(e) { console.warn('[Receipt] Recipient attestation failed:', e); }
     }
 
@@ -6412,7 +6457,7 @@ ${tx2Sig ? `<div class="row explorer"><span class="label">Claim TX (Tx 2)</span>
   }
 </style></head><body>
 <h1>Kryptark — ${title}</h1>
-<div class="subtitle">Kryptark &bull; X1 Mainnet &bull; Post-Quantum Encrypted Receipt (Ed25519 attestation)</div>
+<div class="subtitle">Kryptark &bull; X1 Mainnet &bull; Post-Quantum Encrypted Receipt &bull; hybrid Ed25519 + ML-DSA-65 attestation</div>
 ${badge}
 ${privacyNote}
 ${bodyRows}

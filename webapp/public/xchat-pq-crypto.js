@@ -632,6 +632,37 @@ export function signRegistrationPQ(mlDsaSecretKey, regMsgBytes) {
     return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_REG_DOMAIN, regMsgBytes), mlDsaSecretKey));
 }
 
+// ── Payment-receipt attestation ───────────────────────────────────────────────
+//
+// A downloadable receipt is the artifact in this whole protocol with the LONGEST useful
+// life: its entire point is that someone can verify it later — potentially years later, in
+// a dispute, to a third party who was never in the conversation. That makes an
+// Ed25519-only attestation the weakest link in the document, not the strongest: an
+// adversary who records a receipt today and breaks Ed25519 later can forge a different one
+// bearing the same identity, and nothing in the file would contradict it.
+//
+// So receipts are signed hybrid, exactly like messages and WS auth: `sig` (Ed25519) plus
+// `sigPq` (ML-DSA-65). Both must verify. Its own domain tag keeps a receipt signature from
+// ever being replayable as a message, a WS auth response, or a registration.
+export const MLDSA_RECEIPT_DOMAIN = 'xchat-mldsa-receipt-v1';
+
+/** ML-DSA-65 companion to signReceipt(). Signs the same SHA-256(JSON) digest, domain-tagged. */
+export function signReceiptPQ(mlDsaSecretKey, receiptObj) {
+    const digest = sha256(enc(JSON.stringify(receiptObj)));
+    return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_RECEIPT_DOMAIN, digest), mlDsaSecretKey));
+}
+
+/** Verify a receipt's ML-DSA-65 attestation. Field order must match signing exactly. */
+export function verifyReceiptPQ(mlDsaPubKey, sigB64, receiptObj) {
+    try {
+        if (!mlDsaPubKey || mlDsaPubKey.length !== MLDSA_PUBKEY_LEN) return false;
+        const sig = b64decode(sigB64);
+        if (sig.length !== MLDSA_SIG_LEN) return false;
+        const digest = sha256(enc(JSON.stringify(receiptObj)));
+        return ml_dsa65.verify(sig, buildPqPurposeDigest(MLDSA_RECEIPT_DOMAIN, digest), mlDsaPubKey);
+    } catch { return false; }
+}
+
 /**
  * Hybrid verification — the single decision point for whether a message is authentic.
  *

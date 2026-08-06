@@ -135,5 +135,48 @@ console.log('\n[5] the claim path can only ever pay the user themselves');
       /balance - actualFee/.test(claim) && !/lamports:\s*BigInt\(conf\.amount\)/.test(claim));
 }
 
+console.log('\n[6] the receipt attestation is hybrid, not Ed25519-only');
+{
+    // A downloadable receipt is the longest-lived artifact this protocol produces: its
+    // whole purpose is being verifiable later, possibly years later, to a third party who
+    // was never in the conversation. That makes an Ed25519-only attestation the weakest
+    // thing in the document — an adversary who keeps a receipt and later breaks Ed25519
+    // could forge a different one bearing the same identity.
+    const { deriveMlDsaKeypair, signReceipt, signReceiptPQ, verifyReceiptPQ, mlDsaKeyHash,
+            b64decode, MLDSA_SIG_LEN, signContentPQ, verifyContentPQ }
+        = await import('../webapp/public/xchat-pq-crypto.js');
+    const crypto = (await import('crypto')).default;
+
+    const signPriv = new Uint8Array(crypto.randomBytes(32));
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(signPriv);
+    const receipt = { txSignature: 'abc', amount: '100000000', memo: 'test', paidAt: 1754500000000 };
+    const pqSig = signReceiptPQ(mlDsaSecretKey, receipt);
+
+    t('Ed25519 attestation still produced', signReceipt(signPriv, receipt).length === 64);
+    t('ML-DSA-65 attestation produced', b64decode(pqSig).length === MLDSA_SIG_LEN);
+    t('  …and verifies', verifyReceiptPQ(mlDsaPubKey, pqSig, receipt));
+    t('a tampered amount breaks it', !verifyReceiptPQ(mlDsaPubKey, pqSig, { ...receipt, amount: '999' }));
+    t('another identity cannot verify as us',
+      !verifyReceiptPQ(deriveMlDsaKeypair(new Uint8Array(crypto.randomBytes(32))).mlDsaPubKey, pqSig, receipt));
+
+    // Domain separation: a receipt signature must not be replayable as a message signature
+    // or vice versa, or one signing purpose becomes an oracle for another.
+    const bind = new Uint8Array(32).fill(9);
+    t('a message signature does not verify as a receipt',
+      !verifyReceiptPQ(mlDsaPubKey, signContentPQ(mlDsaSecretKey, 'hi', 1, bind), receipt));
+    t('a receipt signature does not verify as a message',
+      !verifyContentPQ(mlDsaPubKey, pqSig, 'hi', 1, bind));
+
+    // The receipt prints the key hash so a verifier can check it against the chain.
+    t('the printed key hash is the on-chain commitment value', mlDsaKeyHash(mlDsaPubKey).length === 32);
+
+    const src2 = readFileSync(new URL('../webapp/public/xchat.js', import.meta.url), 'utf8');
+    t('both attestation blocks emit the PQ rows',
+      (src2.match(/pqAttestationRows\(/g) || []).length >= 3, 'helper + 2 call sites');
+    t('the receipt header no longer claims Ed25519-only',
+      /hybrid Ed25519 \+ ML-DSA-65 attestation/.test(src2) && !/\(Ed25519 attestation\)/.test(src2));
+    t('the verify instructions say BOTH must pass', /BOTH must pass/.test(src2));
+}
+
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exit(fail ? 1 : 0);

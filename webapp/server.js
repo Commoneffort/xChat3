@@ -56,6 +56,35 @@ const RPC_UPSTREAM           = (process.env.RPC_UPSTREAM || '').replace(/\/$/, '
 // Never use this for anything returned in a public response (e.g. the /.well-known
 // manifest's identity_program.rpc) — external callers can't reach a private RPC_UPSTREAM.
 const X1_MAINNET_RPC_INTERNAL = RPC_UPSTREAM || X1_MAINNET_RPC_PUB;
+
+/**
+ * The ONLY way backend code should make an internal JSON-RPC call.
+ *
+ * proxyFetch deliberately refuses private/loopback addresses — that is its whole job as the
+ * SSRF choke point for user-supplied URLs. But X1_MAINNET_RPC_INTERNAL is OPERATOR-supplied,
+ * and pointing it at a local validator (`RPC_UPSTREAM=http://localhost:8899`, the documented
+ * and recommended setup) is exactly what makes proxyFetch reject it. Every caller that went
+ * straight to proxyFetch therefore failed closed on such a relay:
+ *
+ *   - verifyOnChainIdentity()      -> always false -> POST /api/identity 403s EVERY signup
+ *                                     once REQUIRE_ONCHAIN_REGISTRATION is on
+ *   - fetchPqSigningCommitment()   -> always "not found" -> the anti-downgrade rule silently
+ *                                     stops protecting anyone
+ *   - fetchX1nsOwner()             -> on-chain name ownership never verifies
+ *
+ * The failure is invisible: the code reads as correct, and the relay reports a truthful
+ * "no confirmed PDA on X1" for identities that are demonstrably anchored. /api/rpc already
+ * had this carve-out; these three did not. Same reasoning as ipfsDaemonPost for the local
+ * IPFS daemon — operator-configured loopback is trusted, user-supplied never is.
+ */
+async function internalRpc(bodyObj, { timeout = 8000 } = {}) {
+    const reqBody = Buffer.from(JSON.stringify(bodyObj));
+    const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+    if (RPC_UPSTREAM && isPrivateUrl(RPC_UPSTREAM)) {
+        return ipfsDaemonPost(RPC_UPSTREAM, { body: reqBody, headers, timeout });
+    }
+    return proxyFetch(X1_MAINNET_RPC_INTERNAL, { method: 'POST', reqBody, headers, timeout });
+}
 const XCHAT_PQ_V2_PROGRAM_ID = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8'; // mainnet
 const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
 // Direct-transfer fallback when the on-chain faucet program fails. Set to 0 to disable.
@@ -617,15 +646,10 @@ async function fetchX1nsOwner(name) {
             [hash, Buffer.alloc(32), Buffer.from(tldRootBytes)],
             new PublicKey(SPL_NAME_SERVICE_ID)
         );
-        const rpcBody = Buffer.from(JSON.stringify({
+        const { statusCode, body } = await internalRpc({
             jsonrpc: '2.0', id: 1,
             method:  'getAccountInfo',
             params:  [nameAccount.toBase58(), { encoding: 'base64', commitment: 'confirmed' }],
-        }));
-        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
-            method: 'POST', reqBody: rpcBody,
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            timeout: 8000,
         });
         if (statusCode === 200) {
             const resp = JSON.parse(body.toString('utf8'));
@@ -1490,16 +1514,10 @@ async function verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey) {
     try { pdaAddress = xchatPdaAddress(contactId); } catch { return false; }
     let rpcResp;
     try {
-        const rpcBody = Buffer.from(JSON.stringify({
+        const { statusCode, body } = await internalRpc({
             jsonrpc: '2.0', id: 1,
             method: 'getAccountInfo',
             params: [pdaAddress, { encoding: 'base64', commitment: 'confirmed' }],
-        }));
-        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
-            method: 'POST',
-            reqBody: rpcBody,
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            timeout: 8000,
         });
         if (statusCode !== 200) return false;
         rpcResp = JSON.parse(body.toString('utf8'));
@@ -1565,16 +1583,10 @@ async function fetchPqSigningCommitment(contactId) {
         v1Pda   = xchatPqSignPdaAddress(contactId);
     } catch { return { found: false, keyHash: null }; }
     try {
-        const rpcBody = Buffer.from(JSON.stringify({
+        const { statusCode, body } = await internalRpc({
             jsonrpc: '2.0', id: 1,
             method: 'getMultipleAccounts',
             params: [[bindPda, v2Pda, v1Pda], { encoding: 'base64', commitment: 'confirmed' }],
-        }));
-        const { statusCode, body } = await proxyFetch(X1_MAINNET_RPC_INTERNAL, {
-            method: 'POST',
-            reqBody: rpcBody,
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            timeout: 8000,
         });
         if (statusCode !== 200) return { found: false, keyHash: null };
         const parsed = JSON.parse(body.toString('utf8'));
