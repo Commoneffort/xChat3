@@ -364,9 +364,27 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
             : 'absent';
         if (pqRes === 'ok') { rememberPeerSignedPQ(fromAddress); return true; }
         if (pqRes === 'bad') {
-            console.error(`[Call] SECURITY: ML-DSA signature from ${String(fromAddress).slice(0, 8)} FAILED — REFUSED`);
-            showCallToast('Call signal failed post-quantum verification — refusing');
-            return false;
+            // A signature that does not verify is only evidence of TAMPERING once this peer
+            // has previously produced one that did. Before that, the overwhelmingly likely
+            // cause is version skew — a peer on an older build whose PQ signature we cannot
+            // parse — and refusing outright makes every call to an un-upgraded contact fail
+            // with a security error they cannot act on. That is exactly what happened: a
+            // build that double-encoded sigV3 made every call between mismatched versions
+            // impossible, and the Ed25519 signature had ALREADY verified in both cases, so
+            // authenticity was never actually in doubt.
+            //
+            // Same rule the Ed25519 layer already uses: refuse a DOWNGRADE from a peer who
+            // has demonstrated the capability; tolerate a peer who never has.
+            if (peerHasSignedPQBefore(fromAddress)) {
+                console.error(`[Call] SECURITY: ML-DSA signature from ${String(fromAddress).slice(0, 8)} `
+                    + `FAILED, and they have signed correctly before — REFUSED as tampering.`);
+                showCallToast('Call signal failed post-quantum verification — refusing');
+                return false;
+            }
+            console.warn(`[Call] ML-DSA signature from ${String(fromAddress).slice(0, 8)} did not verify `
+                + `and they have never sent a valid one — treating as an un-upgraded client. `
+                + `Ed25519 verified, so the signal is accepted; it is not post-quantum protected.`);
+            return true;
         }
         if (carriesSdp && peerHasSignedPQBefore(fromAddress)) {
             console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has sent ML-DSA-signed `

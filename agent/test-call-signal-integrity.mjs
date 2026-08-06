@@ -193,7 +193,20 @@ if (process.env.BASE) {
     t('the sender attaches sigV3', /sigV3 = await window\.xchat\?\.signNoncePQ/.test(calls));
     t('  ...over the SAME payload-bound message as sigV2', /const v2Msg = enc\.encode\(/.test(calls));
     t('the recipient verifies it', /verifyPeerSignalPQ/.test(calls));
-    t('a failed PQ verification REFUSES the signal', /pqRes === 'bad'[\s\S]{0,260}return false/.test(calls));
+    // Section [6] proves the BEHAVIOUR by execution; this only checks the branch exists,
+    // and must describe what it actually does — refuse a peer that has signed correctly
+    // before, tolerate one that never has.
+    // Section [6] proves the BEHAVIOUR by execution — that is the assertion that matters.
+    // This only confirms the branch exists and is gated on the pin. Deliberately NOT a
+    // distance-bounded regex: the explanatory comment between them is long, and a
+    // {0,N} window silently turns into a false failure the moment that comment grows.
+    const pqBad = calls.slice(calls.indexOf("if (pqRes === 'bad')"),
+                              calls.indexOf("if (carriesSdp && peerHasSignedPQBefore"));
+    t('the failed-PQ branch exists', pqBad.length > 0);
+    t('  ...refuses only a peer that has signed correctly before',
+      /peerHasSignedPQBefore\(fromAddress\)/.test(pqBad) && /return false;/.test(pqBad));
+    t('  ...and otherwise tolerates it rather than breaking the call',
+      /return true;/.test(pqBad));
     t('anti-downgrade: a peer that signed PQ before cannot revert to unsigned',
       /peerHasSignedPQBefore\(fromAddress\)[\s\S]{0,320}return false/.test(calls));
     t('the PQ pin is stored separately from the Ed25519 pin', /xchat-signed-callers-pq/.test(calls));
@@ -263,10 +276,19 @@ if (process.env.BASE) {
     t('a valid Ed25519 signal with no sigV3 still works (partial upgrade)',
       await (await build('ok', 'no-key'))('peerB', SDP, 'sigv2', now(), undefined) === true);
 
+    // A PQ signature that does not verify is only evidence of tampering AFTER the peer has
+    // produced a valid one. Before that it is version skew, and refusing makes every call
+    // to an un-upgraded contact fail with a security error they cannot act on.
+    t('an unverifiable PQ signature from a never-PQ-signed peer is TOLERATED',
+      await (await build('ok', 'bad'))('peerC', SDP, 'sigv2', now(), 'sigv3') === true);
+
     toasts = [];
-    t('a bad post-quantum signature is refused',
-      await (await build('ok', 'bad'))('peerC', SDP, 'sigv2', now(), 'sigv3') === false);
-    t('  ...and the user is told why', toasts.some((m) => /post-quantum/i.test(m)));
+    const pinned = await build('ok', 'ok');
+    t('a peer that signs PQ correctly is pinned',
+      await pinned('peerC2', SDP, 'sigv2', now(), 'sigv3') === true);
+    t('  ...and a LATER bad PQ signature from them is refused as tampering',
+      await (await build('ok', 'bad'))('peerC2', SDP, 'sigv2', now(), 'sigv3') === false);
+    t('  ...with a reason the user sees', toasts.some((m) => /post-quantum/i.test(m)));
 
     t('a PQ-signed peer is pinned',
       await (await build('ok', 'ok'))('peerD', SDP, 'sigv2', now(), 'sigv3') === true);
