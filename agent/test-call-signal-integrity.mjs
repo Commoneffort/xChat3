@@ -279,5 +279,56 @@ if (process.env.BASE) {
       await (await build('ok', 'ok'))('peerF', SDP, 'sigv2', now() - 600, 'sigv3') === false);
 }
 
+// ── [7] the window.xchat bridge, end to end ──────────────────────────────────
+// Sections [5] and [6] both missed a live outage: signNoncePQ wrapped signRawPQ's ALREADY
+// base64 output in b64encode again, so the verifier's single b64decode produced base64
+// text instead of a 3309-byte signature and every legitimate peer was refused with
+// "ML-DSA signature FAILED". [5] matched source text; [6] stubbed the bridge out entirely.
+// Testing a primitive in isolation says nothing about the wiring around it — so this
+// section signs exactly the way the app signs and verifies exactly the way it verifies.
+{
+    console.log('\n[7] sign -> verify through the real bridge functions');
+    const { readFileSync: rf } = await import('fs');
+    const nodeCrypto = (await import('crypto')).default;
+    const appSrc = rf(new URL('../webapp/public/xchat.js', import.meta.url), 'utf8');
+    const cryptoMod = await import('../webapp/public/xchat-pq-crypto.js');
+
+    // Lift the two bridge methods verbatim from their object literal.
+    const lift = (name) => {
+        const i = appSrc.indexOf(`${name}(`);
+        if (i === -1) throw new Error(`not found: ${name}`);
+        const j = appSrc.indexOf('{', i);
+        let d = 0;
+        for (let k = j; k < appSrc.length; k++) {
+            if (appSrc[k] === '{') d++;
+            else if (appSrc[k] === '}' && --d === 0) return appSrc.slice(j + 1, k);
+        }
+        throw new Error('unbalanced');
+    };
+
+    const signPrivKey = new Uint8Array(nodeCrypto.randomBytes(32));
+    const { mlDsaPubKey } = cryptoMod.deriveMlDsaKeypair(signPrivKey);
+    const state = { pqIdentity: { signPrivKey }, contacts: new Map([['peer', { mlDsaPubKey }]]) };
+
+    const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+    const doSign = new AsyncFn('state', 'deriveMlDsaKeypair', 'signRawPQ', 'b64encode', 'bytes',
+        lift('async signNoncePQ'))
+        .bind(null, state, cryptoMod.deriveMlDsaKeypair, cryptoMod.signRawPQ, cryptoMod.b64encode);
+    const doVerify = new Function('state', 'safeMlDsaPub', 'verifyRawPQ', 'fromContactId', 'messageBytes', 'sigB64',
+        lift('verifyPeerSignalPQ'))
+        .bind(null, state, (v) => v, cryptoMod.verifyRawPQ);
+
+    const msg = new TextEncoder().encode('call-signal-v2:alice:bob:1754500000:deadbeef');
+    const sig = await doSign(msg);
+
+    t('the bridge produces a single-encoded 3309-byte signature',
+      cryptoMod.b64decode(sig).length === 3309, `${cryptoMod.b64decode(sig).length} bytes`);
+    t('sign -> verify round-trips through the bridge', doVerify('peer', msg, sig) === 'ok');
+    t('a tampered message is refused',
+      doVerify('peer', new TextEncoder().encode('call-signal-v2:alice:bob:1754500000:BEEF'), sig) === 'bad');
+    t('an unknown peer reports no-key rather than failing closed on a real one',
+      doVerify('stranger', msg, sig) === 'no-key');
+}
+
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);

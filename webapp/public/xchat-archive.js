@@ -21,7 +21,7 @@
  *   stopArchive()        — called on disconnect; clears timer
  */
 
-import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806d';
+import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806e';
 // deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 // On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs
@@ -53,11 +53,31 @@ const B58_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 // Not fatal — archiving stays IPFS-only until it's funded. Persistent + copy-to-clipboard
 // (not a fast-auto-dismissing plain toast) — a 44-char address is hard to select and copy
 // by hand before a short toast disappears.
+/** Key for "the user has seen this and said no thanks". Scoped to the fee-payer address,
+ *  which is identity-specific, so a different identity on the same browser still gets told
+ *  once. */
+function _archiveFundingDismissKey(addr) { return `xchat-archive-funding-dismissed-${addr}`; }
+
+/** Called from the toast's OK button — a persistent "don't ask again", not just a close. */
+window.dismissArchiveFundingPrompt = function (addr) {
+    try { localStorage.setItem(_archiveFundingDismissKey(addr), '1'); } catch (_) {}
+    window.updateRetryArchiveBackupMenuItem?.();
+};
+
 function warnFeePayerUnfunded() {
     if (_feePayerWarned) return;
     _feePayerWarned = true;
     window.updateRetryArchiveBackupMenuItem?.();
     const addr = window.xchat?.getArchiveFeePayerAddress?.();
+    // On-chain archive backup is OPTIONAL — messages still archive to IPFS and the relay
+    // hint without it. Since the faucet is reserved for identity creation, this payer only
+    // ever has a balance if the user funds it deliberately, so an un-dismissable prompt
+    // would nag on EVERY login forever for a feature they may simply not want. Once they
+    // say OK, stop asking; the wallet menu's "Retry On-Chain Archive Backup" is the way
+    // back in if they change their mind.
+    try {
+        if (addr && localStorage.getItem(_archiveFundingDismissKey(addr)) === '1') return;
+    } catch (_) {}
     // SECURITY/PRIVACY (round-3 audit): the old copy just said "send a small amount of
     // XNT to <addr>", which most people will naturally do FROM THEIR OWN WALLET — and
     // that single transfer recreates exactly the link this disposable fee-payer exists
@@ -74,10 +94,10 @@ function warnFeePayerUnfunded() {
             `<div style="display:flex;align-items:center;gap:8px;margin-top:6px">` +
             `<code style="user-select:all;word-break:break-all;font-size:0.85em">${addr}</code>` +
             `<button type="button" onclick="navigator.clipboard.writeText('${addr}').then(()=>window.showToast?.('Address copied','success',2000))" style="flex-shrink:0">Copy</button>` +
-            `<button type="button" onclick="this.closest('.toast').remove()" style="flex-shrink:0">OK</button>` +
+            `<button type="button" onclick="window.dismissArchiveFundingPrompt('${addr}');this.closest('.toast').remove()" style="flex-shrink:0">OK, don't ask again</button>` +
             `</div>` +
             `<div style="margin-top:6px;font-size:0.8em;opacity:0.85">⚠ ${privacyNote} ` +
-            `Skipping this is fine — your messages still back up to IPFS either way.</div>`,
+            `Skipping this is fine — your messages still back up to IPFS either way, and you can turn it on later from the wallet menu.</div>`,
             'warning', 30000,
         );
     } else if (addr && window.showToast) {

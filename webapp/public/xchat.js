@@ -18,7 +18,7 @@ import {
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260806d';
+} from './xchat-pq-crypto.js?v=20260806e';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
@@ -26,7 +26,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260805a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260805a';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260806a';
 import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260805a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804d';
 import {
@@ -8393,6 +8393,13 @@ window.updateRetryArchiveBackupMenuItem = function() {
 };
 
 window.retryArchiveBackup = async function() {
+    // Asking to retry is an explicit opt back IN, so clear any earlier "don't ask again"
+    // — otherwise a user who dismissed the prompt, funded the address, then chose Retry
+    // would never be told if it was still short.
+    try {
+        const addr = window.xchat?.getArchiveFeePayerAddress?.();
+        if (addr) localStorage.removeItem(`xchat-archive-funding-dismissed-${addr}`);
+    } catch (_) {}
     showToast('Retrying on-chain archive backup…', 'info', 4000);
     try {
         await anchorPendingCids();
@@ -9330,7 +9337,12 @@ window.xchat = Object.freeze({
     async signNoncePQ(bytes) {
         if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
         const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
-        return b64encode(signRawPQ(mlDsaSecretKey, bytes));
+        // signRawPQ ALREADY returns base64. Wrapping it in b64encode again produced a
+        // double-encoded string, so the verifier's single b64decode yielded base64 text
+        // instead of a 3309-byte signature and every check failed — legitimate peers were
+        // refused with "ML-DSA signature FAILED". Note the asymmetry with signNonce
+        // directly above, which returns raw bytes and IS encoded by its caller.
+        return signRawPQ(mlDsaSecretKey, bytes);
     },
     /** Recipient-side ML-DSA verification. 'no-key' when we have not learned the peer's
      *  PQ key yet, which keeps a partially-upgraded network working. */
