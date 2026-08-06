@@ -187,6 +187,8 @@ export async function anchorPendingCids() {
                 seq:       local.seq,
             });
             if (!result?.sig) {
+                // Off by choice is not a failure — no warning, no funding prompt.
+                if (result?.disabled) continue;
                 if (result?.unfunded) {
                     console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)} — fee payer unfunded`);
                     warnFeePayerUnfunded();
@@ -339,6 +341,8 @@ export async function archiveConversation(contactId, opts = {}) {
             });
             if (result?.sig) {
                 console.log(`[Archive] Anchored on-chain: seq=${seq} cid=${cid}`);
+            } else if (result?.disabled) {
+                // Off by choice — silent. IPFS + the relay hint still cover recovery.
             } else if (result?.unfunded) {
                 console.warn(`[Archive] Could not anchor seq=${seq} on-chain — fee payer unfunded — stays IPFS-only for now`);
                 warnFeePayerUnfunded();

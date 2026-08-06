@@ -26,7 +26,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260805a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260806a';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260806b';
 import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260805a';
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804d';
 import {
@@ -8389,7 +8389,50 @@ window.updateEnablePasskeyMenuItem = function() {
 window.updateRetryArchiveBackupMenuItem = function() {
     const item = document.getElementById('retryArchiveBackupItem');
     if (!item) return;
-    item.classList.toggle('hidden', !feePayerNeedsFunding());
+    // Only meaningful when the feature is on AND it actually hit a funding wall.
+    item.classList.toggle('hidden', !(isOnChainArchiveEnabled() && feePayerNeedsFunding()));
+};
+
+// ── On-chain archive backup: opt-in ──────────────────────────────────────────
+//
+// Reinstates a switch that existed once and was removed when the disposable fee-payer
+// work made anchoring cheap in privacy terms. That reasoning held only while the faucet
+// funded the payer. It no longer does, so the switch has to come back — see the long note
+// in anchorArchiveCid for why the DEFAULT is the security-relevant part.
+const ONCHAIN_ARCHIVE_KEY = 'xchat-onchain-archive';
+
+function isOnChainArchiveEnabled() {
+    try { return localStorage.getItem(ONCHAIN_ARCHIVE_KEY) === '1'; } catch { return false; }
+}
+window.isOnChainArchiveEnabled = isOnChainArchiveEnabled;
+
+window.setOnChainArchiveAnchor = function (enabled) {
+    try {
+        if (enabled) localStorage.setItem(ONCHAIN_ARCHIVE_KEY, '1');
+        else localStorage.removeItem(ONCHAIN_ARCHIVE_KEY);
+    } catch (_) {}
+    window.updateOnChainArchiveMenuItem?.();
+    window.updateRetryArchiveBackupMenuItem?.();
+    if (enabled) {
+        const addr = window.xchat?.getArchiveFeePayerAddress?.();
+        showToastHtml(
+            `<div>On-chain archive backup enabled.</div>`
+            + `<div style="margin-top:6px;font-size:0.85em;opacity:0.9">It needs a small XNT balance at`
+            + ` <code style="user-select:all;word-break:break-all">${escapeHtml(addr || '')}</code>.`
+            + ` <b>Fund it from an unlinked source</b> — a transfer from your own wallet publishes`
+            + ` a permanent link between that wallet and everyone you archive with.</div>`,
+            'info', 20000);
+    } else {
+        showToast('On-chain archive backup off — messages still back up to IPFS', 'info', 5000);
+    }
+};
+
+window.updateOnChainArchiveMenuItem = function () {
+    const item = document.getElementById('onchainArchiveItem');
+    if (!item) return;
+    item.textContent = isOnChainArchiveEnabled()
+        ? 'On-Chain Archive Backup: ON'
+        : 'On-Chain Archive Backup: OFF';
 };
 
 window.retryArchiveBackup = async function() {
@@ -9369,6 +9412,26 @@ window.xchat = Object.freeze({
     // actual problem — misleading for a user who already funded the address correctly.
     async anchorArchiveCid({ pdaSeed, contactId, cid, seq }) {
         if (!state.pqIdentity?.signPrivKey) return { sig: null, unfunded: false, error: 'not connected' };
+        // OFF BY DEFAULT, and the default is the security decision.
+        //
+        // An archive anchor publishes the PARTNER's contactId in plain instruction data.
+        // With a disposable, unlinkable payer that reveals only "some unknown key archives
+        // with contactId Y". But this payer is no longer faucet-funded (the faucet is
+        // reserved for identity creation), so leaving it on by default meant prompting
+        // every user for money — and the obvious way to comply is a transfer from their own
+        // wallet, which writes yourWallet -> feePayer -> every partner you ever archive
+        // with, permanently, on a public ledger. A warning telling people not to take the
+        // easiest available path is a weak defence; not creating the incentive is a strong
+        // one.
+        //
+        // Nothing is lost by default: archives still go to IPFS, and cross-device recovery
+        // already works through the relay-backed CID hint. The on-chain anchor is the
+        // censorship-resistant fallback for "my relay disappeared" — genuinely worth having,
+        // and worth choosing deliberately rather than defaulting people into deanonymising
+        // themselves to get it.
+        if (!isOnChainArchiveEnabled()) {
+            return { sig: null, unfunded: false, disabled: true, error: 'on-chain archive backup is off' };
+        }
         const web3 = window.solanaWeb3;
         if (!web3) return { sig: null, unfunded: false, error: 'web3 not loaded' };
         try {

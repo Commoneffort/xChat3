@@ -2402,6 +2402,7 @@
                     <div class="drop-item hidden" id="installAppItem" onclick="window.installApp(); closeWalletDropdown()">Install App</div>
                     <div class="drop-item" id="linkPreviewItem" onclick="window.setLinkPreviews(!window.linkPreviewsEnabled())">Link Previews: OFF</div>
                     <div class="drop-item hidden" id="enablePasskeyItem" onclick="window.enablePasskeyForCurrentAccount()">Enable Face ID / Fingerprint</div>
+                    <div class="drop-item" id="onchainArchiveItem" onclick="window.setOnChainArchiveAnchor(!window.isOnChainArchiveEnabled()); closeWalletDropdown()">On-Chain Archive Backup: OFF</div>
                     <div class="drop-item hidden" id="retryArchiveBackupItem" onclick="window.retryArchiveBackup(); closeWalletDropdown()">Retry On-Chain Archive Backup</div>
                     <div class="drop-item" onclick="window.openProfileModal(); closeWalletDropdown()">Profile Picture</div>
                     <div class="drop-item drop-danger" onclick="disconnectWallet()">Logout</div>
@@ -3546,6 +3547,7 @@
         window.updateEnablePasskeyMenuItem?.();
         window.updateInstallMenuItem?.();
         window.updateLinkPreviewMenuItem?.();
+        window.updateOnChainArchiveMenuItem?.();
         window.updateRetryArchiveBackupMenuItem?.();
         dd.classList.toggle('hidden');
     };
@@ -3578,7 +3580,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260806g"></script>
+    <script type="module" src="xchat.js?v=20260806h"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>
