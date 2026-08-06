@@ -135,10 +135,18 @@ export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed
  * per address, enforced by the on-chain program itself; safe to call every time before
  * anchoring.
  */
-async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLamports = 20000 }) {
+async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLamports = 20000, allowFaucet = false }) {
+    // A balance we could not READ is not a balance of zero — swallowing the error here made
+    // an unreachable RPC indistinguishable from an empty account, so callers reported
+    // "unfunded" and asked for money that would not have helped.
     let balance = 0;
-    try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; } catch (_) {}
+    try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; }
+    catch (e) { throw new Error(`could not reach the chain to check the fee payer balance: ${e.message}`); }
     if (balance >= minLamports) return true;
+    // The faucet exists to bring an identity into existence. Memory anchoring is a
+    // recurring cost and must not drain a shared, rate-limited pool that every new
+    // signup depends on.
+    if (!allowFaucet) return false;
 
     const infoRes = await httpRequest(`${apiBase}/api/relay/info`, { insecure, timeout: 10000 });
     const faucetPayer = infoRes.ok ? infoRes.json()?.faucetPayer : null;
@@ -205,6 +213,7 @@ export function deriveMemoryAnchorPDAV2(authPub, contactId) {
 export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePayerSeed, archiveAuthSeed, anchorSeed, contactId, cid, seq }) {
     const rpc = makeRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(anchorFeePayerSeed.slice(0, 32));
+    // No allowFaucet: memory anchoring is recurring and must not drain the signup pool.
     const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
     if (!funded) throw new Error(`anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
     const authPub = ed25519.getPublicKey(archiveAuthSeed);
@@ -292,7 +301,8 @@ export async function lookupIdentityAnchor({ apiBase, insecure = false, contactI
 export async function anchorAgentIdentity({ apiBase, insecure = false, identityFeePayerSeed, contactId, keyHash }) {
     const rpc = makeRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
-    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc });
+    // Identity creation is exactly what the faucet is for.
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, allowFaucet: true });
     if (!funded) throw new Error(`identity anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
     const pda = deriveIdentityPDA(contactId);
 
@@ -420,7 +430,7 @@ export async function anchorAgentPqSigningKey({ apiBase, insecure = false, ident
     // 82-byte PDA rent (1,461,600) + the payer's own rent-exemption (890,880) + fees.
     // The default 20k threshold is far too low here: it would report "funded" and then
     // fail inside the runtime with the useless message `insufficient lamports 0`.
-    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, minLamports: 2_400_000 });
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, minLamports: 2_400_000, allowFaucet: true });
     if (!funded) {
         throw new Error(`PQ anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} with ~0.0025 XNT `
             + `from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);

@@ -33,7 +33,7 @@ import {
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260806c';
+} from './xchat-pq-crypto.js?v=20260806d';
 import {
     storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor,
@@ -1081,8 +1081,12 @@ export class BrowserAgent {
         const w3 = await this._web3();
         const feePayer = await this._anchorFeePayer();
         const rpcUrl = this._rpcUrl();
+        // No allowFaucet: memory anchoring is recurring. The faucet is for bringing an
+        // identity into existence, not for ongoing costs that would drain a shared pool
+        // every new signup depends on.
         const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
-        if (!funded.funded) throw new Error(`anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}`);
+        if (!funded.funded && funded.balanceUnknown) throw new Error(`could not reach the chain to check the anchor fee payer — ${funded.error}`);
+        if (!funded.funded) throw new Error(`anchor fee payer needs funding — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (NOT the agent's own trading wallet, which would link them on-chain) — ${funded.error || 'insufficient balance'}`);
         // v2: authenticated. v1 published anchorSeed as plain instruction data, so from the
         // first anchor onward anyone who read that transaction could overwrite this agent's
         // memory pointer at a higher seq and destroy its durable memory.
@@ -1243,7 +1247,7 @@ export class BrowserAgent {
             let payerReady = true;
             if (!already) {
                 const keyHash = computeKeyHash(this.identity.mlKemPubKey, this.identity.signPubKey);
-                const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
+                const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3, allowFaucet: true });
                 payerReady = !!funded.funded;
                 if (payerReady) {
                     await anchorIdentityWithKeypair({
@@ -1269,7 +1273,7 @@ export class BrowserAgent {
                     const { mlDsaPubKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
                     if (already) {
                         // Fresh-anchor path funded the payer above; the catch-up path didn't.
-                        const f = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3 });
+                        const f = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3, allowFaucet: true });
                         if (!f.funded) throw new Error(`fee payer ${feePayer.publicKey.toBase58()} unfunded — ${f.error || 'insufficient balance'}`);
                     }
                     const pq = await anchorPqSigningKey({

@@ -31,7 +31,7 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20260806d';
+const CACHE_VERSION = 'kryptark-v20260806e';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.

@@ -18,7 +18,7 @@ import {
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260806c';
+} from './xchat-pq-crypto.js?v=20260806d';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
@@ -751,7 +751,9 @@ async function xchatAnchorIdentity(identity) {
     // No PDA yet — anchor is required. Disposable fee-payer, funded via the public faucet
     // (never a traceable transfer from the real wallet) — same as archive/agent anchors.
     const feePayer = web3.Keypair.fromSeed(deriveCoreIdentityFeePayerSeed(identity.signPrivKey));
-    const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3 });
+    // allowFaucet: identity anchoring is what the faucet exists for — an account cannot
+    // come into existence without it. Recurring costs do not get to draw on that pool.
+    const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3, allowFaucet: true });
     if (!funded.funded) {
         throw new Error(`Identity anchor fee payer unfunded — fund ${feePayer.publicKey.toBase58()} from an UNLINKED source (sending from your own main wallet would link it to this identity on-chain) — ${funded.error || 'insufficient balance'}`);
     }
@@ -970,7 +972,9 @@ async function catchUpPqAnchor() {
         // MUST fund first — the PDA needs ~0.00146 XNT rent and this disposable payer
         // starts empty. The fresh-login path funds it before anchoring; this catch-up
         // path skipped that, which is why the anchor failed with "insufficient lamports 0".
-        const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3 });
+        // allowFaucet: identity anchoring is what the faucet exists for — an account
+        // cannot come into existence without it. Recurring costs do not draw on that pool.
+        const funded = await ensureFeePayerFunded(feePayer, { rpcUrl: X1_MAINNET_RPC, apiBase: API_BASE, web3, allowFaucet: true });
         if (!funded.funded) {
             console.warn(`[PQ] on-chain anchor deferred — fee payer ${feePayer.publicKey.toBase58()} `
                 + `has ${(funded.balance || 0) / 1e9} XNT, needs 0.002 XNT — ${funded.error || ''}`);
@@ -9366,9 +9370,19 @@ window.xchat = Object.freeze({
             // with "Endpoint URL must start with `http:` or `https:`" for exactly the
             // common case of visiting the site at its own root URL.
             const rpcUrl = X1_MAINNET_RPC;
+            // No allowFaucet: the faucet is reserved for bringing an identity into
+            // existence. Archive anchoring is a recurring cost and must not drain a
+            // shared, rate-limited pool that every new user's first login depends on.
             const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: API_BASE, web3 });
             if (!funded.funded) {
-                console.warn('[Archive] Fee payer not funded — skipping on-chain anchor:', funded.error || 'insufficient balance');
+                // A balance we could not READ is not a balance of zero. Telling the user to
+                // send funds when the chain was simply unreachable is worse than useless —
+                // they top up an already-funded address and the anchor still fails.
+                if (funded.balanceUnknown) {
+                    console.warn('[Archive] Skipping on-chain anchor — could not reach the chain:', funded.error);
+                    return { sig: null, unfunded: false, error: funded.error };
+                }
+                console.warn('[Archive] Fee payer needs funding — skipping on-chain anchor:', funded.error || 'insufficient balance');
                 return { sig: null, unfunded: true, error: funded.error || 'insufficient balance' };
             }
             // v2: authenticated. v1 published pdaSeed as plain instruction data, so from the

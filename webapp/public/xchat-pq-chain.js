@@ -1328,7 +1328,7 @@ export async function buildUserFaucetTx(walletPubkeyB58, relayFeePayerB58, web3,
  *
  * @returns {{ funded: boolean, balance: number, publicKeyB58: string, error?: string }}
  */
-export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, web3, minLamports = 5_000_000 } = {}) {
+export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, web3, minLamports = 5_000_000, allowFaucet = false } = {}) {
     // Sizing matters more than it looks. Creating a rent-exempt PDA costs ~1_461_600,
     // BUT the payer is itself a 0-data system account that must retain ~890_880 to stay
     // rent-exempt — so it needs ~2_352_480 minimum just for ONE PDA, plus fees. Earlier
@@ -1340,9 +1340,31 @@ export async function ensureFeePayerFunded(feePayerKeypair, { rpcUrl, apiBase, w
     const connection = new Connection(rpcUrl, 'confirmed');
     const publicKeyB58 = feePayerKeypair.publicKey.toBase58();
 
-    let balance = 0;
-    try { balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed'); } catch (_) {}
+    // "COULD NOT READ THE BALANCE" IS NOT "THE BALANCE IS ZERO".
+    // This used to swallow the error and leave balance at 0, so an unreachable RPC was
+    // indistinguishable from an empty account: the caller reported "fee payer unfunded"
+    // and showed the user an address to send funds to — for an account that was already
+    // funded. Sending more money would not have helped, because nothing was wrong with
+    // the funding. Report the failure as what it is so callers can say so.
+    let balance = 0, readOk = false;
+    try {
+        balance = await connection.getBalance(feePayerKeypair.publicKey, 'confirmed');
+        readOk = true;
+    } catch (e) {
+        return { funded: false, balance: null, publicKeyB58, balanceUnknown: true,
+                 error: `could not reach the blockchain to check the balance (${e.message})` };
+    }
     if (balance >= minLamports) return { funded: true, balance, publicKeyB58 };
+
+    // The faucet is for BRINGING AN IDENTITY INTO EXISTENCE, nothing else. Archive and
+    // agent-memory anchoring are recurring costs that would drain a shared, rate-limited
+    // pool everyone's first login depends on — one busy account could lock new users out
+    // of signing up at all. Those payers spend what they have and otherwise report a
+    // shortfall honestly, so the user can top up the (disposable, unlinkable) address.
+    if (!allowFaucet) {
+        return { funded: false, balance, publicKeyB58, needsTopUp: true,
+                 error: `needs ~${(minLamports / 1e9).toFixed(4)} XNT` };
+    }
 
     try {
         const info = await fetch(`${apiBase}/api/relay/info`, { signal: AbortSignal.timeout(5000) }).then(r => r.json());
