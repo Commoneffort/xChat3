@@ -3,7 +3,7 @@
  *
  * Interface provenance: the swap_base_input discriminator, 13-account order, AMM
  * config address, and 637-byte pool layout are all VERIFIED against live mainnet
- * swaps (ported from /home/owlx1/intentrix — an agent that trades XDEX in
+ * swaps (ported from the operator's own XDEX trading agent — a separate repo, not
  * production — and cross-checked with xdex-indexer's on-chain decoding). This is
  * not a guessed IDL.
  *

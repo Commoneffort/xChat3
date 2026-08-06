@@ -1,14 +1,12 @@
 # ── Runtime data (never commit) ───────────────────────────────────────────────
-data/identities.json
-data/relay-identity.json
-data/queue.json
-data/queue.json.bak
-data/relay-peers.json
-data/relay-names.json
-data/names.json
-data/archive-hints.json
-data/cache/
-data/*.db
+# DENY BY DEFAULT. This used to enumerate known filenames, which meant every new
+# store the relay learned to write was committed by default until someone noticed —
+# data/agents.json, data/sites.json and data/agent-billing.json (a financial ledger)
+# were all in that state. Runtime state is never something this repo wants, so the
+# safe default is to exclude the directory and opt individual files back in.
+data/**
+!data/.gitkeep
+!data/README*
 *.bak
 
 # ── Agent secrets (the seed IS the agent — never commit) ──────────────────────
@@ -49,3 +47,31 @@ webapp/data/
 # ── Scratch/probe scripts (never commit) ─────────────────────────────────────
 _*.mjs
 webapp/public/_*.mjs
+.*.tmp.mjs
+*.tmp.mjs
+
+# ── Key material, by SHAPE rather than by name ───────────────────────────────
+# Enumerating known filenames is how data/ drifted. These patterns catch the shape
+# of a secret wherever it lands, including directories this file has never heard of.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*-keypair.json
+*keypair*.json
+*-seed.json
+**/seed.json
+id_rsa*
+id_ed25519*
+*.enc
+
+# ── Environment / operator configuration ─────────────────────────────────────
+.env*
+!.env.example
+*.env
+relay.env*
+!relay.env.example
+ecosystem.config*.cjs
+!ecosystem.config.example.cjs

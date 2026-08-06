@@ -46,7 +46,9 @@ PAGE_W, PAGE_H = A4
 MARGIN = 2.0 * cm
 DOC_W  = PAGE_W - 2 * MARGIN
 
-OUTPUT = '/home/owlx1/QChat/whitepaper.pdf'
+# Relative to this file, so it works for any checkout and leaks no host layout.
+import os
+OUTPUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'whitepaper.pdf')
 
 # ── Styles ────────────────────────────────────────────────────────────────────
 

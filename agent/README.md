@@ -47,7 +47,7 @@ working `agent.config.json` for you — including offering to start it under pm2
 survives you closing the terminal:
 
 ```bash
-cd /home/owlx1/QChat
+cd /path/to/QChat
 npm install
 npm run agent:setup
 ```
@@ -55,7 +55,7 @@ npm run agent:setup
 Or by hand, if you'd rather see every step:
 
 ```bash
-cd /home/owlx1/QChat
+cd /path/to/QChat
 npm install                     # deps already in package.json (@noble/*, ws)
 
 # 1. Create the agent's identity + register it on a relay (writes data/agent-seed.json)
