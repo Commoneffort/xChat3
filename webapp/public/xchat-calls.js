@@ -337,12 +337,18 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
         console.error('[Call] SECURITY: signal timestamp outside the replay window — REFUSED');
         return false;
     }
+    // `signedBytes` is declared OUT here on purpose: the post-quantum check below verifies
+    // the SAME bytes, and having it scoped inside the try left it undefined there — every
+    // incoming signal threw ReferenceError, verifyIncomingSignal rejected, and the caller's
+    // await never produced a verdict, so ALL call signals were dropped and calls simply
+    // never connected.
     let res = 'bad';
+    let signedBytes = null;
     try {
         const bodyHash = await sha256Hex(wireText);
         const myId = window.xchat?.getMyContactId();
-        const bytes = new TextEncoder().encode(`call-signal-v2:${fromAddress}:${myId}:${timestamp}:${bodyHash}`);
-        res = window.xchat?.verifyPeerSignal(fromAddress, bytes, sigV2) || 'bad';
+        signedBytes = new TextEncoder().encode(`call-signal-v2:${fromAddress}:${myId}:${timestamp}:${bodyHash}`);
+        res = window.xchat?.verifyPeerSignal(fromAddress, signedBytes, sigV2) || 'bad';
     } catch (e) {
         console.warn('[Call] signal verification error:', e.message);
         res = 'bad';
@@ -353,8 +359,8 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
         // produce an ML-DSA signature, one arriving WITHOUT it is a strip, not an old
         // client. Peers we have never seen sign PQ still work, which is what keeps a
         // partially-upgraded network callable.
-        const pqRes = sigV3
-            ? (window.xchat?.verifyPeerSignalPQ?.(fromAddress, bytes, sigV3) || 'bad')
+        const pqRes = (sigV3 && signedBytes)
+            ? (window.xchat?.verifyPeerSignalPQ?.(fromAddress, signedBytes, sigV3) || 'bad')
             : 'absent';
         if (pqRes === 'ok') { rememberPeerSignedPQ(fromAddress); return true; }
         if (pqRes === 'bad') {

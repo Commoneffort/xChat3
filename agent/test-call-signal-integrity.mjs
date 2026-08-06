@@ -203,5 +203,81 @@ if (process.env.BASE) {
       /call_signal', from, signal, sigV2, sigV3, timestamp/.test(server));
 }
 
+// ── [6] verifyIncomingSignal, EXECUTED ───────────────────────────────────────
+// Section [5] asserts on source text. That is not enough and it cost a real outage: the
+// PQ block referenced a `bytes` binding scoped inside the try above it, so every incoming
+// signal threw ReferenceError, verifyIncomingSignal rejected, the caller's await never
+// produced a verdict, and ALL call signals were dropped — calls simply never connected.
+// Every regex in [5] still passed. So this section RUNS the real function.
+{
+    console.log('\n[6] verifyIncomingSignal executed against stubbed peers');
+    const nodeCrypto = (await import('crypto')).default;
+    const { readFileSync: rf } = await import('fs');
+    const callsSrc = rf(new URL('../webapp/public/xchat-calls.js', import.meta.url), 'utf8');
+
+    const lift = (name) => {
+        let i = callsSrc.indexOf(`function ${name}(`);
+        if (i === -1) throw new Error(`not found: ${name}`);
+        if (callsSrc.slice(Math.max(0, i - 6), i) === 'async ') i -= 6;
+        const open = callsSrc.indexOf('(', i);
+        let d = 0, j = -1;
+        for (let k = open; k < callsSrc.length; k++) {
+            if (callsSrc[k] === '(') d++;
+            else if (callsSrc[k] === ')' && --d === 0) { j = callsSrc.indexOf('{', k); break; }
+        }
+        d = 0;
+        for (let k = j; k < callsSrc.length; k++) {
+            if (callsSrc[k] === '{') d++;
+            else if (callsSrc[k] === '}' && --d === 0) return callsSrc.slice(i, k + 1);
+        }
+        throw new Error('unbalanced');
+    };
+
+    const store = new Map();
+    const fakeLocalStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    let toasts = [];
+    const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
+    const build = (edRes, pqRes) => new AsyncFn(
+        'window', 'localStorage', 'console', 'showCallToast', 'sha256Hex',
+        `${lift('peerHasSignedPQBefore')}\n${lift('rememberPeerSignedPQ')}
+         ${lift('_loadSignedCallers')}\nlet _signedCallers = null;
+         ${lift('peerHasSignedBefore')}\n${lift('rememberPeerSigned')}
+         const SIGNED_CALLERS_KEY='xchat-signed-callers';
+         const SIGNED_CALLERS_PQ_KEY='xchat-signed-callers-pq';
+         let _signedCallersPQ = null;
+         ${lift('verifyIncomingSignal')}
+         return verifyIncomingSignal;`)(
+        { xchat: { getMyContactId: () => 'me', verifyPeerSignal: () => edRes, verifyPeerSignalPQ: () => pqRes } },
+        fakeLocalStorage, { warn() {}, error() {}, log() {} }, (m) => toasts.push(m),
+        async (x) => nodeCrypto.createHash('sha256').update(x).digest('hex'));
+
+    const now = () => Math.floor(Date.now() / 1000);
+    const SDP = 'XCHAT_CALL:{"type":"offer","sdp":"v=0"}';
+
+    let threw = null, accepted = null;
+    try { accepted = await (await build('ok', 'ok'))('peerA', SDP, 'sigv2', now(), 'sigv3'); }
+    catch (e) { threw = e; }
+    t('a fully signed signal does not throw', !threw, threw ? String(threw.message) : '');
+    t('  ...and is accepted', accepted === true);
+
+    t('a valid Ed25519 signal with no sigV3 still works (partial upgrade)',
+      await (await build('ok', 'no-key'))('peerB', SDP, 'sigv2', now(), undefined) === true);
+
+    toasts = [];
+    t('a bad post-quantum signature is refused',
+      await (await build('ok', 'bad'))('peerC', SDP, 'sigv2', now(), 'sigv3') === false);
+    t('  ...and the user is told why', toasts.some((m) => /post-quantum/i.test(m)));
+
+    t('a PQ-signed peer is pinned',
+      await (await build('ok', 'ok'))('peerD', SDP, 'sigv2', now(), 'sigv3') === true);
+    t('  ...and a later UNSIGNED SDP from them is refused (anti-downgrade)',
+      await (await build('ok', 'no-key'))('peerD', SDP, 'sigv2', now(), undefined) === false);
+
+    t('a tampered payload is still refused by the Ed25519 layer',
+      await (await build('bad', 'ok'))('peerE', SDP, 'sigv2', now(), 'sigv3') === false);
+    t('a stale timestamp is refused',
+      await (await build('ok', 'ok'))('peerF', SDP, 'sigv2', now() - 600, 'sigv3') === false);
+}
+
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);
