@@ -160,5 +160,48 @@ if (process.env.BASE) {
     console.log('\n[4] Live relay section skipped (set BASE=<url> to run it)');
 }
 
+// ── [5] Post-quantum call-signal attestation ─────────────────────────────────
+// Call setup was the last authentication path still on Ed25519 alone, and forging a signal
+// is a media MITM: the DTLS fingerprint travels inside the SDP.
+{
+    console.log('\n[5] ML-DSA call-signal attestation');
+    const { deriveMlDsaKeypair, signRawPQ, verifyRawPQ, signContentPQ, verifyContentPQ }
+        = await import('../webapp/public/xchat-pq-crypto.js');
+    const nodeCrypto = (await import('crypto')).default;
+    const { readFileSync: rf } = await import('fs');
+
+    const priv = new Uint8Array(nodeCrypto.randomBytes(32));
+    const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(priv);
+    const msg = new TextEncoder().encode('call-signal-v2:alice:bob:1754500000:abcd');
+    const sig = signRawPQ(mlDsaSecretKey, msg);
+
+    t('a call signal can be ML-DSA signed', typeof sig === 'string' && sig.length > 100);
+    t('  ...and it verifies', verifyRawPQ(mlDsaPubKey, msg, sig));
+    t('a tampered payload breaks it',
+      !verifyRawPQ(mlDsaPubKey, new TextEncoder().encode('call-signal-v2:alice:bob:1754500000:BEEF'), sig));
+    t('another identity cannot verify as us',
+      !verifyRawPQ(deriveMlDsaKeypair(new Uint8Array(nodeCrypto.randomBytes(32))).mlDsaPubKey, msg, sig));
+    t('a garbage signature is rejected rather than thrown on', !verifyRawPQ(mlDsaPubKey, msg, 'not-base64!!'));
+
+    const bind = new Uint8Array(32).fill(3);
+    t('a message signature does not verify as a call signal',
+      !verifyRawPQ(mlDsaPubKey, msg, signContentPQ(mlDsaSecretKey, 'hi', 1, bind)));
+    t('a call-signal signature does not verify as a message',
+      !verifyContentPQ(mlDsaPubKey, sig, 'hi', 1, bind));
+
+    const calls = rf(new URL('../webapp/public/xchat-calls.js', import.meta.url), 'utf8');
+    t('the sender attaches sigV3', /sigV3 = await window\.xchat\?\.signNoncePQ/.test(calls));
+    t('  ...over the SAME payload-bound message as sigV2', /const v2Msg = enc\.encode\(/.test(calls));
+    t('the recipient verifies it', /verifyPeerSignalPQ/.test(calls));
+    t('a failed PQ verification REFUSES the signal', /pqRes === 'bad'[\s\S]{0,260}return false/.test(calls));
+    t('anti-downgrade: a peer that signed PQ before cannot revert to unsigned',
+      /peerHasSignedPQBefore\(fromAddress\)[\s\S]{0,320}return false/.test(calls));
+    t('the PQ pin is stored separately from the Ed25519 pin', /xchat-signed-callers-pq/.test(calls));
+
+    const server = rf(new URL('../webapp/server.js', import.meta.url), 'utf8');
+    t('the relay forwards sigV3 (the end-to-end check is the one that matters)',
+      /call_signal', from, signal, sigV2, sigV3, timestamp/.test(server));
+}
+
 console.log(`\n${pass} passed, ${fail} failed\n`);
 process.exit(fail ? 1 : 0);

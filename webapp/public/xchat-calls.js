@@ -229,15 +229,19 @@ async function sendSignal(toAddress, payload) {
     // man-in-the-middle on the call's audio and video. Binding the signature to the
     // payload is what prevents that; v1 alone did not.
     const timestamp = Math.floor(Date.now() / 1000);
-    let sig = null, sigV2 = null;
+    let sig = null, sigV2 = null, sigV3 = null;
     try {
         const enc = new TextEncoder();
         const sigBytes = await window.xchat?.signNonce(enc.encode(`call-signal:${myId}:${toAddress}:${timestamp}`));
         if (sigBytes) sig = btoa(String.fromCharCode(...sigBytes));
         const bodyHash = await sha256Hex(wireText);
-        const v2Bytes = await window.xchat?.signNonce(
-            enc.encode(`call-signal-v2:${myId}:${toAddress}:${timestamp}:${bodyHash}`));
+        const v2Msg = enc.encode(`call-signal-v2:${myId}:${toAddress}:${timestamp}:${bodyHash}`);
+        const v2Bytes = await window.xchat?.signNonce(v2Msg);
         if (v2Bytes) sigV2 = btoa(String.fromCharCode(...v2Bytes));
+        // Post-quantum companion over the SAME payload-bound message. Ed25519 alone is not
+        // enough here: the DTLS fingerprint rides inside the SDP, so forging a signal is a
+        // media MITM, and that is precisely what an adversary who breaks Ed25519 gets.
+        sigV3 = await window.xchat?.signNoncePQ?.(v2Msg) || null;
     } catch (e) {
         console.warn('[Call] Could not sign signal:', e.message);
     }
@@ -248,7 +252,7 @@ async function sendSignal(toAddress, payload) {
         body: JSON.stringify({
             from: myId, to: toAddress,
             signal: { type: payload.type, callId: payload.callId, text: wireText },
-            sig, sigV2, timestamp,
+            sig, sigV2, sigV3, timestamp,
         }),
     }).catch(e => console.warn('[Call] Signal send failed:', e.message));
 }
@@ -298,7 +302,23 @@ function rememberPeerSigned(id) {
     _signedCallers.add(id);
     try { localStorage.setItem(SIGNED_CALLERS_KEY, JSON.stringify([..._signedCallers].slice(-500))); } catch (_) {}
 }
-async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp) {
+const SIGNED_CALLERS_PQ_KEY = 'xchat-signed-callers-pq';
+let _signedCallersPQ = null;
+function peerHasSignedPQBefore(id) {
+    if (!_signedCallersPQ) {
+        try { _signedCallersPQ = new Set(JSON.parse(localStorage.getItem(SIGNED_CALLERS_PQ_KEY) || '[]')); }
+        catch { _signedCallersPQ = new Set(); }
+    }
+    return _signedCallersPQ.has(id);
+}
+function rememberPeerSignedPQ(id) {
+    if (!peerHasSignedPQBefore(id)) {
+        _signedCallersPQ.add(id);
+        try { localStorage.setItem(SIGNED_CALLERS_PQ_KEY, JSON.stringify([..._signedCallersPQ].slice(-500))); } catch (_) {}
+    }
+}
+
+async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sigV3) {
     const carriesSdp = typeof wireText === 'string' && wireText.includes('"sdp"');
     if (!sigV2 || typeof timestamp !== 'number') {
         // If this peer has EVER sent a signed signal, an unsigned one is a downgrade
@@ -329,6 +349,25 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp) {
     }
     if (res === 'ok') {
         rememberPeerSigned(fromAddress);   // from now on, unsigned SDP from them is refused
+        // ANTI-DOWNGRADE, same rule as the message path: once a peer has proven they can
+        // produce an ML-DSA signature, one arriving WITHOUT it is a strip, not an old
+        // client. Peers we have never seen sign PQ still work, which is what keeps a
+        // partially-upgraded network callable.
+        const pqRes = sigV3
+            ? (window.xchat?.verifyPeerSignalPQ?.(fromAddress, bytes, sigV3) || 'bad')
+            : 'absent';
+        if (pqRes === 'ok') { rememberPeerSignedPQ(fromAddress); return true; }
+        if (pqRes === 'bad') {
+            console.error(`[Call] SECURITY: ML-DSA signature from ${String(fromAddress).slice(0, 8)} FAILED — REFUSED`);
+            showCallToast('Call signal failed post-quantum verification — refusing');
+            return false;
+        }
+        if (carriesSdp && peerHasSignedPQBefore(fromAddress)) {
+            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has sent ML-DSA-signed `
+                + `signals before, but this SDP arrived without one — downgrade. REFUSED.`);
+            showCallToast('Call refused — post-quantum signature was stripped in transit');
+            return false;
+        }
         return true;
     }
     if (res === 'no-key') {

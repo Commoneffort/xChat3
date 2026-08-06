@@ -12,13 +12,13 @@ import {
     deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
     signAuthChallengePQ, signRegistrationPQ,
     MLDSA_PUBKEY_LEN,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw, signRawPQ, verifyRawPQ,
     deriveStealthAddress, claimStealthAddress,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveArchiveAuthSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260806b';
+} from './xchat-pq-crypto.js?v=20260806c';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
@@ -3059,7 +3059,7 @@ function connectRelay() {
                     // See verifyIncomingSignal in xchat-calls.js.
                     (async () => {
                         const ok = window.verifyIncomingSignal
-                            ? await window.verifyIncomingSignal(data.from, data.signal.text, data.sigV2, data.timestamp)
+                            ? await window.verifyIncomingSignal(data.from, data.signal.text, data.sigV2, data.timestamp, data.sigV3)
                             : true;
                         if (ok) window.tryHandleCallSignal?.(data.signal.text, data.from);
                     })();
@@ -9312,6 +9312,30 @@ window.xchat = Object.freeze({
             if (!pub) return 'no-key';
             const pubBytes = typeof pub === 'string' ? b64decode(pub) : pub;
             return verifyRaw(pubBytes, messageBytes, b64decode(sigB64)) ? 'ok' : 'bad';
+        } catch { return 'bad'; }
+    },
+    /**
+     * ML-DSA-65 companion to signNonce, for call signals.
+     *
+     * Call setup was the last authentication path still relying on Ed25519 alone, and it
+     * is not a low-stakes one: WebRTC media is DTLS-SRTP encrypted, but the DTLS
+     * FINGERPRINT travels inside the SDP, so anyone who can forge a signal can substitute
+     * their own fingerprint and become a man-in-the-middle on call audio and video. An
+     * adversary who breaks Ed25519 gets exactly that unless the signal is also PQ-signed.
+     */
+    async signNoncePQ(bytes) {
+        if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
+        const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
+        return b64encode(signRawPQ(mlDsaSecretKey, bytes));
+    },
+    /** Recipient-side ML-DSA verification. 'no-key' when we have not learned the peer's
+     *  PQ key yet, which keeps a partially-upgraded network working. */
+    verifyPeerSignalPQ(fromContactId, messageBytes, sigB64) {
+        try {
+            const c = state.contacts.get(fromContactId);
+            const pq = safeMlDsaPub(c?.mlDsaPubKey);
+            if (!pq) return 'no-key';
+            return verifyRawPQ(pq, messageBytes, sigB64) ? 'ok' : 'bad';
         } catch { return 'bad'; }
     },
     getMyContactId: () => state.pqIdentity?.contactIdB58 ?? null,

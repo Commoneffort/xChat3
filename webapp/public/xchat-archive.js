@@ -21,7 +21,7 @@
  *   stopArchive()        — called on disconnect; clears timer
  */
 
-import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806b';
+import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806c';
 // deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 // On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs

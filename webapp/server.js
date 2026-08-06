@@ -5274,7 +5274,7 @@ app.get('/api/turn-credentials', (req, res) => {
 
 app.post('/api/signal', async (req, res) => {
     if (!signalRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
-    const { from, to, signal, sig, sigV2, timestamp } = req.body;
+    const { from, to, signal, sig, sigV2, sigV3, timestamp } = req.body;
     if (!from || !to || !signal) return res.status(400).json({ error: 'Missing from, to, or signal' });
     if (typeof from !== 'string' || typeof to !== 'string' || typeof signal !== 'object')
         return res.status(400).json({ error: 'Invalid field types' });
@@ -5298,6 +5298,9 @@ app.post('/api/signal', async (req, res) => {
     // against keys they pinned and checked on-chain. This relay checking its own
     // forwarding is meaningless to a client defending against a malicious relay; only
     // the end-to-end check is. Not required yet, so un-upgraded clients still work.
+    if (sigV3 !== undefined && sigV3 !== null && typeof sigV3 !== 'string') {
+        return res.status(400).json({ error: 'Invalid sigV3' });
+    }
     if (sigV2) {
         if (typeof sigV2 !== 'string') return res.status(400).json({ error: 'Invalid sigV2' });
         const v2Buf = Buffer.from(sigV2, 'base64');
@@ -5311,7 +5314,7 @@ app.post('/api/signal', async (req, res) => {
 
     const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'call_signal', from, signal, sigV2, timestamp }));
+        ws.send(JSON.stringify({ type: 'call_signal', from, signal, sigV2, sigV3, timestamp }));
         return res.json({ ok: true, delivered: true });
     }
 
@@ -5336,7 +5339,7 @@ app.post('/api/signal', async (req, res) => {
         }
     }
     if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
-        const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal, sigV2, timestamp }, 1);
+        const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal, sigV2, sigV3, timestamp }, 1);
         return res.json({ ok: true, delivered: forwarded });
     }
     res.json({ ok: true, delivered: false });

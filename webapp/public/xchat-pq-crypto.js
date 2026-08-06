@@ -668,6 +668,30 @@ export function signRegistrationPQ(mlDsaSecretKey, regMsgBytes) {
     return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_REG_DOMAIN, regMsgBytes), mlDsaSecretKey));
 }
 
+// ── Call-signal attestation ───────────────────────────────────────────────────
+//
+// Call setup was the last authentication path still on Ed25519 alone, and it is not a
+// low-stakes one: WebRTC media is DTLS-SRTP encrypted, but the DTLS FINGERPRINT travels
+// inside the SDP. Anyone who can forge a signal substitutes their own fingerprint and
+// becomes a man-in-the-middle on the call's audio and video. Its own domain tag, so a call
+// signature can never be replayed as a message, receipt, WS auth or registration signature.
+export const MLDSA_SIGNAL_DOMAIN = 'xchat-mldsa-signal-v1';
+
+/** ML-DSA-65 signature over raw call-signal bytes. Companion to signRaw(). */
+export function signRawPQ(mlDsaSecretKey, bytes) {
+    return b64encode(ml_dsa65.sign(buildPqPurposeDigest(MLDSA_SIGNAL_DOMAIN, bytes), mlDsaSecretKey));
+}
+
+/** Verify an ML-DSA-65 call-signal signature. False on any malformed input, never throws. */
+export function verifyRawPQ(mlDsaPubKey, bytes, sigB64) {
+    try {
+        if (!mlDsaPubKey || mlDsaPubKey.length !== MLDSA_PUBKEY_LEN || !sigB64) return false;
+        const sig = b64decode(sigB64);
+        if (sig.length !== MLDSA_SIG_LEN) return false;
+        return ml_dsa65.verify(sig, buildPqPurposeDigest(MLDSA_SIGNAL_DOMAIN, bytes), mlDsaPubKey);
+    } catch { return false; }
+}
+
 // ── Payment-receipt attestation ───────────────────────────────────────────────
 //
 // A downloadable receipt is the artifact in this whole protocol with the LONGEST useful
