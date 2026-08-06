@@ -86,7 +86,12 @@ console.log('\n[2] the faucet is opt-in, and only identity creation opts in');
     t('both identity paths in xchat.js opt in', idSites === 2, `found ${idSites}`);
 
     // The archive path must NOT.
-    const archiveBlock = app.slice(app.indexOf('anchorArchiveCid'), app.indexOf('anchorArchiveCid') + 3000);
+    // Anchor on the METHOD, not the first textual mention — 'anchorArchiveCid' also
+    // appears in comments thousands of lines earlier, and slicing from there silently
+    // examines the wrong region and reports a pass (or fail) that means nothing.
+    const archStart = app.indexOf('async anchorArchiveCid(');
+    if (archStart === -1) throw new Error('anchorArchiveCid method not found');
+    const archiveBlock = app.slice(archStart, archStart + 6000);
     t('the archive path does NOT opt in', !/ensureFeePayerFunded\([^)]*allowFaucet: true/.test(archiveBlock));
     t('  …and treats an unreadable balance separately from an empty one',
       /funded\.balanceUnknown/.test(archiveBlock));
