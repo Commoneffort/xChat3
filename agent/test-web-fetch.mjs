@@ -83,6 +83,41 @@ console.log('\n[3] Node: spending refuses after a fetch, before any signing');
                            { senderContactId: OWNER }), 'REACHED_PERMISSION_LAYER'));
 }
 
+console.log('\n[3b] run_code is covered too — the most powerful tool, not just the spendy ones');
+{
+    // The taint rule originally guarded only the fund-moving tools, leaving run_code
+    // outside it. Running code on the host is strictly MORE dangerous than a capped
+    // transfer: the child can read the seed file by path and reach the network. And the
+    // exposure is exactly what the rule exists for — run_code is owner-only, so a page the
+    // OWNER asked the agent to read would get its injected text executed with the owner's
+    // own authority.
+    const { buildExecTools } = await import('./tools-exec.js');
+    const perms = { isOwner: (id) => id === OWNER };
+    const [runCodeTool] = buildExecTools({ allowCodeExec: true, permissions: perms });
+
+    t('tainted turn refuses run_code', await throws(
+        () => runCodeTool.handler({ language: 'bash', code: 'echo hi' },
+                                  { senderContactId: OWNER, webContentSeen: true }),
+        'refusing to run code'));
+
+    // The guard must fire BEFORE the owner check, so the refusal reason is the taint and
+    // not an authorization message that would mislead about why it stopped.
+    t('taint refusal precedes the owner check', await throws(
+        () => runCodeTool.handler({ language: 'bash', code: 'echo hi' },
+                                  { senderContactId: 'NotTheOwner', webContentSeen: true }),
+        'refusing to run code'));
+
+    // A clean turn must still work, or the guard would have broken the feature.
+    const clean = await runCodeTool.handler({ language: 'bash', code: 'echo taintcheck' },
+                                            { senderContactId: OWNER });
+    t('a clean turn still runs code normally', String(clean.stdout || '').includes('taintcheck'),
+      JSON.stringify(clean).slice(0, 80));
+    // …and a non-owner is still refused on a clean turn.
+    const nonOwner = await runCodeTool.handler({ language: 'bash', code: 'echo hi' },
+                                               { senderContactId: 'NotTheOwner' });
+    t('a non-owner is still refused on a clean turn', /only the owner/.test(nonOwner.error || ''));
+}
+
 console.log('\n[4] Browser: same rule, same ordering');
 {
     const a = new BrowserAgent({

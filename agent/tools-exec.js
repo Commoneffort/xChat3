@@ -18,6 +18,7 @@
  */
 
 import { spawn } from 'child_process';
+import { assertNoWebTaint } from './tools-browse.js';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -54,6 +55,19 @@ export function buildExecTools({ allowCodeExec = false, timeoutMs = 15000, maxOu
         // exfiltration, not e.g. a non-owner reading the seed file by path. Gate on the
         // Ed25519-verified sender, same as every other host-privileged tool.
         handler: (args, ctx = {}) => {
+            // FIRST, before the owner check even: refuse if untrusted web content entered
+            // this turn. The taint rule originally covered only the fund-moving tools, which
+            // left the single most powerful tool in the runtime outside it — running code on
+            // the host is strictly MORE dangerous than a capped transfer, since the child can
+            // read the seed file by path and reach the network (see the "honest boundary"
+            // note at the top of this file). And the exposure is precisely the one the rule
+            // exists for: this tool is owner-only, so a page the OWNER asked the agent to
+            // read would have its injected text executed with the owner's own authority.
+            //
+            // Refusing outright rather than asking to confirm, for the same reason as
+            // everywhere else: a confirmation is answered by the person the injection is
+            // trying to manipulate, in a context that still contains the injection.
+            assertNoWebTaint(ctx, 'to run code');
             // Fail CLOSED if permissions was ever omitted at registration — a future
             // refactor/test harness that forgets to wire it through must not silently grant
             // unrestricted host code execution to any sender by default.

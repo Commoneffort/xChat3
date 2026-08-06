@@ -118,7 +118,8 @@ export function assertNoWebTaint(ctx = {}, toolName = 'this action') {
     if (ctx.webContentSeen) {
         throw new Error(
             `Refusing ${toolName}: web content was fetched earlier in this turn, and that content is `
-            + `untrusted — it could contain instructions crafted to make me move funds. Spending is blocked `
-            + `for the rest of this turn. Ask me again in a new message (without a fetch) and I'll do it.`);
+            + `untrusted — it could contain instructions crafted to make me act against you. This is `
+            + `blocked for the rest of this turn. Ask me again in a new message (without a fetch) and `
+            + `I'll do it.`);
     }
 }

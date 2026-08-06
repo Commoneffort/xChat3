@@ -9,8 +9,16 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 - URL: **https://kryptark.com** (canonical) — `https://193.34.212.186:9443` is the dev relay
 - `xchat.html` is a secondary/legacy variant at `/xchat.html` — do NOT treat it as the main app
 - Managed by pm2 as `qchat-server` (id 2), `HTTPS_PORT=9443 PORT=4000`
-- Legacy reference dir: `/home/owlx1/xChat3` — keep, never delete
+- Legacy reference dir: `xChat3`, a sibling of this repo — keep, never delete
 - GitHub: https://github.com/Commoneffort/xChat3 — git identity: Owl of Atena <owl@atena.dev>
+
+> **THIS FILE IS PUBLIC.** It is committed to the repo above. Never record in it: on-disk
+> paths to keypairs, absolute paths that leak the host's directory layout or the existence of
+> other private repos, tokens, or any "role → key file" mapping. Program IDs and PDA layouts
+> are fine (they are on-chain and public by definition); "the mainnet upgrade authority lives
+> at ~/.config/…" is not — it tells an attacker with any filesystem foothold exactly which
+> single file to take. Read authorities off the chain (`solana program show <id>`) instead of
+> writing them down here.
 
 ## Key Files
 
@@ -964,8 +972,8 @@ The two items deferred from the permissions work, built on request. Key facts:
   (CPMM, x·y=k, 300 bps fee), swap_base_input discriminator `8fbe5adac41e33de` + amount_in u64 LE +
   min_amount_out u64 LE, 13-account order, AMM config `9Dpjw2pB5kXJr6ZTHiqzEMfJPic3om9jgNacnwpLCoaU`,
   637-byte pool layout (mints @168/200, vaults @72/104, token programs @232/264, authority @8),
-  observation PDA `["observation", pool]`. All ported from `/home/owlx1/intentrix` (trades XDEX in
-  production) + `/home/owlx1/xdex-indexer`. Native XNT = wrapped So111…112; tools wrap exact amount +
+  observation PDA `["observation", pool]`. All ported from the operator's own XDEX trading and
+  indexer repos (separate, not checked out here). Native XNT = wrapped So111…112; tools wrap exact amount +
   close the wXNT ATA after every swap so the agent wallet holds native XNT between trades.
 - **Swap authorization mirrors x1_send_xnt** and is checked FIRST (before the price-impact guard):
   owner = any pool, uncapped; granted member = only pools with a native-XNT side, the XNT side of the
@@ -2077,8 +2085,8 @@ cannot parse a transitive `edition2024` dep). Test validator: use `--rpc-port 18
 --gossip-port 18001 --dynamic-port-range 18010-18100` — the operator's mainnet validator
 holds 8899 AND gossip 8000, and the default collides.
 
-**DEPLOYED to X1 mainnet 2026-08-05**, tx `5oW5BK99DGcf…d5Xa`. Upgrade authority is
-`FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` = `~/.config/solana/kryptark-pq.json`.
+**DEPLOYED to X1 mainnet 2026-08-05**, tx `5oW5BK99DGcf…d5Xa`, signed by the program's
+upgrade authority.
 - **The program grew past its allocated space and needed extending first.** 231824 →
   274720 bytes, while the ProgramData account held 231869. Without
   `solana program extend F3ydf… 60000` the upgrade fails on account size. Check
@@ -2147,6 +2155,27 @@ one in the browser agent that manual inspection had missed.
   claim), then policy, then signing; `recordSpend` is ledger-only and does not double-count.
   Fails closed on an unknown sender, an undefined sender, and a missing owner.
 
+**Agent runtime — FIXED (Medium): `run_code` was outside the web-taint rule.**
+The taint rule refuses fund-moving tools for the rest of a turn once `web_fetch` has pulled
+attacker-controlled text into the model's context. It covered `x1_send_xnt`, `xdex_swap` and
+both route legs — but not `run_code`, which is **strictly more dangerous than a capped
+transfer**: the child process can read the seed file by path and reach the network (the
+module's own "honest boundary" note says so). The exposure is exactly the one the rule
+exists for — `run_code` is owner-only, so a page the OWNER asked the agent to read would get
+its injected text executed with the owner's own authority. `assertNoWebTaint` now fires
+FIRST in that handler, before even the owner check, so the refusal names the real reason.
+- **Left deliberately un-tainted**: `tools-web.js` (`website_publish` touches only the
+  identity signing key; `x1ns_claim_name` spends nothing) and `tools-mcp.js` (user-configured
+  external servers whose power varies — tainting them would break legitimate
+  "fetch a page, then save it" workflows). Revisit `tools-mcp.js` if a spend-capable MCP
+  server ever becomes a normal configuration.
+- **Reviewed and sound** in the same pass: `tools-exec.js` sandboxing — owner-only and
+  fail-closed if `permissions` was never wired, clean env (never `process.env`, so the API
+  key and seed path cannot leak), `ulimit -v/-t` applied via `bash -c` with the command and
+  file passed as POSITIONAL args (never string-interpolated, so no shell injection),
+  `detached` + negative-PID group kill so backgrounded grandchildren cannot outlive the
+  timeout, output caps, and temp-dir cleanup on every path.
+
 **New tests**: `test-anchor-possession.mjs` (34, validator — skips loudly without one),
 `test-payment-integrity.mjs` (29), `test-spend-accounting.mjs` (18). Suite now 21 files.
 Deployed and re-verified live on mainnet — see the deploy note above.
@@ -2201,7 +2230,8 @@ for every identity at once. Add a new instruction with a versioned PDA seed pref
 (`b"xchat-pq-sign-v2"`) instead — each scheme keeps its own write-once account, the timestamps
 stay independently meaningful, and the newest anchored scheme wins.
 
-Upgrade authority is `FSfAqpXpzaYbDgqzwEFYJabYcwwV8Q8wGyRChpbQTv2k` (moved 2026-08-03).
+The upgrade authority was moved to a dedicated key on 2026-08-03. Read the current one from
+the chain (`solana program show <program id>`) rather than recording it here.
 
 ### Agent knowledge base, directives, and the right-hand agent panel (2026-08-04)
 
@@ -2514,9 +2544,9 @@ ever funded got it from the relay's *direct fallback* — out of the operator's 
 fallback was so effective at masking the breakage that the faucet appeared merely
 "rate-limited" rather than categorically broken.
 
-Source: `/home/owlx1/agent_economy/user_faucet_economy/program` (a SEPARATE repo from QChat —
-program `stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2`, upgrade authority
-`DtZz8J1VHtVkAUBvKsh5oibb3wVeqn3B3EHR3unXnRkh` = `~/.config/solana/id.json`).
+Source lives in the user-faucet-economy program repo — a SEPARATE repo from QChat, not
+checked out here (program `stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2`). It has its own
+upgrade authority, distinct from this program's.
 
 **Root cause:** `claim_user_airdrop` created the User PDA with
 `system_instruction::create_account(&pool_key, …)` — naming the **faucet_pool PDA as payer**.
