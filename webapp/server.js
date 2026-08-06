@@ -4240,6 +4240,14 @@ app.get('/api/content/:cid/*', async (req, res) => {
             res.setHeader('Content-Type', getMime(filepath));
             res.setHeader('Cache-Control', 'public, max-age=86400');
             res.setHeader('X-CDN-Cache', canonicalHash ? 'HIT-VERIFIED' : 'HIT');
+            // Third-party content MUST render in an opaque origin. Without this it runs at the
+            // relay's own origin, where inline script (the global CSP allows 'unsafe-inline'
+            // for the app's importmap) can read localStorage — including the plaintext
+            // soft-wallet seed before passkey protection — and call /api/* as the visitor.
+            // Anyone can pin a file to IPFS, so the whole attack is: publish evil.html, send
+            // someone the resulting /api/content/<cid>/evil.html link. The /x1dns/ routes have
+            // guarded this from the start; this one was missed.
+            res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");
             return res.send(data);
         } catch (e) {
             console.warn(`[CDN] Cache read error for ${cid}/${filepath}:`, e.message);
@@ -4308,6 +4316,9 @@ app.get('/api/content/:cid/*', async (req, res) => {
         res.setHeader('Content-Type', getMime(filepath));
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.setHeader('X-CDN-Cache', 'MISS');
+        // Same opaque-origin requirement as the cache-hit branch above — this is the path a
+        // freshly-published attack file takes, so it needs the sandbox most of all.
+        res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");
         return res.send(fileData);
 
     } catch (e) {
@@ -4619,8 +4630,27 @@ async function resolveDomainViaDns(domain) {
  * Throws on invalid signature.
  */
 function verifyManifestSig(manifest, sigPubkeyB64) {
-    // Prefer manifest's embedded pubkey; fall back to DNS-provided pubkey
-    const pubB64 = manifest.sig_pubkey || sigPubkeyB64;
+    // THE AUTHORITATIVE KEY WINS. This used to read
+    //     const pubB64 = manifest.sig_pubkey || sigPubkeyB64;
+    // which preferred the manifest's OWN self-declared key over the one bound to the
+    // domain — so whoever produced the manifest supplied both the key and the signature,
+    // and "verified" meant only "this document is internally consistent". Anyone able to
+    // make the gateway fetch a different manifest could serve arbitrary content under a
+    // green "Ed25519 verified" badge on someone else's domain.
+    //
+    // sigPubkeyB64 is authoritative: for .x1/.xnt/.xen it comes from siteMap, where
+    // site-announce required the domain to be claimed in namesMap (proving X1NS wallet
+    // ownership) and the key to match that claimed identity. For DNS-backed domains it
+    // comes from the owner's TXT record. Either way the domain owner chose it, and the
+    // manifest does not get to override it.
+    const authoritative = sigPubkeyB64 || null;
+    if (authoritative && manifest.sig_pubkey && manifest.sig_pubkey !== authoritative) {
+        throw new Error('Manifest is signed by a key that does not belong to this domain');
+    }
+    // With no authoritative key there is nothing to bind a signature to, so a self-declared
+    // one proves only that someone signed something. Report it as unsigned rather than
+    // dressing it up as verified.
+    const pubB64 = authoritative;
     if (!pubB64 || !manifest.sig) return { unsigned: true };
 
     const pubBuf = Buffer.from(pubB64, 'base64');
@@ -4702,7 +4732,21 @@ app.get('/x1dns/:domain', async (req, res) => {
             </body></html>`);
     }
 
+    // A SIGNATURE OVER A MANIFEST SAYS NOTHING ABOUT BYTES THE MANIFEST DOES NOT LIST.
+    // This check used to be conditional on the entry existing, so a signed manifest that
+    // simply omitted index.html got served with a green "verified" badge and no integrity
+    // check at all — the gateway trusts IPFS_GATEWAY_CDN for the actual bytes, which is
+    // precisely the party the hash is meant to catch. Omission must not be a bypass: once
+    // we claim verified, every byte we serve has to be covered.
     const expectedHash = manifest.files?.['index.html'];
+    if (sigStatus === 'verified' && !expectedHash) {
+        return res.status(502).send(`
+            <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
+            <h2 style="color:#ff4444">Incomplete Manifest</h2>
+            <p style="color:#aaa">This site is signed, but its manifest does not list index.html,
+            so the page cannot be integrity-checked. Refusing to serve it as verified.</p>
+            </body></html>`);
+    }
     if (expectedHash) {
         const actualHash = crypto.createHash('sha256').update(indexBytes).digest('hex');
         if (actualHash !== expectedHash) {
@@ -4811,7 +4855,16 @@ app.get('/x1dns/:domain/*', async (req, res) => {
     try {
         manifest = (await fetchManifestForCid(cid)).manifest;
     } catch (_) {
-        manifest = null; // serve without hash check if manifest unavailable
+        manifest = null;
+    }
+    // A sub-resource loads INSIDE a page the gateway may have badged "Ed25519 verified",
+    // so serving it unchecked is worse than refusing: a script the owner never signed runs
+    // in a context the user was told is authentic. Failing to fetch the manifest used to
+    // silently disable the check entirely, which handed that outcome to anyone who could
+    // make one request fail. If the domain claims a signing key, every file must be
+    // covered; unsigned sites are unchanged, because they promise nothing.
+    if (pubkey && (!manifest || !manifest.files?.[filepath])) {
+        return res.status(502).send('Refusing to serve an unverifiable file from a signed site');
     }
 
     // Fetch file from IPFS
