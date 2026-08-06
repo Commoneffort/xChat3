@@ -117,13 +117,66 @@ const PQ_STATUS_HTML = `\
 // time any caller reaches here; this just waits out the rare case where the script is still
 // mid-parse (slow disk/first paint race) instead of assuming it's instant.
 let _web3Promise = null;
+/**
+ * Strip the `solana-client` header web3.js attaches to every RPC request.
+ *
+ * web3.js merges COMMON_HTTP_HEADERS ({'solana-client': ...}) LAST, so the `httpHeaders`
+ * config option cannot remove it — only a custom `fetch` can. It carries no information we
+ * need, and it turns every chain call into a CORS-preflighted request that any relay whose
+ * proxy does not explicitly allow that header will reject.
+ *
+ * That is not theoretical: a relay fronted by an nginx block that injects its own
+ * `Access-Control-Allow-Headers: Content-Type` overrides the backend's list, so a client
+ * loaded from origin A talking to relay B gets EVERY /api/rpc call blocked at preflight.
+ * The visible symptom is not a CORS message to the user — it is that on-chain identity
+ * anchoring silently fails, the account is never anchored, and every peer then refuses its
+ * messages (keys cannot be verified against the chain). One unset header on someone else's
+ * proxy, and a new account looks connected while being unable to talk to anyone.
+ *
+ * Dropping it here makes the app work against any relay regardless of that relay's CORS
+ * configuration, instead of depending on every operator getting one header list right.
+ */
+function _rpcFetchNoClientHeader(input, init) {
+    if (init && init.headers) {
+        const h = init.headers;
+        if (typeof h.delete === 'function') h.delete('solana-client');       // Headers instance
+        else if (Array.isArray(h)) init.headers = h.filter(([k]) => String(k).toLowerCase() !== 'solana-client');
+        else { const c = { ...h }; for (const k of Object.keys(c)) if (k.toLowerCase() === 'solana-client') delete c[k]; init.headers = c; }
+    }
+    return fetch(input, init);
+}
+
+/**
+ * Wrap web3.Connection so every instance the app creates — wherever it is constructed, in
+ * this file or in the modules we hand `web3` to — uses that fetch. Patching the one loader
+ * beats editing 20-odd `new Connection(...)` sites and cannot drift out of sync with them.
+ */
+function _patchWeb3Connection(w3) {
+    if (!w3 || w3.__xchatFetchPatched) return w3;
+    const Base = w3.Connection;
+    if (typeof Base !== 'function') return w3;
+    function PatchedConnection(endpoint, commitmentOrConfig) {
+        const cfg = (commitmentOrConfig && typeof commitmentOrConfig === 'object')
+            ? { ...commitmentOrConfig }
+            : { commitment: commitmentOrConfig };
+        if (!cfg.fetch) cfg.fetch = _rpcFetchNoClientHeader;
+        return new Base(endpoint, cfg);
+    }
+    PatchedConnection.prototype = Base.prototype;
+    try {
+        Object.defineProperty(w3, 'Connection', { value: PatchedConnection, writable: true, configurable: true });
+        Object.defineProperty(w3, '__xchatFetchPatched', { value: true, configurable: true });
+    } catch { /* frozen module — call sites still work, just with the header */ }
+    return w3;
+}
+
 async function getWeb3() {
-    if (window.solanaWeb3) return window.solanaWeb3;
+    if (window.solanaWeb3) return _patchWeb3Connection(window.solanaWeb3);
     if (!_web3Promise) {
         _web3Promise = new Promise((resolve, reject) => {
             const deadline = Date.now() + 10000;
             const poll = () => {
-                if (window.solanaWeb3) return resolve(window.solanaWeb3);
+                if (window.solanaWeb3) return resolve(_patchWeb3Connection(window.solanaWeb3));
                 if (Date.now() > deadline) return reject(new Error('solana-web3 failed to load (vendor/solana-web3.iife.min.js missing or blocked)'));
                 setTimeout(poll, 20);
             };
