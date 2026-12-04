@@ -41,6 +41,10 @@ import { ed25519 }  from '@noble/curves/ed25519';
 
 export const XCHAT_PQ_V2_PROGRAM_ID   = 'F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8';
 export const PUBLISHER_ID_DOMAIN      = 'xchat-site-publisher-v1:';
+// Relays commit their ML-DSA key with the same two write-once instructions, under an ID
+// derived from their Ed25519 relay key with a DIFFERENT prefix, so a relay commitment and a
+// publisher commitment for the same Ed25519 key can never collide or be confused.
+export const RELAY_PQ_ID_DOMAIN       = 'xchat-relay-pq-v1:';
 // Same ML-DSA domain as signManifestHybrid()/server.js, so ONE manifest format serves both
 // identity publishers and keypair publishers.
 export const SITE_MANIFEST_PQ_DOMAIN  = 'xchat-mldsa-req-v1:site-manifest\0';
@@ -95,16 +99,16 @@ export function findProgramAddress(seeds, programId) {
     throw new Error('no viable PDA bump');
 }
 
-export function publisherIdFor(edPub) {
+export function publisherIdFor(edPub, idDomain = PUBLISHER_ID_DOMAIN) {
     if (!(edPub instanceof Uint8Array) || edPub.length !== 32) throw new Error('publisher key must be 32 bytes');
-    const d = TE.encode(PUBLISHER_ID_DOMAIN);
+    const d = TE.encode(idDomain);
     const buf = new Uint8Array(d.length + 32);
     buf.set(d, 0); buf.set(edPub, d.length);
     return sha256(buf);
 }
 
-export function publisherPdas(edPub) {
-    const publisherId = publisherIdFor(edPub);
+export function publisherPdas(edPub, idDomain = PUBLISHER_ID_DOMAIN) {
+    const publisherId = publisherIdFor(edPub, idDomain);
     return {
         publisherId,
         bindPda: findProgramAddress([TE.encode('xchat-sign-v1'),    publisherId], XCHAT_PQ_V2_PROGRAM_ID).address,
@@ -117,8 +121,8 @@ export function publisherPdas(edPub) {
  * @returns {{found:true, keyHash:Uint8Array, anchoredAt:number}
  *          |{found:false, squatted?:boolean, bound?:boolean}}
  */
-export function parsePublisherCommitment(edPub, bind, pq) {
-    const publisherId = publisherIdFor(edPub);
+export function parsePublisherCommitment(edPub, bind, pq, idDomain = PUBLISHER_ID_DOMAIN) {
+    const publisherId = publisherIdFor(edPub, idDomain);
     const valid = (a, disc, minLen) => a && a.owner === XCHAT_PQ_V2_PROGRAM_ID
         && a.data.length >= minLen && hex(a.data.subarray(0, 8)) === disc;
 
@@ -138,14 +142,18 @@ export function parsePublisherCommitment(edPub, bind, pq) {
  * Look the commitment up on chain. `rpc(method, params)` returns the JSON-RPC `result` and
  * MUST throw on any failure — this function does not swallow errors, by design.
  */
-export async function lookupPublisherPqCommitment(edPub, rpc) {
-    const { bindPda, pqPda } = publisherPdas(edPub);
+export async function lookupPublisherPqCommitment(edPub, rpc, idDomain = PUBLISHER_ID_DOMAIN) {
+    const { bindPda, pqPda } = publisherPdas(edPub, idDomain);
     const res = await rpc('getMultipleAccounts', [[bindPda, pqPda], { encoding: 'base64', commitment: 'confirmed' }]);
     const vals = res?.value;
     if (!Array.isArray(vals) || vals.length !== 2) throw new Error('malformed RPC response for publisher PQ commitment');
     const acct = (v) => (v && Array.isArray(v.data) ? { owner: v.owner, data: b64decode(v.data[0]) } : null);
-    return parsePublisherCommitment(edPub, acct(vals[0]), acct(vals[1]));
+    return parsePublisherCommitment(edPub, acct(vals[0]), acct(vals[1]), idDomain);
 }
+
+/** Relay ID / commitment: identical rules, relay-specific ID prefix. */
+export const relayPqIdFor = (edPub) => publisherIdFor(edPub, RELAY_PQ_ID_DOMAIN);
+export const lookupRelayPqCommitment = (edPub, rpc) => lookupPublisherPqCommitment(edPub, rpc, RELAY_PQ_ID_DOMAIN);
 
 /** A fetch-based rpc() for browsers / extensions. Throws on transport or JSON-RPC errors. */
 export function fetchRpc(url, { timeoutMs = 15000 } = {}) {

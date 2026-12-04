@@ -263,7 +263,9 @@ const verifyRelayPq = new Function('ml_dsa65', 'crypto', 'Buffer', 'MLDSA_RELAY_
 }
 const vpr = code(fnBody(server, 'async function verifyPeerRelayPQ('));
 ok('a pinned peer key is always required (no downgrade after first contact)',
-   /let key = relayPqPins\.get\(domain\)/.test(vpr) && /return verifyRelayPq\(key,/.test(vpr));
+   /if \(relayPqPins\.has\(domain\)\)\s*\{[\s\S]*?recheckPinnedRelayPq\(domain\)/.test(vpr) && /return verifyRelayPq\(key,/.test(vpr)
+   // a re-learn after a chain mismatch can only end in a key or a throw, never "no key"
+   && /presents none/.test(code(fnBody(server, 'async function fetchRelayPqPubkey('))));
 ok('a peer whose PQ key cannot be fetched/validated is refused, not downgraded', /catch \(e\)\s*\{[\s\S]*?return false;\s*\}/.test(vpr));
 const fpp = code(fnBody(server, 'async function fetchRelayPqPubkey('));
 ok('peer PQ key accepted only if its Ed25519 relay key signed it', /verifyEd25519\(edPub, bindMsg/.test(fpp));

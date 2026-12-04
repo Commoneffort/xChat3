@@ -29,7 +29,7 @@ import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './x
 // wallet — so the anchor transaction's signer can't be correlated back to it even though
 // pdaSeed itself must appear in the transaction's instruction data. See
 // deriveArchiveFeePayerSeed's doc comment in xchat-pq-crypto.js for the full rationale.
-import { lookupMessageArchive } from './xchat-pq-chain.js?v=20261203b';
+import { lookupMessageArchive } from './xchat-pq-chain.js?v=20261204a';
 
 const IPFS_ADD_URL  = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true';
 const ARCHIVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes

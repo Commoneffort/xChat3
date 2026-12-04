@@ -736,21 +736,21 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current versions (verified against the files, 2026-12-03):
+Current versions (verified against the files, 2026-12-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261204d` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261204e` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20261204b` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
-| `xchat-pq-chain.js` | `?v=20261203b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
-| `xchat-archive.js` | `?v=20261204b` | import inside `xchat.js` |
+| `xchat-pq-chain.js` | `?v=20261204a` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
+| `xchat-archive.js` | `?v=20261204c` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261204b` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261204c` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20261204c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261204d` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261204e` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -860,7 +860,7 @@ Threat model: assume the scalar of ANY X25519/Ed25519/P-256 public key can be re
 | Identity-authenticated relay requests | Ed25519 + ML-DSA `sig2` | ✅ required once the identity has a PQ key (`requirePqSig`) |
 | Call signalling | Ed25519 + ML-DSA (`sigV3`) | ✅ required when the peer's PQ key is known; relay also refuses unsigned |
 | Website manifests + site announces | Ed25519 + ML-DSA (`signManifestHybrid`) | ✅ identity publishers AND `tools/xchat-publish.js` keypairs (publisher commitment on chain); enforced by relay gateway, X1 extension, x1-bootstrap |
-| Relay ↔ relay (forward, name-sync, gossip, lookups) | Ed25519 + relay ML-DSA, peer key pinned | ✅ TOFU on first contact, write-once after |
+| Relay ↔ relay (forward, name-sync, gossip, lookups) | Ed25519 + relay ML-DSA, key committed on chain | ✅ first contact checks the chain commitment (TOFU only for relays with none); pins write-once, re-checked hourly |
 | Relay TLS (Node: federation, RPC, :12443) | X25519MLKEM768 | ✅ needs Node ≥ 22.20 — relay is pinned to Node 22 in the (gitignored) pm2 config |
 | Public TLS (nginx :443) | X25519MLKEM768 (+ X25519/P-256 fallback) | ✅ nginx 1.30 built against OpenSSL 3.5 (operator script, outside this repo), live 2026-12-03 — all 33 hostnames on the box verified PQ; no longer apt-updated, rebuild with bumped pins for security fixes |
 | Call media (audio, video, screen share) | per-frame AES-256-GCM, ephemeral ML-KEM-768 | ✅ inside DTLS-SRTP; legacy peers fall back to clear with a warning |
@@ -3174,9 +3174,31 @@ the latest archive CID pointer per conversation. No message content is ever on c
   the peer relay key; WS `maxPayload` set; `npm audit` 0; peer names/memos/file names escaped
   at every render site checked.
 
+### Relay ML-DSA key committed on chain (2026-12-04)
+Closes the first-contact TOFU gap for relay PQ keys with NO program change: the relay reuses
+xchat_pq_v2's possession-proven pair under `relayId = SHA-256("xchat-relay-pq-v1:" ‖ relayEdPub)`
+(`relayPqIdFor`/`lookupRelayPqCommitment` in `tools/site-pq/site-publisher-pq.mjs` — distinct
+prefix from publishers, so the two can never collide).
+- **Writer** (`ensureRelayPqCommitment`, server.js, 8s after boot, best-effort): looks up first,
+  anchors only if absent. Payer = `RELAY_PQ_ANCHOR_PAYER` (keypair JSON) or a disposable address
+  `HKDF(relay Ed25519 seed, 'xchat-relay-pq-anchor-payer-v1')` — never the faucet payer. If the
+  payer has < 0.004 XNT it logs the address to fund and stays `unfunded`. Status is published as
+  `mlDsaOnChain` in `/api/relay/info` (informational; no verifier trusts it). A `mismatch` means
+  `mlDsaSeed` in relay-identity.json is not the one that committed — restore it, don't re-anchor.
+- **Reader** (`fetchRelayPqPubkey`): reads the commitment BEFORE the "peer has no PQ key" path;
+  committed + no key or wrong key → refuse; RPC failure → throw (refuse). Existing pins are
+  re-compared hourly (`recheckPinnedRelayPq`); a mismatch drops the pin and re-learns under
+  the chain rule. A squatted binding (relay ID bound to someone else's key) is ignored.
+- Limit: the commitment is looked up under the peer's Ed25519 key as resolved by
+  `fetchRelayPubkey`, which is chain-rooted only for relays registered in the sovereign program.
+- Tests: `agent/test-federation-pq-commitment.mjs` (12 offline + 13 live with `PQ_VALIDATOR`;
+  boots throwaway relays from an isolated copy of the tree — never the real data/).
+- **Killing a test validator:** `pgrep -f "rpc-port 28899"` also matches the invoking shell and
+  kills it (exit 144). Match the process name and check its args: `pgrep -x solana-test-val`.
+
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **493 checks across 21 files**:
+Offline (no network, no relay) — **505 checks across 22 files**:
 
 | Suite | Checks | Covers |
 |---|---|---|
@@ -3202,6 +3224,7 @@ Offline (no network, no relay) — **493 checks across 21 files**:
 | `test-web-fetch.mjs` | 18 | web_fetch taint rule on both runtimes |
 | `test-exec.mjs` | 12 | sandboxed code exec limits |
 | `test-xdex-trading.mjs` | 10 | swap deny-paths, bridge decode |
+| `test-federation-pq-commitment.mjs` | 12 | relay ML-DSA commitment: IDs, enforcement order (+13 live with `PQ_VALIDATOR`) |
 | `test-pq-anchor-parity.mjs` | 6 | PQ-signing PDA/discriminator parity across 3 runtimes |
 
 Require a live relay (`BASE=<url> node ...`):

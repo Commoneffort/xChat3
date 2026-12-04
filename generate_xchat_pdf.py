@@ -1336,8 +1336,12 @@ def build_story(styles, doc_w):
     story += [SP(8),
         P('Post-Quantum Relay Identity', S['h2']),
         P('Every relay holds an ML-DSA-65 key alongside its Ed25519 key, published with a two-way '
-          'binding (each key signs the other). Peers pin a relay\'s ML-DSA key on first contact, '
-          'bound to its chain-rooted Ed25519 key, and never accept a different one afterwards. From '
+          'binding (each key signs the other). Each relay also commits a hash of its ML-DSA key on '
+          'chain, under an identifier derived from its Ed25519 key and accepted only with a '
+          'signature by that key. A peer meeting a relay for the first time reads that commitment '
+          'and accepts only the committed key; if the chain cannot be read it refuses rather than '
+          'guessing, and keys it pinned earlier are re-checked against the chain. A relay with no '
+          'commitment yet is pinned on first contact, bound to its Ed25519 key. From '
           'then on, forwarded messages, name gossip, site announcements and identity lookups from '
           'that relay must carry a valid ML-DSA signature; a relay whose key cannot be fetched or '
           'validated is refused rather than downgraded. Identity lookups between relays carry the '
@@ -2170,7 +2174,7 @@ def build_story(styles, doc_w):
             'Delivery acknowledgement + retry and a WebSocket heartbeat for reliable delivery',
             'Relays as caches: no user identifiers in logs, bounded offline queue, 30-day pin leases',
             'Post-quantum TLS (X25519MLKEM768) for clients, federation and RPC',
-            'Federation (xCFP) with Ed25519 + pinned ML-DSA relay keys; signed name, site and identity gossip',
+            'Federation (xCFP) with Ed25519 + ML-DSA relay keys, the ML-DSA key committed on chain; signed name, site and identity gossip',
             'X1 ID (.x1, NFT-holder ownership) and X1NS (.xnt/.xen) names linked to contactIds',
             'X1 Sovereign Stack on mainnet: hybrid-signed site manifests with on-chain publisher commitments, verified by the relay gateway, the extension and the bootstrap resolver',
             'Self-custodial AI agents: own PQ identity and wallet, owner-only DMs by default, spend permissions, enforced trading policy, XDEX swaps and routes, scheduled actions, knowledge and directives, web reading with fund-moving tools disabled for that turn, and on-chain-anchored encrypted memory',
@@ -2179,7 +2183,6 @@ def build_story(styles, doc_w):
         ]),
         ('Near Term', '#f59e0b', [
             'Canonical build measurement published on-chain, and independent verification of the loaded application against it from outside the page (Section 25)',
-            'An on-chain field for a relay\'s post-quantum key, replacing first-contact pinning',
             'Make the relay\'s own or an operator-chosen IPFS node the primary upload target; user-pinned archives',
             'A published client library for identity derivation, envelope encryption and on-chain verification, so third-party clients and agents cannot get these subtly wrong',
             'Recovery keys with a built-in checksum, so a mistyped key is rejected rather than deriving a different identity',

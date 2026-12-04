@@ -1261,7 +1261,7 @@ export async function updateIdentityV3({ rpcUrl, wallet, walletAddress, contactI
 // ── User Faucet (soft-wallet onboarding) ─────────────────────────────────────
 
 export const USER_FAUCET_PROGRAM_ID  = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
-export const USER_FAUCET_POOL_PUBKEY = '49jLJR3F1h9nA4JNFwpkKg3yJdPzouBPeXPzvKgDPufD';
+export const USER_FAUCET_POOL_PUBKEY = '8jtn4YbNGaHYGBooaVJLMBzRw6ns6PQzN7qgR7q4bALU';
 // Anchor discriminator for claim_user_airdrop: sha256("global:claim_user_airdrop")[0:8]
 const IX_CLAIM_USER_AIRDROP = anchorDisc('claim_user_airdrop');
 

@@ -70,7 +70,7 @@ const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 // soft wallet (xchat-pq-chain.js buildUserFaucetTx) — reused here to fund the disposable
 // anchor fee-payer, never via a transfer from the agent's own trading wallet.
 const USER_FAUCET_PROGRAM_ID = 'stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2';
-const USER_FAUCET_POOL_PUBKEY = '49jLJR3F1h9nA4JNFwpkKg3yJdPzouBPeXPzvKgDPufD';
+const USER_FAUCET_POOL_PUBKEY = '8jtn4YbNGaHYGBooaVJLMBzRw6ns6PQzN7qgR7q4bALU';
 const IX_CLAIM_USER_AIRDROP = sha256(new TextEncoder().encode('global:claim_user_airdrop')).slice(0, 8);
 
 export function deriveMemoryAnchorPDA(anchorSeed, contactId) {

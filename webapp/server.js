@@ -12,7 +12,7 @@ import http from 'http';
 import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
-import { lookupPublisherPqCommitment, verifyManifestPq } from '../tools/site-pq/site-publisher-pq.mjs';
+import { lookupPublisherPqCommitment, verifyManifestPq, lookupRelayPqCommitment, relayPqIdFor } from '../tools/site-pq/site-publisher-pq.mjs';
 import tls from 'tls';
 
 // ── Hybrid post-quantum TLS key exchange (X25519MLKEM768) ──────────────────────────────
@@ -949,6 +949,86 @@ async function ensureRelayRegisteredOnChain() {
 
 // Run async after server starts — non-blocking
 setTimeout(() => ensureRelayRegisteredOnChain().catch(() => {}), 5000);
+
+// ── On-chain commitment to this relay's ML-DSA key ─────────────────────────────────────
+// Peers otherwise learn a relay's ML-DSA key on first contact (TOFU, vouched for only by the
+// Ed25519 relay key). Committing SHA-256(mlDsaPubKey) on chain while Ed25519 still holds
+// closes that: a peer meeting this relay for the first time — even after Ed25519 is broken —
+// reads the commitment instead of trusting whatever key it is shown.
+// Reuses xchat_pq_v2's possession-proven pair (anchor_sign_key + anchor_pq_signing_v2) under
+// relayId = SHA-256("xchat-relay-pq-v1:" ‖ relayEdPub): no program change, write-once, and
+// only the holder of the relay key can make it. Paid once (~0.003 XNT) by a dedicated payer:
+// RELAY_PQ_ANCHOR_PAYER (keypair JSON) if set, else a disposable address derived from the
+// relay key. Deliberately NOT the faucet payer — that is a hot onboarding wallet, and the
+// commitment should not depend on it. An unfunded payer is logged with its address.
+// Best-effort and non-blocking: a relay without a commitment still works, as classical-TOFU.
+async function relayInternalRpc(method, params) {
+    const { statusCode, body } = await internalRpc({ jsonrpc: '2.0', id: 1, method, params });
+    if (statusCode !== 200) throw new Error(`RPC ${statusCode}`);
+    const j = JSON.parse(body.toString('utf8'));
+    if (j.error) throw new Error(j.error.message || 'RPC error');
+    return j.result;
+}
+const relayPqCommitState = { status: 'unknown', anchoredAt: null };
+const RELAY_PQ_ANCHOR_MIN_LAMPORTS = 4_000_000;   // two write-once PDAs' rent + fees, with margin
+function relayPqAnchorPayer() {
+    const raw = process.env.RELAY_PQ_ANCHOR_PAYER;
+    if (raw) return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(raw)));
+    const seed = crypto.hkdfSync('sha256', Buffer.from(relayIdentity.privateKey), Buffer.alloc(0),
+        Buffer.from('xchat-relay-pq-anchor-payer-v1'), 32);
+    return Keypair.fromSeed(new Uint8Array(seed));
+}
+async function ensureRelayPqCommitment() {
+    const edPub  = new Uint8Array(relayIdentity.publicKey);
+    const myHash = new Uint8Array(crypto.createHash('sha256').update(Buffer.from(relayPq.publicKey)).digest());
+    const same   = (a, b) => Buffer.from(a).equals(Buffer.from(b));
+    const c = await lookupRelayPqCommitment(edPub, relayInternalRpc);
+    if (c.found) {
+        if (same(c.keyHash, myHash)) {
+            Object.assign(relayPqCommitState, { status: 'anchored', anchoredAt: c.anchoredAt });
+            console.log(`[Relay] ML-DSA relay key committed on chain (${new Date(c.anchoredAt * 1000).toISOString()})`);
+        } else {
+            relayPqCommitState.status = 'mismatch';
+            console.error('[Relay] SECURITY: the chain commits a DIFFERENT ML-DSA key for this relay. Peers that check '
+                + 'the chain will refuse it. relay-identity.json mlDsaSeed must be the one that made the commitment.');
+        }
+        return;
+    }
+    if (c.squatted) {
+        relayPqCommitState.status = 'squatted';
+        console.warn('[Relay] This relay\'s PQ commitment ID was bound on chain to another key before it anchored. '
+            + 'Peers ignore that binding; this relay stays classical-TOFU for first contact.');
+        return;
+    }
+    if (process.env.RELAY_PQ_ANCHOR === 'false') { relayPqCommitState.status = 'disabled'; return; }
+    const payer = relayPqAnchorPayer();
+    const bal = await relayInternalRpc('getBalance', [payer.publicKey.toBase58(), { commitment: 'confirmed' }]);
+    if ((bal?.value ?? 0) < RELAY_PQ_ANCHOR_MIN_LAMPORTS) {
+        relayPqCommitState.status = 'unfunded';
+        console.warn(`[Relay] ML-DSA relay key not committed on chain yet. Send ~0.004 XNT to ${payer.publicKey.toBase58()} `
+            + '(or set RELAY_PQ_ANCHOR_PAYER) and restart — the relay anchors itself once.');
+        return;
+    }
+    const web3 = await import('@solana/web3.js');
+    const { anchorSignKey, anchorPqSigningKeyV2 } = await import('./public/xchat-pq-chain.js');
+    const relayId = relayPqIdFor(edPub);
+    const seed    = new Uint8Array(relayIdentity.privateKey);
+    const args    = { rpcUrl: X1_MAINNET_RPC_INTERNAL, keypair: payer, contactId: relayId, signPrivKey: seed, web3 };
+    if (!c.bound) {
+        const r = await anchorSignKey(args);
+        if (r.sig) console.log(`[Relay] Bound relay key for PQ commitment: ${r.sig}`);
+    }
+    const r2 = await anchorPqSigningKeyV2({ ...args, mlDsaKeyHash: myHash });
+    if (r2.sig) console.log(`[Relay] Committed relay ML-DSA key: ${r2.sig}`);
+    const after = await lookupRelayPqCommitment(edPub, relayInternalRpc);
+    if (!after.found || !same(after.keyHash, myHash)) throw new Error('commitment not visible after anchoring');
+    Object.assign(relayPqCommitState, { status: 'anchored', anchoredAt: after.anchoredAt });
+    console.log('[Relay] ML-DSA relay key commitment verified on chain');
+}
+setTimeout(() => ensureRelayPqCommitment().catch((e) => {
+    relayPqCommitState.status = 'error';
+    console.warn(`[Relay] PQ key commitment: ${e.message}`);
+}), 8000);
 
 // Sign data with this relay's private key.
 // data: Buffer → returns 64-byte signature Buffer.
@@ -2852,7 +2932,7 @@ app.post('/api/faucet/claim', async (req, res) => {
             if (FAUCET_DIRECT_FALLBACK_LAMPORTS > 0) {
                 // FALLBACK — the on-chain user-faucet program (stskNxds…oKTr2) is
                 // currently broken: it funds claimants via a SystemProgram CPI whose
-                // `from` is its own pool account (49jLJR3F…DPufD), which is
+                // `from` is its own pool account, which is
                 // program-owned and carries 146 bytes of data. Solana forbids System
                 // transfers out of an account with data ("Transfer: `from` must not
                 // carry data"), so EVERY claim fails deterministically at simulation.
@@ -3588,9 +3668,18 @@ async function fetchRelayPqPubkey(domain) {
     if (isPrivateUrl(url)) return null;
     const { body } = await proxyFetch(url, { timeout: 6000, rejectUnauthorized: false });
     const info = JSON.parse(body.toString('utf8'));
-    if (!info.mlDsaPubKey) { relayPqNegative.set(domain, Date.now()); return null; }
+    // The chain decides, not the peer: a relay that committed an ML-DSA key on chain must
+    // present exactly that key. Throws on RPC failure — "could not check" must not read as
+    // "nothing to check", or an on-path party switches the rule off by failing one request.
+    const commitment = await lookupRelayPqCommitment(new Uint8Array(edPub), relayInternalRpc);
+    if (!info.mlDsaPubKey) {
+        if (commitment.found) throw new Error(`${domain}: relay committed an ML-DSA key on chain but presents none`);
+        relayPqNegative.set(domain, Date.now()); return null;
+    }
     const pub = Buffer.from(info.mlDsaPubKey, 'base64');
     if (pub.length !== MLDSA_PUBKEY_LEN_EARLY) throw new Error(`${domain}: malformed relay mlDsaPubKey`);
+    if (commitment.found && !crypto.createHash('sha256').update(pub).digest().equals(Buffer.from(commitment.keyHash)))
+        throw new Error(`${domain}: relay ML-DSA key does not match its on-chain commitment`);
     const bindMsg = Buffer.from(`relay-mldsa-bind-v1:${edPub.toString('base64')}:`
         + crypto.createHash('sha256').update(pub).digest('hex'), 'utf8');
     if (!info.mlDsaBind?.edSig || !verifyEd25519(edPub, bindMsg, Buffer.from(info.mlDsaBind.edSig, 'base64')))
@@ -3598,9 +3687,10 @@ async function fetchRelayPqPubkey(domain) {
     if (!verifyRelayPq(info.mlDsaPubKey, 'bind', bindMsg, info.mlDsaBind.pqSig))
         throw new Error(`${domain}: relay ML-DSA key failed its possession proof`);
     relayPqPins.set(domain, info.mlDsaPubKey);
+    relayPqChainChecked.set(domain, Date.now());
     try { await atomicWrite(RELAY_PQ_PINS_FILE, JSON.stringify(Object.fromEntries(relayPqPins), null, 2)); }
     catch (e) { console.warn('[Federation] Could not persist relay PQ pin:', e.message); }
-    console.log(`[Federation] Pinned ML-DSA relay key for ${domain}`);
+    console.log(`[Federation] Pinned ML-DSA relay key for ${domain}${commitment.found ? ' (matches on-chain commitment)' : ' (TOFU — no on-chain commitment)'}`);
     return info.mlDsaPubKey;
 }
 /**
@@ -3609,8 +3699,34 @@ async function fetchRelayPqPubkey(domain) {
  * required. A peer whose key is pinned can never be walked back to Ed25519-only, and a
  * fetch failure for an UNPINNED peer is treated as "no key" only if it never had one.
  */
+const relayPqChainChecked = new Map();   // domain → last time a pin was compared with the chain
+const RELAY_PQ_RECHECK_MS = 60 * 60 * 1000;
+/**
+ * A pin made by TOFU before the peer committed on chain is re-compared with the chain at most
+ * hourly. A mismatch means first contact was intercepted: drop the pin and re-learn the key
+ * under the chain's rule. An RPC failure keeps the existing pin (it is already write-once).
+ */
+async function recheckPinnedRelayPq(domain) {
+    const last = relayPqChainChecked.get(domain);
+    if (last && Date.now() - last < RELAY_PQ_RECHECK_MS) return relayPqPins.get(domain);
+    relayPqChainChecked.set(domain, Date.now());
+    let c;
+    try { c = await lookupRelayPqCommitment(new Uint8Array(await fetchRelayPubkey(domain)), relayInternalRpc); }
+    catch { return relayPqPins.get(domain); }
+    const pinned = relayPqPins.get(domain);
+    if (!c.found || crypto.createHash('sha256').update(Buffer.from(pinned, 'base64')).digest().equals(Buffer.from(c.keyHash)))
+        return pinned;
+    console.error(`[Federation] SECURITY: pinned ML-DSA key for ${domain} does not match its on-chain commitment — re-learning it`);
+    relayPqPins.delete(domain);
+    try { await atomicWrite(RELAY_PQ_PINS_FILE, JSON.stringify(Object.fromEntries(relayPqPins), null, 2)); } catch { /* best-effort */ }
+    return fetchRelayPqPubkey(domain);
+}
 async function verifyPeerRelayPQ(domain, purpose, data, sig2) {
-    let key = relayPqPins.get(domain) || null;
+    let key = null;
+    if (relayPqPins.has(domain)) {
+        try { key = await recheckPinnedRelayPq(domain); }
+        catch (e) { console.warn(`[Federation] Relay PQ key for ${domain}: ${e.message}`); return false; }
+    }
     if (!key) {
         try { key = await fetchRelayPqPubkey(domain); }
         catch (e) { console.warn(`[Federation] Relay PQ key for ${domain}: ${e.message}`); return false; }
@@ -5406,6 +5522,9 @@ app.get('/api/relay/info', (req, res) => {
         publicKey:              relayIdentity.publicKey.toString('base64'),
         mlDsaPubKey:            relayPq.pubB64,
         mlDsaBind:              relayPqBindingSigs(),
+        // Whether this relay's ML-DSA key is committed on chain (peers verify it themselves —
+        // this field is informational only and is never trusted by any verifier).
+        mlDsaOnChain:           relayPqCommitState.status,
         version:                1,
         xchat:                  'xCFP/1.0',
         cdn:                    true,

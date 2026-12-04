@@ -38,7 +38,7 @@ import {
     storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor, lookupPqSigningAnchor,
   anchorSignKey, anchorPqSigningKeyV2,
-} from './xchat-pq-chain.js?v=20261203b';
+} from './xchat-pq-chain.js?v=20261204a';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
