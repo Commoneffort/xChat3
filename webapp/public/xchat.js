@@ -26,10 +26,10 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
-         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261204a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261204c';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20261204c';
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261204c';
+         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261204b';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261204d';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20261204d';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261204d';
 import {
     fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
@@ -10169,6 +10169,8 @@ window.installApp = async function () {
 // with no remedy attached.
 const SELF_HOST_ONELINER =
     'curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo WITH_IPFS=1 WITH_TURN=1 bash';
+const SELF_HOST_ONELINER_DOMAIN =
+    'curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo DOMAIN=relay.example.com WITH_IPFS=1 WITH_TURN=1 bash';
 
 window.openSelfHostPanel = function () {
     const body = document.getElementById('selfHostBody');
@@ -10178,8 +10180,8 @@ window.openSelfHostPanel = function () {
 window.closeSelfHostPanel = function () {
     document.getElementById('selfHostOverlay')?.classList.add('hidden');
 };
-window.copySelfHostCmd = function () {
-    navigator.clipboard?.writeText(SELF_HOST_ONELINER).then(
+window.copySelfHostCmd = function (withDomain) {
+    navigator.clipboard?.writeText(withDomain ? SELF_HOST_ONELINER_DOMAIN : SELF_HOST_ONELINER).then(
         () => showToast('Command copied — paste it into your server’s terminal', 'success'),
         () => showToast('Copy failed — select the text manually', 'error'));
 };
@@ -10199,15 +10201,25 @@ function _selfHostHtml() {
 
     <div class="agents-section-head">What you need</div>
     <ul class="sh-list">
-      <li>A cheap Linux server (a $5/month VPS is plenty)</li>
+      <li>A cheap Linux server running Debian or Ubuntu (a $5/month VPS is plenty)</li>
       <li>Root access — that is the <code>sudo</code> in the command below</li>
-      <li>About two minutes</li>
+      <li>A domain name pointed at the server, e.g. <code>relay.yourname.com</code>. People’s
+          browsers only connect to a relay with a real certificate, and a certificate needs a
+          domain. The installer gets one for free. You can add the domain later.</li>
+      <li>About five minutes</li>
     </ul>
 
     <div class="agents-section-head">Install everything, one command</div>
+    <p class="sh-note">With your domain (replace <code>relay.example.com</code>):</p>
+    <div class="sh-cmd-wrap">
+      <code class="sh-cmd" id="shCmdDomain">${escapeHtml(SELF_HOST_ONELINER_DOMAIN)}</code>
+      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd(true)">Copy command</button>
+    </div>
+    <p class="sh-note">No domain yet? This works too. Your relay will pass messages between other
+      relays, but people can’t connect to it until you re-run with a domain:</p>
     <div class="sh-cmd-wrap">
       <code class="sh-cmd" id="shCmd">${escapeHtml(SELF_HOST_ONELINER)}</code>
-      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd()">Copy command</button>
+      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd(false)">Copy command</button>
     </div>
     <p class="sh-note">That installs all three pieces and wires them together for you:</p>
     <ul class="sh-list">
@@ -10216,21 +10228,31 @@ function _selfHostHtml() {
           anyone else’s storage. Optional; without it the app uses a public store.</li>
       <li><b>coturn</b> — helps calls connect through home routers, and carries the call when a
           direct connection isn’t possible. It only forwards; call audio and video stay encrypted
-          end to end and it cannot listen in. Optional; without it calls use public helpers.</li>
+          end to end and it cannot listen in. It is set up so it can’t be used to reach anything
+          else on your server. Optional; without it calls use public helpers.</li>
     </ul>
     <p class="sh-note">Want only the relay? Drop the two flags:
       <code>curl -s &hellip;/install.sh | sudo bash</code></p>
 
     <div class="agents-section-head">When it finishes</div>
     <ol class="sh-list">
-      <li>It prints your relay address — that is what you share with people.</li>
-      <li>It prints one wallet address to fund with a little XNT. That pays the tiny on-chain
-          fees for new people signing up through your relay.</li>
+      <li>It prints your relay address, e.g. <code>https://relay.example.com:9443</code>. That is
+          what you share with people: they paste it into the relay setting in the app.</li>
+      <li>It prints two wallet addresses to fund with XNT on X1:
+        <ul>
+          <li>about 0.1 XNT for the tiny fees of new people signing up through your relay;</li>
+          <li>0.004 XNT, once, for your relay to record its post-quantum key on chain, so
+              other relays can check it is really yours. Restart afterwards:
+              <code>systemctl restart xchat-relay</code></li>
+        </ul></li>
       <li>Check it is alive:
-          <code>curl -sk https://YOUR-ADDRESS/api/relay/info</code></li>
+          <code>curl -sk https://relay.example.com:9443/api/relay/info</code> — it should show
+          <code>"mlDsaOnChain": "anchored"</code> once the second address is funded.</li>
+      <li>Back up <code>/opt/xchat-relay/data/relay-identity.json</code>. It is your relay’s
+          identity, and its post-quantum key on chain can never be replaced.</li>
     </ol>
-    <p class="sh-note">Updating later:
-      <code>cd /opt/xchat-relay &amp;&amp; git pull &amp;&amp; npm ci --omit=dev &amp;&amp; systemctl restart xchat-relay</code></p>
+    <p class="sh-note">Updating later: run the same install command again. It updates the code
+      and keeps your keys and settings.</p>
 
     <div class="agents-section-head">The part worth understanding</div>
     <div class="sh-warn">

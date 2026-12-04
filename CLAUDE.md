@@ -43,7 +43,7 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 | `webapp/server.js` | WS relay + static files + identity/bookmark/queue API |
 | `data/identities.json` | Persisted contactId→keys map `{ mlKemPubKey, signPubKey, relayDomain }` — **no wallet stored** |
 | `relay.env.example` | Template for relay operator config (copy to `relay.env`) |
-| `install.sh` | One-command relay installer (OS detect, Node 20, systemd, ufw) |
+| `install.sh` | One-command relay installer (Node 22, systemd, ufw; optional `DOMAIN=` certificate, `WITH_IPFS`, `WITH_TURN`). Re-runnable — it is also the update path |
 | `tools/xchat-relay-register.js` | CLI: register relay on-chain (v2 privacy model, fee-payer unlinkable) |
 | `tools/loadtest.js` | Load test suite: ws-throughput, registration-storm, queue-flood, federation, http-baseline |
 | `Dockerfile` + `docker-compose.yml` | Containerised relay deployment |
@@ -740,17 +740,17 @@ Current versions (verified against the files, 2026-12-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261204e` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261204g` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
 | `xchat-calls.js` | `?v=20261204b` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
-| `xchat-pq-chain.js` | `?v=20261204a` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
-| `xchat-archive.js` | `?v=20261204c` | import inside `xchat.js` |
+| `xchat-pq-chain.js` | `?v=20261204b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
+| `xchat-archive.js` | `?v=20261204d` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261204c` | import inside `xchat.js` |
-| `xchat-faq.js` | `?v=20261204c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261204e` | service worker precache |
+| `xchat-browser-agent.js` | `?v=20261204d` | import inside `xchat.js` |
+| `xchat-faq.js` | `?v=20261204d` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261204g` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -3174,6 +3174,29 @@ the latest archive CID pointer per conversation. No message content is ever on c
   the peer relay key; WS `maxPayload` set; `npm audit` 0; peer names/memos/file names escaped
   at every render site checked.
 
+### Relay installer review (2026-12-04)
+The "Run Your Own Relay" panel (gear, bottom left; `_selfHostHtml` in xchat.js) and `install.sh`
+were checked against each other. Defects fixed in `install.sh`, none of which were reachable
+from this box's own (pm2) setup, so none had ever been exercised:
+- **Every fresh install failed to start**: the TLS key was generated as root after the
+  `chown` to `xchat`, and OpenSSL 3 writes private keys `600` — the relay couldn't read it.
+- **The app could not use a new relay**: kryptark.com wasn't in `EXTRA_ORIGINS`, so the
+  browser blocked every API call; and with an IP + self-signed cert browsers refuse to
+  connect at all. Now `EXTRA_ORIGINS` is always set and `DOMAIN=` gets a Let's Encrypt cert
+  (deploy hook copies renewals into `certs/` for the service user).
+- **IPFS never started**: repo initialised in the user's home (`/opt/xchat-relay/.ipfs`) but
+  the unit pointed at `/home/xchat/.ipfs`. Now `/var/lib/xchat-ipfs`, `--profile server`,
+  Kubo pinned and **sha512-verified** from GitHub releases.
+- **coturn was the unhardened config** the 2026-12-04 audit fixed here: added
+  `denied-peer-ip` (private ranges), `no-tcp-relay`, quotas, `external-ip` behind NAT, and a
+  coturn drop-in that rejects coturn's UDP to the host's own IP outside its relay range.
+- Updating ran `git pull`/`npm ci` as root in an `xchat`-owned repo (git refuses: dubious
+  ownership; npm ran install scripts as root). Now via `as_svc`, and re-running the
+  installer IS the update path. `relay.env` is root-owned `600` (was world-readable `644`).
+- The PQ commitment payer address is printed at the end (same HKDF as the relay).
+Verified without root: generated relay.env / units / turnserver.conf / iptables rule each
+checked by their own parser; a full run still needs a throwaway Debian VPS.
+
 ### Relay ML-DSA key committed on chain (2026-12-04)
 Closes the first-contact TOFU gap for relay PQ keys with NO program change: the relay reuses
 xchat_pq_v2's possession-proven pair under `relayId = SHA-256("xchat-relay-pq-v1:" ‖ relayEdPub)`
@@ -3246,6 +3269,13 @@ skip pattern only excludes the two genuinely relay-only suites.)
 
 `pm2 restart ecosystem.config.cjs --update-env` (never `pm2 restart <id>` — that loses env
 vars on the next auto-restart).
+
+**After changing `relay.env` or the ecosystem env, update pm2's saved state too.** `pm2
+resurrect` (boot) restores env from the saved dump, not from the config files. On 2026-12-04
+the dump was months stale: a resurrect brought the relay up with a retired faucet payer key,
+`REQUIRE_ONCHAIN_REGISTRATION=false`, the old domain and Node 20 (no PQ TLS). `pm2 save`
+rewrites every app's entry; to touch only this relay, patch its entry in the dump. Keep the
+pm2 directory `700` — the dump holds every app's secrets.
 
 **Then confirm the process is actually newer than the file you edited.** A restart silently
 failed to take twice in one session, and both times the "fix" appeared not to work because

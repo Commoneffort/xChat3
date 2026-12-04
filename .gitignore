@@ -75,3 +75,4 @@ relay.env*
 !relay.env.example
 ecosystem.config*.cjs
 !ecosystem.config.example.cjs
+.npm/

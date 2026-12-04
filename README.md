@@ -15,6 +15,9 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 - The relay routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
 - Message history backed up to IPFS, anchored on X1 blockchain — recoverable even if your relay goes down
 - Payments route through stealth addresses — your real wallet never appears on-chain as recipient
+- Relays authenticate to each other with Ed25519 + ML-DSA-65. Each relay commits a hash of its ML-DSA key on chain, so a relay meeting another for the first time checks the chain instead of trusting the key it is shown
+
+The design is described in full in the [white paper](https://kryptark.com/whitepaper.pdf).
 
 ### Install it as an app
 
@@ -170,51 +173,50 @@ At account creation, a **recovery key** is generated. Users should save it. On a
 
 Anyone can run a relay. Relays automatically federate — messages route between relays transparently. No blockchain node, no special hardware — one small VM (or your own machine) is enough.
 
-### Option 1 — One-liner (Linux, recommended)
+### Option 1 — One-liner (Debian/Ubuntu, recommended)
 
-```bash
-curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo bash
-```
-
-Or install the relay together with encrypted storage and call support:
+Point a domain at your server first (an `A` record, e.g. `relay.example.com`), then:
 
 ```bash
 curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh \
-  | sudo WITH_IPFS=1 WITH_TURN=1 bash
+  | sudo DOMAIN=relay.example.com WITH_IPFS=1 WITH_TURN=1 bash
 ```
 
-`WITH_IPFS=1` adds an IPFS node so encrypted files and chat backups don't depend on anyone
-else's storage. `WITH_TURN=1` adds coturn so calls connect through home routers; it only
-forwards packets and cannot read call media. Both are optional — without them the relay
-falls back to a public store and public STUN.
+- `DOMAIN` gets a free Let's Encrypt certificate (port 80 must be free) and renews it
+  automatically. Browsers only connect to a relay with a trusted certificate, so without a
+  domain people can't use your relay from the app; it still federates with other relays.
+  You can add a domain later by re-running with `DOMAIN=`; your keys are kept.
+- `WITH_IPFS=1` adds an IPFS node (Kubo, checksum-verified, localhost-only API) so encrypted
+  files and chat backups don't depend on anyone else's storage.
+- `WITH_TURN=1` adds coturn so calls connect through home routers. It only forwards packets
+  and cannot read call media, and it is configured so it can't relay into private addresses
+  or other services on your server.
 
-That's the whole install. It:
-- Installs Node.js 20 (Debian/Ubuntu, Alpine, Fedora, or macOS via Homebrew — auto-detected)
-- Clones the repo to `/opt/xchat-relay`
-- Generates a self-signed TLS certificate and a faucet payer keypair
-- Writes a working `relay.env` (auto-detects your public IP)
-- Installs and starts a `systemd` service, opens the firewall port (if `ufw` is present)
+All three are optional. The minimum is `curl -s …/install.sh | sudo bash`.
 
-Your relay is generating its own Ed25519 identity automatically the moment it starts — nothing to configure for that part. There are exactly two things you should edit afterward:
+The installer:
+- Installs Node.js 22. Version 22.20 or newer gives the relay's own TLS a post-quantum key exchange
+- Clones the repo to `/opt/xchat-relay`, owned by a dedicated `xchat` user that the service runs as
+- Generates a TLS certificate (or gets a real one with `DOMAIN`) and a faucet payer keypair
+- Writes `relay.env` (root-only, mode 600), allowing the Kryptark app's origin to call the relay
+- Installs and starts a hardened `systemd` service and opens the firewall ports (if `ufw` is present)
+- Prints the relay address and the two addresses to fund
 
+Fund both addresses on X1 mainnet:
+1. **Faucet payer**, 0.1+ XNT: pays the tiny fees for people signing up through your relay.
+2. **Post-quantum key record**, 0.004 XNT once, then `systemctl restart xchat-relay`. See
+   [Commit the relay's post-quantum key](#commit-the-relays-post-quantum-key).
+
+Check it:
 ```bash
-nano /opt/xchat-relay/relay.env
+curl -sk https://relay.example.com:9443/api/relay/info   # "mlDsaOnChain": "anchored" once funded
 ```
 
-```bash
-RELAY_DOMAIN=yourserver.example.com:9443   # bare domain:port, no https://
-PUBLIC_URL=https://yourserver.example.com  # full HTTPS URL (set if behind nginx/Caddy)
-```
+People use your relay by pasting `https://relay.example.com:9443` into the relay setting in
+the app. **Back up `/opt/xchat-relay/data/relay-identity.json`** — it is the relay's identity.
 
-Then restart and verify:
-```bash
-systemctl restart xchat-relay
-curl -sk https://yourserver.example.com:9443/api/relay/info
-```
-
-You should see a JSON response with your relay's domain, public key, and a `faucetPayer` address — fund that address with 0.1+ XNT on X1 mainnet so new users can onboard.
-
----
+To update, run the same install command again. It pulls the new code and keeps your keys
+and `relay.env`.
 
 ### Option 2 — Docker
 
@@ -483,14 +485,44 @@ node tools/loadtest.js --test federation --relay https://relay1.example.com --re
 
 > **Note:** Per-IP rate limits (400/min general API — `API_RATE_LIMIT_PER_MIN` — including `/api/relay`; 20/min for `/api/identity`) will dominate single-machine tests. Run from separate IPs for realistic throughput numbers. Set `INBOUND_RATE_LIMIT=6000` on both relays before running the federation test.
 
+### Commit the relay's post-quantum key
+
+The relay creates an ML-DSA-65 key alongside its Ed25519 identity (both in
+`data/relay-identity.json`) and records a hash of it on X1 once, by itself. Other relays read
+that record the first time they meet yours: a relay that committed a key must present exactly
+that key, and if the chain can't be read they refuse instead of guessing. Without a record,
+peers fall back to trusting the key on first contact.
+
+The record costs about 0.003 XNT, paid once. The relay never uses the faucet payer for it.
+On start it logs an address derived from its own key:
+
+```
+[Relay] ML-DSA relay key not committed on chain yet. Send ~0.004 XNT to <address> ...
+```
+
+Send that address 0.004 XNT or more and restart. The log should then say
+`ML-DSA relay key commitment verified on chain`, and `/api/relay/info` shows
+`"mlDsaOnChain": "anchored"`. Every later start just reads the record and spends nothing. To
+pay from a wallet of your own, set `RELAY_PQ_ANCHOR_PAYER` (keypair JSON) instead.
+
+If it ever shows `mismatch`, the chain holds a different key than `mlDsaSeed` in
+`data/relay-identity.json`. Restore the original file from backup. The record is write-once
+and can't be replaced, so a new key would make peers refuse the relay.
+
+**Back up `data/relay-identity.json`.** It is the relay's identity for both signature schemes.
+
 ---
 
 ## Update / Revert
 
 ```bash
-# Update
-git pull && npm install && systemctl restart xchat-relay
-# or: pm2 reload ecosystem.config.cjs --update-env
+# Update (installer): re-run the install command
+# Update (manual / pm2):
+git pull && npm ci --omit=dev && pm2 reload ecosystem.config.cjs --update-env && pm2 save
+
+# With pm2, run `pm2 save` after any change to relay.env or ecosystem.config.cjs.
+# After a reboot pm2 restores the environment from its last save, not from your config
+# files, so an unsaved change quietly reverts (old keys, old settings) on the next boot.
 
 # Revert to pre-federation baseline
 git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
@@ -507,7 +539,9 @@ git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
 | contactId → keys | Yes | `data/identities.json` — public keys only; atomic writes, zero corruption risk |
 | Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 verified |
 | Message queue | Yes | `data/queue.json` — ciphertext blobs, 7-day TTL |
-| Relay identity keypair | Yes | `data/relay-identity.json` — self-generated on first start, no env var; **keep secret, gitignored** |
+| Relay identity keypair | Yes | `data/relay-identity.json` — Ed25519 + ML-DSA-65 seeds, self-generated on first start, no env var; **keep secret, back it up, gitignored** |
+| Peer relays' ML-DSA keys | Yes | `data/relay-pq-pins.json` — public keys, write-once, re-checked against the chain hourly |
+| Pin leases | Yes | `data/relay-pins.json` — CID → expiry only; content this relay pinned is released after `IPFS_PIN_TTL_DAYS` |
 | Faucet payer keypair | Yes (if set) | `FAUCET_PAYER_KEYPAIR` env var — co-signs new-user XNT airdrops; fund with ~0.1 XNT |
 | IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap (configurable) |
 
@@ -536,6 +570,12 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `UI_ONLY` | No | false | Opposite of `RELAY_MODE` — serves the chat web UI only, no relay WebSocket/API |
 | `UPSTREAM_FRONTEND_URL` | No | — | When set (e.g. `https://kryptark.com`), relay redirects `/` and `/index.html` here instead of serving local UI. Set this on all non-canonical relays to ensure users always get the verified Kryptark frontend. |
 | `FAUCET_PAYER_KEYPAIR` | Recommended | — | 64-byte JSON array. Co-signs new-user XNT airdrop txs. Fund the corresponding address with ~0.1 XNT |
+| `RELAY_PQ_ANCHOR_PAYER` | No | address derived from the relay key | Keypair JSON that pays the one-time on-chain record of the relay's ML-DSA key (~0.003 XNT). Never the faucet payer |
+| `RELAY_PQ_ANCHOR` | No | true | `false` stops the relay recording its ML-DSA key on chain |
+| `TRUSTED_PROXY_IPS` | No | loopback | Proxies whose `X-Real-IP` / `X-Forwarded-For` the relay believes |
+| `IPFS_PIN_TTL_DAYS` | No | 30 | How long content pinned for clients is kept before it is released |
+| `IPFS_DAILY_BYTES_PER_IP` / `IPFS_MAX_PIN_BYTES` / `IPFS_REPO_MAX_BYTES` | No | see `relay.env.example` | Storage limits for uploads and pins on the relay's IPFS node |
+| `LOG_USER_IDS` | No | false | Logs never contain user identifiers. `true` restores short prefixes for local debugging only; never enable it on a public relay |
 | `FAUCET_CLAIMS_PER_DAY` | No | 3 | Max faucet claims per IP per day. New signups AND every on-chain archive/agent-identity anchor draw from this — heavy legitimate testing from one IP can exhaust the default quickly |
 | `RPC_UPSTREAM` | No | public X1 RPC | Upstream node for the client-facing `/api/rpc` privacy proxy. Point at your own validator (e.g. `http://localhost:8899`) to keep RPC queries off third-party infra entirely |
 | `API_RATE_LIMIT_PER_MIN` | No | 400 | Per-IP rate limit across identity/relay/vault endpoints. Group chats fan out one `/api/relay` call per member per message from the same sender IP — raise this if active group users see 429s |
@@ -552,7 +592,9 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 
 - All messages are ML-KEM-768 + AES-256-GCM encrypted end-to-end — relay never sees plaintext
 - WS connections require Ed25519 challenge-response before receiving any messages
-- Relay-to-relay federation messages are Ed25519 signed and verified
+- Relay-to-relay federation messages are signed with Ed25519 + ML-DSA-65. Each relay's ML-DSA key is committed on chain and checked by peers; a relay that can't be checked is refused, not downgraded
+- TURN credentials are issued only to registered identities, with a signed request
+- Logs never contain user identifiers, and the relay keeps pinned content only for a limited time
 - `/api/proxy` and `/api/og` restricted to same-origin requests (no open proxy)
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - New identity registrations require a confirmed on-chain PDA (`xchat-id-v2` program) — relay verifies `key_hash = SHA-256(mlKemPub ∥ signPub)` against the PDA before accepting keys

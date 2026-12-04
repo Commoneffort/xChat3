@@ -270,10 +270,11 @@ export const FAQ_SECTIONS = [
             },
             {
                 q: 'Can I run my own relay?',
-                a: `Yes — one command (<code>install.sh</code>) or Docker. A relay is a small Node.js service; it
-                    federates with other relays automatically (Ed25519-signed relay-to-relay envelopes), can register
-                    itself on-chain, and optionally runs its own IPFS node and TURN server. Users on different relays
-                    message each other transparently.`,
+                a: `Yes — one command (<code>install.sh</code>), shown in full under the gear icon at the bottom
+                    left. A relay is a small Node.js service; it federates with other relays automatically (signed
+                    with Ed25519 + ML-DSA-65, its post-quantum key recorded on chain), and optionally runs its own
+                    IPFS node and TURN server. Give it a domain so people's browsers can connect; the installer
+                    gets the certificate. Users on different relays message each other transparently.`,
             },
             {
                 q: 'How does federation route my message to someone on another relay?',

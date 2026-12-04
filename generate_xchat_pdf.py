@@ -2284,6 +2284,11 @@ def main():
     story = build_story(styles, DOC_W)
     doc.build(story, onFirstPage=make_cover_footer, onLaterPages=make_header_footer)
     print('PDF written to: ' + OUTPUT)
+    # The site serves webapp/public/whitepaper.pdf (home page links to it); keep it identical.
+    served = os.path.join(os.path.dirname(OUTPUT), 'webapp', 'public', 'whitepaper.pdf')
+    import shutil
+    shutil.copyfile(OUTPUT, served)
+    print('Copied to:     ' + served)
 
 
 if __name__ == '__main__':

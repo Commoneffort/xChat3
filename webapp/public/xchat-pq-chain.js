@@ -329,7 +329,7 @@ export async function anchorSignKey({ rpcUrl, keypair, contactId, signPrivKey, w
         .add(buildEd25519ProofIx(signPrivKey, msg, web3))
         .add(ix);
     tx.sign(keypair);
-    const sig = await connection.sendRawTransaction(tx.serialize());
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
     return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
 }
@@ -370,7 +370,7 @@ export async function anchorPqSigningKeyV2({ rpcUrl, keypair, contactId, mlDsaKe
         .add(buildEd25519ProofIx(signPrivKey, msg, web3))
         .add(ix);
     tx.sign(keypair);
-    const sig = await connection.sendRawTransaction(tx.serialize());
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
     return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
 }
@@ -420,7 +420,7 @@ export async function anchorPqSigningKey({ rpcUrl, keypair, contactId, mlDsaKeyH
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash }).add(ix).add(memoIx);
     tx.sign(keypair);
-    const sig = await connection.sendRawTransaction(tx.serialize());
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
     return { alreadyAnchored: false, pda: pdaPk.toBase58(), sig };
 }
@@ -653,7 +653,7 @@ export async function storeMessageCidV2({ rpcUrl, keypair, archiveAuthSeed, cont
         .add(buildEd25519ProofIx(archiveAuthSeed, msg, web3))
         .add(ix);
     tx.sign(keypair);
-    const sig = await connection.sendRawTransaction(tx.serialize());
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
     return { pda: pdaPk.toBase58(), sig };
 }
