@@ -3093,6 +3093,7 @@ function connectRelay() {
             } else if (data.type === 'auth_success') {
                 // Auth verified — now register as live connection
                 ws._authComplete = true;
+                syncSignedOutUi();
                 state.relayWs = ws;
                 state._relayConnecting = false;   // handshake finished; guard released
                 updateConnectionStatus(true);
@@ -5875,6 +5876,7 @@ window.toggleQrPanel = function() {
 };
 
 function updateWalletDisplay() {
+    syncSignedOutUi();
     const badgeEl = document.getElementById('walletBadge');
     const textEl = document.getElementById('walletAddressText');
     const avatarEl = document.getElementById('walletAvatar');
@@ -8334,6 +8336,100 @@ window.passkeyDirectSignUpOrIn = async function() {
 //   C) No local account, no platform authenticator (the typical desktop case) — classic
 //      Connect Wallet + Continue without wallet, no Face ID/Fingerprint mentioned anywhere,
 //      since there's no hardware to back it.
+// ============================================================================
+// BROWSE FIRST, SIGN IN ON ACTION
+// ============================================================================
+// The app opens signed out with the sign-in screen hidden, so people can look around
+// before committing. Any action that needs an identity opens sign-in instead of running.
+//
+// One gate, at the entry point: a capture-phase click listener runs before every inline
+// onclick and stops it while signed out, unless the handler is on the browse allow-list.
+// Gating each function separately would miss new buttons; this way a new button is
+// gated by default and must be ALLOWED explicitly.
+// Returning users are unaffected: tryAutoReconnect still resumes them silently on load.
+const SIGNED_OUT_ALLOWED = new RegExp([
+    String.raw`^\s*(window\.)?(openFaqPanel|renderFaq|openSelfHostPanel|copySelfHostCmd|toggleContactsPanel`,
+    String.raw`|selectDemo|openSignIn|toggleMoreConnectOptions|toggleWalletPassphrase|toggleWalletPassphraseVisible`,
+    String.raw`|installApp)\b`,
+    String.raw`|^\s*if\s*\(event\.target===this\)`,      // backdrop click closes a panel
+    String.raw`|^\s*(window\.)?close[A-Z]\w*\(`,         // any close*()
+    String.raw`|^\s*hide\w*\(`,
+].join(''));
+const SIGN_IN_REASONS = [
+    [/openNewChatModal|startNewChat/,                 'add a contact'],
+    [/NewGroup|GroupInvites|GroupMember|Group\w*Modal/, 'create or join an Ark'],
+    [/openVaultPanel/,                                'use your vault'],
+    [/openWebLauncherPanel|wlPublish/,                'publish a website'],
+    [/openStarredPanel/,                              'see your starred messages'],
+    [/Agent|agentWizard/,                             'create an AI agent'],
+    [/Call|answerCall/,                               'make calls'],
+    [/Payment/,                                       'send payments'],
+    [/X1ns/i,                                         'link your X1 ID'],
+    [/sendMessage|togglePlusMenu|triggerFileUpload|toggleEmojiPicker/, 'send messages'],
+];
+const SIGN_IN_DEFAULT_MSG = 'Connect your wallet to start secure, end-to-end encrypted messaging';
+let _signInReturnFocus = null;
+
+function isSignedIn() { return !!state.pqIdentity; }
+
+/** body.signed-out drives the header "Sign in" button and the welcome hint. */
+function syncSignedOutUi() {
+    document.body?.classList.toggle('signed-out', !isSignedIn());
+}
+
+window.openSignIn = function (reason) {
+    const overlay = document.getElementById('connectOverlay');
+    if (!overlay) return;
+    const msg = document.getElementById('connectMessage');
+    if (msg) {
+        msg.textContent = reason ? `Sign in to ${reason}.` : SIGN_IN_DEFAULT_MSG;
+        msg.classList.toggle('signin-reason', !!reason);
+    }
+    _signInReturnFocus = document.activeElement;
+    overlay.classList.remove('hidden');
+};
+
+window.closeSignIn = function () {
+    // Never close mid-signup: the recovery-key backup and the passkey offer belong to an
+    // account being created, and walking away from them leaves it half set up.
+    const midSetup = ['softWalletSetup', 'passkeyOfferPanel']
+        .some((id) => { const el = document.getElementById(id); return el && el.style.display && el.style.display !== 'none'; });
+    if (midSetup) return;
+    document.getElementById('connectOverlay')?.classList.add('hidden');
+    try { _signInReturnFocus?.focus?.(); } catch (_) {}
+};
+
+function signInReasonFor(code) {
+    for (const [re, label] of SIGN_IN_REASONS) if (re.test(code)) return label;
+    return null;
+}
+
+document.addEventListener('click', (e) => {
+    if (isSignedIn()) return;
+    const el = e.target?.closest?.('[onclick]');
+    if (!el) return;
+    // The sign-in dialog itself, and the read-only panels, always work.
+    if (el.closest('#connectOverlay, #faqOverlay, #selfHostOverlay')) return;
+    const code = el.getAttribute('onclick') || '';
+    if (SIGNED_OUT_ALLOWED.test(code)) return;
+    e.preventDefault();
+    e.stopPropagation();   // capture phase: the element's own onclick never runs
+    window.openSignIn(signInReasonFor(code));
+}, true);
+
+// Typing a message is an action too (Enter sends without any click).
+document.addEventListener('focusin', (e) => {
+    if (isSignedIn() || e.target?.id !== 'messageInput') return;
+    e.target.blur();
+    window.openSignIn('send messages');
+}, true);
+
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const overlay = document.getElementById('connectOverlay');
+    if (overlay && !overlay.classList.contains('hidden') && !isSignedIn()) window.closeSignIn();
+});
+
 async function renderConnectScreen() {
     const primaryEl = document.getElementById('connectPrimary');
     const moreBtn   = document.getElementById('moreConnectOptionsBtn');
@@ -9401,6 +9497,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initRelayInput();
     updateContactsList();  // Show demo contact immediately
     renderConnectScreen();
+    syncSignedOutUi();
 
     // Wait longer for wallet extensions to inject their providers
     const attemptReconnect = () => {
@@ -9934,6 +10031,11 @@ async function handleArkInviteLinkFromUrl() {
         // auth_success replays this.
         console.log('[Ark] not signed in yet — invite stashed until login completes');
         state._pendingArkInvite = { token, creatorId };
+        // A returning user is resumed silently within a couple of seconds; anyone still
+        // signed out after that needs to sign in for the invite to go anywhere.
+        setTimeout(() => {
+            if (!isSignedIn() && state._pendingArkInvite) window.openSignIn('ask to join this Ark');
+        }, 3000);
         return;
     }
     if (creatorId === state.pqIdentity.contactIdB58) { showToast('That is your own invite link', 'info'); return; }

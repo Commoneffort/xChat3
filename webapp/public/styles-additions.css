@@ -1902,6 +1902,35 @@ a.msg-link:hover { opacity: 0.8; }
 }
 .agent-panel-handle:hover { background: rgba(0,255,255,0.2) !important; }
 
+/* ── Browse first, sign in on action ─────────────────────────────────────────
+   body.signed-out is set by syncSignedOutUi() in xchat.js. */
+.signin-chip { display: none !important; }
+body.signed-out .signin-chip {
+    display: inline-flex !important; align-items: center !important;
+    padding: 6px 14px !important; margin: 0 !important; cursor: pointer !important;
+    background: #00ffff !important; color: #000 !important; border: none !important;
+    font-size: 12px !important; font-weight: 700 !important; letter-spacing: 0.04em !important;
+}
+body.signed-out .signin-chip:hover { background: #66ffff !important; }
+.signed-out-hint { display: none !important; }
+body.signed-out .signed-out-hint {
+    display: flex !important; flex-direction: column !important; align-items: center !important;
+    gap: 12px !important; margin-top: 14px !important; max-width: 340px !important; text-align: center !important;
+}
+body.signed-out .signed-out-hint p { font-size: 13px !important; line-height: 1.6 !important; color: rgba(255,255,255,0.6) !important; }
+.signin-cta {
+    padding: 9px 26px !important; cursor: pointer !important; background: #00ffff !important;
+    color: #000 !important; border: none !important; font-size: 13px !important; font-weight: 700 !important;
+}
+.signin-not-now {
+    display: block !important; width: 100% !important; margin-top: 14px !important; padding: 9px !important;
+    background: transparent !important; border: 1px solid rgba(255,255,255,0.18) !important;
+    color: rgba(255,255,255,0.65) !important; font-size: 12px !important; cursor: pointer !important;
+}
+.signin-not-now:hover { border-color: rgba(0,255,255,0.5) !important; color: #fff !important; }
+#connectMessage.signin-reason { color: #00ffff !important; }
+
+
 /* -----------------------------------------------------------
    RESPONSIVE
    ----------------------------------------------------------- */

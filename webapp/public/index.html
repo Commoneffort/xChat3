@@ -2358,7 +2358,7 @@
             .message { max-width: 85%; }
         }
     </style>
-    <link rel="stylesheet" href="styles-additions.css?v=20260804d">
+    <link rel="stylesheet" href="styles-additions.css?v=20261204a">
     <link rel="manifest" href="/manifest.json">
     <meta name="theme-color" content="#00ffff">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -2388,6 +2388,7 @@
             <span class="app-logo">KRYPTARK</span>
             <!-- Wallet chip — right side of header -->
             <div class="wallet-chip-area">
+                <button type="button" class="signin-chip" id="signInChip" onclick="window.openSignIn()">Sign in</button>
                 <div class="wallet-badge" id="walletBadge" onclick="toggleWalletDropdown()">
                     <span class="live-indicator"></span>
                     <div class="wallet-badge-pic hidden" id="walletAvatarPic"></div>
@@ -2536,6 +2537,11 @@
                     <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/>
                 </svg>
                 <p>Start a conversation</p>
+                <div class="signed-out-hint" id="signedOutHint">
+                    <p>Look around first. You only need to sign in to add contacts, send messages,
+                       make calls or use your vault.</p>
+                    <button type="button" class="signin-cta" onclick="window.openSignIn()">Sign in</button>
+                </div>
             </div>
 
             <!-- Chat view -->
@@ -2792,7 +2798,9 @@
     </div>
 
     <!-- Connect Overlay -->
-    <div class="connect-overlay" id="connectOverlay">
+    <!-- Hidden on load: people see the app first. It opens as a sign-in dialog when a
+         signed-out visitor tries an action (window.openSignIn in xchat.js). -->
+    <div class="connect-overlay hidden" id="connectOverlay" onclick="if(event.target===this)window.closeSignIn()">
         <div class="connect-card">
             <h2>Kryptark</h2>
             <p id="connectMessage">Connect your wallet to start secure, end-to-end encrypted messaging</p>
@@ -2830,6 +2838,7 @@
                     </p>
                   </form>
                 </div>
+                <button type="button" class="signin-not-now" onclick="window.closeSignIn()">Not now &mdash; keep looking around</button>
             </div>
             <button id="moreConnectOptionsBtn" class="more-options-key-btn hidden" onclick="toggleMoreConnectOptions()" title="More sign-in options">&#128273;</button>
             <div id="moreConnectOptionsPanel" class="hidden"></div>
@@ -3580,7 +3589,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20261204g"></script>
+    <script type="module" src="xchat.js?v=20261204h"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

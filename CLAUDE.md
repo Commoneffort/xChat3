@@ -209,7 +209,23 @@ are empty containers, populated fresh by this function from current device/accou
   have made "Connect Wallet" silently lose its progress-text updates whenever reached from
   behind the key icon.
 
-#### Minimized call size (2026-07-06)
+##### Browse first, sign in on action (2026-12-04)
+`#connectOverlay` starts `hidden`: the app opens signed out and people can look around.
+Signing in is asked for only when they try something that needs an identity.
+- **One gate, at the entry point**: a capture-phase `click` listener in xchat.js stops any
+  `[onclick]` element's handler while `!state.pqIdentity` and calls `window.openSignIn(reason)`.
+  New buttons are therefore gated BY DEFAULT; read-only ones must be added to
+  `SIGNED_OUT_ALLOWED` (FAQ, relay guide, contacts panel, demo chat, close*/backdrop, install).
+  `SIGN_IN_REASONS` maps the handler name to "Sign in to add a contact." etc.
+- Focusing `#messageInput` while signed out also opens sign-in (Enter sends with no click).
+- `body.signed-out` (`syncSignedOutUi()`, called from `updateWalletDisplay`, `auth_success`
+  and DOMContentLoaded) shows the header "Sign in" chip and the welcome hint.
+- `closeSignIn()` refuses while `#softWalletSetup`/`#passkeyOfferPanel` are open — those
+  belong to an account being created. Esc, backdrop and "Not now" call it.
+- Returning users are unchanged: `tryAutoReconnect` still resumes silently on load.
+- An invite link opened while signed out opens sign-in after 3 s (time for a silent resume).
+
+### Minimized call size (2026-07-06)
 Default minimized size bumped from 200×150 (1:1) / 220×160 (group) to 320×240 / 340×260, and
 both `.call-minimized` rules got `resize: both` with sane `min-width`/`min-height`/
 `max-width`/`max-height` (70vw/70vh caps) — a plain native browser resize handle, not a custom
@@ -740,8 +756,8 @@ Current versions (verified against the files, 2026-12-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261204g` | `index.html`, `xchat.html` |
-| `styles-additions.css` | `?v=20260804d` | `index.html` |
+| `xchat.js` | `?v=20261204h` | `index.html`, `xchat.html` |
+| `styles-additions.css` | `?v=20261204a` | `index.html` |
 | `xchat-calls.js` | `?v=20261204b` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
@@ -750,7 +766,7 @@ Current versions (verified against the files, 2026-12-04):
 | `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20261204d` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20261204d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261204g` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261204h` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
