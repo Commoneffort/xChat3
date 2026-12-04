@@ -44,7 +44,7 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 | `data/identities.json` | Persisted contactId→keys map `{ mlKemPubKey, signPubKey, relayDomain }` — **no wallet stored** |
 | `relay.env.example` | Template for relay operator config (copy to `relay.env`) |
 | `install.sh` | One-command relay installer (Node 22, systemd, ufw; optional `DOMAIN=` certificate, `WITH_IPFS`, `WITH_TURN`). Re-runnable — it is also the update path |
-| `tools/xchat-relay-register.js` | CLI: register relay on-chain (v2 privacy model, fee-payer unlinkable) |
+| `tools/xchat-relay-register.js` | CLI: pubkey-indexed relay listing. **Not needed**: nothing reads that record (removed from the installer/README 2026-12-04) |
 | `tools/loadtest.js` | Load test suite: ws-throughput, registration-storm, queue-flood, federation, http-baseline |
 | `Dockerfile` + `docker-compose.yml` | Containerised relay deployment |
 

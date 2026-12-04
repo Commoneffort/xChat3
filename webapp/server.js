@@ -836,7 +836,6 @@ function loadOrCreateRelayIdentity() {
     console.log(`[Relay] Generated new relay identity.`);
     console.log(`[Relay] Domain  : ${RELAY_DOMAIN || '(not set — export RELAY_DOMAIN=relay.yourdomain.x1)'}`);
     console.log(`[Relay] Pubkey  : ${record.publicKey}`);
-    console.log(`[Relay] Register on-chain when Phase 1 program is deployed.`);
     return { privateKey: privRaw, publicKey: pubRaw, domain: RELAY_DOMAIN };
 }
 
@@ -886,69 +885,9 @@ const relayPqBinding = {
     edSig: null, pqSig: null,   // filled lazily (signWithRelayKey is declared further down)
 };
 
-/**
- * Check if this relay is registered on-chain (v2 PDA, pubkey-as-identity).
- * Called once at startup after identity is loaded and RELAY_DOMAIN is set.
- *
- * If registered: logs confirmation.
- * If not registered: logs operator instructions for the CLI registration tool.
- *   Registration requires a funded fee-payer wallet (separate from relay identity)
- *   to keep the operator's wallet unlinkable from the PDA.
- *
- * Non-blocking — never crashes the server; relay continues in TOFU mode if check fails.
- */
-async function ensureRelayRegisteredOnChain() {
-    if (!RELAY_DOMAIN || !relayIdentity?.publicKey) return;
-
-    try {
-        const pubBuf = Buffer.from(relayIdentity.publicKey);
-        const domHash = crypto.createHash('sha256').update(RELAY_DOMAIN, 'utf8').digest();
-
-        // Check v1 PDA (domain-indexed) — used by peers to verify this relay
-        const { address: v1Pda } = _derivePDA(
-            [Buffer.from('xchat-relay-v1'), domHash],
-            XCHAT_SOVEREIGN_PROGRAM_ID
-        );
-        // Check v2 PDA (pubkey-indexed) — privacy-preserving, no owner stored
-        const { address: v2Pda } = _derivePDA(
-            [Buffer.from('xchat-relay-v1-pk'), pubBuf],
-            XCHAT_SOVEREIGN_PROGRAM_ID
-        );
-
-        const [v1Resp, v2Resp] = await Promise.all([
-            _rpcCall('getAccountInfo', [v1Pda, { encoding: 'base64', commitment: 'confirmed' }]).catch(() => null),
-            _rpcCall('getAccountInfo', [v2Pda, { encoding: 'base64', commitment: 'confirmed' }]).catch(() => null),
-        ]);
-
-        const v1Registered = !!(v1Resp?.result?.value?.data);
-        const v2Registered = !!(v2Resp?.result?.value?.data);
-
-        if (v2Registered) {
-            console.log(`[Relay] ✓ On-chain registration (v2, pubkey-indexed): ${v2Pda}`);
-        } else {
-            console.log(`[Relay] Not registered on-chain (v2). Run the registration CLI:`);
-            console.log(`[Relay]   node tools/xchat-relay-register.js \\`);
-            console.log(`[Relay]     --relay-identity data/relay-identity.json \\`);
-            console.log(`[Relay]     --fee-payer /path/to/funded-wallet.json \\`);
-            console.log(`[Relay]     --domain ${RELAY_DOMAIN}`);
-            console.log(`[Relay] The fee-payer wallet pays rent but is NOT stored on-chain.`);
-            console.log(`[Relay] Use any wallet — it will not be linked to your relay identity.`);
-        }
-
-        if (v1Registered) {
-            console.log(`[Relay] ✓ On-chain registration (v1, domain-indexed): ${v1Pda}`);
-        } else if (!v2Registered) {
-            console.log(`[Relay] Relay PDA addresses for reference:`);
-            console.log(`[Relay]   v1 (domain-indexed): ${v1Pda}`);
-            console.log(`[Relay]   v2 (pubkey-indexed): ${v2Pda}`);
-        }
-    } catch (e) {
-        console.warn(`[Relay] On-chain registration check failed: ${e.message}`);
-    }
-}
-
-// Run async after server starts — non-blocking
-setTimeout(() => ensureRelayRegisteredOnChain().catch(() => {}), 5000);
+// No relay registration step: the relay's one on-chain record is its ML-DSA commitment
+// (ensureRelayPqCommitment below). tools/xchat-relay-register.js writes a pubkey-indexed
+// listing that nothing reads, so the server no longer prompts operators to run it.
 
 // ── On-chain commitment to this relay's ML-DSA key ─────────────────────────────────────
 // Peers otherwise learn a relay's ML-DSA key on first contact (TOFU, vouched for only by the

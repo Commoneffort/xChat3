@@ -374,29 +374,15 @@ Status endpoint: `https://yourserver:9443/api/relay/info`
 
 Add `KNOWN_RELAYS=kryptark.com` to peer with the canonical relay. The gossip protocol discovers additional peers automatically.
 
-### Register on-chain (optional but recommended)
+### On-chain records
 
-Proves your relay's Ed25519 pubkey on-chain without linking to any wallet. The fee payer is not stored in the PDA.
+The relay needs one on-chain record, and makes it itself: the commitment to its post-quantum
+key (see [Commit the relay's post-quantum key](#commit-the-relays-post-quantum-key)). Fund
+the printed address with 0.004 XNT once and restart.
 
-```bash
-# Dry-run first
-node tools/xchat-relay-register.js \
-  --relay-identity data/relay-identity.json \
-  --domain yourserver.example.com:9443 \
-  --dry-run
-
-# Register
-node tools/xchat-relay-register.js \
-  --relay-identity data/relay-identity.json \
-  --fee-payer /path/to/funded-wallet.json \
-  --domain yourserver.example.com:9443
-
-# Check status
-node tools/xchat-relay-register.js \
-  --relay-identity data/relay-identity.json \
-  --domain yourserver.example.com:9443 \
-  --check
-```
+`tools/xchat-relay-register.js` (a domain listing keyed by the relay's public key) is **not**
+needed: no relay or client reads that record today, and anyone could make the same claim
+about your domain with their own key. Your certificate is what proves the domain is yours.
 
 ---
 
@@ -428,13 +414,8 @@ pm2 start ecosystem.config.cjs --update-env && pm2 save
 curl -k https://newrelay.com/api/relay/info   # should return { domain, uptimeSeconds, ... }
 ```
 
-**3. Register on-chain (optional but recommended):**
-```bash
-node tools/xchat-relay-register.js \
-  --relay-identity data/relay-identity.json \
-  --fee-payer /path/to/funded-wallet.json \
-  --domain newrelay.com
-```
+**3. Fund the post-quantum commitment** (0.004 XNT to the address in the relay's log, once),
+then restart. There is no separate registration step.
 
 ---
 

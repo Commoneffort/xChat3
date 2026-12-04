@@ -179,12 +179,12 @@ EOF
         CB_MODE=(--standalone)
         case "$PORT80" in
             "")        ;;
-            nginx)     apt-get install -y python3-certbot-nginx  >/dev/null && CB_MODE=(--nginx) ;;
-            apache2|httpd) apt-get install -y python3-certbot-apache >/dev/null && CB_MODE=(--apache) ;;
+            nginx)     CB_MODE=(); { apt-get install -y python3-certbot-nginx  >/dev/null || { apt-get update -qq && apt-get install -y python3-certbot-nginx  >/dev/null; }; } && CB_MODE=(--nginx) ;;
+            apache2|httpd) CB_MODE=(); { apt-get install -y python3-certbot-apache >/dev/null || { apt-get update -qq && apt-get install -y python3-certbot-apache >/dev/null; }; } && CB_MODE=(--apache) ;;
             *)         CB_MODE=() ;;
         esac
         if [[ ${#CB_MODE[@]} -eq 0 ]]; then
-            warn "Port 80 is in use by '$PORT80'. Stop it while the certificate is issued, or get one for $DOMAIN yourself and put it in $INSTALL_DIR/certs/ (cert.pem, key.pem), then re-run."
+            warn "Port 80 is in use by '${PORT80}' (and certbot's plugin for it could not be installed). Stop it while the certificate is issued, or get one for $DOMAIN yourself and put it in $INSTALL_DIR/certs/ (cert.pem, key.pem), then re-run."
         elif certbot certonly "${CB_MODE[@]}" --non-interactive --agree-tos --register-unsafely-without-email \
                 --keep-until-expiring -d "$DOMAIN"; then
             RENEWED_LINEAGE="/etc/letsencrypt/live/$DOMAIN" /etc/letsencrypt/renewal-hooks/deploy/xchat-relay.sh
@@ -535,11 +535,6 @@ if [[ "$DOMAIN_OK" != 1 ]]; then
     echo "    a free certificate and keeps your keys."
 fi
 echo "  • Back up $INSTALL_DIR/data/relay-identity.json — it is your relay's identity."
-echo "  • Register on-chain (optional, recommended):"
-echo "     cd $INSTALL_DIR && node tools/xchat-relay-register.js \\"
-echo "       --relay-identity data/relay-identity.json \\"
-echo "       --fee-payer /path/to/wallet.json \\"
-echo "       --domain ${HOSTNAME_PUBLIC}:${HTTPS_PORT}"
 echo ""
 echo "  ── Update ─────────────────────────────────────────────────────────────"
 echo "  Re-run the same install command. It updates the code and keeps your keys and settings."

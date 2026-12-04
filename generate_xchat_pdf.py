@@ -1356,18 +1356,12 @@ def build_story(styles, doc_w):
           'Inter-relay TLS accepts self-signed certificates, so relay authenticity rests on the '
           'signed envelopes and pinned keys above rather than on certificate authorities. '
           'The from_relay field accepts host:port format (e.g. 203.0.113.10:9443).', S['body']),
-        P('On-Chain Relay Registration', S['h2']),
-        P('Relay operators register on-chain via tools/xchat-relay-register.js. '
-          'PDA seeds: ["xchat-relay-v1-pk", relay_pubkey[32]]. The fee_payer is NOT stored '
-          'in the PDA -- the operator wallet is never linked to the relay identity on-chain. '
-          'relay_signer co-signs to prove key ownership.', S['body']),
-        code_block(
-            'node tools/xchat-relay-register.js \\\n'
-            '  --relay-identity data/relay-identity.json \\\n'
-            '  --fee-payer wallet.json \\\n'
-            '  --domain relay.x1\n\n'
-            '// PDA: findProgramAddress(["xchat-relay-v1-pk", relayPubkey[32]],\n'
-            '//                          DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8)', S),
+        P('On-Chain Relay Records', S['h2']),
+        P('A relay makes one on-chain record, by itself: a write-once commitment to the hash of '
+          'its ML-DSA-65 public key, proven by its Ed25519 relay key and paid once by a dedicated '
+          'payer. A peer meeting the relay reads the commitment and refuses any other post-quantum '
+          'key. Operators run no registration command; domain ownership is shown by the relay\'s '
+          'TLS certificate.', S['body']),
         PageBreak()]
 
     # ════════════════════════════════════════════════════════════════════════
