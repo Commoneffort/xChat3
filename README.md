@@ -175,14 +175,22 @@ Anyone can run a relay. Relays automatically federate — messages route between
 
 ### Option 1 — One-liner (Debian/Ubuntu, recommended)
 
-Point a domain at your server first (an `A` record, e.g. `relay.example.com`), then:
+1. Pick a name for the relay, e.g. `relay.yoursite.com` (a sub-name of any domain you own;
+   the main site can live elsewhere). At your DNS provider add an **A** record: Host `relay`,
+   Value = the server's IP. Wait until `ping relay.yoursite.com` shows that IP.
+2. On the server, run:
 
 ```bash
 curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh \
-  | sudo DOMAIN=relay.example.com WITH_IPFS=1 WITH_TURN=1 bash
+  | sudo WITH_IPFS=1 WITH_TURN=1 bash
 ```
 
-- `DOMAIN` gets a free Let's Encrypt certificate (port 80 must be free) and renews it
+It asks for the relay's name; type the one from step 1 (Enter skips it for now). For an
+unattended install, pass it instead: `sudo DOMAIN=relay.yoursite.com WITH_IPFS=1 WITH_TURN=1 bash`.
+Example names (`example.com`, `yoursite.com`, ...) are refused, and the name must already
+point at the server. Port 80 must be reachable; a web server already on it is fine.
+
+- The domain gets a free Let's Encrypt certificate and renews it
   automatically. Browsers only connect to a relay with a trusted certificate, so without a
   domain people can't use your relay from the app; it still federates with other relays.
   You can add a domain later by re-running with `DOMAIN=`; your keys are kept.
@@ -209,7 +217,7 @@ Fund both addresses on X1 mainnet:
 
 Check it:
 ```bash
-curl -sk https://relay.example.com:9443/api/relay/info   # "mlDsaOnChain": "anchored" once funded
+curl -sk https://<your-domain>:9443/api/relay/info   # "mlDsaOnChain": "anchored" once funded
 ```
 
 People use your relay by pasting `https://relay.example.com:9443` into the relay setting in

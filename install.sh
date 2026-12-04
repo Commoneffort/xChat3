@@ -29,8 +29,23 @@ err()    { echo -e "${RED}✗ $*${RESET}" >&2; exit 1; }
 info()   { echo -e "  → $*"; }
 
 [[ $EUID -eq 0 ]] || err "Run as root: sudo bash install.sh"
+# No DOMAIN given: ask, if a person is at the keyboard. Under `curl ... | bash` stdin is
+# the script itself, so read from the terminal directly. Unattended runs skip this.
+if [[ -z "$DOMAIN" && -z "${NO_PROMPT:-}" ]] && { : </dev/tty; } 2>/dev/null; then
+    echo ""
+    echo "Domain for this relay (e.g. relay.yoursite.com)."
+    echo "  Its DNS A record must already point at this server. Browsers only connect"
+    echo "  to a relay with a real certificate, and that needs a domain."
+    read -r -p "  Domain (press Enter to skip and use the IP for now): " DOMAIN </dev/tty || DOMAIN=""
+    DOMAIN="${DOMAIN// /}"; DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%%/*}"; DOMAIN="${DOMAIN%%:*}"
+fi
 if [[ -n "$DOMAIN" ]] && ! [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; then
     err "DOMAIN must be a plain hostname like relay.example.com (got: $DOMAIN)"
+fi
+# Example names from the instructions, copied literally. Several of them are real domains
+# owned by someone else, so the relay would end up advertising a stranger's server.
+if [[ -n "$DOMAIN" ]] && [[ "${DOMAIN,,}" =~ (^|\.)(example\.(com|org|net)|yourdomain\.[a-z]+|yoursite\.[a-z]+|your\.domain|domain\.com|mydomain\.[a-z]+)$ ]]; then
+    err "DOMAIN=$DOMAIN is the example from the instructions. Use a domain you own, pointed at this server."
 fi
 
 banner "xChat Relay Installer"
@@ -135,9 +150,17 @@ ok "Node dependencies installed"
 # Browsers only connect to a relay with a certificate they trust, which needs a domain.
 # Without DOMAIN the relay still federates with other relays (they accept self-signed),
 # but people cannot use it from the app.
+PUBLIC_IP=$(curl -s4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+DOMAIN_OK=0
+[[ -n "$DOMAIN" && -s "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" ]] && DOMAIN_OK=1
 if [[ -n "$DOMAIN" ]]; then
     banner "Getting a certificate for $DOMAIN..."
-    if [[ "$OS" == "debian" ]]; then
+    DNS_IPS=$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
+    if [[ -z "$DNS_IPS" ]]; then
+        warn "$DOMAIN does not resolve yet. Add a DNS A record pointing at ${PUBLIC_IP:-this server}, wait a few minutes, then re-run."
+    elif [[ -n "$PUBLIC_IP" && " $DNS_IPS" != *" $PUBLIC_IP "* ]]; then
+        warn "$DOMAIN points at ${DNS_IPS% }, not this server (${PUBLIC_IP}). Fix its DNS A record, then re-run."
+    elif [[ "$OS" == "debian" ]]; then
         apt-get install -y certbot >/dev/null
         command -v ufw &>/dev/null && ufw allow 80/tcp >/dev/null 2>&1 || true
         mkdir -p /etc/letsencrypt/renewal-hooks/deploy
@@ -150,12 +173,25 @@ install -o $SERVICE_USER -g $SERVICE_USER -m 600 "\$RENEWED_LINEAGE/privkey.pem"
 systemctl restart xchat-relay 2>/dev/null || true
 EOF
         chmod 755 /etc/letsencrypt/renewal-hooks/deploy/xchat-relay.sh
-        if certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email \
+        # Let's Encrypt checks the domain over port 80. If a web server already holds it,
+        # use certbot's plugin for that server instead of stopping it.
+        PORT80=$(ss -ltnpH 'sport = :80' 2>/dev/null | grep -oE 'users:\(\("[^"]+' | head -1 | sed 's/.*"//' || true)
+        CB_MODE=(--standalone)
+        case "$PORT80" in
+            "")        ;;
+            nginx)     apt-get install -y python3-certbot-nginx  >/dev/null && CB_MODE=(--nginx) ;;
+            apache2|httpd) apt-get install -y python3-certbot-apache >/dev/null && CB_MODE=(--apache) ;;
+            *)         CB_MODE=() ;;
+        esac
+        if [[ ${#CB_MODE[@]} -eq 0 ]]; then
+            warn "Port 80 is in use by '$PORT80'. Stop it while the certificate is issued, or get one for $DOMAIN yourself and put it in $INSTALL_DIR/certs/ (cert.pem, key.pem), then re-run."
+        elif certbot certonly "${CB_MODE[@]}" --non-interactive --agree-tos --register-unsafely-without-email \
                 --keep-until-expiring -d "$DOMAIN"; then
             RENEWED_LINEAGE="/etc/letsencrypt/live/$DOMAIN" /etc/letsencrypt/renewal-hooks/deploy/xchat-relay.sh
+            DOMAIN_OK=1
             ok "Certificate installed for $DOMAIN (renews automatically)"
         else
-            warn "Could not get a certificate. Check that $DOMAIN points at this server and port 80 is open, then re-run."
+            warn "Could not get a certificate for $DOMAIN. Check that port 80 is reachable from the internet, then re-run."
         fi
     else
         warn "Automatic certificates are set up on Debian/Ubuntu only. Put a certificate for $DOMAIN in $INSTALL_DIR/certs/ (cert.pem, key.pem)."
@@ -191,10 +227,10 @@ require('fs').writeFileSync('data/faucet-payer.json', JSON.stringify(Array.from(
 fi
 
 # ── Detect public IP ──────────────────────────────────────────────────────────
-PUBLIC_IP=""
-PUBLIC_IP=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
 [[ -n "$PUBLIC_IP" ]] && ok "Detected public IP: $PUBLIC_IP"
-HOSTNAME_PUBLIC="${DOMAIN:-${PUBLIC_IP:-yourserver.example.com}}"
+# Use the domain only if a certificate for it is in place; otherwise browsers refuse the
+# relay anyway, and advertising a name that doesn't serve this relay breaks other relays.
+if [[ "$DOMAIN_OK" == 1 ]]; then HOSTNAME_PUBLIC="$DOMAIN"; else HOSTNAME_PUBLIC="${PUBLIC_IP:-yourserver.example.com}"; fi
 
 # Set KEY=value in relay.env, replacing an existing line or appending a new one.
 set_env() {
@@ -210,10 +246,15 @@ set_env() {
 banner "Creating relay.env config..."
 if [[ -f relay.env ]]; then
     ok "relay.env already exists — keeping it (delete it to regenerate)"
-    if [[ -n "$DOMAIN" ]]; then
+    if [[ "$DOMAIN_OK" == 1 ]]; then
         set_env RELAY_DOMAIN "$DOMAIN:$HTTPS_PORT"
         set_env PUBLIC_URL "https://$DOMAIN:$HTTPS_PORT"
         ok "relay.env now uses $DOMAIN"
+    elif [[ -n "$DOMAIN" ]] && grep -q "^PUBLIC_URL=https://$DOMAIN:" relay.env; then
+        # An earlier run switched to this domain without a certificate. Undo it.
+        sed -i '/^PUBLIC_URL=/d' relay.env
+        [[ -n "$PUBLIC_IP" ]] && set_env RELAY_DOMAIN "${PUBLIC_IP}:$HTTPS_PORT"
+        ok "relay.env back on ${PUBLIC_IP} until $DOMAIN has a certificate"
     fi
     if ! grep -q '^EXTRA_ORIGINS=' relay.env; then
         echo "EXTRA_ORIGINS=$APP_ORIGIN" >> relay.env
@@ -231,7 +272,7 @@ TLS_KEY=./certs/key.pem
 
 # This relay's public name, bare host:port (no https://)
 RELAY_DOMAIN=${HOSTNAME_PUBLIC}:${HTTPS_PORT}
-${DOMAIN:+PUBLIC_URL=https://${DOMAIN}:${HTTPS_PORT}}
+$( [[ "$DOMAIN_OK" == 1 ]] && echo "PUBLIC_URL=https://${DOMAIN}:${HTTPS_PORT}" )
 
 # Redirect / and /index.html to the canonical Kryptark frontend.
 # Ensures users always get the verified UI, not a relay-local copy.
@@ -384,7 +425,7 @@ if [[ "${WITH_TURN:-}" == "1" ]]; then
             || warn "Could not auto-install coturn — install it manually and re-run with WITH_TURN=1"
     fi
     if command -v turnserver &>/dev/null; then
-        TURN_SECRET_GEN=$(grep -s '^TURN_SECRET=' "$INSTALL_DIR/relay.env" | cut -d= -f2-)
+        TURN_SECRET_GEN=$(grep -s '^TURN_SECRET=' "$INSTALL_DIR/relay.env" | cut -d= -f2- || true)
         [[ -n "$TURN_SECRET_GEN" ]] || TURN_SECRET_GEN=$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 40)
         LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
         TURN_HOST="${PUBLIC_IP:-$LOCAL_IP}"
@@ -487,9 +528,10 @@ echo "       ${PQ_ADDR:-printed in: journalctl -u xchat-relay | grep ML-DSA}"
 echo "     The relay records its post-quantum key on chain so other relays can check it."
 echo ""
 echo "  ── Next steps ─────────────────────────────────────────────────────────"
-if [[ -z "$DOMAIN" ]]; then
+if [[ "$DOMAIN_OK" != 1 ]]; then
     echo "  • People's browsers will not connect to a relay without a real certificate."
-    echo "    Point a domain at this server and re-run with DOMAIN=your.domain — it gets"
+    echo "    Point a domain YOU OWN at this server (DNS A record -> ${PUBLIC_IP:-this server})"
+    echo "    and re-run with DOMAIN=<that domain> — it gets"
     echo "    a free certificate and keeps your keys."
 fi
 echo "  • Back up $INSTALL_DIR/data/relay-identity.json — it is your relay's identity."

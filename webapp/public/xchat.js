@@ -10271,8 +10271,6 @@ window.installApp = async function () {
 // with no remedy attached.
 const SELF_HOST_ONELINER =
     'curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo WITH_IPFS=1 WITH_TURN=1 bash';
-const SELF_HOST_ONELINER_DOMAIN =
-    'curl -s https://raw.githubusercontent.com/Commoneffort/xChat3/master/install.sh | sudo DOMAIN=relay.example.com WITH_IPFS=1 WITH_TURN=1 bash';
 
 window.openSelfHostPanel = function () {
     const body = document.getElementById('selfHostBody');
@@ -10282,8 +10280,8 @@ window.openSelfHostPanel = function () {
 window.closeSelfHostPanel = function () {
     document.getElementById('selfHostOverlay')?.classList.add('hidden');
 };
-window.copySelfHostCmd = function (withDomain) {
-    navigator.clipboard?.writeText(withDomain ? SELF_HOST_ONELINER_DOMAIN : SELF_HOST_ONELINER).then(
+window.copySelfHostCmd = function () {
+    navigator.clipboard?.writeText(SELF_HOST_ONELINER).then(
         () => showToast('Command copied — paste it into your server’s terminal', 'success'),
         () => showToast('Copy failed — select the text manually', 'error'));
 };
@@ -10304,25 +10302,34 @@ function _selfHostHtml() {
     <div class="agents-section-head">What you need</div>
     <ul class="sh-list">
       <li>A cheap Linux server running Debian or Ubuntu (a $5/month VPS is plenty)</li>
-      <li>Root access — that is the <code>sudo</code> in the command below</li>
-      <li>A domain name pointed at the server, e.g. <code>relay.yourname.com</code>. People’s
-          browsers only connect to a relay with a real certificate, and a certificate needs a
-          domain. The installer gets one for free. You can add the domain later.</li>
+      <li>Root access &mdash; that is the <code>sudo</code> in the command below</li>
+      <li>A domain name you own. People&rsquo;s browsers only connect to a relay with a real
+          certificate, and a certificate needs a domain. The installer gets one for free.</li>
       <li>About five minutes</li>
     </ul>
 
-    <div class="agents-section-head">Install everything, one command</div>
-    <p class="sh-note">With your domain (replace <code>relay.example.com</code>):</p>
-    <div class="sh-cmd-wrap">
-      <code class="sh-cmd" id="shCmdDomain">${escapeHtml(SELF_HOST_ONELINER_DOMAIN)}</code>
-      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd(true)">Copy command</button>
-    </div>
-    <p class="sh-note">No domain yet? This works too. Your relay will pass messages between other
-      relays, but people can’t connect to it until you re-run with a domain:</p>
+    <div class="agents-section-head">Step 1 &mdash; point a name at your server</div>
+    <p class="sh-note">Pick a name for the relay, for example <code>relay.yoursite.com</code>. It
+      can be a sub-name of a domain whose website lives somewhere else; only this one name goes
+      to the relay. Where you bought the domain (Namecheap, Cloudflare, GoDaddy&hellip;), open its
+      DNS settings and add a record:</p>
+    <ul class="sh-list">
+      <li>Type <b>A</b>, Host <b>relay</b>, Value <b>your server&rsquo;s IP address</b></li>
+    </ul>
+    <p class="sh-note">Wait a few minutes for it to take effect. You can check from any computer
+      with <code>ping relay.yoursite.com</code>; it should show your server&rsquo;s IP. Port 80 on the
+      server must be reachable for the certificate (a website already running on it is fine).</p>
+
+    <div class="agents-section-head">Step 2 &mdash; run one command on the server</div>
     <div class="sh-cmd-wrap">
       <code class="sh-cmd" id="shCmd">${escapeHtml(SELF_HOST_ONELINER)}</code>
-      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd(false)">Copy command</button>
+      <button class="ap-add-btn" style="margin:8px 0 0" onclick="copySelfHostCmd()">Copy command</button>
     </div>
+    <p class="sh-note"><b>It asks for your relay&rsquo;s name</b> &mdash; type the name from step 1
+      (e.g. <code>relay.yoursite.com</code>) and press Enter. No domain yet? Press Enter to skip;
+      the relay still works between other relays, and you add the name later by running the same
+      command again. Installing from a script with no keyboard? Put the name in the command:
+      <code>&hellip; | sudo DOMAIN=relay.yoursite.com WITH_IPFS=1 WITH_TURN=1 bash</code></p>
     <p class="sh-note">That installs all three pieces and wires them together for you:</p>
     <ul class="sh-list">
       <li><b>The relay</b> — passes encrypted messages between people.</li>
@@ -10338,7 +10345,7 @@ function _selfHostHtml() {
 
     <div class="agents-section-head">When it finishes</div>
     <ol class="sh-list">
-      <li>It prints your relay address, e.g. <code>https://relay.example.com:9443</code>. That is
+      <li>It prints your relay address, e.g. <code>https://relay.yoursite.com:9443</code>. That is
           what you share with people: they paste it into the relay setting in the app.</li>
       <li>It prints two wallet addresses to fund with XNT on X1:
         <ul>
@@ -10348,7 +10355,8 @@ function _selfHostHtml() {
               <code>systemctl restart xchat-relay</code></li>
         </ul></li>
       <li>Check it is alive:
-          <code>curl -sk https://relay.example.com:9443/api/relay/info</code> — it should show
+          <code>curl -s https://relay.yoursite.com:9443/api/relay/info</code> (your own name).
+          It should show
           <code>"mlDsaOnChain": "anchored"</code> once the second address is funded.</li>
       <li>Back up <code>/opt/xchat-relay/data/relay-identity.json</code>. It is your relay’s
           identity, and its post-quantum key on chain can never be replaced.</li>

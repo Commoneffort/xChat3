@@ -756,7 +756,7 @@ Current versions (verified against the files, 2026-12-04):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261204h` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261204j` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20261204a` | `index.html` |
 | `xchat-calls.js` | `?v=20261204b` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
@@ -766,7 +766,7 @@ Current versions (verified against the files, 2026-12-04):
 | `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
 | `xchat-browser-agent.js` | `?v=20261204d` | import inside `xchat.js` |
 | `xchat-faq.js` | `?v=20261204d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261204h` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261204j` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -3210,6 +3210,16 @@ from this box's own (pm2) setup, so none had ever been exercised:
   ownership; npm ran install scripts as root). Now via `as_svc`, and re-running the
   installer IS the update path. `relay.env` is root-owned `600` (was world-readable `644`).
 - The PQ commitment payer address is printed at the end (same HKDF as the relay).
+- **DOMAIN is only applied once a certificate exists** (`DOMAIN_OK`). A first real install
+  copied `DOMAIN=relay2.yourdomain.com` from an example: certbot failed, but relay.env was
+  switched anyway, so the relay advertised a stranger's domain as its IPFS gateway. Now:
+  example names are refused, DNS must resolve to this server's IP before certbot runs, an
+  nginx/Apache on port 80 uses certbot's plugin instead of `--standalone`, and a re-run
+  undoes a domain that never got a certificate.
+- **`set -euo pipefail` + `$(grep … | …)` kills the installer silently** when grep finds
+  nothing: the first coturn setup (no `TURN_SECRET` yet) ended every `WITH_TURN=1` run right
+  after "coturn already installed", with no config written and no summary. Every command
+  substitution that can legitimately match nothing ends in `|| true`.
 Verified without root: generated relay.env / units / turnserver.conf / iptables rule each
 checked by their own parser; a full run still needs a throwaway Debian VPS.
 
