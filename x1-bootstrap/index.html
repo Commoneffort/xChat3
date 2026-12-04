@@ -191,12 +191,10 @@
         referrerpolicy="no-referrer"></iframe>
 
 <script type="module">
-  // Register service worker for IPFS cache-first strategy
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./service-worker.js').catch(err => {
-      console.warn('[x1] Service worker registration failed:', err.message);
-    });
-  }
+  // No service worker is registered from here. './service-worker.js' resolved to
+  // /x1/service-worker.js, which the /x1/:domain route answers with THIS page, so it never
+  // registered; and one served from /x1-bootstrap/ could never control /x1/ pages anyway.
+  // The origin's app service worker already governs this page and never caches /x1/.
 
   // Extract domain from path: /x1/alice.x1 → alice.x1
   // The server serves this index.html for GET /x1/:domain
@@ -206,7 +204,10 @@
   const domain = pathParts[1] || pathParts[0] || location.pathname.slice(1);
   window.X1_DOMAIN = domain;
 
-  import('./resolver.js').catch(err => {
+  // ABSOLUTE path: this page is served at /x1/<name>, so './resolver.js' resolved to
+  // /x1/resolver.js — which the /x1/:domain route answers with this HTML, and the resolver
+  // never loaded. Its own imports are relative to its URL, so they resolve correctly.
+  import('/x1-bootstrap/resolver.js').catch(err => {
     document.getElementById('status-panel').style.display = 'none';
     const ep = document.getElementById('error-panel');
     ep.style.display = 'flex';

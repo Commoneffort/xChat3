@@ -18,7 +18,7 @@
  *    if the user has not configured them.
  */
 
-import { DEFAULT_RPC_URL, DEFAULT_IPFS_GATEWAY } from './resolver.js';
+import { DEFAULT_RPC_URL, LEGACY_TESTNET_RPC_URL, DEFAULT_IPFS_GATEWAY } from './resolver.js';
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -43,6 +43,15 @@ chrome.runtime.onInstalled.addListener(async (details) => {
             relayRegistryProgramId: null,
             x1nsProgramId:          null,
         });
+    }
+
+    // Migration: installs before 0.2 seeded rpcUrl with the TESTNET endpoint. That was a
+    // default, not a user choice — move it to mainnet, where the names now live.
+    if (details.reason === 'update') {
+        const { rpcUrl } = await chrome.storage.local.get('rpcUrl');
+        if (!rpcUrl || rpcUrl.replace(/\/+$/, '') === LEGACY_TESTNET_RPC_URL) {
+            await chrome.storage.local.set({ rpcUrl: DEFAULT_RPC_URL });
+        }
     }
 
     await registerInterceptRules();

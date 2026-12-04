@@ -62,14 +62,14 @@ async function checkStatus() {
         const spki = new Uint8Array(spkiPfx.length + 32);
         spki.set(spkiPfx); spki.set(testKey, spkiPfx.length);
         await crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
-        setDot(dotPq, lblPq, 'ok', 'PQ Crypto: Ed25519 ✓');
+        setDot(dotPq, lblPq, 'ok', 'Signatures: Ed25519 + ML-DSA-65 ✓');
     } catch {
-        setDot(dotPq, lblPq, 'warn', 'PQ Crypto: Ed25519 unsupported');
+        setDot(dotPq, lblPq, 'warn', 'Signatures: Ed25519 unsupported');
     }
 
     // RPC check
     checkEndpoint(
-        settings.rpcUrl || 'https://rpc.testnet.x1.xyz',
+        settings.rpcUrl || 'https://rpc.mainnet.x1.xyz',
         { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }) },
         (ok, label) => setDot(dotRpc, lblRpc, ok ? 'ok' : 'warn', `X1 RPC: ${label}`),

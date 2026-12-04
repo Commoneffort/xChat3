@@ -12,6 +12,24 @@ import http from 'http';
 import httpsModule from 'https';
 import { WebSocketServer } from 'ws';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
+import { lookupPublisherPqCommitment, verifyManifestPq } from '../tools/site-pq/site-publisher-pq.mjs';
+import tls from 'tls';
+
+// ── Hybrid post-quantum TLS key exchange (X25519MLKEM768) ──────────────────────────────
+// Every TLS connection this process makes or accepts — federation forwards, identity
+// lookups, RPC, IPFS, its own HTTPS listener — offers the hybrid group first. Classical
+// X25519 alone falls to "harvest now, decrypt later". OpenSSL 3.5+ (Node >= 22.20) is
+// required; older runtimes keep their default and say so loudly rather than refusing to
+// start, since a relay that will not boot protects nobody.
+const PQ_TLS_GROUPS = 'X25519MLKEM768:X25519:prime256v1';
+try {
+    tls.createSecureContext({ ecdhCurve: 'X25519MLKEM768' });
+    tls.DEFAULT_ECDH_CURVE = PQ_TLS_GROUPS;
+    console.log(`[TLS] Post-quantum hybrid key exchange enabled (${PQ_TLS_GROUPS}; OpenSSL ${process.versions.openssl})`);
+} catch {
+    console.warn(`[TLS] WARNING: OpenSSL ${process.versions.openssl} cannot do X25519MLKEM768 — TLS key exchange `
+        + 'is classical only. Upgrade to Node >= 22.20 (OpenSSL 3.5) for post-quantum TLS.');
+}
 import crypto from 'crypto';
 import { promises as dns } from 'dns';
 import { PublicKey, Keypair, Transaction, Connection, SystemProgram } from '@solana/web3.js';
@@ -19,6 +37,13 @@ import { PublicKey, Keypair, Transaction, Connection, SystemProgram } from '@sol
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT     = process.env.PORT     || 3999;
+
+// Logs must not identify users. A log that records contactIds, recipients, file IDs or CIDs
+// alongside timestamps is a who-talks-to-whom record that any subpoena or server compromise
+// can read in plaintext — no decryption needed. Every user identifier in a log line goes
+// through lid(). LOG_USER_IDS=true restores an 8-char prefix, for local debugging ONLY.
+const LOG_USER_IDS = process.env.LOG_USER_IDS === 'true';
+function lid(v) { return LOG_USER_IDS ? `${String(v ?? '').slice(0, 8)}…` : '·'; }
 const HTTPS_PORT = process.env.HTTPS_PORT || 8443;
 const TLS_CERT = process.env.TLS_CERT || '/tmp/xchat-cert.pem';
 const TLS_KEY  = process.env.TLS_KEY  || '/tmp/xchat-key.pem';
@@ -171,7 +196,7 @@ const IDENTITY_SNAPSHOT_ENABLED = process.env.IDENTITY_SNAPSHOT_ENABLED === 'tru
  * localhost/loopback addresses that isPrivateUrl would otherwise block.
  * Only call this with IPFS_API_URL, which is operator-configured, never user-supplied.
  */
-function ipfsDaemonPost(url, { body, headers = {}, timeout = 10000 } = {}) {
+function ipfsDaemonPost(url, { body, headers = {}, timeout = 10000, maxBytes = Infinity } = {}) {
     return new Promise((resolve, reject) => {
         const parsed = new URL(url);
         const mod = parsed.protocol === 'https:' ? httpsModule : http;
@@ -182,8 +207,12 @@ function ipfsDaemonPost(url, { body, headers = {}, timeout = 10000 } = {}) {
             timeout,
         };
         const req = mod.request(options, res => {
-            const chunks = [];
-            res.on('data', c => chunks.push(c));
+            const chunks = []; let total = 0;
+            res.on('data', c => {
+                total += c.length;
+                if (total > maxBytes) { req.destroy(); reject(new Error('response too large')); return; }
+                chunks.push(c);
+            });
             res.on('end', () => resolve({ statusCode: res.statusCode, body: Buffer.concat(chunks) }));
         });
         req.on('timeout', () => { req.destroy(); reject(new Error('IPFS daemon timeout')); });
@@ -193,11 +222,37 @@ function ipfsDaemonPost(url, { body, headers = {}, timeout = 10000 } = {}) {
     });
 }
 
+/**
+ * Read `arg` (a CID, or CID/path) from the LOCAL IPFS node only — never from the network.
+ * `offline=true` makes Kubo answer from its own blockstore and fail instantly otherwise, so
+ * nobody can use this relay to fetch arbitrary IPFS content on their behalf.
+ * @returns {Promise<Buffer|null>} null if there is no local node or the content isn't here.
+ */
+const IPFS_ARG_RE = /^[a-zA-Z0-9]{46,62}(\/[A-Za-z0-9._-]{1,255}){0,16}$/;
+async function localIpfsCat(arg, maxBytes) {
+    if (!IPFS_API_URL || typeof arg !== 'string' || !IPFS_ARG_RE.test(arg) || arg.includes('/..')) return null;
+    try {
+        const { statusCode, body } = await ipfsDaemonPost(
+            `${IPFS_API_URL}/api/v0/cat?arg=${encodeURIComponent(arg)}&offline=true&length=${maxBytes + 1}`,
+            { timeout: 15000, maxBytes: maxBytes + 1 });
+        if (statusCode !== 200 || body.length > maxBytes) return null;
+        return body;
+    } catch { return null; }
+}
+
 // ─── Federation config ────────────────────────────────────────────────────────
 // RELAY_DOMAIN: human-readable domain for this relay (e.g. relay.vero.x1).
 // Used in relay-to-relay auth headers and /api/relay/info response.
 // Leave empty to disable outbound federation (relay only serves local users).
 let   RELAY_DOMAIN         = process.env.RELAY_DOMAIN           || '';
+// RELAY_DOMAIN_ALIASES: other hostnames that reach THIS relay (comma-separated, bare domain[:port]).
+// A relay answering under two names must treat both as itself; otherwise users whose stored
+// relayDomain is the other name look remote, and the relay "federates" their messages to itself.
+const RELAY_DOMAIN_ALIASES = new Set((process.env.RELAY_DOMAIN_ALIASES || '').split(',')
+    .map(s => s.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')).filter(Boolean));
+function isSelfRelay(domain) {
+    return !!domain && ((!!RELAY_DOMAIN && domain === RELAY_DOMAIN) || RELAY_DOMAIN_ALIASES.has(domain));
+}
 const RELAY_ID_FILE        = join(__dirname, '..', 'data', 'relay-identity.json');
 const MAX_INBOUND_HOP      = Math.min(parseInt(process.env.MAX_INBOUND_HOP       || '3',   10), 10);
 const MAX_INBOUND_BLOB_B64 = Math.floor(parseInt(process.env.MAX_INBOUND_BLOB_BYTES || '65536', 10) * 1.37); // base64 overhead
@@ -211,14 +266,16 @@ const INBOUND_RATE_LIMIT   = parseInt(process.env.INBOUND_RATE_LIMIT  || '100', 
 // KNOWN_RELAY_DOMAINS: comma-separated relay domains this relay gossips with.
 const PREFETCH_SCORE_THRESHOLD  = parseInt(process.env.PREFETCH_SCORE_THRESHOLD  || '1',                              10);
 const GOSSIP_MAX_HOPS           = Math.min(parseInt(process.env.GOSSIP_MAX_HOPS  || '1',                              10), 3);
-const KNOWN_RELAY_DOMAINS       = (process.env.KNOWN_RELAYS || '').split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean);
+const KNOWN_RELAY_DOMAINS       = (process.env.KNOWN_RELAYS || '').split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean)
+    .filter(d => !isSelfRelay(d)); // never federate with ourselves under another name
 // X1NS REST API — used as fallback for availability checks only (not ownership verification).
 // Ownership verification uses on-chain SPL Name Service (trustless, no third-party dependency).
 // Client-facing lookups are always proxied through /api/x1ns/* to preserve client IP privacy.
 const X1NS_API = 'https://api.x1ns.xyz';
 // BOOTSTRAP_RELAYS: initial seed list for peer discovery. Falls back to KNOWN_RELAYS for backward compat.
 // Once relay-peers.json is populated, these are just seeds — the peer list grows dynamically.
-const BOOTSTRAP_RELAY_DOMAINS  = ((process.env.BOOTSTRAP_RELAYS || process.env.KNOWN_RELAYS || '')).split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean);
+const BOOTSTRAP_RELAY_DOMAINS  = ((process.env.BOOTSTRAP_RELAYS || process.env.KNOWN_RELAYS || '')).split(',').map(s => s.trim().replace(/^https?:\/\//, '')).filter(Boolean)
+    .filter(d => !isSelfRelay(d));
 // MAX_RELAY_PEERS: maximum size of the dynamic peer registry (hard cap, score-based eviction).
 const MAX_RELAY_PEERS           = Math.min(64, Math.max(8, parseInt(process.env.MAX_RELAY_PEERS || '64', 10)));
 // UI_ONLY=true: serve static files only; disable relay WebSocket + API endpoints.
@@ -303,7 +360,8 @@ function loadIdentities() {
 // never a partial write. Zero corruption risk even on power loss mid-write.
 async function atomicWrite(filePath, data) {
     const tmp = filePath + '.tmp';
-    await writeFileAsync(tmp, data);
+    // Owner-only: these files map contactIds to keys, queued envelopes and archive CIDs.
+    await writeFileAsync(tmp, data, { mode: 0o600 });
     await renameAsync(tmp, filePath);
 }
 
@@ -568,7 +626,10 @@ function loadSites() {
             const map = new Map();
             for (const [domain, entry] of Object.entries(raw)) {
                 if (typeof domain === 'string' && entry?.cid)
-                    map.set(domain.toLowerCase(), { cid: entry.cid, sigPubkey: entry.sigPubkey || null });
+                    // Every field site-announce writes must be listed here, or a restart drops it
+                    // (mlDsaPubKey dropped = the PQ manifest check silently switches off).
+                    map.set(domain.toLowerCase(), { cid: entry.cid, sigPubkey: entry.sigPubkey || null,
+                                                    mlDsaPubKey: entry.mlDsaPubKey || null });
             }
             if (map.size > 0) console.log(`[Sites] Loaded ${map.size} published sites`);
             return map;
@@ -629,8 +690,74 @@ function b58decodeServer(str) {
 //   PDA   = findProgramAddressSync(seeds, SPL_NAME_SERVICE_ID)
 //   Account layout: [32 parent][32 owner][32 class][...data]
 //   Owner = bytes 32–64
+// ── id.x1.xyz — the preferred .x1 registry ────────────────────────────────────────────
+// Program x1nscrsv… wraps each name in a transferable NFT. Interface recovered from mainnet
+// (no published IDL) and verified against live registrations:
+//   name account = name-service(name1C3c…) PDA [sha256("SPL Name Service"+label), 0×32, .x1 root]
+//                  layout [32 parent][32 owner][32 class]; its owner is the program's nft record
+//   nft record   = program PDA ["nft", nameAccount]
+//                  layout [8 disc aebe7264b10e5afe][32 nameAccount][32 mint][32 registrant][4+n name]…
+//   profile      = program PDA ["profile", nameAccount]  (owner field goes STALE on NFT transfer)
+// THE OWNER IS WHOEVER HOLDS THE NFT. Sampled live: 3 of 15 names had moved, and both the
+// registrant and the profile owner still named the previous wallet — trusting either would
+// let a seller keep claiming a name they sold.
+const X1ID_PROGRAM_ID   = 'x1nscrsvvxzx6z1gmrvjL6FoFyHXWLrvmDCReSFTUoP';
+const X1ID_NAME_SERVICE = 'name1C3cdbLtDgaz3kirvaGnA4qAg8VwBHmh95u56yB';
+const X1ID_TLD_ROOTS    = { x1: 'FPw52fakeqSUu64NrAQc9EmjLh2EXmQM9FvH1ry2mHCw' };
+const X1ID_NFT_DISC     = Buffer.from('aebe7264b10e5afe', 'hex');
+
+/** @returns {{found:false}|{found:true, owner:string, mint:string, nameAccount:string}}; throws on RPC failure. */
+async function fetchX1IdOwner(name) {
+    const lower = String(name).toLowerCase();
+    const m = lower.match(/^([a-z0-9][a-z0-9-]*)\.([a-z0-9]+)$/);
+    if (!m || !X1ID_TLD_ROOTS[m[2]]) return { found: false };
+    const root = new PublicKey(X1ID_TLD_ROOTS[m[2]]);
+    const hash = crypto.createHash('sha256').update('SPL Name Service' + m[1]).digest();
+    const [nameAcct] = PublicKey.findProgramAddressSync([hash, Buffer.alloc(32), root.toBuffer()], new PublicKey(X1ID_NAME_SERVICE));
+    const [nftRec]   = PublicKey.findProgramAddressSync([Buffer.from('nft'), nameAcct.toBuffer()], new PublicKey(X1ID_PROGRAM_ID));
+    const call = async (method, params) => {
+        const { statusCode, body } = await internalRpc({ jsonrpc: '2.0', id: 1, method, params });
+        if (statusCode !== 200) throw new Error(`RPC ${method} HTTP ${statusCode}`);
+        const j = JSON.parse(body.toString('utf8'));
+        if (j.error) throw new Error(`RPC ${method}: ${j.error.message}`);
+        return j.result;
+    };
+    const accts = await call('getMultipleAccounts', [[nameAcct.toBase58(), nftRec.toBase58()], { encoding: 'base64', commitment: 'confirmed' }]);
+    const [na, nr] = accts.value;
+    if (!na) return { found: false };
+    const nad = Buffer.from(na.data[0], 'base64');
+    // Every link is checked: a name account that is not program-wrapped, or a record that
+    // does not point back at it, is not an id.x1.xyz name.
+    if (na.owner !== X1ID_NAME_SERVICE || nad.length < 96 || !nad.slice(0, 32).equals(root.toBuffer())) return { found: false };
+    if (!nr || nr.owner !== X1ID_PROGRAM_ID || !nad.slice(32, 64).equals(nftRec.toBuffer())) return { found: false };
+    const nrd = Buffer.from(nr.data[0], 'base64');
+    if (nrd.length < 104 || !nrd.slice(0, 8).equals(X1ID_NFT_DISC) || !nrd.slice(8, 40).equals(nameAcct.toBuffer()))
+        throw new Error('id.x1.xyz nft record has an unexpected layout');
+    const mint = new PublicKey(nrd.slice(40, 72)).toBase58();
+    const mintInfo = await call('getAccountInfo', [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }]);
+    const mi = mintInfo?.value?.data?.parsed?.info;
+    if (!mi || mi.supply !== '1' || mi.decimals !== 0) throw new Error('id.x1.xyz name NFT is not a 1-of-1');
+    const largest = await call('getTokenLargestAccounts', [mint, { commitment: 'confirmed' }]);
+    const holderAcct = largest.value.find((v) => v.amount === '1');
+    if (!holderAcct) throw new Error('id.x1.xyz name NFT has no holder');
+    const ta = await call('getAccountInfo', [holderAcct.address, { encoding: 'jsonParsed', commitment: 'confirmed' }]);
+    const ti = ta?.value?.data?.parsed?.info;
+    if (!ti || ti.mint !== mint || ti.tokenAmount?.amount !== '1') throw new Error('id.x1.xyz holder account mismatch');
+    return { found: true, owner: ti.owner, mint, nameAccount: nameAcct.toBase58() };
+}
+
 async function fetchX1nsOwner(name) {
     if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(name)) return null;
+    // id.x1.xyz first: where it has the name, it is authoritative and X1NS is not consulted
+    // (the two registries can disagree about the same label). A failed lookup returns null
+    // rather than falling through — falling back could hand the name to the X1NS holder.
+    try {
+        const x1id = await fetchX1IdOwner(name);
+        if (x1id.found) return x1id.owner;
+    } catch (e) {
+        console.warn(`[id.x1.xyz] lookup failed for ${name}: ${e.message}`);
+        return null;
+    }
     const lower  = name.toLowerCase();
     const dotIdx = lower.lastIndexOf('.');
     const label  = lower.slice(0, dotIdx);
@@ -714,6 +841,50 @@ function loadOrCreateRelayIdentity() {
 }
 
 const relayIdentity = loadOrCreateRelayIdentity();
+
+// ── Relay ML-DSA-65 key (post-quantum companion to the Ed25519 relay key) ──────────────
+// Every relay-to-relay message (federation forwards, X1NS name-sync gossip, site-announce
+// gossip, signed identity lookups) is signed with BOTH keys. The Ed25519 key alone gives no
+// protection against an adversary who can recover its scalar from the public key — and the
+// relay key is the ONLY authentication on name-sync, so forging it rebinds .x1 names.
+// Seed lives beside the Ed25519 key in relay-identity.json; added on first start, existing
+// fields untouched.
+const MLDSA_RELAY_DOMAIN_PREFIX = 'xchat-mldsa-relay-v1:';
+// MLDSA_PUBKEY_LEN is declared much further down; module-load code here would hit its TDZ.
+const MLDSA_PUBKEY_LEN_EARLY = 1952;
+const relayPq = (() => {
+    let record = {};
+    try { record = JSON.parse(readFileSync(RELAY_ID_FILE, 'utf8')); } catch { /* fresh/unsaved identity */ }
+    let seed = record.mlDsaSeed ? Buffer.from(record.mlDsaSeed, 'base64') : null;
+    if (!seed || seed.length !== 32) {
+        seed = crypto.randomBytes(32);
+        // Never rewrite the identity file unless we read the Ed25519 key back out of it —
+        // writing {mlDsaSeed} alone would make the next boot regenerate the relay's
+        // Ed25519 identity, which every peer has pinned.
+        if (!record.privateKey || !record.publicKey) {
+            console.warn('[Relay] relay-identity.json unreadable — ML-DSA key is EPHEMERAL this run (peers that pin it will refuse after restart)');
+        } else try {
+            writeFileSync(RELAY_ID_FILE, JSON.stringify({ ...record, mlDsaSeed: seed.toString('base64') }, null, 2), { mode: 0o600 });
+            console.log('[Relay] Generated relay ML-DSA-65 key');
+        } catch (e) { console.warn('[Relay] Could not persist relay ML-DSA seed:', e.message); }
+    }
+    const { publicKey, secretKey } = ml_dsa65.keygen(new Uint8Array(seed));
+    const pubB64 = Buffer.from(publicKey).toString('base64');
+    // Two-way binding, published in /api/relay/info: the Ed25519 relay key vouches for the
+    // PQ key (so a classical MITM at first contact cannot substitute one), and the PQ key
+    // proves possession and vouches for the Ed25519 key.
+    const bindMsg = Buffer.from(`relay-mldsa-bind-v1:${relayIdentity.publicKey.toString('base64')}:`
+        + crypto.createHash('sha256').update(Buffer.from(publicKey)).digest('hex'), 'utf8');
+    return { publicKey, secretKey, pubB64, bindMsg };
+})();
+function signWithRelayKeyPQ(purpose, data) {
+    const digest = crypto.createHash('sha256')
+        .update(Buffer.concat([Buffer.from(`${MLDSA_RELAY_DOMAIN_PREFIX}${purpose}\0`, 'utf8'), Buffer.from(data)])).digest();
+    return Buffer.from(ml_dsa65.sign(new Uint8Array(digest), relayPq.secretKey)).toString('base64');
+}
+const relayPqBinding = {
+    edSig: null, pqSig: null,   // filled lazily (signWithRelayKey is declared further down)
+};
 
 /**
  * Check if this relay is registered on-chain (v2 PDA, pubkey-as-identity).
@@ -886,13 +1057,21 @@ async function federationKeyLookup(contactId) {
                     }
                     mlDsaPubKey = data.mlDsaPubKey;
                 }
+                // Post-quantum half of the peer's signature over this response.
+                const pqInput = mlDsaPubKey
+                    ? buildIdentityContactSigningInputV2(contactId, data.mlKemPubKey, data.signPubKey, data.relayDomain || domain, mlDsaPubKey)
+                    : sigInput;
+                if (!await verifyPeerRelayPQ(domain, 'identity-contact', pqInput, data.relaySigPQ)) {
+                    throw new Error(`${domain}: post-quantum relay signature (relaySigPQ) missing or invalid`);
+                }
                 // The chain is the trust root, exactly as for the Ed25519 key_hash above.
                 // If a commitment exists, the peer MUST have supplied a key hashing to it —
                 // otherwise this is either a stale/dishonest peer or a deliberate strip, and
                 // accepting it would drop this contact back to Ed25519-only. Fail closed.
                 // No commitment on chain (peer hasn't anchored yet) → carry whatever the peer
                 // vouched for, which is the same TOFU allowance the client applies to __PQKEY__.
-                const pqChain = await fetchPqSigningCommitment(contactId).catch(() => ({ found: false }));
+                const pqChain = await fetchPqSigningCommitment(contactId).catch(() => ({ found: false, rpcError: true }));
+                if (pqChain.rpcError) throw new Error(`${domain}: could not read the on-chain PQ commitment — refusing rather than accepting a possible downgrade`);
                 if (pqChain.found) {
                     if (!mlDsaPubKey) {
                         throw new Error(`${domain}: contact has an on-chain ML-DSA commitment but the response carried no PQ key (downgrade)`);
@@ -911,7 +1090,7 @@ async function federationKeyLookup(contactId) {
             if (r.status === 'fulfilled') {
                 const entry = { ...r.value, expiresAt: Date.now() + 10 * 60 * 1000 };
                 remoteKeyCache.set(contactId, entry);
-                console.log(`[Federation] Key for ${contactId.slice(0,8)}... found on ${r.value.relayDomain}`);
+                console.log(`[Federation] Key for ${lid(contactId)} found on ${r.value.relayDomain}`);
                 return entry;
             }
         }
@@ -955,6 +1134,7 @@ async function gossipNameClaim(name, contactId) {
             const sigInput  = buildNameSyncSigningInput(nonce, nameBytes, contactIdBytes, claimedAt, timestamp);
             const sig       = signWithRelayKey(sigInput);
             const payload = JSON.stringify({
+                relay_sig2: signWithRelayKeyPQ('name-sync', sigInput),
                 name, contactId, from_relay: RELAY_DOMAIN, claimedAt,
                 nonce:         nonce.toString('base64'),
                 sender_pubkey: senderPubkey.toString('base64'),
@@ -965,7 +1145,7 @@ async function gossipNameClaim(name, contactId) {
                 method: 'POST', reqBody: payload, timeout: 5000, rejectUnauthorized: false,
                 headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
             });
-            console.log(`[X1NS] Gossiped ${name} → cid:${contactId.slice(0,8)}... to ${domain}`);
+            console.log(`[X1NS] Gossiped ${name} → cid:${lid(contactId)} to ${domain}`);
         } catch (_) {}
     }
 }
@@ -1055,13 +1235,13 @@ console.log(`[Queue] ${(queueBytesTotal / 1048576).toFixed(1)} MB resident (budg
  */
 function tryEnqueue(contactId, payload, tag) {
     if (!msgQueueByContact.has(contactId) && msgQueueByContact.size >= MAX_QUEUE_CONTACTS) {
-        console.warn(`[${tag}] At capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping for cid:${contactId.slice(0, 8)}...`);
+        console.warn(`[${tag}] At capacity (${MAX_QUEUE_CONTACTS} distinct contacts) — dropping for cid:${lid(contactId)}`);
         return false;
     }
     const entry = { ...payload, queuedAt: Date.now() };
     const size  = msgBytes(entry);
     if (size > MSG_QUEUE_MAX_BYTES_PER_CONTACT) {
-        console.warn(`[${tag}] Single message (${size} B) exceeds per-contact budget — dropping for cid:${contactId.slice(0, 8)}...`);
+        console.warn(`[${tag}] Single message (${size} B) exceeds per-contact budget — dropping for cid:${lid(contactId)}`);
         return false;
     }
 
@@ -1072,12 +1252,12 @@ function tryEnqueue(contactId, payload, tag) {
         bytes -= msgBytes(queue.shift());
         evicted++;
     }
-    if (evicted) console.log(`[${tag}] Evicted ${evicted} oldest msg(s) for cid:${contactId.slice(0, 8)}... to stay within budget`);
+    if (evicted) console.log(`[${tag}] Evicted ${evicted} oldest msg(s) for cid:${lid(contactId)} to stay within budget`);
 
     // Global budget, measured as "total after this contact's queue is replaced".
     const others = queueBytesTotal - (queueBytes.get(contactId) || 0);
     if (others + bytes + size > MSG_QUEUE_MAX_BYTES_TOTAL) {
-        console.warn(`[${tag}] Global queue budget reached (${(queueBytesTotal / 1048576).toFixed(0)} MB) — dropping for cid:${contactId.slice(0, 8)}...`);
+        console.warn(`[${tag}] Global queue budget reached (${(queueBytesTotal / 1048576).toFixed(0)} MB) — dropping for cid:${lid(contactId)}`);
         if (evicted) setQueue(contactId, queue); // persist the eviction we already did
         return false;
     }
@@ -1206,6 +1386,7 @@ function loadRelayPeers() {
             const map = new Map();
             for (const [domain, peer] of Object.entries(raw)) {
                 if (typeof domain !== 'string' || domain.length > 128) continue;
+                if (isSelfRelay(domain)) continue; // a stale entry for one of our own names
                 map.set(domain, {
                     lastSeen:         peer.lastSeen         || 0,
                     pubkey:           peer.pubkey ? Buffer.from(peer.pubkey, 'base64') : null,
@@ -1262,7 +1443,7 @@ function scoreRelayPeer(info) {
 // Ignores self (RELAY_DOMAIN) and private addresses.
 function addOrUpdatePeer(domain, { pubkey = null, lastSeen = 0, uptimeSeconds = null, score = null, connectedClients = null, queueDepth = null } = {}) {
     if (!domain || typeof domain !== 'string') return;
-    if (RELAY_DOMAIN && domain === RELAY_DOMAIN) return; // never add self
+    if (isSelfRelay(domain)) return; // never add self (incl. aliases)
     try { if (isPrivateUrl(`https://${domain.split(':')[0]}/`)) return; } catch { return; }
 
     const existing = relayPeers.get(domain);
@@ -1348,7 +1529,7 @@ app.use((req, res, next) => {
     // payments, archive anchoring — so the failure looks like "the chain is broken", not
     // like a CORS problem. The origin allow-list above is what actually restricts access;
     // permitting a benign informational header costs nothing.
-    res.header('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime, solana-client');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime, solana-client, X-Xchat-Sig2');
     if (req.method === 'OPTIONS') return res.sendStatus(200);
     next();
 });
@@ -1571,9 +1752,10 @@ function xchatPqSignV2PdaAddress(contactId) {
  * write-once), so a commitment that exists is proof the contact HAS a PQ key and any
  * response lacking a matching one is a downgrade attempt.
  *
- * @returns {{ found: boolean, keyHash: Buffer|null }} — found:false on any RPC failure,
- *          which deliberately degrades to the pre-existing Ed25519-only behaviour rather
- *          than making federation depend on RPC availability.
+ * @returns {{ found: boolean, keyHash: Buffer|null, rpcError?: true }} — an RPC failure is
+ *          reported as rpcError, NOT as "no commitment": the two used to be indistinguishable,
+ *          so a chain read that failed silently switched the anti-downgrade rule off. Callers
+ *          refuse on rpcError (federation already depends on RPC for the key_hash check).
  */
 async function fetchPqSigningCommitment(contactId) {
     let bindPda, v2Pda, v1Pda;
@@ -1588,10 +1770,10 @@ async function fetchPqSigningCommitment(contactId) {
             method: 'getMultipleAccounts',
             params: [[bindPda, v2Pda, v1Pda], { encoding: 'base64', commitment: 'confirmed' }],
         });
-        if (statusCode !== 200) return { found: false, keyHash: null };
+        if (statusCode !== 200) return { found: false, keyHash: null, rpcError: true };
         const parsed = JSON.parse(body.toString('utf8'));
         const vals = parsed?.result?.value;
-        if (!Array.isArray(vals) || vals.length !== 3) return { found: false, keyHash: null };
+        if (!Array.isArray(vals) || vals.length !== 3) return { found: false, keyHash: null, rpcError: true };
         const decode = (v) => {
             const raw = v?.data?.[0];
             if (!raw) return null;
@@ -1615,7 +1797,7 @@ async function fetchPqSigningCommitment(contactId) {
         // No binding — a legacy identity predating v2, where v1 is all there is.
         if (v1) return { found: true, keyHash: v1.slice(40, 72), version: 1 };
         return { found: false, keyHash: null, version: 0 };
-    } catch { return { found: false, keyHash: null }; }
+    } catch { return { found: false, keyHash: null, rpcError: true }; }
 }
 
 // POST /api/identity — register or refresh a contactId → keys mapping.
@@ -1709,14 +1891,14 @@ app.post('/api/identity', async (req, res) => {
         }
         const verified = await verifyOnChainIdentity(contactId, mlKemPubKey, signPubKey);
         if (!verified) {
-            console.warn(`[Identity] Rejected ${contactId.slice(0,8)}... — no confirmed PDA on X1 (REQUIRE_ONCHAIN_REGISTRATION=true)`);
+            console.warn(`[Identity] Rejected ${lid(contactId)} — no confirmed PDA on X1 (REQUIRE_ONCHAIN_REGISTRATION=true)`);
             return res.status(403).json({ error: 'Identity not anchored on-chain. Call xchatRegisterKey() first to create your PDA on X1.' });
         }
         onchainVerified = true;
     }
     // Hard cap: prevent unbounded identityMap growth (memory exhaustion / event-loop block on serialisation)
     if (!existing && identityMap.size >= MAX_IDENTITIES) {
-        console.warn(`[Identity] identityMap at capacity (${MAX_IDENTITIES}) — rejecting new registration ${contactId.slice(0,8)}...`);
+        console.warn(`[Identity] identityMap at capacity (${MAX_IDENTITIES}) — rejecting new registration ${lid(contactId)}`);
         return res.status(503).json({ error: 'Relay identity registry full. Try another relay.' });
     }
     // Default to this relay's own domain only for brand-new registrations where
@@ -1744,7 +1926,7 @@ app.post('/api/identity', async (req, res) => {
         x1nsName: existing?.x1nsName || null,
         onchainVerified,
     });
-    console.log(`[Identity] Registered contactId ${contactId.slice(0,8)}...${storedRelay ? ` relay:${storedRelay}` : ''}`);
+    console.log(`[Identity] Registered contactId ${lid(contactId)}${storedRelay ? ` relay:${storedRelay}` : ''}`);
     saveIdentities();
 
     // Soft load balancing: if this relay is over the suggestion threshold and a less-loaded
@@ -1797,11 +1979,13 @@ app.post('/api/identity/update', (req, res) => {
     const msg = Buffer.from(`${contactId}:${relayDomain}:${timestamp}`, 'utf8');
     if (!verifyEd25519(signPubBuf, msg, sigBuf))
         return res.status(401).json({ error: 'Invalid signature' });
+    if (!requirePqSig(existing, 'identity-update', msg, req.body?.sig2))
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
 
     existing.relayDomain = relayDomain;
     identityMap.set(contactId, existing);
     saveIdentities();
-    console.log(`[Identity] Updated relayDomain for ${contactId.slice(0,8)}... → ${relayDomain}`);
+    console.log(`[Identity] Updated relayDomain for ${lid(contactId)} → ${relayDomain}`);
     res.json({ ok: true });
 });
 
@@ -1842,6 +2026,8 @@ app.post('/api/archive-hint', (req, res) => {
     const msg = Buffer.from(`archive-hint:${from}:${contactId}:${cid}:${seq}`, 'utf8');
     if (!verifyEd25519(signPubBuf, msg, sigBuf))
         return res.status(401).json({ error: 'Invalid signature' });
+    if (!requirePqSig(identity, 'archive-hint', msg, req.body?.sig2))
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
 
     // Only accept if it advances the sequence — prevents a stale/replayed hint
     // from clobbering a newer one.
@@ -1896,6 +2082,9 @@ app.get('/api/archive-hint/:from/:contactId', (req, res) => {
     const msg = Buffer.from(`archive-hint-read:${from}:${contactId}:${tsNum}`, 'utf8');
     if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'), msg, sigBuf))
         return res.status(401).json({ error: 'Invalid signature' });
+    // sig2 travels in a header: a 4.4 KB base64 signature does not belong in a URL.
+    if (!requirePqSig(identity, 'archive-hint-read', msg, req.get('x-xchat-sig2')))
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
 
     const hint = archiveHintMap.get(`${from}:${contactId}`);
     if (!hint) return res.status(404).json({ error: 'No hint' });
@@ -1956,6 +2145,8 @@ app.post('/api/identity/claim-name', async (req, res) => {
     const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
     if (!verifyEd25519(signPubBuf, claimMsg, xchatSigBuf))
         return res.status(401).json({ error: 'Invalid xchat signature' });
+    if (!requirePqSig(identity, 'claim-name', claimMsg, req.body?.xchatSig2))
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
 
     // 2. Verify wallet sig — proves caller controls the X1NS owner wallet
     if (!verifyEd25519(walletPubBuf, claimMsg, walletSigBuf))
@@ -1966,25 +2157,25 @@ app.post('/api/identity/claim-name', async (req, res) => {
     try { ownerAddress = await fetchX1nsOwner(normName); }
     catch (_) { ownerAddress = null; }
     if (!ownerAddress)
-        return res.status(400).json({ error: 'Domain not found on X1NS or lookup failed — make sure you own it at x1ns.xyz' });
+        return res.status(400).json({ error: 'Name not found (id.x1.xyz for .x1, x1ns.xyz for .xnt/.xen) or the lookup failed' });
 
     let ownerPubBuf;
     try { ownerPubBuf = b58decodeServer(ownerAddress); }
     catch { return res.status(500).json({ error: 'Could not decode X1NS owner address' }); }
     if (ownerPubBuf.length !== 32 || !walletPubBuf.equals(ownerPubBuf))
-        return res.status(403).json({ error: 'Wallet does not own this X1NS domain — register it at x1ns.xyz first' });
+        return res.status(403).json({ error: 'This wallet does not hold this name (for .x1: the wallet holding the id.x1.xyz name NFT)' });
 
     // All checks passed — store name → contactId (wallet never stored)
     const existing = namesMap.get(normName);
     if (existing && existing.contactId !== contactId)
-        console.log(`[X1NS] ${normName} re-claimed by new owner (prev cid:${existing.contactId.slice(0,8)}...)`);
+        console.log(`[X1NS] ${normName} re-claimed by new owner (prev cid:${lid(existing.contactId)})`);
 
     namesMap.set(normName, { contactId, claimedAt: Date.now() });
     identity.x1nsName = normName;
     identityMap.set(contactId, identity);
     saveNames();
     saveIdentities();
-    console.log(`[X1NS] Claimed: ${normName} → cid:${contactId.slice(0,8)}...`);
+    console.log(`[X1NS] Claimed: ${normName} → cid:${lid(contactId)}`);
     // Gossip to federation peers so they can resolve the name without a fan-out on every request.
     gossipNameClaim(normName, contactId).catch(() => {});
     res.json({ ok: true, name: normName });
@@ -2108,6 +2299,12 @@ app.post('/api/relay/name-sync', async (req, res) => {
         console.warn(`[X1NS] Bad relay sig from ${from_relay} for name:${name}`);
         return res.status(403).json({ error: 'Invalid relay signature' });
     }
+    // The relay signature is the ONLY authentication on a synced name, so it must be
+    // post-quantum too: a forged name-sync rebinds a .x1 name to another identity.
+    if (!await verifyPeerRelayPQ(from_relay, 'name-sync', sigInput, req.body?.relay_sig2)) {
+        console.warn(`[X1NS] Missing/bad ML-DSA relay sig from ${from_relay} for name:${name}`);
+        return res.status(403).json({ error: 'Post-quantum relay signature (relay_sig2) missing or invalid' });
+    }
 
     const normName = name.toLowerCase();
 
@@ -2117,7 +2314,7 @@ app.post('/api/relay/name-sync', async (req, res) => {
 
     namesMap.set(normName, { contactId, claimedAt: claimedAt || Date.now(), peerSource: from_relay });
     saveNames();
-    console.log(`[X1NS] Peer-synced: ${normName} → cid:${contactId.slice(0,8)}... from ${from_relay}`);
+    console.log(`[X1NS] Peer-synced: ${normName} → cid:${lid(contactId)} from ${from_relay}`);
     res.json({ ok: true });
 });
 
@@ -2128,6 +2325,10 @@ app.get('/api/x1ns/resolve/:name', async (req, res) => {
     const name = (req.params.name || '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
         return res.status(400).json({ error: 'Invalid name format' });
+    try {
+        const x1id = await fetchX1IdOwner(name);
+        if (x1id.found) return res.json({ name, address: x1id.owner, owner: x1id.owner, source: 'id.x1.xyz', mint: x1id.mint });
+    } catch { return res.status(502).json({ error: 'id.x1.xyz lookup failed' }); }
     try {
         const { body, statusCode } = await proxyFetch(`${X1NS_API}/api/resolve/${encodeURIComponent(name)}`, { timeout: 8000 });
         res.status(statusCode).set('Content-Type', 'application/json').send(body);
@@ -2140,6 +2341,16 @@ app.get('/api/x1ns/available/:name', async (req, res) => {
     const name = (req.params.name || '').toLowerCase();
     if (!/^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/.test(name))
         return res.status(400).json({ error: 'Invalid name format' });
+    // .x1 is registered at id.x1.xyz. A name it does not have is reported available THERE —
+    // not looked up on X1NS, since new .x1 names should be registered at id.x1.xyz.
+    if (X1ID_TLD_ROOTS[name.split('.').pop()]) {
+        try {
+            const x1id = await fetchX1IdOwner(name);
+            const linked = namesMap.get(name);
+            return res.json({ name, available: !x1id.found, registry: 'id.x1.xyz', registerAt: 'https://id.x1.xyz',
+                              linkedToKryptark: !!linked });
+        } catch { return res.status(502).json({ error: 'id.x1.xyz lookup failed' }); }
+    }
     try {
         const { body, statusCode } = await proxyFetch(`${X1NS_API}/api/available/${encodeURIComponent(name)}`, { timeout: 8000 });
         res.status(statusCode).set('Content-Type', 'application/json').send(body);
@@ -2182,10 +2393,16 @@ app.get('/api/identity/contact/:contactId', async (req, res) => {
         const mlDsaRelaySig = entry.mlDsaPubKey && entry.mlKemPubKey && entry.signPubKey
             ? signWithRelayKey(buildIdentityContactSigningInputV2(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain, entry.mlDsaPubKey)).toString('base64')
             : null;
+        // ML-DSA over the most complete signing input available (v2 covers the PQ key).
+        const relaySigPQ = entry.mlKemPubKey && entry.signPubKey
+            ? signWithRelayKeyPQ('identity-contact', entry.mlDsaPubKey
+                ? buildIdentityContactSigningInputV2(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain, entry.mlDsaPubKey)
+                : buildIdentityContactSigningInput(cid, entry.mlKemPubKey, entry.signPubKey, entry.relayDomain))
+            : null;
         return res.json({ contactId: cid, mlKemPubKey: entry.mlKemPubKey, signPubKey: entry.signPubKey,
                           mlDsaPubKey: entry.mlDsaPubKey || null,
                           relayDomain: entry.relayDomain || null, x1nsName: entry.x1nsName || null,
-                          relaySig, mlDsaRelaySig, relaySigner: relayIdentity.publicKey.toString('base64') });
+                          relaySig, mlDsaRelaySig, relaySigPQ, relaySigner: relayIdentity.publicKey.toString('base64') });
     }
     // Local miss — ask federation peers.
     // NOTE: keys from remote relays are NOT on-chain verified here.
@@ -2220,7 +2437,9 @@ app.post('/api/upload',
     // Enforce total in-memory cap
     let totalMB = 0;
     for (const f of fileStore.values()) totalMB += f.data.length / (1024 * 1024);
-    if (totalMB > FILE_STORE_MAX_MB) {
+    // Count the file being added too — checking only what is already stored let each
+    // request overshoot the cap by up to 50 MB.
+    if (totalMB + req.body.length / (1024 * 1024) > FILE_STORE_MAX_MB) {
         return res.status(507).json({ error: 'File store full — try again shortly' });
     }
     // Validate MIME against a safe whitelist — never trust client-supplied content-type for HTML/SVG
@@ -2228,19 +2447,23 @@ app.post('/api/upload',
     const ALLOWED_MIMES = new Set([
         'application/octet-stream','application/pdf','application/zip','application/gzip',
         'application/json','text/plain','text/csv',
-        'image/png','image/jpeg','image/gif','image/webp','image/avif','image/svg+xml',
+        // No image/svg+xml: SVG is a script-capable document format, which is exactly what
+        // this list exists to keep out.
+        'image/png','image/jpeg','image/gif','image/webp','image/avif',
         'video/mp4','video/webm','video/ogg','audio/mpeg','audio/ogg','audio/wav','audio/webm',
     ]);
     const rawMime      = req.headers['x-file-mime'] || 'application/octet-stream';
     const mime         = ALLOWED_MIMES.has(rawMime) ? rawMime : 'application/octet-stream';
     const originalName = decodeURIComponent(req.headers['x-file-name'] || 'file');
 const size         = req.body.length;
-    const fileId       = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    // 128 random bits. The ID is the only thing standing between a stranger and the file
+    // (ciphertext, but still not theirs), and Math.random is neither unpredictable nor wide.
+    const fileId       = crypto.randomBytes(16).toString('base64url');
     fileStore.set(fileId, { data: req.body, mime, originalName, expires: Date.now() + FILE_TTL_MS });
     // Strip control characters (incl. newlines) before logging — an unsanitized
     // user-supplied filename could otherwise forge adjacent log lines.
     const logSafeName = originalName.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200);
-    console.log(`[File] Stored ${fileId} ${logSafeName} (${size} bytes)`);
+    console.log(`[File] Stored ${lid(fileId)} (${size} bytes)`);
     res.json({ fileId, originalName, mimeType: mime, size, url: `/api/download/${fileId}` });
 });
 
@@ -2253,6 +2476,10 @@ function serveFile(req, res) {
     if (!f) return res.status(404).json({ error: 'File not found or expired' });
     res.setHeader('Content-Type', f.mime);
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(f.originalName || 'file')}"`);
+    // Uploaded bytes are attacker-chosen and served from the app's own origin. `attachment`
+    // already stops browsers rendering them; the sandbox makes sure nothing that slips past
+    // it (old or odd user agents) can run script with the app's origin.
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.send(f.data);
 }
@@ -2283,6 +2510,9 @@ app.post('/api/agents/register', (req, res) => {
     if (!verifyEd25519(signPubBuf, declareMsg, sigBuf)) {
         return res.status(403).json({ error: 'Invalid signature' });
     }
+    if (!requirePqSig(identity, 'agent-declare', declareMsg, req.body?.sig2)) {
+        return res.status(403).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
+    }
 
     const sanitize = s => String(s || '').replace(/[<>&"']/g, '').slice(0, 256);
     // Enforce registry size cap — reject new entries when full (updates to existing entries always allowed)
@@ -2299,7 +2529,7 @@ app.post('/api/agents/register', (req, res) => {
         updatedAt:    Date.now(),
     });
     saveAgents();
-    console.log(`[Agents] ${contactId.slice(0, 8)} declared as ${type}`);
+    console.log(`[Agents] ${lid(contactId)} declared as ${type}`);
     res.json({ ok: true, contactId });
 });
 
@@ -2312,8 +2542,12 @@ app.delete('/api/agents/register', (req, res) => {
     if (!identity) return res.status(404).json({ error: 'Unknown contactId' });
     const signPubBuf = Buffer.from(identity.signPubKey, 'base64');
     const sigBuf     = Buffer.from(sig, 'base64');
-    if (!verifyEd25519(signPubBuf, Buffer.from(`agent-undeclare:${contactId}`, 'utf8'), sigBuf)) {
+    const undeclareMsg = Buffer.from(`agent-undeclare:${contactId}`, 'utf8');
+    if (!verifyEd25519(signPubBuf, undeclareMsg, sigBuf)) {
         return res.status(403).json({ error: 'Invalid signature' });
+    }
+    if (!requirePqSig(identity, 'agent-undeclare', undeclareMsg, req.body?.sig2)) {
+        return res.status(403).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
     }
     agentMap.delete(contactId);
     saveAgents();
@@ -2430,9 +2664,12 @@ app.post('/api/agent/topup', async (req, res) => {
     let sigBuf;
     try { sigBuf = Buffer.from(sig, 'base64'); } catch { return res.status(400).json({ error: 'Invalid sig encoding' }); }
     if (sigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
-    if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'),
-                       Buffer.from(`agent-topup:${account}:${txSig}`, 'utf8'), sigBuf)) {
+    const topupMsg = Buffer.from(`agent-topup:${account}:${txSig}`, 'utf8');
+    if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'), topupMsg, sigBuf)) {
         return res.status(401).json({ error: 'Invalid signature' });
+    }
+    if (!requirePqSig(identity, 'agent-topup', topupMsg, req.body?.sig2)) {
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
     }
     if (alreadyRedeemed(txSig)) return res.status(409).json({ error: 'Transaction already redeemed' });
 
@@ -2484,9 +2721,12 @@ app.post('/api/agent/llm', express.json({ limit: '256kb' }), async (req, res) =>
     let llmSigBuf;
     try { llmSigBuf = Buffer.from(sig, 'base64'); } catch { return res.status(400).json({ error: 'Invalid sig encoding' }); }
     if (llmSigBuf.length !== 64) return res.status(400).json({ error: 'Invalid sig format' });
-    if (!verifyEd25519(Buffer.from(llmIdentity.signPubKey, 'base64'),
-                       Buffer.from(`agent-llm:${account}:${timestamp}`, 'utf8'), llmSigBuf)) {
+    const llmMsg = Buffer.from(`agent-llm:${account}:${timestamp}`, 'utf8');
+    if (!verifyEd25519(Buffer.from(llmIdentity.signPubKey, 'base64'), llmMsg, llmSigBuf)) {
         return res.status(401).json({ error: 'Invalid signature' });
+    }
+    if (!requirePqSig(llmIdentity, 'agent-llm', llmMsg, req.body?.sig2)) {
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
     }
 
     const acct = billingAccount(account);
@@ -2632,7 +2872,7 @@ app.post('/api/faucet/claim', async (req, res) => {
                 // nothing, leaving a spent fee payer stuck at zero forever.
                 const recipient = faucetIx.keys[0]?.pubkey;
                 if (!recipient) throw e;
-                console.warn('[Faucet] on-chain program failed (' + e.message + ') — direct fallback to ' + recipient.toBase58().slice(0, 8) + '...');
+                console.warn('[Faucet] on-chain program failed (' + e.message + ') — direct fallback to ' + lid(recipient.toBase58()) + '...');
                 const bal = await mainnetConn.getBalance(recipient).catch(() => 0);
                 if (bal >= FAUCET_DIRECT_FALLBACK_LAMPORTS) {
                     faucetTxSig = null;   // already funded, nothing to do
@@ -2650,7 +2890,7 @@ app.post('/api/faucet/claim', async (req, res) => {
                     tx2.sign(faucetPayerKeypair);
                     faucetTxSig = await mainnetConn.sendRawTransaction(tx2.serialize(), { preflightCommitment: 'confirmed' });
                     await mainnetConn.confirmTransaction({ signature: faucetTxSig, blockhash: bh2, lastValidBlockHeight: lvh2 }, 'confirmed');
-                    console.log('[Faucet] direct fallback funded', recipient.toBase58().slice(0, 8) + '...', faucetTxSig.slice(0, 12));
+                    console.log('[Faucet] direct fallback funded', lid(recipient.toBase58()), faucetTxSig.slice(0, 12));
                 }
             } else {
                 throw e;
@@ -2873,8 +3113,31 @@ function canonIp(ip) {
     return m ? m[1] : a;
 }
 
+/**
+ * Rate-limit key for an address: IPv4 unchanged, IPv6 collapsed to its /64.
+ *
+ * One IPv6 customer (a VPS, a home line) is normally handed a whole /64 — 2^64 addresses
+ * they can source from at will. Keyed by full address, every per-IP limit (faucet claims,
+ * WS_MAX_PER_IP, API and registration budgets) was bypassable by rotating within that
+ * prefix. Reachable today: this relay answers on its IPv6 address even though no public
+ * name points there. A /64 is the smallest unit one party can be assumed not to share.
+ */
+function ipRateKey(ip) {
+    const a = canonIp(ip);
+    if (!a.includes(':')) return a || 'unknown';             // IPv4 (incl. unwrapped v4-mapped)
+    const [head, tail = ''] = a.split('::');
+    const h = head ? head.split(':') : [];
+    const t = a.includes('::') ? (tail ? tail.split(':') : []) : [];
+    if (h.length + t.length > 8 || h.concat(t).some(g => !/^[0-9a-f]{1,4}$/.test(g))) return a;  // not IPv6 — leave as is
+    const groups = a.includes('::') ? [...h, ...Array(8 - h.length - t.length).fill('0'), ...t] : h;
+    if (groups.length !== 8) return a;
+    return groups.slice(0, 4).map(g => parseInt(g, 16).toString(16)).join(':') + '::/64';
+}
+
 let _warnedNoProxyHeader = false;
-function getClientIp(req) {
+function getClientIp(req) { return ipRateKey(clientAddress(req)); }
+
+function clientAddress(req) {
     const direct = req.socket.remoteAddress || 'unknown';
     if (!TRUSTED_PROXY_IPS.has(canonIp(direct))) return direct;
 
@@ -3287,6 +3550,75 @@ async function fetchRelayPubkey(relayDomain) {
     return finalPubkey;
 }
 
+// ── Peer relay ML-DSA keys: pinned write-once per domain ────────────────────────────────
+// No on-chain registry carries a relay PQ key yet, so first contact is TOFU — but the key
+// is only accepted if the peer's Ed25519 relay key (chain-rooted where registered) signed
+// it, and once pinned it never changes and is REQUIRED on everything from that domain.
+// Stripping relay_sig2 after the pin is therefore refused, not downgraded.
+const RELAY_PQ_PINS_FILE = join(__dirname, '..', 'data', 'relay-pq-pins.json');
+const relayPqPins = new Map();
+try {
+    for (const [d, k] of Object.entries(JSON.parse(readFileSync(RELAY_PQ_PINS_FILE, 'utf8'))))
+        if (typeof k === 'string' && Buffer.from(k, 'base64').length === MLDSA_PUBKEY_LEN_EARLY) relayPqPins.set(d, k);
+} catch { /* no pins yet */ }
+const relayPqNegative = new Map();   // domain → time we last saw it advertise no PQ key
+function relayPqBindingSigs() {
+    if (!relayPqBinding.edSig) {
+        relayPqBinding.edSig = signWithRelayKey(relayPq.bindMsg).toString('base64');
+        relayPqBinding.pqSig = signWithRelayKeyPQ('bind', relayPq.bindMsg);
+    }
+    return relayPqBinding;
+}
+function verifyRelayPq(pubB64, purpose, data, sigB64) {
+    try {
+        if (!pubB64 || typeof sigB64 !== 'string') return false;
+        const sig = Buffer.from(sigB64, 'base64');
+        if (sig.length !== 3309) return false;
+        const digest = crypto.createHash('sha256')
+            .update(Buffer.concat([Buffer.from(`${MLDSA_RELAY_DOMAIN_PREFIX}${purpose}\0`, 'utf8'), Buffer.from(data)])).digest();
+        return ml_dsa65.verify(new Uint8Array(sig), new Uint8Array(digest), new Uint8Array(Buffer.from(pubB64, 'base64')));
+    } catch { return false; }
+}
+async function fetchRelayPqPubkey(domain) {
+    if (relayPqPins.has(domain)) return relayPqPins.get(domain);
+    const neg = relayPqNegative.get(domain);
+    if (neg && Date.now() - neg < 10 * 60 * 1000) return null;
+    const edPub = await fetchRelayPubkey(domain);
+    const url = `https://${domain}/api/relay/info`;
+    if (isPrivateUrl(url)) return null;
+    const { body } = await proxyFetch(url, { timeout: 6000, rejectUnauthorized: false });
+    const info = JSON.parse(body.toString('utf8'));
+    if (!info.mlDsaPubKey) { relayPqNegative.set(domain, Date.now()); return null; }
+    const pub = Buffer.from(info.mlDsaPubKey, 'base64');
+    if (pub.length !== MLDSA_PUBKEY_LEN_EARLY) throw new Error(`${domain}: malformed relay mlDsaPubKey`);
+    const bindMsg = Buffer.from(`relay-mldsa-bind-v1:${edPub.toString('base64')}:`
+        + crypto.createHash('sha256').update(pub).digest('hex'), 'utf8');
+    if (!info.mlDsaBind?.edSig || !verifyEd25519(edPub, bindMsg, Buffer.from(info.mlDsaBind.edSig, 'base64')))
+        throw new Error(`${domain}: relay ML-DSA key is not signed by its Ed25519 relay key`);
+    if (!verifyRelayPq(info.mlDsaPubKey, 'bind', bindMsg, info.mlDsaBind.pqSig))
+        throw new Error(`${domain}: relay ML-DSA key failed its possession proof`);
+    relayPqPins.set(domain, info.mlDsaPubKey);
+    try { await atomicWrite(RELAY_PQ_PINS_FILE, JSON.stringify(Object.fromEntries(relayPqPins), null, 2)); }
+    catch (e) { console.warn('[Federation] Could not persist relay PQ pin:', e.message); }
+    console.log(`[Federation] Pinned ML-DSA relay key for ${domain}`);
+    return info.mlDsaPubKey;
+}
+/**
+ * Post-quantum half of a peer-relay signature check. True when the peer has no PQ key
+ * (and never advertised one — TOFU during rollout); otherwise the ML-DSA signature is
+ * required. A peer whose key is pinned can never be walked back to Ed25519-only, and a
+ * fetch failure for an UNPINNED peer is treated as "no key" only if it never had one.
+ */
+async function verifyPeerRelayPQ(domain, purpose, data, sig2) {
+    let key = relayPqPins.get(domain) || null;
+    if (!key) {
+        try { key = await fetchRelayPqPubkey(domain); }
+        catch (e) { console.warn(`[Federation] Relay PQ key for ${domain}: ${e.message}`); return false; }
+    }
+    if (!key) return true;
+    return verifyRelayPq(key, purpose, data, sig2);
+}
+
 // Forward a pq_message blob to a remote relay.
 // targetDomain: relay domain (e.g. "relay.vero.x1")
 // payload: full message object (same shape as /api/relay body, without 'to')
@@ -3371,6 +3703,7 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
     const senderPubkey = relayIdentity.publicKey;      // 32 raw bytes
     const signingInput = buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, timestamp);
     const sig = signWithRelayKey(signingInput);
+    const sigPq = signWithRelayKeyPQ('inbound', signingInput);
 
     // 3. POST to target relay's /api/relay/inbound.
     // Retry once on 403 (stale nonce): evict cache, fetch fresh, rebuild envelope.
@@ -3385,11 +3718,13 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
                 nonce = await getOrFetchNonce(targetDomain);
                 // Rebuild signing envelope with the new nonce + refreshed timestamp
                 const ts2 = Math.floor(Date.now() / 1000);
-                const sig2 = signWithRelayKey(buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2));
+                const retryInput = buildRelaySigningInput(nonce, blobHash, senderPubkey, to, hop, ts2);
+                const sig2 = signWithRelayKey(retryInput);
                 var retryBody = JSON.stringify({
                     from_relay: RELAY_DOMAIN, nonce: nonce.toString('base64'),
                     sender_pubkey: senderPubkey.toString('base64'),
                     to, blob, hop, timestamp: ts2, relay_sig: sig2.toString('base64'),
+                    relay_sig2: signWithRelayKeyPQ('inbound', retryInput),
                 });
             } catch (e) {
                 console.warn(`[Federation] Retry nonce fetch failed for ${targetDomain}:`, e.message);
@@ -3403,6 +3738,7 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
             sender_pubkey: senderPubkey.toString('base64'),
             to, blob, hop, timestamp,
             relay_sig:     sig.toString('base64'),
+            relay_sig2:    sigPq,
         }) : retryBody;
 
         try {
@@ -3412,7 +3748,7 @@ async function forwardToRemoteRelay(targetDomain, to, payload, hop = 1) {
                 rejectUnauthorized: false,
             });
             if (statusCode === 200 || statusCode === 201) {
-                console.log(`[Federation] Forwarded to ${targetDomain} → cid:${to.slice(0,8)}...${attempt ? ' (retry)' : ''}`);
+                console.log(`[Federation] Forwarded to ${targetDomain} → cid:${lid(to)}${attempt ? ' (retry)' : ''}`);
                 return true;
             }
             if (statusCode === 403 && attempt === 0) {
@@ -3449,7 +3785,7 @@ async function routeEnvelope(to, payload, _toRelayHint) {
         ws.send(wire);
         messagesRelayed++;
         bytesRelayed += wire.length;
-        console.log(`[Relay] ${payload.type} \u2192 ${to.slice(0, 8)}...`);
+        console.log(`[Relay] ${payload.type} \u2192 ${lid(to)}`);
         return { ok: true, delivered: true };
     }
 
@@ -3465,16 +3801,16 @@ async function routeEnvelope(to, payload, _toRelayHint) {
 
         // If homeRelay points here but recipient isn't connected, the stored relayDomain
         // may be stale — do a fresh federation lookup before queuing.
-        if ((!homeRelay || homeRelay === RELAY_DOMAIN) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
+        if ((!homeRelay || isSelfRelay(homeRelay)) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
             const remote = await federationKeyLookup(to);
-            if (remote?.relayDomain && remote.relayDomain !== RELAY_DOMAIN) {
-                console.log(`[Federation] Routing correction: ${to.slice(0, 8)}... is on ${remote.relayDomain}`);
+            if (remote?.relayDomain && !isSelfRelay(remote.relayDomain)) {
+                console.log(`[Federation] Routing correction: ${lid(to)} is on ${remote.relayDomain}`);
                 homeRelay = remote.relayDomain;
                 if (identity) identity.relayDomain = remote.relayDomain;
             }
         }
 
-        if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
+        if (homeRelay && !isSelfRelay(homeRelay) && RELAY_DOMAIN) {
             const forwarded = await forwardToRemoteRelay(homeRelay, to, payload, 1);
             if (forwarded) return { ok: true, delivered: true, forwarded: true };
             console.warn(`[Federation] Forward to ${homeRelay} failed${payload.type === 'pq_message' ? ', queuing locally' : ''}`);
@@ -3487,7 +3823,7 @@ async function routeEnvelope(to, payload, _toRelayHint) {
 
         const didQueue = tryEnqueue(to, payload, 'Queue');
         if (didQueue) {
-            console.log(`[Queue] queued for cid:${to.slice(0, 8)}... (${msgQueueByContact.get(to).length} pending)`);
+            console.log(`[Queue] queued for cid:${lid(to)} (${msgQueueByContact.get(to).length} pending)`);
         }
         messagesRelayed++;
         bytesRelayed += JSON.stringify(payload).length;
@@ -3496,7 +3832,7 @@ async function routeEnvelope(to, payload, _toRelayHint) {
         return { ok: true, delivered: false, queued: didQueue };
     }
 
-    console.log(`[Relay] ${payload.type} \u2192 ${to.slice(0, 8)}... (offline, not queued)`);
+    console.log(`[Relay] ${payload.type} \u2192 ${lid(to)} (offline, not queued)`);
     return { ok: true, delivered: false, queued: false };
 }
 
@@ -3583,7 +3919,7 @@ app.post('/api/relay/batch', async (req, res) => {
             const r = await routeEnvelope(to, payload, hint);
             return { to, ...r };
         } catch (err) {
-            console.warn(`[Batch] envelope to ${to.slice(0, 8)}... failed:`, err.message);
+            console.warn(`[Batch] envelope to ${lid(to)} failed:`, err.message);
             return { to, ok: false, error: 'Internal routing error' };
         }
     }));
@@ -3747,7 +4083,10 @@ async function fetchFromPeerOrIpfs(cidPath) {
         } catch (e) { errors.push(`${domain}: ${e.message}`); }
     }
 
-    // IPFS gateway fallback
+    // This relay's own IPFS node, then the shared gateway (vault.x1.xyz). Local first:
+    // anything uploaded or pinned here must stay readable when vault is down.
+    const local = await localIpfsCat(safePath, 50 * 1024 * 1024);
+    if (local) return local;
     const ipfsUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(safePath)}`;
     try {
         const { body, statusCode } = await proxyFetch(ipfsUrl, { method: 'POST', timeout: 20000 });
@@ -3893,7 +4232,7 @@ async function prefetchSite(cid, manifestHash, sigPubkeyB64) {
 // Broadcast a site-announce (or replicated-notice) to all live peers.
 // Signs the envelope with this relay's Ed25519 keypair.
 // Fire-and-forget for individual peer sends — failures are soft.
-async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, announceSig, announceTimestamp, replicated, hop, excludeDomain }) {
+async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, announceSig, announceSig2 = null, announceTimestamp, replicated, hop, excludeDomain }) {
     if (!RELAY_DOMAIN) return; // federation disabled — no domain set
     if (hop >= GOSSIP_MAX_HOPS) return;
 
@@ -3910,8 +4249,10 @@ async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, anno
         return;
     }
     const relaySig = signWithRelayKey(sigInput).toString('base64');
+    const relaySig2 = signWithRelayKeyPQ('announce', sigInput);
 
     const bodyStr = JSON.stringify({
+        relaySig2,
         domain:       domain || null,
         cid,
         manifestHash,
@@ -3922,6 +4263,7 @@ async function broadcastAnnounce({ domain, cid, manifestHash, sigPubkeyB64, anno
         // relay-forwarded announces. `timestamp` itself still refreshes every hop (used
         // only for the anti-replay freshness window and relaySig, a separate signature).
         announceSig:       announceSig || null,
+        announceSig2:      announceSig2 || null,
         announceTimestamp: announceTimestamp ?? null,
         timestamp,
         fromRelay:    RELAY_DOMAIN,
@@ -4124,14 +4466,14 @@ setInterval(async () => {
         if (wsClientsByContact.has(contactId)) continue; // user is online locally — flushQueue handles it
         const identity = identityMap.get(contactId) || remoteKeyCache.get(contactId);
         let homeRelay = identity?.relayDomain;
-        if (!homeRelay || homeRelay === RELAY_DOMAIN) {
+        if (!homeRelay || isSelfRelay(homeRelay)) {
             // Unknown homeRelay — try federation lookup to find where this contact lives.
             // This handles remote users who accumulated messages while remoteKeyCache was empty
             // (e.g. after a server restart before any inbound messages repopulate the cache).
             const remote = await federationKeyLookup(contactId).catch(() => null);
             homeRelay = remote?.relayDomain;
         }
-        if (!homeRelay || homeRelay === RELAY_DOMAIN) continue; // local user or unknown, skip
+        if (!homeRelay || isSelfRelay(homeRelay)) continue; // local user or unknown, skip
         // Attempt to forward all queued messages for this contact
         const toForward = [...queue];
         let forwarded = 0;
@@ -4146,7 +4488,7 @@ setInterval(async () => {
             queue.splice(0, forwarded);
             setQueue(contactId, queue);   // also drops the entry when it empties
             saveQueues();
-            console.log(`[Federation] Retry flushed ${forwarded} queued msg(s) for ${contactId.slice(0,8)}... → ${homeRelay}`);
+            console.log(`[Federation] Retry flushed ${forwarded} queued msg(s) for ${lid(contactId)} → ${homeRelay}`);
         }
     }
 }, 60_000);
@@ -4247,9 +4589,13 @@ async function fetchManifestForCid(cid) {
     }
 
     // Fetch from IPFS gateway
-    const manifestUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}/manifest.json`;
-    const { body, statusCode } = await proxyFetch(manifestUrl, { method: 'POST', timeout: 12000, maxBytes: 1024 * 1024 });
-    if (statusCode !== 200) throw new Error(`Manifest fetch returned ${statusCode}`);
+    let body = await localIpfsCat(`${cid}/manifest.json`, 1024 * 1024);
+    if (!body) {
+        const manifestUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}/manifest.json`;
+        const r = await proxyFetch(manifestUrl, { method: 'POST', timeout: 12000, maxBytes: 1024 * 1024 });
+        if (r.statusCode !== 200) throw new Error(`Manifest fetch returned ${r.statusCode}`);
+        body = r.body;
+    }
     const manifest = JSON.parse(body.toString('utf8'));
     const hash     = crypto.createHash('sha256').update(body).digest('hex');
     const result   = { manifest, hash };
@@ -4332,10 +4678,14 @@ app.get('/api/content/:cid/*', async (req, res) => {
 
         // Fetch the file — cap at 50 MB to prevent OOM from oversized IPFS blobs
         const CDN_MAX_FILE_BYTES = 50 * 1024 * 1024;
-        const fileUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
-        const { body: fileData, statusCode: fileSC } = await proxyFetch(fileUrl, { method: 'POST', timeout: 20000, maxBytes: CDN_MAX_FILE_BYTES });
-        if (fileSC !== 200) {
-            return res.status(502).json({ error: `IPFS gateway returned ${fileSC}` });
+        let fileData = await localIpfsCat(`${cid}/${filepath}`, CDN_MAX_FILE_BYTES);
+        if (!fileData) {
+            const fileUrl = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
+            const r = await proxyFetch(fileUrl, { method: 'POST', timeout: 20000, maxBytes: CDN_MAX_FILE_BYTES });
+            if (r.statusCode !== 200) {
+                return res.status(502).json({ error: `IPFS gateway returned ${r.statusCode}` });
+            }
+            fileData = r.body;
         }
 
         // Verify SHA-256 if we have an expected hash
@@ -4398,8 +4748,11 @@ app.get('/api/content/:cid/*', async (req, res) => {
 app.post('/api/relay/site-announce', async (req, res) => {
     if (!announceRateLimit(getClientIp(req))) return res.status(429).json({ error: `Announce rate limit exceeded (max ${MAX_ANNOUNCE_PER_MIN}/min per IP)` });
 
-    const { domain, cid, manifestHash, sigPubkey, announceSig, timestamp, announceTimestamp,
+    const { domain, cid, manifestHash, sigPubkey, announceSig, announceSig2, timestamp, announceTimestamp,
             fromRelay, senderPubkey, relaySig, replicated, hop = 0 } = req.body || {};
+    if (announceSig2 !== undefined && announceSig2 !== null && typeof announceSig2 !== 'string')
+        return res.status(400).json({ error: 'Invalid announceSig2' });
+    let siteOwnerPqKey = null;
 
     // ── Required field validation ─────────────────────────────────────────────
     if (!cid || !manifestHash || timestamp === undefined) {
@@ -4487,6 +4840,16 @@ app.post('/api/relay/site-announce', async (req, res) => {
             if (!pubBuf.equals(ownerPub))
                 return res.status(403).json({ error: 'Domain is claimed by a different identity' });
         }
+        // Step 4 — post-quantum. If the claiming identity has an ML-DSA key (locally, or
+        // committed on chain), the announce must also carry its ML-DSA signature. Otherwise
+        // anyone who recovers the owner's Ed25519 scalar could repoint the domain.
+        try {
+            siteOwnerPqKey = await requiredPqKeyFor(claim.contactId);
+        } catch (e) {
+            return res.status(503).json({ error: `Cannot establish the domain owner's post-quantum key: ${e.message}` });
+        }
+        if (siteOwnerPqKey && !verifyMlDsa(siteOwnerPqKey, `${MLDSA_REQ_DOMAIN_PREFIX}site-announce\0`, announceMsg, announceSig2))
+            return res.status(401).json({ error: 'Post-quantum announce signature (announceSig2) missing or invalid' });
     }
 
     // ── Announce deduplication ────────────────────────────────────────────────
@@ -4549,6 +4912,10 @@ app.post('/api/relay/site-announce', async (req, res) => {
             console.warn(`[Gossip] Bad announce sig from ${fromRelay} (cid:${cid.slice(0,12)}...)`);
             return res.status(403).json({ error: 'Invalid relay signature' });
         }
+        if (!await verifyPeerRelayPQ(fromRelay, 'announce', sigInput, req.body?.relaySig2)) {
+            console.warn(`[Gossip] Missing/bad ML-DSA announce sig from ${fromRelay}`);
+            return res.status(403).json({ error: 'Post-quantum relay signature (relaySig2) missing or invalid' });
+        }
 
         // Replicated-notice: peer finished prefetching — update our replication count
         if (replicated) {
@@ -4566,7 +4933,7 @@ app.post('/api/relay/site-announce', async (req, res) => {
         const normKey = domain.toLowerCase();
         if (siteMap.size >= MAX_SITES && !siteMap.has(normKey))
             return res.status(507).json({ error: 'Site registry full — cannot register new domain' });
-        siteMap.set(normKey, { cid, sigPubkey: sigPubkey || null });
+        siteMap.set(normKey, { cid, sigPubkey: sigPubkey || null, mlDsaPubKey: siteOwnerPqKey || null });
         saveSites();
     }
 
@@ -4575,7 +4942,8 @@ app.post('/api/relay/site-announce', async (req, res) => {
 
     setImmediate(() => broadcastAnnounce({
         domain: domain || null, cid, manifestHash, sigPubkeyB64: sigPubkey || null,
-        announceSig: announceSig || null, announceTimestamp: domain ? effectiveAnnounceTs : null,
+        announceSig: announceSig || null, announceSig2: announceSig2 || null,
+        announceTimestamp: domain ? effectiveAnnounceTs : null,
         replicated: false, hop,
         excludeDomain: fromRelay || null, // don't echo back to sender
     }));
@@ -4641,7 +5009,7 @@ async function resolveDomainViaDns(domain) {
     if (/\.(x1|xnt|xen)$/i.test(domain)) {
         const site = siteMap.get(domain.toLowerCase());
         if (site) {
-            const result = { cid: site.cid, pubkey: site.sigPubkey, expiresAt: Date.now() + 5 * 60 * 1000 };
+            const result = { cid: site.cid, pubkey: site.sigPubkey, mlDsaPubKey: site.mlDsaPubKey || null, expiresAt: Date.now() + 5 * 60 * 1000 };
             dnsCache.set(domain, result);
             return result;
         }
@@ -4684,11 +5052,47 @@ async function resolveDomainViaDns(domain) {
 }
 
 /**
+ * Post-quantum check for sites whose key is a bare Ed25519 key (DNS TXT, xchat-publish
+ * keypairs) rather than a Kryptark identity — see tools/site-pq/site-publisher-pq.mjs for the
+ * commitment scheme and verifier rules. Call AFTER verifyManifestSig has verified Ed25519
+ * against the authoritative key. Identity publishers already get their ML-DSA key from
+ * siteMap; for them the publisher commitment simply doesn't exist and this is a cached no-op.
+ * Throws { code: 'rpc' } when the chain can't be read (refuse, never assume "no commitment")
+ * and { code: 'pq' } on a missing / mismatched / invalid ML-DSA signature.
+ */
+const publisherPqCache = new Map();   // edPubB64 -> { c, at }
+const PUBLISHER_PQ_TTL_MS = 10 * 60 * 1000;
+async function enforcePublisherPq(manifest, edPubB64) {
+    const edPub = Buffer.from(edPubB64, 'base64');
+    if (edPub.length !== 32) return { pq: false };
+    let entry = publisherPqCache.get(edPubB64);
+    if (!entry || Date.now() - entry.at > PUBLISHER_PQ_TTL_MS) {
+        let c;
+        try {
+            c = await lookupPublisherPqCommitment(new Uint8Array(edPub), async (method, params) => {
+                const { statusCode, body } = await internalRpc({ jsonrpc: '2.0', id: 1, method, params });
+                if (statusCode !== 200) throw new Error(`RPC ${statusCode}`);
+                const j = JSON.parse(body.toString('utf8'));
+                if (j.error) throw new Error(j.error.message || 'RPC error');
+                return j.result;
+            });
+        } catch (e) {
+            throw Object.assign(new Error('Could not read the publisher\'s post-quantum commitment: ' + e.message), { code: 'rpc' });
+        }
+        entry = { c, at: Date.now() };
+        if (publisherPqCache.size > 5000) publisherPqCache.delete(publisherPqCache.keys().next().value);
+        publisherPqCache.set(edPubB64, entry);
+    }
+    try { return verifyManifestPq(manifest, entry.c); }
+    catch (e) { throw Object.assign(e, { code: 'pq' }); }
+}
+
+/**
  * Verify a manifest's Ed25519 signature server-side.
  * Returns { verified: true } or { unsigned: true }.
  * Throws on invalid signature.
  */
-function verifyManifestSig(manifest, sigPubkeyB64) {
+function verifyManifestSig(manifest, sigPubkeyB64, mlDsaPubKeyB64 = null) {
     // THE AUTHORITATIVE KEY WINS. This used to read
     //     const pubB64 = manifest.sig_pubkey || sigPubkeyB64;
     // which preferred the manifest's OWN self-declared key over the one bound to the
@@ -4726,7 +5130,12 @@ function verifyManifestSig(manifest, sigPubkeyB64) {
     if (!verifyEd25519(pubBuf, canonical, sigBuf)) {
         throw new Error('Manifest Ed25519 signature is invalid — content may have been tampered with');
     }
-    return { verified: true };
+    // The owner has an ML-DSA key: the manifest must carry its signature too. Ed25519 alone
+    // proves nothing against an adversary who can recover the scalar from the public key.
+    if (mlDsaPubKeyB64 && !verifyMlDsa(mlDsaPubKeyB64, `${MLDSA_REQ_DOMAIN_PREFIX}site-manifest\0`, manifestPqCanonical(manifest), manifest.ml_dsa_sig)) {
+        throw new Error('Manifest post-quantum signature (ml_dsa_sig) is missing or invalid — the domain owner has an ML-DSA key');
+    }
+    return { verified: true, pq: !!mlDsaPubKeyB64 };
 }
 
 // ── /x1dns/:domain — serve index.html via DNS → IPFS → Ed25519 pipeline ────
@@ -4748,7 +5157,7 @@ app.get('/x1dns/:domain', async (req, res) => {
             </body></html>`);
     }
 
-    const { cid, pubkey } = dnsRecord;
+    const { cid, pubkey, mlDsaPubKey: siteMlDsaPubKey } = dnsRecord;
 
     let manifest;
     try {
@@ -4766,10 +5175,11 @@ app.get('/x1dns/:domain', async (req, res) => {
     // Verify signature — reject if sig present but invalid; warn if unsigned
     let sigStatus = 'unsigned';
     try {
-        const result = verifyManifestSig(manifest, pubkey);
+        const result = verifyManifestSig(manifest, pubkey, siteMlDsaPubKey || null);
         sigStatus = result.verified ? 'verified' : 'unsigned';
+        if (result.verified && !siteMlDsaPubKey) await enforcePublisherPq(manifest, pubkey);
     } catch (e) {
-        return res.status(403).send(`
+        return res.status(e.code === 'rpc' ? 503 : 403).send(`
             <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
             <h2 style="color:#ff4444">Signature Invalid</h2>
             <p style="color:#aaa">${escapeHtmlAttr(e.message)}</p>
@@ -4886,7 +5296,7 @@ app.get('/x1dns/:domain/*', async (req, res) => {
         return res.status(404).send('DNS resolution failed');
     }
 
-    const { cid, pubkey } = dnsRecord;
+    const { cid, pubkey, mlDsaPubKey: siteMlDsaPubKey } = dnsRecord;
 
     // Check local CDN cache first (populated by gossip prefetch)
     const canonHash  = readCanonicalHash(cid);
@@ -4924,6 +5334,15 @@ app.get('/x1dns/:domain/*', async (req, res) => {
     // covered; unsigned sites are unchanged, because they promise nothing.
     if (pubkey && (!manifest || !manifest.files?.[filepath])) {
         return res.status(502).send('Refusing to serve an unverifiable file from a signed site');
+    }
+    // The file hash below is only as good as the manifest it came from — verify the
+    // manifest's signatures here too (this route used to trust the hash list unsigned).
+    if (pubkey) {
+        try {
+            const r = verifyManifestSig(manifest, pubkey, siteMlDsaPubKey || null);
+            if (r.verified && !siteMlDsaPubKey) await enforcePublisherPq(manifest, pubkey);
+        }
+        catch (e) { return res.status(e.code === 'rpc' ? 503 : 403).send('Manifest signature invalid: ' + escapeHtmlAttr(e.message)); }
     }
 
     // Fetch file from IPFS
@@ -4985,6 +5404,8 @@ app.get('/api/relay/info', (req, res) => {
     res.json({
         domain:                 relayIdentity.domain || null,
         publicKey:              relayIdentity.publicKey.toString('base64'),
+        mlDsaPubKey:            relayPq.pubB64,
+        mlDsaBind:              relayPqBindingSigs(),
         version:                1,
         xchat:                  'xCFP/1.0',
         cdn:                    true,
@@ -4998,7 +5419,9 @@ app.get('/api/relay/info', (req, res) => {
         cacheHitRate:           totalRequests > 0 ? Math.round(cacheHits / totalRequests * 1000) / 1000 : null,
         gossipAnnouncementsSeen,
         faucetPayer: faucetPayerKeypair ? faucetPayerKeypair.publicKey.toBase58() : null,
-        ipfsGateway: IPFS_GATEWAY_CDN,
+        // With a local node, advertise OURSELVES (POST /ipfs/api/v0/cat below) so clients read
+        // relay-stored content first and don't depend on vault.x1.xyz being up.
+        ipfsGateway: (IPFS_API_URL && PUBLIC_URL) ? PUBLIC_URL : IPFS_GATEWAY_CDN,
     });
 });
 
@@ -5006,16 +5429,139 @@ app.get('/api/relay/info', (req, res) => {
 // relay's local IPFS daemon. No auth required — CIDs are public/content-addressed by
 // design, and pinning someone else's CID costs only disk, not trust. No-op (but still
 // 200) if this relay doesn't run a local daemon (IPFS_API_URL unset).
-app.post('/api/pin', (req, res) => {
+// POST /ipfs/api/v0/cat?arg=<cid[/path]> — read-only gateway onto this relay's OWN node, in
+// the same Kubo-RPC shape clients already use for vault.x1.xyz, so the relay can simply be
+// listed first. Offline-only (see localIpfsCat): serves what is stored here, fetches nothing.
+// Content is ciphertext or a signed site; it is served as an inert download, never rendered.
+app.post('/ipfs/api/v0/cat', async (req, res) => {
     if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
+    const data = await localIpfsCat(String(req.query.arg || ''), 50 * 1024 * 1024);
+    if (!data) return res.status(404).json({ Message: 'not stored on this relay', Code: 0, Type: 'error' });
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(data);
+});
+
+// ─── IPFS storage budget ──────────────────────────────────────────────────────
+// /api/ipfs-add and /api/pin are unauthenticated by design (uploads are E2E ciphertext and
+// the uploader's identity is deliberately not linked to them). But pinned content is never
+// garbage-collected and Kubo's StorageMax is only a GC trigger, not a ceiling — so without
+// a budget anyone could grow this relay's disk without bound and host arbitrary content
+// under the operator's IP. Three limits, none of which a normal client comes near:
+//   - per-IP daily byte budget (adds and pins combined),
+//   - pins only of content whose cumulative size is known and small (files/stat first),
+//   - a hard repo ceiling above which nothing new is accepted.
+const IPFS_DAILY_BYTES_PER_IP = parseInt(process.env.IPFS_DAILY_BYTES_PER_IP || String(300 * 1024 * 1024), 10);
+const IPFS_MAX_PIN_BYTES      = parseInt(process.env.IPFS_MAX_PIN_BYTES      || String(64 * 1024 * 1024), 10);
+const IPFS_REPO_MAX_BYTES     = parseInt(process.env.IPFS_REPO_MAX_BYTES     || String(50 * 1024 * 1024 * 1024), 10);
+const ipfsByteBudget = new Map(); // ip → { day, bytes }
+function ipfsBudgetTake(ip, bytes) {
+    const day = new Date().toISOString().slice(0, 10);
+    let e = ipfsByteBudget.get(ip);
+    if (!e || e.day !== day) { e = { day, bytes: 0 }; ipfsByteBudget.set(ip, e); }
+    if (e.bytes + bytes > IPFS_DAILY_BYTES_PER_IP) return false;
+    e.bytes += bytes; return true;
+}
+setInterval(() => {
+    const day = new Date().toISOString().slice(0, 10);
+    for (const [ip, e] of ipfsByteBudget) if (e.day !== day) ipfsByteBudget.delete(ip);
+}, 60 * 60 * 1000).unref();
+// ── Pin leases: the relay is a CACHE, not an archive ──
+// Everything this relay pins for clients expires after IPFS_PIN_TTL_DAYS and is then
+// unpinned and garbage-collected. Holding users' ciphertext indefinitely makes the operator
+// a long-term custodian a subpoena can be served on; a bounded window keeps the relay useful
+// (recipients fetch attachments, new devices restore recent archives) without that.
+// Only CID → expiry is stored: no IP, no identity.
+// Only content this relay pinned ITSELF gets a lease. The node is shared with other
+// software whose pins must never be touched — so a CID that was already pinned when a client
+// asked is left alone, otherwise uploading a copy of someone else's file would make this
+// relay unpin it later.
+const IPFS_PIN_TTL_MS = parseFloat(process.env.IPFS_PIN_TTL_DAYS || '30') * 86_400_000;
+const PIN_LEASES_FILE = join(__dirname, '..', 'data', 'relay-pins.json');
+const pinLeases = new Map(); // cid → expiresAt (ms)
+try {
+    for (const [cid, exp] of Object.entries(JSON.parse(readFileSync(PIN_LEASES_FILE, 'utf8')))) {
+        if (typeof exp === 'number') pinLeases.set(cid, exp);
+    }
+} catch { /* no leases yet */ }
+let _leaseSaveTimer = null;
+function savePinLeases() {
+    if (_leaseSaveTimer) return;
+    _leaseSaveTimer = setTimeout(() => {
+        _leaseSaveTimer = null;
+        atomicWrite(PIN_LEASES_FILE, JSON.stringify(Object.fromEntries(pinLeases))).catch(() => {});
+    }, 2000);
+}
+async function ipfsIsPinned(cid) {
+    const { statusCode, body } = await ipfsDaemonPost(
+        `${IPFS_API_URL}/api/v0/pin/ls?arg=${encodeURIComponent(cid)}&type=recursive`, { timeout: 10000 });
+    if (statusCode === 200) return true;
+    if (/not pinned/i.test(body.toString())) return false;
+    throw new Error('pin/ls failed');
+}
+/** Pin `cid` under a lease, unless it is already pinned by something else. */
+async function leasePin(cid) {
+    if (pinLeases.has(cid)) {                       // ours already — extend
+        pinLeases.set(cid, Date.now() + IPFS_PIN_TTL_MS); savePinLeases(); return;
+    }
+    if (await ipfsIsPinned(cid)) return;            // someone else's pin — never touch it
+    const { statusCode } = await ipfsDaemonPost(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`, { timeout: 120000 });
+    if (statusCode !== 200) return;
+    pinLeases.set(cid, Date.now() + IPFS_PIN_TTL_MS); savePinLeases();
+}
+async function expirePinLeases() {
+    if (!IPFS_API_URL) return;
+    const now = Date.now(); let removed = 0;
+    for (const [cid, exp] of pinLeases) {
+        if (exp > now) continue;
+        try {
+            const { statusCode, body } = await ipfsDaemonPost(`${IPFS_API_URL}/api/v0/pin/rm?arg=${encodeURIComponent(cid)}`, { timeout: 30000 });
+            if (statusCode !== 200 && !/not pinned/i.test(body.toString())) continue; // retry next sweep
+            pinLeases.delete(cid); removed++;
+        } catch { /* daemon busy — retry next sweep */ }
+    }
+    if (!removed) return;
+    savePinLeases();
+    // Unpinning alone leaves the blocks on disk; GC is what actually deletes them.
+    try { await ipfsDaemonPost(`${IPFS_API_URL}/api/v0/repo/gc?quiet=true`, { timeout: 30 * 60_000, maxBytes: 64 * 1024 * 1024 }); } catch {}
+    _repoSizeCache.at = 0;
+    console.log(`[IPFS] ${removed} expired relay pin(s) removed and garbage-collected`);
+}
+setTimeout(() => expirePinLeases().catch(() => {}), 60_000).unref();
+setInterval(() => expirePinLeases().catch(() => {}), 60 * 60_000).unref();
+
+let _repoSizeCache = { at: 0, bytes: 0 };
+async function ipfsRepoFull() {
+    if (Date.now() - _repoSizeCache.at > 60_000) {
+        try {
+            const { body } = await ipfsDaemonPost(`${IPFS_API_URL}/api/v0/repo/stat?size-only=true`, { timeout: 5000 });
+            _repoSizeCache = { at: Date.now(), bytes: Number(JSON.parse(body.toString()).RepoSize) || 0 };
+        } catch { return true; } // can't tell → don't grow it
+    }
+    return _repoSizeCache.bytes >= IPFS_REPO_MAX_BYTES;
+}
+
+app.post('/api/pin', (req, res) => {
+    const ip = getClientIp(req);
+    if (!apiRateLimit(ip)) return res.status(429).json({ error: 'Rate limit exceeded' });
     const { cid } = req.body || {};
     if (!cid || typeof cid !== 'string' || !/^[a-zA-Z0-9]{46,62}$/.test(cid)) {
         return res.status(400).json({ error: 'Invalid CID' });
     }
     if (!IPFS_API_URL) return res.json({ ok: true, pinned: false, reason: 'no local IPFS daemon' });
-    ipfsDaemonPost(`${IPFS_API_URL}/api/v0/pin/add?arg=${encodeURIComponent(cid)}`)
-        .catch(() => {}); // fire-and-forget — pin failure is non-fatal
-    res.json({ ok: true, pinned: true });
+    res.json({ ok: true, pinned: 'pending' });
+    // Background — clients fire-and-forget this. Size it BEFORE pinning: a CID names
+    // arbitrary content anywhere on IPFS, and pin/add would fetch all of it.
+    (async () => {
+        if (await ipfsRepoFull()) return;
+        const { statusCode, body } = await ipfsDaemonPost(
+            `${IPFS_API_URL}/api/v0/files/stat?arg=${encodeURIComponent('/ipfs/' + cid)}&size=true`, { timeout: 20000 });
+        if (statusCode !== 200) return;
+        const size = Number(JSON.parse(body.toString()).CumulativeSize);
+        if (!Number.isFinite(size) || size > IPFS_MAX_PIN_BYTES || !ipfsBudgetTake(ip, size)) return;
+        await leasePin(cid);
+    })().catch(() => {}); // pin failure is non-fatal by design
 });
 
 // POST /api/ipfs-add — relay-proxied IPFS upload (IP-privacy).
@@ -5033,17 +5579,33 @@ app.post('/api/ipfs-add',
     express.raw({ type: '*/*', limit: '60mb' }),
     async (req, res) => {
     if (!IPFS_API_URL) return res.status(503).json({ error: 'no local IPFS daemon' });
+    // 503, not 4xx: every caller treats a non-OK answer as "fall back to the direct
+    // vault.x1.xyz upload", which is exactly right when this relay won't take more.
+    if (await ipfsRepoFull()) return res.status(503).json({ error: 'relay IPFS storage full' });
+    if (!ipfsBudgetTake(getClientIp(req), req.body?.length || 0)) {
+        return res.status(503).json({ error: 'daily relay upload budget used — falling back' });
+    }
     const ct = req.headers['content-type'] || '';
     if (!/^multipart\/form-data/i.test(ct)) return res.status(400).json({ error: 'expected multipart/form-data' });
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: 'empty body' });
+    const wantPin = req.query.pin !== 'false';
     const q = new URLSearchParams();
-    q.set('pin', req.query.pin === 'false' ? 'false' : 'true');
+    // Added unpinned, then pinned under a lease (see leasePin) — never a permanent pin.
+    q.set('pin', 'false');
     if (req.query['wrap-with-directory'] === 'true') q.set('wrap-with-directory', 'true');
     try {
         const { statusCode, body } = await ipfsDaemonPost(
             `${IPFS_API_URL}/api/v0/add?${q.toString()}`,
             { body: req.body, headers: { 'Content-Type': ct }, timeout: 120000 }
         );
+        if (statusCode === 200 && wantPin) {
+            // Pin the root: the wrapping directory, or each top-level file without wrapping.
+            const entries = body.toString().trim().split('\n').filter(Boolean)
+                .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((e) => e?.Hash);
+            const roots = req.query['wrap-with-directory'] === 'true'
+                ? entries.filter((e) => e.Name === '') : entries.filter((e) => !String(e.Name || '').includes('/'));
+            for (const e of roots) await leasePin(e.Hash).catch(() => {});
+        }
         res.status(statusCode).type('application/x-ndjson').send(body);
     } catch (e) {
         res.status(502).json({ error: 'IPFS add failed' });
@@ -5176,10 +5738,11 @@ app.post('/api/relay/announce', (req, res) => {
     // attacker can get themselves added as a peer to gossip with, but can no longer make
     // this relay (or anyone federating through it) trust a key they didn't independently
     // verify.
-    addOrUpdatePeer(domain, { pubkey: pubBuf, lastSeen: Date.now() });
-    saveRelayPeers();
-
-    console.log(`[Gossip] Peer announced: ${domain} (${relayPeers.size} total peers)`);
+    if (!isSelfRelay(domain)) {
+        addOrUpdatePeer(domain, { pubkey: pubBuf, lastSeen: Date.now() });
+        saveRelayPeers();
+        console.log(`[Gossip] Peer announced: ${domain} (${relayPeers.size} total peers)`);
+    }
 
     // Return own identity so the announcing relay can register us without a separate fetch
     res.json({
@@ -5301,8 +5864,12 @@ app.post('/api/relay/inbound', async (req, res) => {
         return res.status(400).json({ error: 'Cannot build signing input: ' + e.message });
     }
     if (!verifyEd25519(peerPubkey, sigInput, sigBuf)) {
-        console.warn(`[Federation] Bad relay sig from ${from_relay} (to:${to.slice(0,8)}... hop:${hop} ts:${timestamp})`);
+        console.warn(`[Federation] Bad relay sig from ${from_relay} (to:${lid(to)} hop:${hop} ts:${timestamp})`);
         return res.status(403).json({ error: 'Invalid relay signature' });
+    }
+    if (!await verifyPeerRelayPQ(from_relay, 'inbound', sigInput, req.body?.relay_sig2)) {
+        console.warn(`[Federation] Missing/bad ML-DSA relay sig from ${from_relay}`);
+        return res.status(403).json({ error: 'Post-quantum relay signature (relay_sig2) missing or invalid' });
     }
 
     // Parse blob — must be a valid pq_message, delivery_ack, or call_signal.
@@ -5328,7 +5895,7 @@ app.post('/api/relay/inbound', async (req, res) => {
     const ws = wsClientsByContact.get(to);
     if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify(payload));
-        console.log(`[Federation] Delivered inbound from ${from_relay} → cid:${to.slice(0,8)}...`);
+        console.log(`[Federation] Delivered inbound from ${from_relay} → cid:${lid(to)}`);
         return res.json({ ok: true, delivered: true });
     }
 
@@ -5336,16 +5903,16 @@ app.post('/api/relay/inbound', async (req, res) => {
         // Neither acks nor call signals are durable — same as /api/relay/api/signal, no local
         // queue fallback. A lost ack isn't catastrophic (sender's retry covers it); a stale
         // call invite/ICE candidate arriving minutes later would be actively wrong, not just late.
-        console.log(`[Federation] Recipient offline for ${payload.type}, dropping (not queued): cid:${to.slice(0,8)}...`);
+        console.log(`[Federation] Recipient offline for ${payload.type}, dropping (not queued): cid:${lid(to)}`);
         return res.json({ ok: true, delivered: false, queued: false });
     }
 
     if (tryEnqueue(to, payload, 'Federation')) {
-        console.log(`[Federation] Queued inbound from ${from_relay} → cid:${to.slice(0,8)}...`);
+        console.log(`[Federation] Queued inbound from ${from_relay} → cid:${lid(to)}`);
         return res.json({ ok: true, delivered: false, queued: true });
     }
 
-    console.log(`[Federation] Queue full for cid:${to.slice(0,8)}..., dropping inbound from ${from_relay}`);
+    console.log(`[Federation] Queue full for cid:${lid(to)}, dropping inbound from ${from_relay}`);
     res.json({ ok: true, delivered: false, queued: false });
 });
 
@@ -5362,9 +5929,36 @@ app.post('/api/relay/inbound', async (req, res) => {
 //
 // Returns { urls: [] } (no error) if TURN_SECRET isn't configured — calls just
 // fall back to STUN-only, same as before this endpoint existed.
-app.get('/api/turn-credentials', (req, res) => {
+// TURN credentials are issued only to a REGISTERED identity proving it holds its signing key
+// (Ed25519, plus ML-DSA when the identity has one) over a fresh, purpose-bound message.
+// Anonymous issuance turned coturn into a free media relay for anyone who asked — the
+// peer-IP restrictions stop it reaching this host, but not being used as bandwidth.
+// The old unauthenticated GET answers "no TURN", which degrades a stale client to STUN-only
+// (calls still work for most NATs) instead of breaking it.
+app.get('/api/turn-credentials', (req, res) => res.json({ urls: [] }));
+const turnCredRateMap = new Map(); // contactId → { ts, count }
+app.post('/api/turn-credentials', (req, res) => {
     if (!apiRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     if (!TURN_SECRET || !TURN_DOMAIN) return res.json({ urls: [] });
+    const { contactId, timestamp, sig, sig2 } = req.body || {};
+    if (typeof contactId !== 'string' || typeof timestamp !== 'number' || typeof sig !== 'string') {
+        return res.status(400).json({ error: 'contactId, timestamp and sig are required' });
+    }
+    const identity = identityMap.get(contactId);
+    if (!identity?.signPubKey) return res.status(403).json({ error: 'Unknown identity — register first' });
+    if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 120) return res.status(401).json({ error: 'timestamp out of window' });
+    const msg = Buffer.from(`turn-credentials:${contactId}:${timestamp}`);
+    const sigBuf = Buffer.from(sig, 'base64'), pubBuf = Buffer.from(identity.signPubKey, 'base64');
+    if (sigBuf.length !== 64 || pubBuf.length !== 32 || !verifyEd25519(pubBuf, msg, sigBuf)) {
+        return res.status(401).json({ error: 'invalid signature' });
+    }
+    if (!requirePqSig(identity, 'turn-credentials', msg, sig2)) return res.status(401).json({ error: 'post-quantum signature required' });
+    // Per-identity budget on top of the per-IP one: credentials live 24h, so a client needs
+    // a handful a day; this stops one identity minting thousands.
+    const now = Date.now();
+    let e = turnCredRateMap.get(contactId);
+    if (!e || now - e.ts > 3_600_000) { e = { ts: now, count: 0 }; turnCredRateMap.set(contactId, e); }
+    if (++e.count > 20) return res.status(429).json({ error: 'Too many TURN credential requests' });
 
     const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_SEC}:xchat`;
     const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
@@ -5422,6 +6016,12 @@ app.post('/api/signal', async (req, res) => {
         if (!verifyEd25519(pubBuf, v2Msg, v2Buf)) {
             return res.status(401).json({ error: 'Signal payload signature (v2) invalid' });
         }
+        // Early rejection only; the recipient's end-to-end check is the real protection.
+        if (fromIdentity.mlDsaPubKey && !verifyMlDsa(fromIdentity.mlDsaPubKey, 'xchat-mldsa-signal-v1', v2Msg, sigV3)) {
+            return res.status(401).json({ error: 'Signal post-quantum signature (sigV3) missing or invalid' });
+        }
+    } else if (fromIdentity.mlDsaPubKey) {
+        return res.status(401).json({ error: 'Payload-bound signatures (sigV2 + sigV3) required for this identity' });
     }
 
     const ws = wsClientsByContact.get(to);
@@ -5443,14 +6043,14 @@ app.post('/api/signal', async (req, res) => {
     // wrong, not just late (same reasoning as why delivery_ack itself isn't durably queued).
     const identity = identityMap.get(to) || remoteKeyCache.get(to);
     let homeRelay = identity?.relayDomain;
-    if ((!homeRelay || homeRelay === RELAY_DOMAIN) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
+    if ((!homeRelay || isSelfRelay(homeRelay)) && RELAY_DOMAIN && !wsClientsByContact.has(to)) {
         const remote = await federationKeyLookup(to);
-        if (remote?.relayDomain && remote.relayDomain !== RELAY_DOMAIN) {
+        if (remote?.relayDomain && !isSelfRelay(remote.relayDomain)) {
             homeRelay = remote.relayDomain;
             if (identity) identity.relayDomain = remote.relayDomain;
         }
     }
-    if (homeRelay && homeRelay !== RELAY_DOMAIN && RELAY_DOMAIN) {
+    if (homeRelay && !isSelfRelay(homeRelay) && RELAY_DOMAIN) {
         const forwarded = await forwardToRemoteRelay(homeRelay, to, { type: 'call_signal', from, signal, sigV2, sigV3, timestamp }, 1);
         return res.json({ ok: true, delivered: forwarded });
     }
@@ -5631,30 +6231,43 @@ const RPC_ALLOWED_METHODS = new Set([
 // getProgramAccounts without a dataSize filter can scan a program's entire account
 // space (huge responses, heavy upstream load). Agents use it for XDEX pool discovery
 // (dataSize 637) — require a bounded dataSize filter on every call.
+//
+// A size filter alone is NOT a bound: `dataSize: 165` against the SPL Token program asks
+// for every token account on the chain — served by the operator's own validator when
+// RPC_UPSTREAM is local. So the scan is pinned to the one thing the app scans: XDEX CPMM
+// pools (program sEsYH97…, 637-byte accounts). Anything else is refused.
+const RPC_GPA_ALLOWED = new Map([
+    ['sEsYH97wqmfnkzHedjNcw3zyJdPvUmsa9AixhS4b4fN', new Set([637])],
+]);
 function isAllowedProgramAccountsCall(c) {
+    const program = c.params?.[0];
+    const sizes = RPC_GPA_ALLOWED.get(program);
+    if (!sizes) return false;
     const cfg = c.params?.[1];
     const filters = Array.isArray(cfg?.filters) ? cfg.filters : [];
-    return filters.some((f) => Number.isFinite(f?.dataSize) && f.dataSize > 0 && f.dataSize <= 4096);
+    return filters.some((f) => Number.isFinite(f?.dataSize) && sizes.has(f.dataSize));
 }
 const rpcProxyRateMap = new Map();
-function rpcProxyRateLimit(ip) {
+function rpcProxyRateLimit(ip, cost = 1) {
     const now = Date.now();
     let e = rpcProxyRateMap.get(ip);
     if (!e || now - e.ts > 60_000) { e = { ts: now, count: 0 }; rpcProxyRateMap.set(ip, e); }
-    e.count++;
+    e.count += cost;
     return e.count <= 600; // generous — payment polling + lookups are chatty
 }
 app.post('/api/rpc', async (req, res) => {
-    if (!rpcProxyRateLimit(getClientIp(req))) return res.status(429).json({ error: 'Rate limit exceeded' });
     const body = req.body;
     const calls = Array.isArray(body) ? body : [body];
     if (!calls.length || calls.length > 20) return res.status(400).json({ error: 'Invalid batch size' });
+    // Charge per CALL: counting a 20-call batch as one request made batching a 20x
+    // multiplier on the budget (same rule as /api/relay/batch).
+    if (!rpcProxyRateLimit(getClientIp(req), calls.length)) return res.status(429).json({ error: 'Rate limit exceeded' });
     for (const c of calls) {
         if (!c || typeof c !== 'object' || typeof c.method !== 'string' || !RPC_ALLOWED_METHODS.has(c.method)) {
             return res.status(403).json({ error: `Method not allowed: ${c?.method}` });
         }
         if (c.method === 'getProgramAccounts' && !isAllowedProgramAccountsCall(c)) {
-            return res.status(403).json({ error: 'getProgramAccounts requires a dataSize filter (max 4096)' });
+            return res.status(403).json({ error: 'getProgramAccounts is only available for XDEX pool discovery' });
         }
     }
     try {
@@ -5667,7 +6280,9 @@ app.post('/api/rpc', async (req, res) => {
         // use a direct request (bypassing the SSRF guard, exactly like ipfsDaemonPost for the local
         // IPFS daemon) because RPC_UPSTREAM is operator-configured, never user-supplied.
         if (RPC_UPSTREAM && isPrivateUrl(RPC_UPSTREAM)) {
-            const r = await ipfsDaemonPost(RPC_UPSTREAM, { body: reqBody, headers, timeout: 15000 });
+            // Same 4 MB ceiling as the public path — without it one oversized answer was
+            // buffered whole in relay memory.
+            const r = await ipfsDaemonPost(RPC_UPSTREAM, { body: reqBody, headers, timeout: 15000, maxBytes: 4 * 1024 * 1024 });
             statusCode = r.statusCode; respBody = r.body;
         } else {
             const r = await proxyFetch(RPC_UPSTREAM || X1_MAINNET_RPC_PUB, {
@@ -5843,6 +6458,9 @@ app.post('/api/agent/web-fetch', async (req, res) => {
     if (!verifyEd25519(Buffer.from(identity.signPubKey, 'base64'), msg, sigBuf)) {
         return res.status(401).json({ error: 'Invalid signature' });
     }
+    if (!requirePqSig(identity, 'agent-web-fetch', msg, req.body?.sig2)) {
+        return res.status(401).json({ error: 'Post-quantum signature (sig2) missing or invalid — this identity has an ML-DSA key on file' });
+    }
     // Per-identity budget, so one agent cannot burn the relay's bandwidth for everyone.
     if (!agentFetchRateLimit(from)) return res.status(429).json({ error: 'Fetch rate limit exceeded (20/min per agent)' });
 
@@ -5997,6 +6615,45 @@ function verifyMlDsa(pubKeyB64, domain, messageBytes, sigB64) {
     } catch (_) { return false; }
 }
 
+// ── Post-quantum companion for identity-authenticated requests ─────────────────
+// Every relay write/read that an identity authorises with Ed25519 ALSO requires an ML-DSA-65
+// signature (`sig2`) over the same bytes once that identity has an ML-DSA key on file. Without
+// it, anyone who can recover the Ed25519 scalar from a public signPubKey could act as any user
+// here: re-point their relayDomain, overwrite archive hints, claim names, spend billing
+// credits. Identities with no ML-DSA key (pre-upgrade, not yet re-announced) keep the
+// Ed25519-only path — the same rollout rule as WS auth and message signatures.
+// Domain: `xchat-mldsa-req-v1:<purpose>\0` — must match signRequestPQ in xchat-pq-crypto.js.
+const MLDSA_REQ_DOMAIN_PREFIX = 'xchat-mldsa-req-v1:';
+function requirePqSig(identity, purpose, messageBytes, sig2) {
+    if (!identity?.mlDsaPubKey) return true;
+    return verifyMlDsa(identity.mlDsaPubKey, `${MLDSA_REQ_DOMAIN_PREFIX}${purpose}\0`, messageBytes, sig2);
+}
+
+/**
+ * The ML-DSA key an identity's PQ-signed actions must verify against, wherever it lives.
+ * Local identityMap first; otherwise the chain decides whether one is REQUIRED — if the
+ * identity has an on-chain ML-DSA commitment, a key is fetched over federation (which itself
+ * checks it against that commitment). Returns null only when the identity definitively has
+ * no PQ commitment. Throws when a key is required but cannot be obtained, or the chain
+ * cannot be read — callers must refuse in that case, never fall back to Ed25519-only.
+ */
+async function requiredPqKeyFor(contactId) {
+    const local = identityMap.get(contactId);
+    if (local?.mlDsaPubKey) return local.mlDsaPubKey;
+    const chain = await fetchPqSigningCommitment(contactId);
+    if (chain.rpcError) throw new Error('could not read the on-chain PQ commitment');
+    if (!chain.found) return null;
+    const remote = await federationKeyLookup(contactId).catch(() => null);
+    if (remote?.mlDsaPubKey) return remote.mlDsaPubKey;
+    throw new Error('identity has an on-chain ML-DSA commitment but its key could not be obtained');
+}
+
+/** Canonical manifest bytes for the ML-DSA signature: every field except both signatures. */
+function manifestPqCanonical(manifest) {
+    const { sig: _a, ml_dsa_sig: _b, ...rest } = manifest;
+    return Buffer.from(JSON.stringify(Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]))));
+}
+
 function verifyEd25519(pubKeyBytes, message, signature) {
     try {
         const derPrefix = Buffer.from('302a300506032b6570032100', 'hex');
@@ -6135,14 +6792,14 @@ function attachWss(server) {
             else wsConnectionsByIp.set(ip, c - 1);
         });
 
-        const logKey = contactId.slice(0, 8);
+        const logKey = lid(contactId);
 
         function flushQueue(cid) {
             const msgs = msgQueueByContact.get(cid);
             if (msgs?.length) {
                 dropQueue(cid);   // releases the byte budget along with the entry
                 for (const { queuedAt, ...msg } of msgs) ws.send(JSON.stringify(msg));
-                console.log(`[Queue] Flushed ${msgs.length} msg(s) to cid:${logKey}...`);
+                console.log(`[Queue] Flushed ${msgs.length} msg(s) to cid:${logKey}`);
                 saveQueues();
             }
         }
@@ -6162,7 +6819,7 @@ function attachWss(server) {
                         const remote = await federationKeyLookup(contactId);
                         if (remote?.signPubKey) {
                             identity = remote; // use federated keys for this WS session
-                            console.log(`[WS] Portable auth: ${logKey}... via ${remote.relayDomain || 'federation'}`);
+                            console.log(`[WS] Portable auth: ${logKey} via ${remote.relayDomain || 'federation'}`);
                         }
                     } catch { /* fall through to 1008 */ }
                 }
@@ -6181,7 +6838,7 @@ function attachWss(server) {
                 if (pendingChallenges.get(contactId) === pendingEntry) {
                     pendingChallenges.delete(contactId);
                     if (ws.readyState === 1) ws.close(1008, 'Auth timeout');
-                    console.log(`[WS] Auth timeout: ${logKey}...`);
+                    console.log(`[WS] Auth timeout: ${logKey}`);
                 }
             }, 10000);
             pendingEntry.timer = timer;
@@ -6197,7 +6854,7 @@ function attachWss(server) {
             pendingChallenges.set(contactId, pendingEntry);
             if (ws.readyState !== 1 /* OPEN */) return; // socket closed during async federation lookup
             ws.send(JSON.stringify({ type: 'auth_challenge', nonce: nonce.toString('base64') }));
-            console.log(`[WS] Challenge sent: ${logKey}...`);
+            console.log(`[WS] Challenge sent: ${logKey}`);
 
             let _wsMsgCount = 0, _wsMsgWindowStart = Date.now();
             ws.on('message', (raw) => {
@@ -6225,13 +6882,13 @@ function attachWss(server) {
                     const pubBuf = Buffer.from(identity.signPubKey, 'base64');
                     if (sigBuf.length !== 64 || pubBuf.length !== 32) {
                         ws.close(1008, 'Invalid auth response');
-                        console.log(`[WS] Auth failed (bad lengths): ${logKey}...`);
+                        console.log(`[WS] Auth failed (bad lengths): ${logKey}`);
                         return;
                     }
                     const ok = verifyEd25519(pubBuf, buildAuthChallengeDigest(pending.nonce), sigBuf);
                     if (!ok) {
                         ws.close(1008, 'Auth failed');
-                        console.log(`[WS] Auth failed (bad sig): ${logKey}...`);
+                        console.log(`[WS] Auth failed (bad sig): ${logKey}`);
                         return;
                     }
                     // Hybrid: once this identity has a registered ML-DSA key, a valid
@@ -6243,7 +6900,7 @@ function attachWss(server) {
                     if (identity.mlDsaPubKey) {
                         if (!msg.sig2 || !verifyMlDsa(identity.mlDsaPubKey, MLDSA_AUTH_DOMAIN, pending.nonce, msg.sig2)) {
                             ws.close(1008, 'Auth failed');
-                            console.log(`[WS] Auth failed (missing/invalid ML-DSA sig): ${logKey}...`);
+                            console.log(`[WS] Auth failed (missing/invalid ML-DSA sig): ${logKey}`);
                             return;
                         }
                     }
@@ -6255,7 +6912,7 @@ function attachWss(server) {
 
                     ws.send(JSON.stringify({ type: 'auth_success' }));
                     flushQueue(contactId);
-                    console.log(`[WS] Auth OK: ${logKey}... (cid:${wsClientsByContact.size})`);
+                    console.log(`[WS] Auth OK: ${logKey} (cid:${wsClientsByContact.size})`);
                 } catch (_) { /* ignore parse errors */ }
             });
 
@@ -6284,7 +6941,7 @@ function attachWss(server) {
                 pendingChallenges.delete(contactId);
             }
             if (wsClientsByContact.get(contactId) === ws) wsClientsByContact.delete(contactId);
-            console.log(`[WS] Disconnected: ${logKey}...`);
+            console.log(`[WS] Disconnected: ${logKey}`);
         });
 
         ws.on('error', (e) => console.error(`[WS] Error ${logKey}:`, e.message));

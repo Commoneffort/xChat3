@@ -16,8 +16,8 @@
  * squat that used to succeed must now fail.
  *
  * Needs a validator with the program loaded:
- *   solana-test-validator --reset --rpc-port 18899 --gossip-port 18001 \
- *     --dynamic-port-range 18010-18100 \
+ *   solana-test-validator --reset --rpc-port 28899 --gossip-port 28001 \
+ *     --dynamic-port-range 28010-28100 \
  *     --bpf-program F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8 target/deploy/xchat_pq_v2.so
  * Override the endpoint with RPC=... ; nothing here touches mainnet.
  */
@@ -28,7 +28,7 @@ import {
 import { ed25519 } from '@noble/curves/ed25519';
 import crypto from 'crypto';
 
-const RPC = process.env.RPC || 'http://127.0.0.1:18899';
+const RPC = process.env.RPC || 'http://127.0.0.1:28899';
 const PROGRAM = new PublicKey('F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8');
 const conn = new Connection(RPC, 'confirmed');
 

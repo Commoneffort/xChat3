@@ -2480,14 +2480,14 @@
                     </svg>
                     <span class="nav-label">FAQ</span>
                 </button>
-                <!-- X1NS identity / domain name system -->
+                <!-- X1 ID name (id.x1.xyz) -->
                 <button class="nav-icon nav-icon-x1ns" id="navX1ns" onclick="openX1nsModal()">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
                         <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
                         <line x1="12" y1="22.08" x2="12" y2="12"/>
                     </svg>
-                    <span class="nav-label">X1NS Name</span>
+                    <span class="nav-label">X1 ID</span>
                 </button>
             </nav>
             <div class="sidebar-bottom">
@@ -2520,10 +2520,10 @@
                 <span id="groupInvitesCount" style="background:#00ffff;color:#000;border-radius:0;padding:2px 8px;font-size:12px;font-weight:700;margin-left:6px;">0</span>
             </button>
             <div class="contacts-list" id="contactsList"></div>
-            <!-- X1NS claim button — shown/hidden by xchat.js when wallet connects -->
+            <!-- X1 ID link button — shown/hidden by xchat.js when wallet connects -->
             <button class="x1ns-claim-btn x1ns-panel-btn hidden" id="x1nsClaimBtn" onclick="openX1nsModal()">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-                <span id="x1nsClaimBtnLabel">Get X1NS Name</span>
+                <span id="x1nsClaimBtnLabel">Get X1 ID</span>
             </button>
         </div>
 
@@ -2897,7 +2897,7 @@
             <h3>Start New Chat</h3>
             <input type="text" id="newChatAddress" placeholder="Kryptark ID, alice.x1, or identity bundle...">
             <div style="font-size:11px;color:rgba(255,255,255,0.45);margin-top:6px;">
-                Paste the other person's Kryptark ID (⬡ under their avatar), an X1NS name (e.g. alice.x1), or a full identity bundle JSON.
+                Paste the other person's Kryptark ID (⬡ under their avatar), an X1 ID name (e.g. alice.x1), or a full identity bundle JSON.
             </div>
             <div class="modal-actions">
                 <button class="cancel-btn" onclick="closeNewChatModal()">Cancel</button>
@@ -3146,14 +3146,14 @@
         </div>
     </div>
 
-    <!-- X1NS Name Modal -->
+    <!-- X1 ID Modal -->
     <div class="modal-overlay hidden" id="x1nsModal">
         <div class="modal" style="max-width:480px;width:90vw;box-sizing:border-box;">
-            <h3>⬡ X1NS Name</h3>
+            <h3>⬡ X1 ID</h3>
 
             <!-- Step 0: must own name first -->
             <div style="background:rgba(0,255,255,0.06);border:1px solid rgba(0,255,255,0.2);border-radius:6px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.5;color:rgba(255,255,255,0.75);">
-                <strong style="color:#00ffff;">Step 1:</strong> Register your name at <strong>x1ns.xyz</strong> using a dedicated wallet.<br>
+                <strong style="color:#00ffff;">Step 1:</strong> Get your <strong>X1 ID</strong> name at <a href="https://id.x1.xyz" target="_blank" rel="noopener noreferrer" style="color:#00ffff;text-decoration:underline;">id.x1.xyz</a> using a dedicated wallet.<br>
                 <strong style="color:#00ffff;">Step 2:</strong> Come back here and enter the name to link it to your Kryptark identity.
             </div>
 
@@ -3162,7 +3162,7 @@
                 <div style="color:#ff6688;font-weight:700;margin-bottom:8px;letter-spacing:0.05em;">⚠ PRIVACY DISCLOSURE — READ BEFORE CONTINUING</div>
                 <div style="color:rgba(255,255,255,0.82);word-break:break-word;overflow-wrap:anywhere;">
                     <p style="margin-bottom:5px;">Linking a name is <strong>voluntary and irreversible</strong>. Your name → Kryptark identity mapping is permanently public on-chain and on this relay.</p>
-                    <p style="margin-bottom:5px;"><strong>Revealed:</strong> Your X1NS name, its owner wallet, and your Kryptark contactID are permanently linked. Anyone can look up your Kryptark ID by name.</p>
+                    <p style="margin-bottom:5px;"><strong>Revealed:</strong> Your X1 ID name, the wallet holding it, and your Kryptark contactID are permanently linked. Anyone can look up your Kryptark ID by name.</p>
                     <p style="margin-bottom:5px;"><strong>Private:</strong> Messages stay end-to-end encrypted with ML-KEM-768 and signed with ML-DSA-65 &mdash; both post-quantum. Your secret keys never leave this device. Other contacts are not revealed, and this relay never stores your wallet.</p>
                     <p style="margin-bottom:5px;"><strong>What linking does NOT weaken:</strong> it publishes a <em>name &rarr; identity</em> mapping only. It does not expose message content, your message history, your other conversations, or any key material. The post-quantum guarantees are unchanged whether or not you link a name.</p>
                     <p><strong>Use a dedicated wallet</strong> not linked to your DeFi or financial activity.</p>
@@ -3170,7 +3170,7 @@
                 <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
                     <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;width:100%;box-sizing:border-box;">
                         <input type="checkbox" id="x1nsConsent1" onchange="onX1nsConfirmChange()" style="margin-top:2px;flex-shrink:0;width:14px;height:14px;">
-                        <span style="flex:1;min-width:0;color:rgba(255,255,255,0.78);word-break:break-word;overflow-wrap:anywhere;">I understand this permanently and publicly links my X1NS name to my Kryptark identity.</span>
+                        <span style="flex:1;min-width:0;color:rgba(255,255,255,0.78);word-break:break-word;overflow-wrap:anywhere;">I understand this permanently and publicly links my X1 ID name to my Kryptark identity.</span>
                     </label>
                     <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;width:100%;box-sizing:border-box;">
                         <input type="checkbox" id="x1nsConsent2" onchange="onX1nsConfirmChange()" style="margin-top:2px;flex-shrink:0;width:14px;height:14px;">
@@ -3181,7 +3181,7 @@
 
             <!-- Name input (locked until both checkboxes checked) -->
             <div id="x1nsInputSection" style="opacity:0.35;pointer-events:none;transition:opacity 0.2s;">
-                <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:6px;">Your X1NS name (e.g. alice.x1 · alice.xnt · alice.xen)</div>
+                <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:6px;">Your X1 ID name (e.g. alice.x1)</div>
                 <div style="display:flex;gap:8px;align-items:center;">
                     <input type="text" id="x1nsNameInput" placeholder="yourname.x1" autocomplete="off" spellcheck="false"
                         oninput="onX1nsNameInput()"
@@ -3330,7 +3330,7 @@
 
                 <!-- Domain -->
                 <div>
-                    <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:5px;">Domain (optional — your X1NS name, e.g. alice.x1)</div>
+                    <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:5px;">Domain (optional — your X1 ID name, e.g. alice.x1)</div>
                     <input type="text" id="wlDomainInput" placeholder="yourname.x1" autocomplete="off" spellcheck="false"
                         style="width:100%;font-family:monospace;font-size:13px;padding:8px 10px;background:rgba(0,255,255,0.04);border:1px solid rgba(0,255,255,0.2);border-radius:4px;color:#fff;outline:none;">
                 </div>
@@ -3492,7 +3492,7 @@
         </div>
     </div>
 
-    <script src="xchat-calls.js?v=20260806c"></script>
+    <script src="xchat-calls.js?v=20261204b"></script>
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
@@ -3580,7 +3580,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20260806h"></script>
+    <script type="module" src="xchat.js?v=20261204d"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

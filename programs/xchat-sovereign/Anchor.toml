@@ -15,7 +15,7 @@ xchat_sovereign = "DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8"
 url = "https://api.apr.dev"
 
 [provider]
-cluster = "https://rpc.testnet.x1.xyz"
+cluster = "https://rpc.mainnet.x1.xyz"
 wallet = "~/.config/solana/id.json"
 
 [scripts]

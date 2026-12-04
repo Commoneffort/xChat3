@@ -32,22 +32,22 @@ elif [[ -f /etc/fedora-release  ]]; then OS="fedora"
 elif [[ "$(uname)" == "Darwin"  ]]; then OS="macos"
 fi
 
-# ── Install Node.js 20+ ───────────────────────────────────────────────────────
+# ── Install Node.js 22.20+ (OpenSSL 3.5, post-quantum TLS) ───────────────────────────────────────────────────────
 banner "Checking Node.js..."
-if command -v node &>/dev/null && node -e "process.exit(parseInt(process.version.slice(1))>=20?0:1)" 2>/dev/null; then
+if command -v node &>/dev/null && node -e "const [M,m]=process.versions.node.split('.').map(Number);process.exit(M>22||(M===22&&m>=20)?0:1)" 2>/dev/null; then
     ok "Node.js $(node --version) already installed"
 else
-    echo "  Installing Node.js 20..."
+    echo "  Installing Node.js 22..."
     case $OS in
         debian)
             apt-get update -q && apt-get install -y curl ca-certificates
-            curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+            curl -fsSL https://deb.nodesource.com/setup_22.x | bash -   # 22.20+ bundles OpenSSL 3.5 → post-quantum TLS
             apt-get install -y nodejs ;;
         alpine) apk add --no-cache nodejs npm ;;
         fedora) dnf install -y nodejs npm ;;
         macos)
             command -v brew &>/dev/null || err "Install Homebrew first: https://brew.sh"
-            brew install node@20 ;;
+            brew install node@22 ;;
         *) err "Unsupported OS. Install Node.js 20+ manually then re-run." ;;
     esac
     ok "Node.js $(node --version) installed"

@@ -21,7 +21,7 @@
  *   stopArchive()        — called on disconnect; clears timer
  */
 
-import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20260806e';
+import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './xchat-pq-crypto.js?v=20261203b';
 // deriveConvKey is NOT imported here — call window.xchat.getConvKey(theirSignPubKeyB64) instead.
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 // On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs
@@ -29,7 +29,7 @@ import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './x
 // wallet — so the anchor transaction's signer can't be correlated back to it even though
 // pdaSeed itself must appear in the transaction's instruction data. See
 // deriveArchiveFeePayerSeed's doc comment in xchat-pq-crypto.js for the full rationale.
-import { lookupMessageArchive } from './xchat-pq-chain.js';
+import { lookupMessageArchive } from './xchat-pq-chain.js?v=20261203b';
 
 const IPFS_ADD_URL  = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true';
 const ARCHIVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
@@ -219,10 +219,12 @@ async function fetchArchiveHintsFromRelay(contactIds) {
             // that posted the hint (see the endpoint's own comment: an unauthenticated
             // read was a social-graph oracle, since contactIds are public).
             const ts  = Math.floor(Date.now() / 1000);
-            const sig = b64encode(await window.xchat.signNonce(
-                new TextEncoder().encode(`archive-hint-read:${from}:${contactId}:${ts}`)));
+            const readMsg = new TextEncoder().encode(`archive-hint-read:${from}:${contactId}:${ts}`);
+            const sig = b64encode(await window.xchat.signNonce(readMsg));
             const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${encodeURIComponent(from)}/${encodeURIComponent(contactId)}`
-                + `?ts=${ts}&sig=${encodeURIComponent(sig)}`);
+                + `?ts=${ts}&sig=${encodeURIComponent(sig)}`,
+                // ML-DSA companion in a header — too large for a query string.
+                { headers: { 'X-Xchat-Sig2': window.xchat.signRequestPQ('archive-hint-read', readMsg) } });
             if (!res.ok) return;
             const hint = await res.json();
             if (hint?.cid && typeof hint.seq === 'number') {
@@ -384,7 +386,8 @@ async function postArchiveHint(contactId, cid, seq) {
         await fetch(`${window.API_BASE || ''}/api/archive-hint`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ from, contactId, cid, seq, sig }),
+            body: JSON.stringify({ from, contactId, cid, seq, sig,
+                                   sig2: window.xchat.signRequestPQ('archive-hint', msg) }),
         });
     } catch (_) {}
 }
@@ -532,7 +535,7 @@ async function _archiveAddViaRelay(form) {
     return json.Hash;
 }
 async function _archiveAddViaVault(form) {
-    const res = await fetch(IPFS_ADD_URL, { method: 'POST', body: form });
+    const res = await fetch(IPFS_ADD_URL, { method: 'POST', body: form, signal: AbortSignal.timeout(20000) });
     if (!res.ok) throw new Error(`IPFS upload failed: ${res.status}`);
     const json = await res.json();
     if (!json.Hash) throw new Error('IPFS response missing Hash');
@@ -547,7 +550,13 @@ async function uploadToIPFS(encryptedBytes) {
         try { return await _archiveAddViaRelay(form); }
         catch (_) { return await _archiveAddViaVault(form); }
     }
-    return await _archiveAddViaVault(form);
+    // Default vault, then the relay's own node — vault was the only target, so an outage
+    // there silently stopped every archive backup.
+    try { return await _archiveAddViaVault(form); }
+    catch (vaultErr) {
+        try { return await _archiveAddViaRelay(form); }
+        catch (_) { throw vaultErr; }
+    }
 }
 
 async function fetchFromIPFS(cid) {
@@ -555,7 +564,7 @@ async function fetchFromIPFS(cid) {
     let lastErr;
     for (const gateway of _currentGateways()) {
         try {
-            const res = await fetch(`${gateway}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
+            const res = await fetch(`${gateway}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST', signal: AbortSignal.timeout(20000) });
             if (!res.ok) throw new Error(`IPFS fetch failed: ${res.status} for ${cid}`);
             const cl = res.headers.get('content-length');
             if (cl && parseInt(cl, 10) > MAX_ARCHIVE_BYTES)

@@ -5,7 +5,7 @@
  * sections → collapsible Q&A items, with a live text filter. Rendering reuses the
  * vault-overlay/vault-panel pattern; FAQ-specific styles live in styles-additions.css.
  *
- * Honesty policy (core values): answers state real limits — the Ed25519 signing gap,
+ * Honesty policy (core values): answers state real limits — the chain-level Ed25519 gap,
  * what a relay can and cannot see, where each key actually lives — not marketing.
  */
 
@@ -19,7 +19,7 @@ export const FAQ_SECTIONS = [
                     end-to-end encrypted with <b>ML-KEM-768</b> (the NIST post-quantum standard) + <b>AES-256-GCM</b>,
                     your public identity is never linked to your wallet, and the server is a thin relay that only ever
                     sees ciphertext. It also does encrypted Arks (group chat), voice/video calls, payments with stealth
-                    addresses, an encrypted file vault, website publishing, X1NS names, and AI agents that can trade.`,
+                    addresses, an encrypted file vault, website publishing, X1 ID names, and AI agents that can trade.`,
             },
             {
                 q: 'How does it work, in one paragraph?',
@@ -122,7 +122,7 @@ export const FAQ_SECTIONS = [
                     contacts. <b>Verifiability:</b> every message is signed; impersonation fails cryptographically.
                     <b>Privacy:</b> chat publicly about payments while your wallet stays unknowable. <b>Federation
                     addressing:</b> you're reachable as <code>id@relay.domain.x1</code> across the relay network. And
-                    you can attach a human-readable X1NS name (like <code>alice.x1</code>) on top.`,
+                    you can attach a human-readable X1 ID name (like <code>alice.x1</code>, from id.x1.xyz) on top.`,
             },
         ],
     },
@@ -148,7 +148,8 @@ export const FAQ_SECTIONS = [
                     chain of ciphertext blobs — the key is derived from your own signing key, so only you (and your
                     conversation partner) can ever decrypt them. On logout an on-chain pointer to the latest batch is
                     anchored on X1 (fractions of a cent). New device → read pointer → follow chain → decrypt locally.
-                    No plaintext ever touches IPFS or the chain.`,
+                    No plaintext ever touches IPFS or the chain. Uploads go to vault.x1.xyz; if that is unreachable,
+                    to the relay's own IPFS node, which keeps them for 30 days (a cache, not long-term storage).`,
             },
         ],
     },
@@ -184,6 +185,17 @@ export const FAQ_SECTIONS = [
                     and call events ("Started a call") appear in chat history. Media can be forced through the relay's
                     own TURN server so peers don't learn each other's IP.`,
             },
+            {
+                q: 'Are calls and screen sharing post-quantum encrypted?',
+                a: `Yes, when both sides run a current app in a browser that supports encoded-frame transforms
+                    (current Chrome, Edge, Firefox and Safari). Every audio, video and screen-share frame is
+                    encrypted with AES-256-GCM under keys from a fresh <b>ML-KEM-768</b> exchange carried in the
+                    signed call setup — on top of WebRTC's own DTLS-SRTP, whose key exchange is classical. The
+                    exchange is ephemeral on both sides, so even a later theft of your identity seed does not
+                    decrypt a recorded call. Until keys are agreed nothing is sent; frames that fail to decrypt are
+                    dropped, never played. If the other person's app cannot do this, the call still connects and
+                    you are told it is <b>not</b> post-quantum protected.`,
+            },
         ],
     },
     {
@@ -194,6 +206,16 @@ export const FAQ_SECTIONS = [
                 a: `Your KryptarkID + public keys, encrypted blob sizes and timing, and your IP (that's what any server
                     you connect to sees). Not your wallet, not message content, not files, not payment amounts. The
                     relay's identity map is keyed by KryptarkID only — there is deliberately no wallet field anywhere.`,
+            },
+            {
+                q: 'Does the relay keep logs about me?',
+                a: `The reference relay is built to hold as little as possible. Its own logs never contain KryptarkIDs,
+                    contact lookups or file IDs, and the kryptark.com web server does not keep access logs. Messages
+                    waiting for an offline contact are queued as ciphertext for at most 7 days; files and archive
+                    batches stored on the relay's IPFS node expire after 30 days. Message content is never stored on
+                    chain — only the pointer to your latest encrypted archive batch. This describes relays running
+                    the reference configuration: a relay you don't operate could log more, which is why everything it
+                    handles is encrypted and signed end to end.`,
             },
             {
                 q: 'How is my IP protected from third parties?',
@@ -226,7 +248,8 @@ export const FAQ_SECTIONS = [
             {
                 q: 'What exactly is PQ-safe, honestly?',
                 a: `<b>PQ-safe today:</b> message key exchange (ML-KEM-768), message encryption (AES-256-GCM), message
-                    archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768), and — since the ML-DSA-65 upgrade —
+                    archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768), call audio/video/screen share (per-frame,
+                    ephemeral ML-KEM-768), stealth payments (ML-KEM-768), and —
                     the signing layer: message signatures, WebSocket auth and relay registration all carry an
                     ML-DSA-65 signature alongside Ed25519, and both must verify. <b>Not yet PQ:</b> the X1 chain's
                     own wallet signatures, which no app can change unilaterally, plus legacy v1/v2 file transfers
@@ -292,7 +315,7 @@ export const FAQ_SECTIONS = [
             {
                 q: 'What is the Web Launcher (launchpad)?',
                 a: `Publish a website without any hosting company: drop a folder → every file is hashed → the manifest
-                    is signed with your identity → uploaded to IPFS → announced to relays. With an X1NS name you get a
+                    is signed with your identity → uploaded to IPFS → announced to relays. With an X1 ID name you get a
                     clean URL like <code>https://&lt;relay&gt;/yoursite.x1</code> that needs no browser extension —
                     the relay verifies every file against your signed manifest before serving it, so no host can
                     tamper with your site. There's also a Chrome extension that resolves <code>.x1</code> domains
@@ -301,13 +324,14 @@ export const FAQ_SECTIONS = [
         ],
     },
     {
-        title: 'X1NS names',
+        title: 'X1 ID names',
         items: [
             {
                 q: 'How do I get a name like alice.x1?',
-                a: `Sidebar → X1NS Name. Names are registered on-chain on X1 (<code>.x1</code>, <code>.xnt</code>,
-                    <code>.xen</code>) and owned by your wallet — no registrar, no renewal middleman, censorship-proof.
-                    After claiming, link it to your Kryptark identity so people can reach you by name.`,
+                a: `Get an <b>X1 ID</b> at <a href="https://id.x1.xyz" target="_blank" rel="noopener noreferrer">id.x1.xyz</a>,
+                    then Sidebar → <b>X1 ID</b> to link it to your Kryptark identity so people can reach you by name.
+                    An id.x1.xyz name is an NFT in your wallet: whoever <b>holds the NFT</b> owns the name, so if you
+                    sell or transfer it, the new holder — not you — can link it from then on.`,
             },
             {
                 q: 'What does a name give me?',

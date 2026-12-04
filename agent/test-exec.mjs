@@ -61,6 +61,10 @@ async function main() {
         // Unique marker so we can find this exact process in the OS table and nothing else.
         const marker = `xchat_exec_orphan_test_${Date.now()}`;
         const code = `(sleep 30 & echo started) ; echo done-${marker}`;
+        // Snapshot pre-existing sleep processes: other software on the host (restart loops,
+        // cron) runs `sleep` too, and counting those made this check fail on busy machines.
+        const sleepPids = () => { try { return new Set(execSync('pgrep -x sleep || true').toString().split(/\s+/).filter(Boolean)); } catch { return new Set(); } };
+        const before = sleepPids();
         const res = await run(tools, { language: 'bash', code }, { senderContactId: OWNER });
         t('fast-exiting script that backgrounds sleep returns promptly', res.stdout.includes(`done-${marker}`));
 
@@ -71,7 +75,11 @@ async function main() {
             // -x matches the exact process NAME ("sleep"), not the full command line — using
             // -f/-af here would false-positive on this very pgrep invocation's own argv, which
             // literally contains the string "sleep 30".
-            stillRunning = execSync(`pgrep -x sleep || true`).toString().trim();
+            // Only NEW sleep processes count — but a pre-existing short sleep can exit and a
+            // new unrelated one start in the window, so also require a 30s argument.
+            stillRunning = [...sleepPids()].filter((pid) => !before.has(pid))
+                .filter((pid) => { try { return execSync(`ps -o args= -p ${pid} || true`).toString().trim() === 'sleep 30'; } catch { return false; } })
+                .join(' ');
         } catch { /* pgrep returning nonzero (no matches) is fine */ }
         t('no lingering "sleep" process survives after the tool call resolves', stillRunning === '');
     }

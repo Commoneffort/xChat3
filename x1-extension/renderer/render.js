@@ -18,7 +18,7 @@
  *  - URL rewriting is done with DOMParser on verified HTML bytes — no innerHTML hacks
  */
 
-import { resolveSite, ResolutionError, DEFAULT_RPC_URL, DEFAULT_IPFS_GATEWAY } from '../resolver.js';
+import { resolveSite, ResolutionError, DEFAULT_RPC_URL, LEGACY_TESTNET_RPC_URL, DEFAULT_IPFS_GATEWAY } from '../resolver.js';
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 
@@ -116,8 +116,12 @@ async function resolve(domain, settings, overrideCid) {
                 'Content integrity is guaranteed by the IPFS CID, but the manifest ' +
                 'is not cryptographically bound to a wallet identity. Proceed with caution.'
             );
+        } else if (site.pq) {
+            setTrust('verified', '✓ Verified · post-quantum');
         } else {
-            setTrust('verified', '✓ Verified');
+            // Ed25519 verified, but the publisher has no ML-DSA commitment on chain — so a
+            // future attacker who can break Ed25519 could forge it. Say so, don't overclaim.
+            setTrust('verified', '✓ Verified · classical only');
         }
 
         // Render
@@ -228,7 +232,8 @@ async function loadSettings() {
         chrome.storage.local.get(
             ['rpcUrl', 'ipfsGateway', 'torProxy'],
             (items) => resolve({
-                rpcUrl:      items.rpcUrl      || DEFAULT_RPC_URL,
+                // A stored testnet URL is a stale pre-0.2 default (see service-worker.js).
+                rpcUrl:      (items.rpcUrl && items.rpcUrl.replace(/\/+$/, '') !== LEGACY_TESTNET_RPC_URL) ? items.rpcUrl : DEFAULT_RPC_URL,
                 ipfsGateway: items.ipfsGateway || DEFAULT_IPFS_GATEWAY,
                 torProxy:    items.torProxy    || '',
             })
@@ -276,6 +281,8 @@ function errorTitleFor(code) {
         invalid_manifest:  'Invalid Manifest',
         invalid_signature: 'Signature Verification Failed',
         unsigned_manifest: 'Missing Signature',
+        invalid_pq_signature: 'Post-Quantum Signature Check Failed',
+        pq_check_failed:   'Post-Quantum Check Unavailable',
         hash_mismatch:     'File Integrity Check Failed',
         fetch_failed:      'Fetch Error',
         invalid_gateway:   'Gateway Configuration Error',

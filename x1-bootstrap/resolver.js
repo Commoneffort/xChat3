@@ -12,6 +12,9 @@
  */
 
 import { verifyManifest, verifyFileHash } from './manifestVerifier.js';
+// Post-quantum: publisher ML-DSA-65 commitments on X1 mainnet (bundled; see
+// tools/site-pq/site-publisher-pq.mjs for the scheme and the verifier rules).
+import { lookupPublisherPqCommitment, verifyManifestPq, fetchRpc, findProgramAddress } from './site-publisher-pq.js';
 
 // ── SHA-256 via Web Crypto API — no external CDN dependency ───────────────────
 // Replaces `import { sha256 } from 'https://esm.run/@noble/hashes/sha256'`
@@ -81,13 +84,16 @@ async function _findProgramAddress(seeds, programIdB58) {
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
-const X1_RPC       = 'https://rpc.testnet.x1.xyz';
+const X1_RPC       = 'https://rpc.mainnet.x1.xyz';  // names, relay registry and PQ commitments are all on mainnet
 // X1NS program ID — update when program is deployed
 const PROGRAM_ID   = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
 const IPFS_GATEWAY = 'https://vault.x1.xyz';
-const KNOWN_RELAYS = [
-    'https://193.34.212.186:9443',
-];
+// The relay serving this page is the natural CDN; the old hardcoded IP:9443 relay is gone.
+const KNOWN_RELAYS = [location.origin];
+// PQ commitments live in xchat_pq_v2 on MAINNET, wherever the X1NS record is.
+const PQ_RPC       = 'https://rpc.mainnet.x1.xyz';
+// sha256("account:X1NsRecord")[0..8]
+const X1NS_RECORD_DISC = '67022b4e7af9e58b';
 
 // ── UI helpers ─────────────────────────────────────────────────────────────────
 
@@ -143,10 +149,10 @@ function showFrame(blobUrl) {
  */
 async function deriveX1NsPda(domainName) {
     const domainHash = await sha256(new TextEncoder().encode(domainName));
-    return await _findProgramAddress(
-        [new TextEncoder().encode('x1ns-xchat-v1'), domainHash],
-        PROGRAM_ID,
-    );
+    // The local _findProgramAddress hashed 'ProgramDerivedAddress' FIRST; Solana hashes it
+    // LAST (seeds ‖ bump ‖ programId ‖ "ProgramDerivedAddress"), so every lookup derived an
+    // address that never exists. Use the shared, web3-parity-tested derivation instead.
+    return findProgramAddress([new TextEncoder().encode('x1ns-xchat-v1'), domainHash], PROGRAM_ID).address;
 }
 
 // ── X1NsRecord account decoder ─────────────────────────────────────────────────
@@ -197,8 +203,8 @@ function decodeX1NsRecord(dataBytes) {
     const updatedAt    = Number(view.getBigInt64(offset, true));
     offset += 8;
 
-    // Convert sig_pubkey to base64 for downstream use
-    const sigPubkey = btoa(String.fromCharCode(...sigPubkeyBytes));
+    // Convert sig_pubkey to base64 for downstream use; all-zero means the record has no key.
+    const sigPubkey = sigPubkeyBytes.every(b => b === 0) ? null : btoa(String.fromCharCode(...sigPubkeyBytes));
 
     // Convert owner to base58 (approximate — use hex for debugging)
     const ownerHex = Array.from(ownerBytes).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -208,7 +214,7 @@ function decodeX1NsRecord(dataBytes) {
 
 // ── X1 RPC: fetch account ──────────────────────────────────────────────────────
 
-async function fetchX1NsRecord(pdaAddress) {
+async function fetchX1NsRecord(pdaAddress, domain) {
     const body = JSON.stringify({
         jsonrpc: '2.0',
         id:      1,
@@ -230,14 +236,22 @@ async function fetchX1NsRecord(pdaAddress) {
     if (!accountInfo) throw new Error('Domain not found on X1NS — account does not exist');
     if (!accountInfo.data || !accountInfo.data[0]) throw new Error('Account has no data');
 
+    // Anyone can create a system-owned account at the PDA address by sending it lamports;
+    // only an account owned by the program is a record.
+    if (accountInfo.owner !== PROGRAM_ID) throw new Error('Account at the X1NS address is not owned by the X1NS program');
+
     const dataB64   = accountInfo.data[0];
     const dataBytes = Uint8Array.from(atob(dataB64), c => c.charCodeAt(0));
 
     if (dataBytes.length < 8 + 32 + 4 + 4 + 4 + 32 + 8 + 8) {
         throw new Error('X1NsRecord account data too short — may be corrupt or wrong program');
     }
+    const disc = Array.from(dataBytes.slice(0, 8), b => b.toString(16).padStart(2, '0')).join('');
+    if (disc !== X1NS_RECORD_DISC) throw new Error('Account is not an X1NsRecord');
 
-    return decodeX1NsRecord(dataBytes);
+    const rec = decodeX1NsRecord(dataBytes);
+    if (rec.name !== domain) throw new Error(`Record is for "${rec.name}", not "${domain}"`);
+    return rec;
 }
 
 // ── Manifest fetch ─────────────────────────────────────────────────────────────
@@ -381,7 +395,7 @@ export async function resolveDomain(domain) {
     let record;
     try {
         setStatus('Fetching X1NS record from X1 blockchain...');
-        record = await fetchX1NsRecord(pdaAddress);
+        record = await fetchX1NsRecord(pdaAddress, domain);
         console.log('[x1 resolver] Record:', record);
     } catch (e) {
         showError('Domain Not Found', e.message);
@@ -408,7 +422,7 @@ export async function resolveDomain(domain) {
     let verifyResult;
     try {
         setStatus('Verifying manifest signature...');
-        verifyResult = await verifyManifest(manifest);
+        verifyResult = await verifyManifest(manifest, record.sigPubkey);
     } catch (e) {
         // Signature present but invalid — do NOT render
         setTrustBadge('unverified', 'SIGNATURE INVALID');
@@ -422,7 +436,21 @@ export async function resolveDomain(domain) {
         if (banner) banner.style.display = 'block';
         // Still render unsigned sites but show warning
     } else if (verifyResult.verified) {
-        setTrustBadge('verified', 'VERIFIED');
+        // Ed25519 checked out against the record's key. Now the post-quantum half: if the
+        // publisher committed an ML-DSA key on chain, the manifest must be signed by it.
+        // An unreadable chain is a refusal, not a pass.
+        let pq;
+        try {
+            setStatus('Checking post-quantum signature...');
+            const keyBytes = Uint8Array.from(atob(record.sigPubkey), c => c.charCodeAt(0));
+            const commitment = await lookupPublisherPqCommitment(keyBytes, fetchRpc(PQ_RPC));
+            pq = verifyManifestPq(manifest, commitment);
+        } catch (e) {
+            setTrustBadge('unverified', 'PQ CHECK FAILED');
+            showError('Post-Quantum Verification Failed', e.message);
+            return;
+        }
+        setTrustBadge('verified', pq.pq ? 'VERIFIED · POST-QUANTUM' : 'VERIFIED · CLASSICAL ONLY');
     }
 
     // 5. Render site

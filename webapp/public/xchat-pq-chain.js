@@ -1461,7 +1461,9 @@ export async function requestAgentAirdrop(agentKeypair, rpcUrl) {
  * @param {{ type: string, description?: string, capabilities?: string[] }} meta
  *   type: 'assistant' | 'translator' | 'notifier' | 'bridge' | 'oracle' | 'moderator' | 'custom'
  */
-export async function declareAgent(apiBase, contactIdB58, signPrivKey, { type, description = '', capabilities = [] }) {
+// sig2: ML-DSA-65 companion, signRequestPQ(mlDsaSecretKey, 'agent-declare', msg) — REQUIRED by the
+// relay once this identity has an ML-DSA key on file.
+export async function declareAgent(apiBase, contactIdB58, signPrivKey, { type, description = '', capabilities = [], sig2 = null }) {
     const { ed25519 } = await import('@noble/curves/ed25519');
     const msg = new TextEncoder().encode(`agent-declare:${contactIdB58}:${type}`);
     const sig = ed25519.sign(msg, signPrivKey);
@@ -1474,6 +1476,7 @@ export async function declareAgent(apiBase, contactIdB58, signPrivKey, { type, d
             description,
             capabilities,
             sig: btoa(String.fromCharCode(...sig)),
+            sig2,
         }),
     });
     if (!res.ok) throw new Error(`Agent declaration failed: ${(await res.json().catch(() => ({}))).error}`);
@@ -1484,7 +1487,8 @@ export async function declareAgent(apiBase, contactIdB58, signPrivKey, { type, d
  * Remove self from the agent registry.
  * Signing message: "agent-undeclare:<contactIdB58>"
  */
-export async function undeclareAgent(apiBase, contactIdB58, signPrivKey) {
+// sig2: signRequestPQ(mlDsaSecretKey, 'agent-undeclare', msg)
+export async function undeclareAgent(apiBase, contactIdB58, signPrivKey, sig2 = null) {
     const { ed25519 } = await import('@noble/curves/ed25519');
     const msg = new TextEncoder().encode(`agent-undeclare:${contactIdB58}`);
     const sig = ed25519.sign(msg, signPrivKey);
@@ -1494,6 +1498,7 @@ export async function undeclareAgent(apiBase, contactIdB58, signPrivKey) {
         body: JSON.stringify({
             contactId: contactIdB58,
             sig: btoa(String.fromCharCode(...sig)),
+            sig2,
         }),
     });
     if (!res.ok) throw new Error(`Agent undeclaration failed: ${(await res.json().catch(() => ({}))).error}`);

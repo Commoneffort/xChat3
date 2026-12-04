@@ -32,7 +32,7 @@
 
 import { ed25519 } from '@noble/curves/ed25519';
 import { httpRequest } from './agent-http.js';
-import { b64encode } from '../webapp/public/xchat-pq-crypto.js';
+import { b64encode, deriveMlDsaKeypair, signRequestPQ } from '../webapp/public/xchat-pq-crypto.js';
 
 const enc = (s) => new TextEncoder().encode(s);
 
@@ -63,10 +63,11 @@ export function buildBrowseTools({ apiBase, insecure = false, identity }) {
                 if (!['http:', 'https:'].includes(u.protocol)) throw new Error('only http and https URLs can be fetched');
 
                 const timestamp = Math.floor(Date.now() / 1000);
-                const sig = b64encode(ed25519.sign(
-                    enc(`agent-web-fetch:${identity.contactIdB58}:${u.toString()}:${timestamp}`),
-                    identity.signPrivKey));
-                const body = JSON.stringify({ from: identity.contactIdB58, url: u.toString(), timestamp, sig });
+                const fetchMsg = enc(`agent-web-fetch:${identity.contactIdB58}:${u.toString()}:${timestamp}`);
+                const sig = b64encode(ed25519.sign(fetchMsg, identity.signPrivKey));
+                // ML-DSA companion — the relay requires it once this agent's PQ key is on file.
+                const sig2 = signRequestPQ(deriveMlDsaKeypair(identity.signPrivKey).mlDsaSecretKey, 'agent-web-fetch', fetchMsg);
+                const body = JSON.stringify({ from: identity.contactIdB58, url: u.toString(), timestamp, sig, sig2 });
 
                 const res = await httpRequest(`${apiBase.replace(/\/$/, '')}/api/agent/web-fetch`, {
                     method: 'POST',

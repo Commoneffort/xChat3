@@ -382,6 +382,40 @@ export function xchatDecapsulate(kemCt, mlKemSecretKey) {
     return ml_kem768.decapsulate(kemCt, mlKemSecretKey);
 }
 
+// ── Call media key exchange (PQ frame encryption) ─────────────────────────────
+//
+// WebRTC protects media with DTLS-SRTP, whose key exchange is classical ECDHE — recorded
+// call traffic is harvest-now-decrypt-later. Calls therefore ALSO encrypt every media frame
+// (audio, video, screen share) under keys from this exchange:
+//   offerer:  fresh ML-KEM-768 keypair per peer connection, public key in the signed offer
+//   answerer: encapsulates to it, ciphertext in the signed answer
+// Ephemeral on BOTH sides, unlike message encryption: the secret key is wiped when the
+// exchange completes, so a later identity-seed compromise does not decrypt recorded calls.
+// Authenticity comes from the hybrid Ed25519 + ML-DSA-65 signature on the signals carrying
+// these values — a relay can neither substitute nor strip them.
+
+export const CALL_KEX_PUB_LEN = 1184;
+export const CALL_KEX_CT_LEN  = 1088;
+
+/** @returns {{ publicKey: Uint8Array(1184), secretKey: Uint8Array(2400) }} — fresh randomness. */
+export function callKemKeygen() {
+    return ml_kem768.keygen();
+}
+
+/**
+ * Two direction keys bound to the whole transcript (both KEM values, the call, and who is
+ * offerer/answerer), so a key from one call or one pair can never be replayed into another.
+ * @returns {{ offererToAnswerer: Uint8Array(32), answererToOfferer: Uint8Array(32) }}
+ */
+export function deriveCallMediaKeys(sharedSecret, ephPub, kemCt, callId, offererId, answererId) {
+    if (ephPub.length !== CALL_KEX_PUB_LEN || kemCt.length !== CALL_KEX_CT_LEN) throw new Error('bad call KEM sizes');
+    const t = new Uint8Array(ephPub.length + kemCt.length);
+    t.set(ephPub, 0); t.set(kemCt, ephPub.length);
+    const info = new TextEncoder().encode(`xchat-call-media-v1|${callId}|${offererId}|${answererId}`);
+    const okm = hkdf(sha256, sharedSecret, sha256(t), info, 64);
+    return { offererToAnswerer: okm.slice(0, 32), answererToOfferer: okm.slice(32, 64) };
+}
+
 // ── Match Tag ─────────────────────────────────────────────────────────────────
 
 /**
@@ -675,6 +709,50 @@ export function signRegistrationPQ(mlDsaSecretKey, regMsgBytes) {
 // inside the SDP. Anyone who can forge a signal substitutes their own fingerprint and
 // becomes a man-in-the-middle on the call's audio and video. Its own domain tag, so a call
 // signature can never be replayed as a message, receipt, WS auth or registration signature.
+/**
+ * ML-DSA-65 companion for identity-authenticated relay requests (archive hints, name
+ * claims, relayDomain updates, agent registry/billing/web-fetch, published-site manifests).
+ * The relay REQUIRES it once the identity has an ML-DSA key on file (requirePqSig in
+ * server.js). `purpose` is part of the domain tag, followed by a NUL, so a signature made
+ * for one request type can never be replayed as another — and the prefix is distinct from
+ * every other ML-DSA domain in this module.
+ */
+export const MLDSA_REQ_DOMAIN_PREFIX = 'xchat-mldsa-req-v1:';
+export function signRequestPQ(mlDsaSecretKey, purpose, bytes) {
+    return b64encode(ml_dsa65.sign(buildPqPurposeDigest(`${MLDSA_REQ_DOMAIN_PREFIX}${purpose}\0`, bytes), mlDsaSecretKey));
+}
+export function verifyRequestPQ(mlDsaPubKey, purpose, bytes, sigB64) {
+    try {
+        if (!mlDsaPubKey || mlDsaPubKey.length !== MLDSA_PUBKEY_LEN || !sigB64) return false;
+        const sig = b64decode(sigB64);
+        if (sig.length !== MLDSA_SIG_LEN) return false;
+        return ml_dsa65.verify(sig, buildPqPurposeDigest(`${MLDSA_REQ_DOMAIN_PREFIX}${purpose}\0`, bytes), mlDsaPubKey);
+    } catch { return false; }
+}
+
+/**
+ * Sign a published-site manifest with BOTH keys, in place. Order is load-bearing:
+ *   1. ml_dsa_sig = ML-DSA over the manifest minus `sig` and `ml_dsa_sig`
+ *   2. sig        = Ed25519 over the manifest minus `sig` — which INCLUDES ml_dsa_sig
+ * Step 2 keeps every pre-existing verifier (browser extension, bootstrap resolver, older
+ * relays) working unchanged: they canonicalise "everything except sig" and still get a
+ * valid Ed25519 signature. Relays that know the owner's ML-DSA key additionally require (1).
+ * Must match manifestPqCanonical() in server.js.
+ */
+export function manifestCanonical(manifest, { omitPq = false } = {}) {
+    const { sig: _a, ...rest0 } = manifest;
+    const rest = { ...rest0 };
+    if (omitPq) delete rest.ml_dsa_sig;
+    return enc(JSON.stringify(Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]))));
+}
+export function signManifestHybrid(manifest, signPrivKey) {
+    const { mlDsaSecretKey } = deriveMlDsaKeypair(signPrivKey);
+    delete manifest.sig; delete manifest.ml_dsa_sig;
+    manifest.ml_dsa_sig = signRequestPQ(mlDsaSecretKey, 'site-manifest', manifestCanonical(manifest, { omitPq: true }));
+    manifest.sig = b64encode(ed25519.sign(manifestCanonical(manifest), signPrivKey));
+    return manifest;
+}
+
 export const MLDSA_SIGNAL_DOMAIN = 'xchat-mldsa-signal-v1';
 
 /** ML-DSA-65 signature over raw call-signal bytes. Companion to signRaw(). */
@@ -869,22 +947,6 @@ export function buildAuthChallengeDigest(nonce) {
 // ── Conversation Key (IPFS archive encryption) ────────────────────────────────
 
 /**
- * [DEPRECATED — v1, classical, X25519] Derive the shared conversation key.
- * Kept only for reference; no longer called. Old archives encrypted with this
- * key will fail AES-GCM auth verification and be silently skipped on restore.
- *
- * @param {Uint8Array} mySignPrivKey    - 32-byte Ed25519 seed
- * @param {Uint8Array} theirSignPubKey  - 32-byte Ed25519 public key
- * @returns {Uint8Array} 32-byte AES-256 key
- */
-export function deriveConvKey(mySignPrivKey, theirSignPubKey) {
-    const myX25519Priv    = edwardsToMontgomeryPriv(mySignPrivKey);
-    const theirX25519Pub  = edwardsToMontgomeryPub(theirSignPubKey);
-    const sharedSecret    = x25519.getSharedSecret(myX25519Priv, theirX25519Pub);
-    return hkdf(sha256, sharedSecret, new Uint8Array(0), enc(CONV_KEY_INFO), 32);
-}
-
-/**
  * Derive the archive encryption key for a conversation (v2 — post-quantum).
  *
  * Each party derives their OWN archive key independently; the archive is
@@ -949,32 +1011,8 @@ export function decryptBatch(convKey, encryptedBlob) {
 
 export const STEALTH_INFO = 'xchat-stealth-v1';
 
-/**
- * Sender: derive a one-time stealth payment address for the recipient.
- * Only the recipient (with their signPrivKey) can claim funds sent here.
- * The recipient's real wallet address never appears in the sender's transaction.
- *
- * @param {Uint8Array} recipientSignPubKey - recipient's 32-byte Ed25519 signing public key
- * @returns {{ stealthPubKey: Uint8Array(32), ephX25519Pub: Uint8Array(32) }}
- *   stealthPubKey — send SOL to b58encode(stealthPubKey)
- *   ephX25519Pub  — include in the encrypted message so recipient can derive stealthSeed
- */
-export function deriveStealthAddress(recipientSignPubKey) {
-    // Generate fresh ephemeral X25519 keypair for this payment
-    const ephPriv = randomBytes(32);
-    const ephPub  = x25519.getPublicKey(ephPriv);
-
-    // ECDH: sender ephemeral × recipient's X25519 pub key (converted from Ed25519)
-    const recipX25519Pub = edwardsToMontgomeryPub(recipientSignPubKey);
-    const ss = x25519.getSharedSecret(ephPriv, recipX25519Pub);
-
-    // Derive 32-byte stealth seed — domain-separated, ephPub as HKDF salt
-    const stealthSeed   = hkdf(sha256, ss, ephPub, enc(STEALTH_INFO), 32);
-    // Ed25519 public key from seed = valid Solana address
-    const stealthPubKey = ed25519.getPublicKey(stealthSeed);
-
-    return { stealthPubKey, ephX25519Pub: ephPub };
-}
+// v1 SENDER removed: new payments use deriveStealthAddressV2 (ML-KEM). The v1 claim below
+// stays so payments already sent to an X25519 stealth address can still be swept.
 
 /**
  * Recipient: recover the stealth seed to claim funds from a stealth address.
@@ -992,6 +1030,55 @@ export function claimStealthAddress(ownSignPrivKey, ephX25519Pub) {
     const stealthSeed   = hkdf(sha256, ss, ephX25519Pub, enc(STEALTH_INFO), 32);
     const stealthPubKey = ed25519.getPublicKey(stealthSeed);
     return { stealthPubKey, stealthSeed };
+}
+
+// ── Stealth Address Payments v2 (post-quantum) ────────────────────────────────
+//
+// v1 above derives the one-time address from X25519 between an ephemeral key and the
+// recipient's X25519 key, which is CONVERTED FROM THEIR PUBLIC Ed25519 SIGNING KEY. Anyone
+// able to recover that scalar (a 25519 break) can recompute every stealth seed ever sent to
+// them and sweep the funds or link the payments. v1 survived only because the ephemeral key
+// travels inside an ML-KEM-encrypted message.
+//
+// v2 removes the curve entirely: the shared secret comes from ML-KEM-768 encapsulation to
+// the recipient's KEM key. The KEM ciphertext (1088 B) rides in the payment confirmation
+// message, which is itself ML-KEM + AES-GCM encrypted. Only the holder of the recipient's
+// ML-KEM secret key can derive the stealth seed. (The resulting address is still an Ed25519
+// account -- that is the chain's signature scheme and cannot be changed by this app -- so
+// claim, i.e. sweep, promptly.)
+
+export const STEALTH_INFO_V2 = 'xchat-stealth-v2';
+
+function _stealthSeedV2(sharedSecret, kemCt) {
+    return hkdf(sha256, sharedSecret, sha256(kemCt), enc(STEALTH_INFO_V2), 32);
+}
+
+/**
+ * Sender: derive a one-time stealth address for the recipient from their ML-KEM-768 key.
+ * @param {Uint8Array} recipientMlKemPubKey - 1184 bytes
+ * @returns {{ stealthPubKey: Uint8Array(32), stealthKemCt: Uint8Array(1088) }}
+ */
+export function deriveStealthAddressV2(recipientMlKemPubKey) {
+    if (!(recipientMlKemPubKey instanceof Uint8Array) || recipientMlKemPubKey.length !== 1184)
+        throw new Error('Recipient has no valid ML-KEM-768 public key');
+    const { kemCt, sharedSecret } = xchatEncapsulate(recipientMlKemPubKey);
+    const stealthSeed = _stealthSeedV2(sharedSecret, kemCt);
+    return { stealthPubKey: ed25519.getPublicKey(stealthSeed), stealthKemCt: kemCt };
+}
+
+/**
+ * Recipient: recover the v2 stealth seed. A KEM ciphertext not meant for us decapsulates
+ * to a pseudorandom secret (ML-KEM implicit rejection), so callers MUST compare the
+ * returned stealthPubKey against the advertised address -- claimStealthPayment does.
+ * @param {Uint8Array} ownMlKemSecretKey - 2400 bytes
+ * @param {Uint8Array} stealthKemCt      - 1088 bytes
+ */
+export function claimStealthAddressV2(ownMlKemSecretKey, stealthKemCt) {
+    if (!(stealthKemCt instanceof Uint8Array) || stealthKemCt.length !== 1088)
+        throw new Error('Invalid stealth KEM ciphertext length');
+    const ss          = xchatDecapsulate(stealthKemCt, ownMlKemSecretKey);
+    const stealthSeed = _stealthSeedV2(ss, stealthKemCt);
+    return { stealthPubKey: ed25519.getPublicKey(stealthSeed), stealthSeed };
 }
 
 // ── Stealth ID Utilities ──────────────────────────────────────────────────────

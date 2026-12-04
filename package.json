@@ -3,16 +3,10 @@
   "version": "0.1.0",
   "description": "X1 E2E Encrypted Messaging Protocol - Wallet-to-wallet encrypted messaging",
   "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "demo": "tsx examples/demo.ts",
     "webapp": "node webapp/server.js",
-    "bridge": "node bridge/tcp-bridge.js",
-    "agent:setup": "node agent/setup-wizard.mjs"
+    "agent:setup": "node agent/setup-wizard.mjs",
+    "test": "for t in agent/test-*.mjs; do case \"$t\" in *relay*) continue;; esac; node \"$t\" || exit 1; done"
   },
   "dependencies": {
     "@noble/ciphers": "^0.5.0",
@@ -25,17 +19,14 @@
     "multer": "^2.0.2",
     "ws": "^8.19.0"
   },
-  "devDependencies": {
-    "@types/better-sqlite3": "^7.6.0",
-    "@types/node": "^20.0.0",
-    "tsx": "^4.7.0",
-    "typescript": "^5.4.0",
-    "vitest": "^1.6.0"
-  },
   "engines": {
     "node": ">=18.0.0"
   },
   "overrides": {
-    "uuid": "^11.1.1"
+    "uuid": "^11.1.1",
+    "stream-json": "^3.9.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

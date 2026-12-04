@@ -31,7 +31,7 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20260806i';
+const CACHE_VERSION = 'kryptark-v20261204d';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.
@@ -60,6 +60,7 @@ const PRECACHE = [
     '/xchat-archive.js',
     '/xchat-browser-agent.js',
     '/xchat-calls.js',
+    '/xchat-call-e2ee-worker.js',
     '/xchat-faq.js',
     '/xchat-payments.js',
     '/xchat-qr.js',
@@ -124,6 +125,10 @@ function isNeverCached(url) {
         || url.pathname.startsWith('/ws')
         || url.pathname.startsWith('/x1dns/')
         || url.pathname.startsWith('/x1/')
+        // The /x1/ resolver's own scripts. The page that loads them is never cached, so
+        // caching these pins nothing — it only freezes whatever verifier was served first
+        // (which is how a fixed verifier would fail to reach installed clients).
+        || url.pathname.startsWith('/x1-bootstrap/')
         || url.pathname.startsWith('/.well-known/')
         // Published sites are served at root short-paths (/alice.x1, /alice.x1/page — see
         // the resolver in server.js). This is OTHER PEOPLE'S content, verified per-request

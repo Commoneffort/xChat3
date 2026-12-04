@@ -193,22 +193,19 @@ if (process.env.BASE) {
     t('the sender attaches sigV3', /sigV3 = await window\.xchat\?\.signNoncePQ/.test(calls));
     t('  ...over the SAME payload-bound message as sigV2', /const v2Msg = enc\.encode\(/.test(calls));
     t('the recipient verifies it', /verifyPeerSignalPQ/.test(calls));
-    // Section [6] proves the BEHAVIOUR by execution; this only checks the branch exists,
-    // and must describe what it actually does — refuse a peer that has signed correctly
-    // before, tolerate one that never has.
-    // Section [6] proves the BEHAVIOUR by execution — that is the assertion that matters.
-    // This only confirms the branch exists and is gated on the pin. Deliberately NOT a
-    // distance-bounded regex: the explanatory comment between them is long, and a
-    // {0,N} window silently turns into a false failure the moment that comment grows.
-    const pqBad = calls.slice(calls.indexOf("if (pqRes === 'bad')"),
-                              calls.indexOf("if (carriesSdp && peerHasSignedPQBefore"));
-    t('the failed-PQ branch exists', pqBad.length > 0);
-    t('  ...refuses only a peer that has signed correctly before',
-      /peerHasSignedPQBefore\(fromAddress\)/.test(pqBad) && /return false;/.test(pqBad));
-    t('  ...and otherwise tolerates it rather than breaking the call',
-      /return true;/.test(pqBad));
+    // Section [6] proves the BEHAVIOUR by execution. Source checks for the December 2026
+    // post-quantum rule: once the peer's ML-DSA key is KNOWN (vetted against the on-chain
+    // v2 commitment), a missing or invalid ML-DSA signature is refused on every signal.
+    // The older rule tolerated a bad PQ signature from any peer this device had not yet seen
+    // sign, which on a fresh device meant every peer -- that leniency is gone by design.
+    const pqGate = calls.slice(calls.indexOf("const knowsPqKey"), calls.indexOf("if (res === 'no-key')"));
+    t('the PQ gate exists', pqGate.length > 0);
+    t('  ...keys on the KNOWN ML-DSA key, with the device pin as an extra signal',
+      /if \(knowsPqKey \|\| peerHasSignedPQBefore\(fromAddress\)\)/.test(pqGate));
+    t('  ...and refuses inside that branch',
+      /if \(knowsPqKey[^{]*\{[\s\S]*?return false;/.test(pqGate));
     t('anti-downgrade: a peer that signed PQ before cannot revert to unsigned',
-      /peerHasSignedPQBefore\(fromAddress\)[\s\S]{0,320}return false/.test(calls));
+      /peerHasSignedPQBefore\(fromAddress\)\)\s*\{[\s\S]{0,600}return false/.test(pqGate));
     t('the PQ pin is stored separately from the Ed25519 pin', /xchat-signed-callers-pq/.test(calls));
 
     const server = rf(new URL('../webapp/server.js', import.meta.url), 'utf8');

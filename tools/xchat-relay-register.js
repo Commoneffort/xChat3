@@ -12,7 +12,7 @@
  *     --relay-identity data/relay-identity.json \
  *     --fee-payer /path/to/funded-wallet.json \
  *     --domain relay.vero.x1 \
- *     [--rpc https://rpc.testnet.x1.xyz] \
+ *     [--rpc https://rpc.mainnet.x1.xyz] \
  *     [--dry-run] \
  *     [--check]
  *
@@ -33,7 +33,7 @@ const { Connection, PublicKey, Transaction, TransactionInstruction,
         SystemProgram, Keypair } = web3;
 
 const XCHAT_SOVEREIGN_PROGRAM_ID = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
-const DEFAULT_RPC = 'https://rpc.testnet.x1.xyz';
+const DEFAULT_RPC = 'https://rpc.mainnet.x1.xyz';
 
 // ── Anchor discriminator ──────────────────────────────────────────────────────
 
@@ -232,7 +232,7 @@ async function main() {
     await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed');
     console.log('\n✓ Relay registered on-chain (v2).');
     console.log(`  PDA     : ${v2Pda.toBase58()}`);
-    console.log(`  Explorer: https://explorer.testnet.x1.xyz/tx/${sig}`);
+    console.log(`  Explorer: https://explorer.x1.xyz/tx/${sig}`);
 
     // Write PDA address to relay-identity.json
     idJson.onChainPda    = v2Pda.toBase58();

@@ -3,7 +3,7 @@
  */
 
 const DEFAULTS = {
-    rpcUrl:                  'https://rpc.testnet.x1.xyz',
+    rpcUrl:                  'https://rpc.mainnet.x1.xyz',
     ipfsGateway:             'https://vault.x1.xyz',
     torProxy:                '',
     relayRegistryProgramId:  '',

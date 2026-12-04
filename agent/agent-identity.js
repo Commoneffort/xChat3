@@ -36,7 +36,7 @@ import {
 import { httpRequest } from './agent-http.js';
 import {
     anchorAgentIdentity, lookupIdentityAnchor,
-    anchorAgentPqSigningKey, lookupPqSigningAnchor,
+    anchorAgentPqSigningKeyV2, lookupPqSigningAnchor,
 } from './agent-anchor.js';
 
 const TE = new TextEncoder();
@@ -229,17 +229,19 @@ export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure
         const pqExisting = await lookupPqSigningAnchor({ apiBase, insecure, contactId: id.contactId })
             .catch(() => null);
         const ourHash = mlDsaKeyHash(mlDsaPubKey);
-        if (pqExisting?.found) {
+        // Only a v2 commitment counts as done: a v1 record is unauthenticated, and readers
+        // ignore it as soon as a binding exists — so a v1-only agent is UPGRADED here.
+        if (pqExisting?.found && pqExisting.version === 2) {
             if (b64encode(pqExisting.keyHash) !== b64encode(ourHash)) {
                 console.warn('[Keygen] SECURITY: on-chain ML-DSA commitment for this contactId does NOT match '
                     + 'the key this agent derived. Either the seed changed, or this contactId is anchored by '
                     + 'someone else. Peers that verify against the chain will REFUSE this agent\'s PQ key.');
             }
         } else {
-            const pq = await anchorAgentPqSigningKey({
+            const pq = await anchorAgentPqSigningKeyV2({
                 apiBase, insecure,
                 identityFeePayerSeed: id.identityFeePayerSeed,
-                contactId: id.contactId, mlDsaKeyHash: ourHash,
+                contactId: id.contactId, signPrivKey: id.signPrivKey, mlDsaKeyHash: ourHash,
             });
             console.log(pq.alreadyAnchored
                 ? `[Keygen] ML-DSA key already anchored on-chain (${pq.pda})`

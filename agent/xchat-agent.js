@@ -53,7 +53,7 @@ import { AgentKnowledge, buildKnowledgeTools } from './agent-knowledge.js';
 import { AgentDirectives, buildDirectiveTools } from './agent-directives.js';
 import {
     anchorMemoryCid, lookupMemoryAnchor, lookupIdentityAnchor,
-    anchorAgentPqSigningKey, lookupPqSigningAnchor,
+    anchorAgentPqSigningKeyV2, lookupPqSigningAnchor,
 } from './agent-anchor.js';
 import { buildX1Tools } from './tools-x1.js';
 import { buildXdexTools } from './tools-xdex.js';
@@ -370,14 +370,35 @@ async function getContactKeys(contactId) {
                 return null;
             }
 
+            // ML-DSA key: never trusted on the relay's word alone. Once set, verifyContentHybrid
+            // REQUIRES a valid sig2 from this peer, so (a) a key the relay substituted would let
+            // a relay that has broken Ed25519 forge messages, and (b) a key the relay WITHHELD
+            // would silently downgrade the peer to Ed25519-only. Both are closed by checking the
+            // on-chain PQ commitment: commitment present -> the relay's key must match it or the
+            // peer is refused; no commitment (definitive) -> TOFU; RPC failure -> refuse.
+            let mlDsaPubKey = (typeof data.mlDsaPubKey === 'string' && data.mlDsaPubKey)
+                ? b64decode(data.mlDsaPubKey) : null;
+            if (mlDsaPubKey && mlDsaPubKey.length !== 1952) mlDsaPubKey = null;
+            let pq;
+            try {
+                pq = await lookupPqSigningAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, contactId: b58decode(contactId) });
+            } catch (e) {
+                console.warn('[Keys] SECURITY: could not check the PQ commitment for', contactId.slice(0, 8), '— refusing:', e.message);
+                return null;
+            }
+            if (pq.found) {
+                if (!mlDsaPubKey || b64encode(mlDsaKeyHash(mlDsaPubKey)) !== b64encode(pq.keyHash)) {
+                    console.warn('[Keys] SECURITY:', contactId.slice(0, 8), 'has an on-chain ML-DSA commitment but the relay',
+                        mlDsaPubKey ? 'served a key that does NOT match it' : 'withheld the key', '— refusing');
+                    return null;
+                }
+            }
+
             const rec = {
                 mlKemPubKey,
                 signPubKey,
-                // ML-DSA public key, if this relay has one on file for the peer. Once set,
-                // verifyContentHybrid REQUIRES a valid sig2 from them — so a stripped
-                // signature from a broken-Ed25519 attacker is refused rather than accepted.
-                mlDsaPubKey: (typeof data.mlDsaPubKey === 'string' && data.mlDsaPubKey)
-                    ? b64decode(data.mlDsaPubKey) : null,
+                mlDsaPubKey,
+                pqVerified: !!pq.found,
                 relayDomain: data.relayDomain || null,
                 x1nsName:    data.x1nsName || null,
             };
@@ -936,7 +957,9 @@ process.on('SIGTERM', shutdown);
         });
         const { mlDsaPubKey } = deriveMlDsaKeypair(id.signPrivKey);
         const ourHash = mlDsaKeyHash(mlDsaPubKey);
-        if (existing.found) {
+        // v1-only (or nothing) → write the possession-proven v2 commitment. A v1 record is
+        // unauthenticated and ignored by readers once a binding exists, so it is not "done".
+        if (existing.found && existing.version === 2) {
             if (b64encode(existing.keyHash) !== b64encode(ourHash)) {
                 console.warn('[PQ] ⚠ SECURITY: the on-chain ML-DSA commitment for this contactId does NOT match '
                     + 'the key this seed derives. Peers that verify against the chain will refuse this agent\'s PQ key.');
@@ -946,10 +969,10 @@ process.on('SIGTERM', shutdown);
             }
             return;
         }
-        const res = await anchorAgentPqSigningKey({
+        const res = await anchorAgentPqSigningKeyV2({
             apiBase: API_BASE, insecure: cfg.insecureTLS,
             identityFeePayerSeed: id.identityFeePayerSeed,
-            contactId: id.contactId, mlDsaKeyHash: ourHash,
+            contactId: id.contactId, signPrivKey: id.signPrivKey, mlDsaKeyHash: ourHash,
         });
         console.log(res.alreadyAnchored
             ? `[PQ] ML-DSA key already anchored on-chain (${res.pda})`

@@ -178,5 +178,24 @@ console.log('\n[6] the receipt attestation is hybrid, not Ed25519-only');
     t('the verify instructions say BOTH must pass', /BOTH must pass/.test(src2));
 }
 
+console.log('\n[9] the Explorer link never comes from the sender-written confirmation');
+{
+    const txExplorerUrl = new Function(`${cut('txExplorerUrl')}; return txExplorerUrl;`)();
+    const sig = '5' + 'K'.repeat(86);
+    t('a real signature yields the canonical explorer URL',
+      txExplorerUrl(sig) === `https://explorer.x1.xyz/tx/${sig}`);
+    t('a non-base58 / HTML "signature" yields no link',
+      txExplorerUrl('<img src=x onerror=alert(1)>') === null && txExplorerUrl('pending') === null);
+    t('a missing signature yields no link', txExplorerUrl(undefined) === null);
+
+    const card = cut('renderMessageContent');
+    t('the payment card ignores conf.explorerUrl',
+      !/conf\.explorerUrl/.test(card) && /txExplorerUrl\(conf\.txSignature\)/.test(card));
+    const rcpt = src.slice(src.indexOf('window.downloadPaymentReceipt = function('), src.indexOf('window.downloadPaymentReceipt = function(') + 12000);
+    t('the receipt ignores conf.explorerUrl', !/conf\.explorerUrl/.test(rcpt));
+    t('the receipt escapes the signature it prints',
+      /tx1Sig\s*=\s*escapeHtml\(conf\.txSignature/.test(rcpt));
+}
+
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exit(fail ? 1 : 0);

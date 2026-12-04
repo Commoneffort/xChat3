@@ -6,7 +6,8 @@ Post-quantum encrypted chat on X1 blockchain. No wallet↔identity link. Per-mes
 > **Correction (2026-07-05 audit):** "Per-message forward secrecy" was the claim here previously. It's inaccurate and has been corrected. See "Identity Key Security Model" below for what's actually true and why.
 
 ## Live app
-- URL: **https://kryptark.com** (canonical) — `https://193.34.212.186:9443` is the dev relay
+- URL: **https://kryptark.com** (canonical) — since 2026-12-03 served from THIS box (nginx → relay on :12443; the old
+  kryptark.com host is gone). `RELAY_DOMAIN=kryptark.com`; the sslip.io/IP names are `RELAY_DOMAIN_ALIASES` (`isSelfRelay()`)
 - `xchat.html` is a secondary/legacy variant at `/xchat.html` — do NOT treat it as the main app
 - Managed by pm2 as `qchat-server` (id 2), `HTTPS_PORT=9443 PORT=4000`
 - Legacy reference dir: `xChat3`, a sibling of this repo — keep, never delete
@@ -735,20 +736,21 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current versions (verified against the files, 2026-08-04):
+Current versions (verified against the files, 2026-12-03):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20260805b` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261204d` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20260804d` | `index.html` |
-| `xchat-calls.js` | `?v=20260804a` | `index.html` |
-| `xchat-pq-crypto.js` | `?v=20260805a` | **four** importers, must match |
-| `xchat-pq-chain.js` | `?v=20260803g` | import inside `xchat.js` |
-| `xchat-archive.js` | `?v=20260805a` | import inside `xchat.js` |
-| `ipfs-upload.js` | `?v=20260805a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20260805a` | import inside `xchat.js` |
-| `xchat-faq.js` | `?v=20260804d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20260805b` | service worker precache |
+| `xchat-calls.js` | `?v=20261204b` | `index.html` |
+| `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
+| `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
+| `xchat-pq-chain.js` | `?v=20261203b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
+| `xchat-archive.js` | `?v=20261204b` | import inside `xchat.js` |
+| `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261204b` | import inside `xchat.js` |
+| `xchat-faq.js` | `?v=20261204c` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261204d` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -842,26 +844,27 @@ you actually changed.
     a console warning) — if the retry also goes unacked, the code gives up silently rather
     than looping forever. That was a deliberate scope boundary, not an oversight; revisit if
     the one-retry ceiling turns out to be insufficient in practice.
-- **`xchat-publish` manifest signed with Ed25519** — code has a comment noting ML-DSA (`ml_dsa_sig` field) will be added when stable in `@noble/post-quantum`
+- **`xchat-publish` manifests are hybrid since 2026-12-03** — see "PQ for keypair publishers" below. A publisher that never anchors (unfunded, `--no-pq-anchor`, or squatted ID) verifies as classical-only, and every verifier says so.
 
-## Post-Quantum Status (updated 2026-08-03)
+## Post-Quantum Status (updated 2026-12-03)
+Threat model: assume the scalar of ANY X25519/Ed25519/P-256 public key can be recovered.
+
 | Layer | Scheme | Status |
 |---|---|---|
-| Message key exchange | ML-KEM-768 | ✅ Live, NIST standard |
-| Message encryption | AES-256-GCM | ✅ PQ-safe (128-bit post-Grover) |
-| Message archive key | HKDF-SHA256 (v2) | ✅ PQ-safe |
-| File transfer (new) | ML-KEM-768 (v3) | ✅ Live |
-| File transfer (legacy) | X25519 (v1/v2) | ⚠️ Classical, backward compat only |
-| Identity signing (`signPrivKey`) | Ed25519 + **ML-DSA-65** | ✅ Hybrid since 2026-08-03 |
-| Wallet / on-chain tx signing | Ed25519 (Solana) | ❌ Chain-level, requires X1 protocol change |
-| PDA seeds / key_hash | SHA-256 | ✅ PQ-safe against Grover |
-| Website manifest signing | Ed25519 | ❌ ML-DSA still planned (`xchat-publish.js`) |
-
-Both the **confidentiality** and the **authentication/identity** layers are now PQ-safe at
-the application level (see the ML-DSA-65 section above). Remaining classical elements:
-chain-level transaction signing (X1 protocol decision), website manifest signing, stealth
-address derivation (X25519 — transitively protected since the ephemeral key only travels
-inside an ML-KEM-encrypted message), and legacy v1/v2 file transfers.
+| Message key exchange / encryption | ML-KEM-768 + AES-256-GCM | ✅ |
+| Message archive key | HKDF-SHA256 (v2) | ✅ |
+| File transfer — send | ML-KEM-768 (v3) only | ✅ X25519 send path REMOVED; v1/v2 receive kept for old files |
+| Stealth payments | ML-KEM-768 (v2, `deriveStealthAddressV2`) | ✅ v1 X25519 sender removed; v1 claim kept for already-sent payments |
+| Message signatures | Ed25519 + ML-DSA-65 | ✅ + Ed25519-only refused when the sender has an on-chain PQ commitment |
+| WS auth / registration | Ed25519 + ML-DSA-65 | ✅ |
+| Identity-authenticated relay requests | Ed25519 + ML-DSA `sig2` | ✅ required once the identity has a PQ key (`requirePqSig`) |
+| Call signalling | Ed25519 + ML-DSA (`sigV3`) | ✅ required when the peer's PQ key is known; relay also refuses unsigned |
+| Website manifests + site announces | Ed25519 + ML-DSA (`signManifestHybrid`) | ✅ identity publishers AND `tools/xchat-publish.js` keypairs (publisher commitment on chain); enforced by relay gateway, X1 extension, x1-bootstrap |
+| Relay ↔ relay (forward, name-sync, gossip, lookups) | Ed25519 + relay ML-DSA, peer key pinned | ✅ TOFU on first contact, write-once after |
+| Relay TLS (Node: federation, RPC, :12443) | X25519MLKEM768 | ✅ needs Node ≥ 22.20 — relay is pinned to Node 22 in the (gitignored) pm2 config |
+| Public TLS (nginx :443) | X25519MLKEM768 (+ X25519/P-256 fallback) | ✅ nginx 1.30 built against OpenSSL 3.5 (operator script, outside this repo), live 2026-12-03 — all 33 hostnames on the box verified PQ; no longer apt-updated, rebuild with bumped pins for security fixes |
+| Call media (audio, video, screen share) | per-frame AES-256-GCM, ephemeral ML-KEM-768 | ✅ inside DTLS-SRTP; legacy peers fall back to clear with a warning |
+| Wallet / on-chain tx signing | Ed25519 (Solana) | ❌ X1 protocol level |
 
 ## Roadmap / PLAN.md
 Incremental improvements are tracked in `PLAN.md` (repo root). Current plans:
@@ -2081,8 +2084,8 @@ throw, it derives an address that never exists, reads as "no commitment", and si
 the anti-downgrade rule off.
 
 Build with `cargo build-sbf --tools-version v1.53` (plain `anchor build` picks v1.51, which
-cannot parse a transitive `edition2024` dep). Test validator: use `--rpc-port 18899
---gossip-port 18001 --dynamic-port-range 18010-18100` — the operator's mainnet validator
+cannot parse a transitive `edition2024` dep). Test validator: use `--rpc-port 28899
+--gossip-port 28001 --dynamic-port-range 28010-28100` (18899 is taken by another local app) — the operator's mainnet validator
 holds 8899 AND gossip 8000, and the default collides.
 
 **DEPLOYED to X1 mainnet 2026-08-05**, tx `5oW5BK99DGcf…d5Xa`, signed by the program's
@@ -2486,6 +2489,8 @@ first, since a relay restart can produce a single benign one.
 
 Diagnosing which identities are fighting:
 ```bash
+# identifiers are redacted in logs since 2026-12-04; for this diagnosis only, run a test
+# relay with LOG_USER_IDS=true — never on the production relay
 pm2 logs qchat-server --lines 80 --nostream | grep -oE "\[WS\] Auth OK: [A-Za-z0-9]{8}" | sort | uniq -c | sort -rn
 ```
 A stable client authenticates once; a displaced pair shows repeated counts. Note a browser
@@ -2917,19 +2922,276 @@ Verified headlessly against the real served page (API exported, buttons present 
 outside a call, no-call toggle refuses without throwing). Version: `xchat-calls.js?v=20260804a`
 — it had sat at `?v=20260726a`.
 
+### Full post-quantum upgrade (2026-12-03)
+
+Threat model: the scalar of any classical public key is recoverable. Rules that make it hold —
+breaking any one silently reopens a classical path:
+
+- **"No known PQ key" is never a free pass.** A peer with no pinned ML-DSA key is checked
+  against the chain before an Ed25519-only message/signal is accepted
+  (`requirePqKeyIfCommitted` in xchat.js; `getContactKeys`/`_keysFor` in both agents).
+  Commitment on chain → the key is fetched + vetted or the message is dropped. RPC failure
+  → refuse. Only a definitive "no commitment" keeps the Ed25519-only path (cached 10 min).
+- **`fetchPqSigningCommitment` (server) reports `rpcError`.** It used to return
+  `found:false` on RPC failure, which switched the anti-downgrade rule off whenever the chain
+  read failed. Every caller refuses on `rpcError`.
+- **Relay requests: `requirePqSig(identity, purpose, msg, sig2)`** on every identity-signed
+  endpoint (identity/update, archive-hint POST + read, claim-name, agent declare/undeclare,
+  topup, llm, web-fetch). Domain `xchat-mldsa-req-v1:<purpose>\0` — purpose-bound, so no
+  cross-endpoint replay. The archive-hint READ carries `sig2` in the `X-Xchat-Sig2` header
+  (4.4 KB doesn't belong in a URL) — it is in the CORS allow-list; removing it breaks
+  cross-origin archive restore silently. Client helper: `signRequestPQ` / `window.xchat.signRequestPQ`.
+- **Site manifests: `signManifestHybrid` — order is load-bearing.** ML-DSA signs the manifest
+  minus `sig` AND `ml_dsa_sig`; Ed25519 then signs minus `sig` only (so it covers
+  `ml_dsa_sig`). Legacy verifiers (extension, bootstrap) canonicalise "everything except sig"
+  and still verify. Relays store the owner's PQ key with the site (`siteMap` entry
+  `mlDsaPubKey`, from `requiredPqKeyFor`) and both gateway routes require `ml_dsa_sig` for it.
+  `site-announce` requires `announceSig2`; gossip forwards it untouched.
+- **Relay ML-DSA key**: seed `mlDsaSeed` in relay-identity.json (added on first boot, other
+  fields untouched; never rewritten unless the Ed25519 key parsed — writing a file without it
+  would regenerate the relay identity every peer pinned). Published in `/api/relay/info` with
+  a two-way bind (`mlDsaBind.edSig`/`.pqSig`). Peers pin it write-once in
+  `data/relay-pq-pins.json`; once pinned, `relay_sig2`/`relaySig2`/`relaySigPQ` is required
+  on federation forwards, name-sync, announce gossip and identity lookups. A peer whose key
+  fails to fetch/validate is REFUSED, not downgraded. First contact is TOFU (no on-chain
+  relay PQ field yet), but bound to the chain-rooted Ed25519 relay key.
+- **TLS**: `tls.DEFAULT_ECDH_CURVE = 'X25519MLKEM768:X25519:prime256v1'` at boot; logs a
+  loud warning on OpenSSL < 3.5 instead of refusing to start. The pm2 daemon was started
+  under an old Node 20 — check `pm2 describe qchat-server | grep "node.js version"` after any
+  pm2 reinstall; the startup `[TLS]` line says which mode the relay is in.
+- **Stealth v2**: `deriveStealthAddressV2(mlKemPubKey)` → `{stealthPubKey, stealthKemCt}`;
+  seed = HKDF(ss, salt=SHA-256(kemCt), 'xchat-stealth-v2'). Payment confs carry
+  `stealthVersion: 2, stealthKemCt`. Recipient without an ML-KEM key → payment refused.
+- **Removed** (git history has them): `src/` + `test/` + `examples/` (original X25519
+  wallet-to-wallet protocol), `bridge/`, `webapp/server-v3.js`, `webapp/test/`, tsconfig,
+  vitest config. `npm test` now runs the offline agent suites.
+- **Self-check UI**: `checkMyPqAnchor()` warns (with Retry) when the user's own v2 PQ
+  commitment is missing, or when the chain holds a key that isn't theirs.
+- id.x1.xyz: registrar program recovered from a real registration transaction and wired in
+  for `.x1` — see "id.x1.xyz names" below. Registration itself still happens on id.x1.xyz.
+
+### Post-quantum call media — audio, video, screen share (2026-12-03)
+
+DTLS-SRTP's key exchange is classical, so recorded call traffic was harvest-now-decrypt-later.
+Every encoded frame is now ALSO encrypted with AES-256-GCM in `xchat-call-e2ee-worker.js`
+(`RTCRtpScriptTransform`), under keys from an **ephemeral** ML-KEM-768 exchange per peer
+connection: offerer's fresh public key in the signed offer (`mediaKex`), answerer's ciphertext
+in the signed answer (`mediaKexCt`). `deriveCallMediaKeys` binds both KEM values, the callId and
+the offerer/answerer roles; one key per direction. The secret lives only inside xchat.js's
+closure (`callKexOffer`/`callKexComplete` bridge) and is wiped on completion, so a later seed
+theft does not decrypt recorded calls. Covers 1:1 and the group mesh.
+
+**Rules found by RUNNING it in Chromium (code review missed both):**
+- **Arm before negotiation.** Chrome only routes a sender through a transform that exists when
+  its encoder starts. Attached after the answer, the transform "started" but frames bypassed it
+  and went out CLEAR. On the answerer the encoder exists as soon as the OFFER is applied, so
+  `armMediaE2ee` runs right after `addTrack` and before `setRemoteDescription(offer)`.
+- **Pending means silent.** Transforms are armed with no key; frames are dropped until
+  `setMediaKeys` (or `setMediaClear` for a provably legacy peer — no exchange in its SIGNED
+  signal). An answer carrying an unusable exchange stays BLOCKED, never falls back to clear.
+- **A VP8 decoder happily "decodes" ciphertext** (dimensions are in the clear header), so
+  "frames decoded" is NOT evidence that encryption failed or worked — the AES-GCM tag is.
+- Screen share needs nothing: `replaceTrack` keeps the sender's transform. The voice-call case
+  that ADDS a transceiver arms it before renegotiating.
+- Codecs pinned to VP8 + Opus (`preferMediaE2eeCodecs`): H.264's packetiser parses NAL units
+  and Opus RED wraps frames, both of which encryption breaks. 10/3/1 leading bytes (VP8 key/
+  delta, Opus TOC) stay clear for the depacketiser and are authenticated as AAD.
+- Every `pc.close()` calls `releaseMediaE2ee` — `close()` fires no state event.
+- Testing on `https://127.0.0.1:12443` silently ran WITHOUT the worker (cert mismatch on the
+  worker script fetch) — test through `https://kryptark.com`.
+
+**Tests:** `agent/test-call-media-e2ee.mjs` (30, offline — the real worker in Node + ordering
+rules). Browser matrix (keys / wrong key / pending / clear-into-keyed / legacy, plus screen
+share) was run in headless Chromium 147 with fake devices.
+
+### id.x1.xyz names (2026-12-03)
+
+`.x1` names now resolve through id.x1.xyz first (`fetchX1IdOwner`, server.js); `.xnt`/`.xen`
+stay on X1NS. Program `x1nscrsvvxzx6z1gmrvjL6FoFyHXWLrvmDCReSFTUoP` has **no published IDL** —
+layout recovered from mainnet and checked against live registrations:
+- name account: name-service `name1C3c…` PDA `[sha256("SPL Name Service"+label), 0×32, root FPw52fak…]`;
+  its `owner` field is the program's nft record, not a wallet
+- nft record `["nft", nameAccount]`: `[8 disc aebe7264b10e5afe][32 nameAccount][32 mint][32 registrant][4+n name]`
+- profile `["profile", nameAccount]`, config account holds the `.x1` TLD + price tiers
+- **Owner = holder of the 1-of-1 NFT.** Sampled 15 names: 3 had moved, and BOTH the registrant
+  field and the profile owner still named the previous wallet. Trusting either would let a
+  seller keep linking a name they sold.
+- A failed id.x1.xyz lookup returns null — it never falls back to X1NS, which can hold the
+  same label under a different root. Tests: `agent/test-x1id-names.mjs` (18).
+
+### PQ for keypair publishers — CLI, extension, bootstrap (2026-12-03)
+
+`tools/site-pq/site-publisher-pq.mjs` is THE verifier for sites whose key is a bare Ed25519
+key (X1NS record `sig_pubkey`, DNS TXT `_x1pubkey`). Used directly by the CLI and the relay;
+bundled by `tools/site-pq/build.sh` into `x1-extension/vendor/` and `x1-bootstrap/` (MV3
+forbids remote code and neither page has an importmap). **Edit the source, re-run build.sh**
+— `test-site-publisher-pq.mjs` fails if a committed bundle is stale.
+
+- **Anchor reuses xchat_pq_v2's possession-proven pair** (`anchor_sign_key` +
+  `anchor_pq_signing_v2`) with `id = SHA-256("xchat-site-publisher-v1:" ‖ edPub)`, so a
+  verifier holding only the 32-byte key finds it. No program change. CLI pays ~0.003 XNT
+  rent on MAINNET (`--pq-rpc`) from the keypair itself, once.
+- **Verifier rules:** binding must name THIS edPub (a squat is ignored, never obeyed — obeying
+  it would let a squatter plant an ML-DSA key the real publisher can't sign for); binding +
+  commitment → manifest MUST have matching `ml_dsa_pubkey` + valid `ml_dsa_sig`; no
+  commitment → "classical only"; RPC failure → refuse (relay 503). v1 PDAs never consulted.
+- Manifest gains `ml_dsa_pubkey` (identity-signed manifests don't need it; same format otherwise).
+- Proven: real CLI anchored on a local validator running the DUMPED MAINNET bytecode; squat
+  ignored; squatter refused on a bound ID; live bootstrap + unpacked extension driven in
+  Chromium through committed / none / wrong-key / stripped / RPC-down.
+
+**Pre-existing bugs found on the way, all fixed — the extension and bootstrap had never
+actually resolved a signed site:**
+- bootstrap verified against the manifest's OWN `sig_pubkey` → any self-signed substitute got
+  "VERIFIED" (same defect the relay had fixed earlier)
+- bootstrap `./resolver.js` resolved to `/x1/resolver.js`, which `/x1/:domain` answers with
+  the HTML page — the resolver never loaded; its SW registration had the same bug (removed)
+- bootstrap PDA derivation hashed `"ProgramDerivedAddress"` FIRST (Solana: last) — every
+  lookup missed
+- extension `X1NS_PROGRAM_ID` was `null` and its PDA derivation threw; its record parser
+  assumed a field order the deployed program doesn't use. Now reads owner/disc/name-checked records.
+- SW cached `/x1-bootstrap/*` cache-first → a fixed verifier would never reach installed
+  clients. Now never-cached (CACHE_VERSION d).
+- **Everything is MAINNET since 2026-12-04** — extension, bootstrap, `xchat-publish`,
+  `xchat-relay-register`, Anchor.toml. Note `rpc.mainnet.x1.xyz` (`mainnet.rpc.x1.xyz` does not
+  resolve). The sovereign program holds **no X1NsRecord on mainnet** (the 11 names were testnet
+  test data), so `/x1/<name>` and the extension resolve nothing until names are registered there.
+  Extension 0.2.0 migrates a stored testnet `rpcUrl` on update and ignores it at read time.
+
+### Agents commit PQ keys with v2 only (2026-12-04)
+
+Both agent runtimes now use the possession-proven pair (`anchor_sign_key` +
+`anchor_pq_signing_v2`), same as humans: Node `anchorAgentPqSigningKeyV2` (agent-anchor.js),
+browser `anchorSignKey`/`anchorPqSigningKeyV2`. v1 `anchor_pq_signing` is no longer written by
+anything. A v1-only commitment is NOT treated as done — callers check `version === 2` — so
+existing agents upgrade on their next boot/registration. A contactId bound to someone else's
+signing key is refused with a clear error, never overwritten.
+- `lookupPqSigningAnchor` (Node) now THROWS on a malformed RPC answer instead of reporting
+  "no commitment" — the latter switched anti-downgrade off on one bad response.
+- **`preflightCommitment: 'confirmed'` on every agent `sendTransaction`.** The default
+  simulates against FINALIZED state, where a payer funded seconds earlier (faucet or
+  airdrop) still shows 0 — "Attempt to debit an account but found no record of a prior
+  credit". This silently affected the identity and memory anchors too.
+- Browser agent checks for an existing v2 commitment BEFORE funding its fee payer; the
+  catch-up path used to claim from the shared faucet on every registration.
+
+### Security audit (2026-12-04) — fixed
+- **TURN relayed into this host (operator config, outside this repo).** `/api/turn-credentials`
+  is anonymous and coturn's defaults only refuse loopback — anonymous credentials relayed UDP
+  to the server's own public IP (verified with `turnutils_uclient`), so every service bound to
+  a public interface was reachable through TURN regardless of the firewall. Fix is coturn
+  `denied-peer-ip` for private ranges + the host's OTHER addresses, `no-tcp-relay`, quotas.
+  **The relay address itself must NOT be in `denied-peer-ip`**: when both callers relay
+  through this server, each one's peer IS the other's relay address, so denying it breaks
+  every relay<->relay call (403 Forbidden IP). Block it in the host firewall instead, for the
+  coturn user only, leaving coturn's relay port range open.
+  Re-verify after any coturn change with `turnutils_uclient` **without `-y`** — `-y` peers
+  with the partner client's relay address and silently ignores `-e`, which made a correct
+  setup look broken (and a broken one look correct) during this audit.
+- **TURN credentials were anonymous.** Now `POST /api/turn-credentials` with
+  `{contactId, timestamp, sig, sig2}` — Ed25519 over `turn-credentials:<contactId>:<ts>` from a
+  REGISTERED identity, ML-DSA `sig2` (purpose `turn-credentials`) once it has a PQ key, ±120s,
+  20/hour per identity on top of the per-IP limit. The old `GET` answers `{urls:[]}`, so a
+  stale client degrades to STUN-only instead of breaking.
+- **Per-IP limits were per-ADDRESS on IPv6.** The relay answers on its IPv6 address (no AAAA
+  record needed — connect by address, send the Host header). One /64 = 2^64 addresses, so the
+  faucet's 3/day and every other limit were bypassable. `getClientIp` now returns
+  `ipRateKey(clientAddress(req))` — IPv6 collapsed to its /64.
+- **`/api/rpc` `getProgramAccounts`** accepted any program with any `dataSize` ≤ 4096 — e.g. all
+  SPL token accounts — served by the operator's own validator. Now only XDEX pools
+  (`sEsYH97…`, 637 B). Batches are charged per call; the local-upstream path has a 4 MB cap.
+- **`/api/ipfs-add` + `/api/pin`** could grow the IPFS repo without bound (pins are never GC'd;
+  `StorageMax` is only a GC trigger). Per-IP daily byte budget, pins sized with `files/stat`
+  first (≤64 MB), hard repo ceiling — `IPFS_DAILY_BYTES_PER_IP`/`IPFS_MAX_PIN_BYTES`/
+  `IPFS_REPO_MAX_BYTES`. Over budget answers 503, which every caller treats as "use vault".
+- **`/api/upload` store:** 128-bit random IDs (was `Date.now()+Math.random`), SVG removed from
+  the MIME allow-list, downloads carry `sandbox` CSP, size cap counts the incoming file.
+- Dependencies: `ws` (pong memory-exhaustion DoS), `body-parser`, `qs`, `proxy-addr`, `multer`
+  updated in-range. `stream-json` forced to 3.9 via `overrides` (web3.js only loads jayson's
+  browser client, which never requires it — verified by loading web3.js and listing modules).
+  The dead TypeScript/vitest devDependencies are gone; `esbuild` is the only devDependency
+  (`tools/site-pq/build.sh` + the bundle-freshness test need it). `npm audit`: 0.
+
+### vault.x1.xyz outage — the relay's own IPFS node is a real fallback (2026-12-04)
+vault.x1.xyz stopped answering, and it was the ONLY upload target with no timeout, so file
+sends, archive backups, publishing and agent memory snapshots all hung or failed.
+- Every client upload path (`ipfs-upload.js`, `xchat-archive.js`, launcher in `xchat.js`, both
+  browser-agent paths) bounds the vault request and falls back to `/api/ipfs-add`; read loops
+  have per-gateway timeouts so a dead gateway costs seconds, not a hang.
+- `POST /ipfs/api/v0/cat` — read-only gateway onto the relay's OWN node, same Kubo-RPC shape
+  as vault. `localIpfsCat()` uses `offline=true`, so it serves only what is stored here and
+  can never be used to fetch arbitrary IPFS content through the relay. Served as an inert
+  `octet-stream` with `sandbox` CSP. With a local node, `/api/relay/info` advertises the relay
+  itself as `ipfsGateway`, so clients read relay-stored copies first.
+- The relay's internal CDN/site fetches (`fetchContentFromPeers`, manifest, `/x1dns` files)
+  try the local node before vault for the same reason.
+- Storage: Kubo `Datastore.StorageMax` and `IPFS_REPO_MAX_BYTES` both 20 GB on this relay.
+- **Not adopted: x1vault.com.** Despite the name it is not IPFS: it stores files on chain via
+  its own programs with its own relay, and publishes no API. Same rule as the bridge and
+  router — no integration without a verified interface.
+
+### Subpoena minimisation: no identifying logs, relay is a cache (2026-12-04)
+A subpoena or disk seizure needs no decryption to use logs — they were the largest exposure:
+nginx's access log ran from Dec 2024 unrotated (logrotate was never installed), with client
+IPs next to `/ws?contactId=…` and `/api/identity/contact/<id>`.
+- **Relay logs never contain user identifiers.** Every contactId/recipient/file ID/funded
+  wallet in a log line goes through `lid()` → `·`. `LOG_USER_IDS=true` restores 8-char
+  prefixes for local debugging only. New log lines must use `lid()` for anything user-linked.
+  Relay domains, public site CIDs and the relay's own IP are fine to log.
+- **Reverse proxy**: the Kryptark vhosts run with `access_log off` and `error_log … crit`
+  (an error-level nginx line includes client IP + request URL). Operator script, outside
+  this repo; it also scrubbed the existing logs and installed log rotation (7 days).
+- **Relay pins are 30-day leases** (`IPFS_PIN_TTL_DAYS`): `/api/pin` and `/api/ipfs-add`
+  pin under a lease recorded as CID → expiry only (`data/relay-pins.json`); an hourly sweep
+  unpins expired ones and runs `repo/gc`. A CID that was ALREADY pinned (the node is shared
+  with other software) never gets a lease, so uploading a copy of someone else's content
+  can't make the relay unpin it. Pins made before this change have no lease and are left as is.
+  Consequence: an attachment or archive batch whose only copy is on this relay is gone after
+  30 days; one also on vault.x1.xyz (the default target) is not.
+- `atomicWrite` creates files `0600` — identities, queue and hints were world-readable after
+  every rewrite. The stale `queue.json.bak` (April) was deleted.
+- **Considered and rejected:** an in-memory-only offline queue (a relay restart would drop
+  every message waiting for an offline recipient), and moving content on chain (~7 XNT/MB,
+  ~1 KB per tx, permanently public ciphertext + metadata, and this host is a validator so it
+  would hold the ledger copy anyway). On chain stays limited to the archive CID pointer.
+
+**Where messages live** (for anyone asking): live delivery is relay RAM/queue (ciphertext,
+7-day TTL); history is the client's encrypted localStorage; every 10 min an encrypted batch
+goes to IPFS (vault, else this relay's node), and the relay re-pins it; the chain holds only
+the latest archive CID pointer per conversation. No message content is ever on chain.
+
+### Full audit pass (2026-12-04)
+- **FIXED — payment Explorer link was sender-controlled.** The card and the downloaded receipt
+  used `conf.explorerUrl` from the (sender-written) `__PAYMENT_CONFIRM__`. `safeUrl` only filters
+  schemes, so a peer could point "↗ Explorer" at a look-alike explorer showing a fake confirmed
+  transfer — undercutting the on-chain payment check. Links are now built only by
+  `txExplorerUrl(sig)` from a base58-valid signature; the receipt also escapes the signature it
+  prints (it was raw HTML in the downloaded file). `test-payment-integrity.mjs` [9].
+- **Structural, unchanged:** CSP needs `script-src 'unsafe-inline'` (hundreds of inline
+  handlers) with `connect-src https: wss:`, so any HTML injection is key exfiltration. Every
+  peer-controlled string must go through `escapeHtml`/`safeUrl`; there is no second layer.
+- Reviewed and sound: every write endpoint is signed + rate-limited; federation endpoints check
+  the peer relay key; WS `maxPayload` set; `npm audit` 0; peer names/memos/file names escaped
+  at every render site checked.
+
 ## Test Suites (current counts, 2026-08-04)
 
 Offline (no network, no relay) — **493 checks across 21 files**:
 
 | Suite | Checks | Covers |
 |---|---|---|
+| `test-pq-upgrade.mjs` | 86 | full PQ upgrade: stealth v2, files, calls, committed-key check, relay sig2, site manifests, relay PQ key |
+| `test-call-media-e2ee.mjs` | 30 | PQ frame encryption: real worker, tamper/wrong-key/pending/clear, arm-before-negotiation |
+| `test-site-publisher-pq.mjs` | 50 | CLI hybrid signing, publisher commitment, squat handling, bundles current, bootstrap/extension/relay enforcement (+3 live with `PQ_RPC`) |
+| `test-agent-pq-anchor-v2.mjs` | 8 | agent v2 PQ anchor: fresh, v1→v2 upgrade, v1 squat ignored, bound squat refused (needs `PQ_VALIDATOR`, else skips) |
+| `test-x1id-names.mjs` | 18 | id.x1.xyz resolution: NFT holder is owner, forged accounts, fail-closed, no X1NS fallback |
 | `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
-| `test-anchor-possession.mjs` | 34 | on-chain possession proof + runtime precompile enforcement (needs a validator) |
+| `test-anchor-possession.mjs` | 41 | on-chain possession proof + runtime precompile enforcement (needs a validator on :28899) |
 | `test-payment-integrity.mjs` | 29 | payment cards verified on-chain; amount guards |
 | `test-spend-accounting.mjs` | 18 | spend reservation/release is idempotent |
 | `test-message-integrity.mjs` | 19 | `__EDIT__` authorship, replay-cache exhaustion, PQ-key fail-closed |
 | `test-sw-precache.mjs` | 18 | service worker pins the FULL module closure (regenerates it) |
-| `test-client-ip.mjs` | 17 | per-IP limits are per IP; forwarding headers unspoofable |
+| `test-client-ip.mjs` | 24 | per-IP limits are per IP; forwarding headers unspoofable |
 | `test-mldsa.mjs` | 48 | ML-DSA-65 hybrid signing, groups, passphrase |
 | `test-policy-anchor.mjs` | 38 | trading policy, hold/confirm, anchor PDA parity |
 | `test-permissions.mjs` | 36 | spend permissions, fail-closed, injection refusal |
@@ -2946,6 +3208,8 @@ Require a live relay (`BASE=<url> node ...`):
 - `test-batch-relay.mjs` (26) — **run against a THROWAWAY relay with a low
   `API_RATE_LIMIT_PER_MIN`**; section [5] deliberately exhausts the rate-limit budget.
 - `test-mldsa-relay.mjs` (13)
+- `test-turn-credentials.mjs` (16) — needs `REQUIRE_ONCHAIN_REGISTRATION=false` + `TURN_SECRET`/`TURN_DOMAIN` set on the relay and `TURN_SECRET` in the test's env
+- `test-pq-relay-requests.mjs` (15) — needs `REQUIRE_ONCHAIN_REGISTRATION=false`; run first in a fresh minute (shares a 5/min per-IP budget)
 - `test-call-signal-integrity.mjs` grows a live section (+3) when `BASE` is set.
 
 Run all offline suites:

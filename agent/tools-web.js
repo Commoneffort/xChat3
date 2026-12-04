@@ -32,22 +32,13 @@
 import { createHash } from 'crypto';
 import { ed25519 } from '@noble/curves/ed25519';
 import { httpRequest } from './agent-http.js';
-import { b64encode } from '../webapp/public/xchat-pq-crypto.js';
+import { b64encode, deriveMlDsaKeypair, signRequestPQ, signManifestHybrid } from '../webapp/public/xchat-pq-crypto.js';
 
 const MAX_FILES = 20;
 const MAX_TOTAL_BYTES = 2 * 1024 * 1024; // 2MB — a simple site, not a media host
 const MAX_FILE_BYTES = 512 * 1024;
 
 function sha256Hex(buf) { return createHash('sha256').update(buf).digest('hex'); }
-
-/** Same canonical-JSON rule as xchat-publish.js: sorted top-level keys, sig omitted,
- *  no replacer (so nested `files` serializes in full). Must match byte-for-byte or the
- *  resolver's independent re-verification of the signature fails. */
-function canonicalManifest(manifest) {
-    const { sig: _sig, ...rest } = manifest;
-    const sorted = Object.fromEntries(Object.keys(rest).sort().map((k) => [k, rest[k]]));
-    return Buffer.from(JSON.stringify(sorted));
-}
 
 export function buildWebTools({ apiBase, insecure = false, identity, permissions = null }) {
     async function ipfsAddDirectory(files, manifestJson) {
@@ -130,7 +121,8 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
                     created_at: Math.floor(Date.now() / 1000),
                     sig_pubkey: identity.signPubKeyB64, sig: null,
                 };
-                manifest.sig = b64encode(ed25519.sign(canonicalManifest(manifest), identity.signPrivKey));
+                // Ed25519 + ML-DSA-65 (see signManifestHybrid for why the order matters).
+                signManifestHybrid(manifest, identity.signPrivKey);
                 const manifestJson = JSON.stringify(manifest, null, 2);
 
                 const cid = await ipfsAddDirectory(files, manifestJson);
@@ -144,6 +136,7 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
                     announceBody.domain = normDomain;
                     announceBody.sigPubkey = identity.signPubKeyB64;
                     announceBody.announceSig = b64encode(ed25519.sign(announceMsg, identity.signPrivKey));
+                    announceBody.announceSig2 = signRequestPQ(deriveMlDsaKeypair(identity.signPrivKey).mlDsaSecretKey, 'site-announce', announceMsg);
                 }
                 const body = JSON.stringify(announceBody);
                 const res = await httpRequest(`${apiBase}/api/relay/site-announce`, {
@@ -167,7 +160,7 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
         },
         {
             name: 'x1ns_check_name',
-            description: 'Check whether an X1NS name (.x1/.xnt/.xen) is already linked to an xChat identity. Read-only.',
+            description: 'Check whether a name is registered (.x1 → id.x1.xyz, .xnt/.xen → X1NS) and whether it is linked to a Kryptark identity. Read-only.',
             parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
             handler: async ({ name }) => {
                 const res = await httpRequest(`${apiBase}/api/x1ns/available/${encodeURIComponent(String(name).toLowerCase())}`, { insecure, timeout: 10000 });
@@ -187,7 +180,7 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
             name: 'x1ns_claim_name',
             description: 'Link an X1NS name (.x1/.xnt/.xen) to this agent\'s identity — ONLY works if the name is '
                 + 'already registered on-chain to the agent\'s OWN wallet (ask x1_agent_wallet for the address; '
-                + 'registering a NEW name happens externally at x1ns.xyz, not through this tool — there is no '
+                + 'registering a NEW name happens externally (id.x1.xyz for .x1, x1ns.xyz for .xnt/.xen), not through this tool — there is no '
                 + 'on-chain purchase capability here). Once linked, website_publish can use it as the domain.',
             parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
             handler: async ({ name }, ctx = {}) => {
@@ -203,6 +196,7 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
                     name: normName, contactId: identity.contactIdB58,
                     walletPubkey: b64encode(wallet.publicKey.toBytes()),
                     xchatSig: b64encode(xchatSig), walletSig: b64encode(walletSig), timestamp,
+                    xchatSig2: signRequestPQ(deriveMlDsaKeypair(identity.signPrivKey).mlDsaSecretKey, 'claim-name', claimMsg),
                 });
                 const res = await httpRequest(`${apiBase}/api/identity/claim-name`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },

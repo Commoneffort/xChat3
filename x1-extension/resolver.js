@@ -17,24 +17,38 @@
  *  - No file is used (rendered) before all three checks pass
  *  - Gateway allowlist: only configured gateway is used; arbitrary URLs rejected
  *
- * Quantum note:
- *  Ed25519 is used today. When ML-DSA (Dilithium) is stable, manifest.json will gain
- *  a second `ml_dsa_sig` field; the verifier will require both signatures to pass.
- *  The `version` field in manifest.json allows the verifier to enforce this upgrade.
+ * Post-quantum:
+ *  The X1NS record only has room for a 32-byte Ed25519 key. After that signature verifies,
+ *  the publisher's ML-DSA-65 commitment is looked up on X1 MAINNET (xchat_pq_v2, keyed by a
+ *  publisher ID derived from the Ed25519 key — vendor/site-publisher-pq.js). If one exists the
+ *  manifest MUST carry a matching ML-DSA key and a valid ML-DSA signature, otherwise nothing
+ *  renders. If the chain can't be read, nothing renders either: "couldn't check" is never
+ *  treated as "nothing to check". Sites without a commitment render as classical-only.
  */
 
-export const DEFAULT_RPC_URL      = 'https://rpc.testnet.x1.xyz';
+import {
+    findProgramAddress, lookupPublisherPqCommitment, verifyManifestPq, fetchRpc,
+} from './vendor/site-publisher-pq.js';
+
+// Everything is on X1 MAINNET — name records, relay registry and PQ commitments.
+export const DEFAULT_RPC_URL      = 'https://rpc.mainnet.x1.xyz';
+// Pre-0.2 installs stored this as their rpcUrl setting; treat it as "default", not a choice.
+export const LEGACY_TESTNET_RPC_URL = 'https://rpc.testnet.x1.xyz';
 export const DEFAULT_IPFS_GATEWAY = 'https://vault.x1.xyz';
+// The post-quantum commitments live on MAINNET (xchat_pq_v2), wherever the X1NS record is.
+export const DEFAULT_PQ_RPC_URL   = 'https://rpc.mainnet.x1.xyz';
 
 // Known relay CDN endpoints — tried in order before falling back to IPFS gateway.
 // Relay CDN: GET /api/content/:cid/:path  (hash-verified by relay; we re-verify client-side)
 export const KNOWN_RELAYS = [
-    'https://193.34.212.186:9443',
+    'https://kryptark.com',
 ];
 
 // Phase 1 program IDs (null until deployed)
-const RELAY_REGISTRY_PROGRAM_ID = null; // TODO Phase 1
-const X1NS_PROGRAM_ID           = null; // TODO Phase 1
+const RELAY_REGISTRY_PROGRAM_ID = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8';
+const X1NS_PROGRAM_ID           = 'DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8'; // xchat_sovereign
+// sha256("account:X1NsRecord")[0..8]
+const X1NS_RECORD_DISC          = '67022b4e7af9e58b';
 
 // PDA seeds (must match Solana program)
 const RELAY_PDA_PREFIX = new TextEncoder().encode('xchat-relay-v1');
@@ -63,6 +77,7 @@ const ED25519_SPKI_PREFIX = new Uint8Array([
  */
 export async function resolveSite(domainWithTld, opts) {
     const { rpcUrl, ipfsGateway, overrideCid } = opts;
+    const pqRpcUrl = opts.pqRpcUrl || rpcUrl || DEFAULT_PQ_RPC_URL;  // same network as the name record
 
     validateGateway(ipfsGateway);
 
@@ -97,6 +112,10 @@ export async function resolveSite(domainWithTld, opts) {
     // Step 2: Fetch and verify manifest.json
     const manifest = await fetchAndVerifyManifest(contentCid, sigPubkeyB64, relays, ipfsGateway);
 
+    // Step 2b: post-quantum — only meaningful once Ed25519 verified against the RECORD's key.
+    let pq = { pq: false };
+    if (sigPubkeyB64) pq = await enforcePostQuantum(manifest, sigPubkeyB64, pqRpcUrl);
+
     // Step 3: Fetch and verify all files, build blob URL map
     const blobUrls = await fetchAndVerifyFiles(manifest, contentCid, relays, ipfsGateway);
 
@@ -107,6 +126,8 @@ export async function resolveSite(domainWithTld, opts) {
         manifest,
         blobUrls,    // Map<relPath, blobUrl>
         verified:    sigPubkeyB64 !== null,
+        pq:          pq.pq,              // true = ML-DSA-65 verified against the on-chain commitment
+        pqAnchoredAt: pq.anchoredAt || null,
     };
 }
 
@@ -119,7 +140,7 @@ export async function resolveSite(domainWithTld, opts) {
  *
  * @returns {Promise<{contentCid: string, sigPubkey: string|null, relayDomain: string|null}|null>}
  */
-async function lookupX1Ns(domainWithTld, rpcUrl) {
+export async function lookupX1Ns(domainWithTld, rpcUrl) {
     if (!X1NS_PROGRAM_ID) {
         // Phase 0: programs not deployed
         return null;
@@ -130,6 +151,7 @@ async function lookupX1Ns(domainWithTld, rpcUrl) {
         const domainBytes = new TextEncoder().encode(domainWithTld.toLowerCase());
         const domainHash  = new Uint8Array(await crypto.subtle.digest('SHA-256', domainBytes));
         const pda         = await derivePda(X1NS_PROGRAM_ID, [X1NS_PDA_PREFIX, domainHash]);
+        const name        = domainWithTld.toLowerCase();
 
         // getAccountInfo RPC call
         const resp = await fetchWithTimeout(rpcUrl, {
@@ -145,10 +167,16 @@ async function lookupX1Ns(domainWithTld, rpcUrl) {
 
         if (!resp.ok) throw new Error(`RPC ${resp.status}`);
         const json = await resp.json();
-        const data = json?.result?.value?.data?.[0];
+        const value = json?.result?.value;
+        const data = value?.data?.[0];
         if (!data) return null;
+        // An account at the PDA not owned by the program (e.g. lamports sent to the address)
+        // is not a record — and must not be parsed as one.
+        if (value.owner !== X1NS_PROGRAM_ID) return null;
 
-        return parseX1NsAccountData(base64ToBytes(data));
+        const rec = parseX1NsAccountData(base64ToBytes(data));
+        if (!rec || rec.name !== name) return null;
+        return rec;
     } catch (e) {
         console.warn('[X1 Resolver] X1NS lookup failed:', e.message);
         return null;
@@ -156,28 +184,52 @@ async function lookupX1Ns(domainWithTld, rpcUrl) {
 }
 
 /**
- * Parse X1NS account layout:
- * [8  discriminator]
+ * Parse an xchat_sovereign X1NsRecord (layout from its IDL — the order here used to be a
+ * guess that did not match the deployed program):
+ * [8   discriminator 67022b4e7af9e58b]
+ * [32  owner]
+ * [4+N name         utf8]
  * [4+N relay_domain utf8]
  * [4+N content_cid  utf8]
- * [32  sig_pubkey  (zero = unsigned)]
- * [32  owner_wallet]
- * [4   updated_at  u32 LE]
+ * [32  sig_pubkey   (zero = unsigned)]
+ * [8   registered_at i64] [8 updated_at i64]
+ * Returns null for anything that is not a well-formed record.
  */
-function parseX1NsAccountData(bytes) {
-    let off = 8; // skip discriminator
-    const [relayDomain, o1] = readU32String(bytes, off); off = o1;
-    const [contentCid,  o2] = readU32String(bytes, off); off = o2;
+export function parseX1NsAccountData(bytes) {
+    if (bytes.length < 8 + 32 + 12 + 32 + 16 || bytesToHex(bytes.slice(0, 8)) !== X1NS_RECORD_DISC) return null;
+    try {
+        let off = 8 + 32;                                    // discriminator, owner
+        const [name,        o0] = readU32String(bytes, off); off = o0;
+        const [relayDomain, o1] = readU32String(bytes, off); off = o1;
+        const [contentCid,  o2] = readU32String(bytes, off); off = o2;
+        if (off + 32 > bytes.length) return null;
+        const sigPubkeyBytes = bytes.slice(off, off + 32);
+        const isUnsigned     = sigPubkeyBytes.every(b => b === 0);
+        return {
+            name,
+            relayDomain: relayDomain || null,
+            contentCid:  contentCid || null,
+            sigPubkey:   isUnsigned ? null : bytesToBase64(sigPubkeyBytes),
+        };
+    } catch { return null; }
+}
 
-    const sigPubkeyBytes = bytes.slice(off, off + 32); off += 32;
-    const isUnsigned     = sigPubkeyBytes.every(b => b === 0);
-    const sigPubkey      = isUnsigned ? null : bytesToBase64(sigPubkeyBytes);
+// ── Post-quantum enforcement ──────────────────────────────────────────────────
 
-    return {
-        relayDomain: relayDomain || null,
-        contentCid:  contentCid || null,
-        sigPubkey,
-    };
+async function enforcePostQuantum(manifest, sigPubkeyB64, pqRpcUrl) {
+    let commitment;
+    try {
+        commitment = await lookupPublisherPqCommitment(base64ToBytes(sigPubkeyB64), fetchRpc(pqRpcUrl, { timeoutMs: FETCH_TIMEOUT_MS }));
+    } catch (e) {
+        throw new ResolutionError('pq_check_failed',
+            `Could not read the publisher's post-quantum commitment (${e.message}). ` +
+            'Refusing to render rather than silently skipping the check.');
+    }
+    try {
+        return verifyManifestPq(manifest, commitment);
+    } catch (e) {
+        throw new ResolutionError('invalid_pq_signature', e.message);
+    }
 }
 
 // ── Manifest fetch + verify ───────────────────────────────────────────────────
@@ -213,6 +265,10 @@ async function fetchAndVerifyManifest(contentCid, sigPubkeyB64, relays, ipfsGate
         throw new ResolutionError('invalid_manifest', 'manifest.json missing index.html entry');
 
     // Signature verification
+    // The record's key is authoritative. A manifest naming a different key was signed by
+    // someone else, whatever its signature says about itself.
+    if (sigPubkeyB64 && manifest.sig_pubkey && manifest.sig_pubkey !== sigPubkeyB64)
+        throw new ResolutionError('invalid_signature', 'manifest.json is signed by a key that does not belong to this domain');
     if (sigPubkeyB64 && manifest.sig) {
         const pubkeyBytes = base64ToBytes(sigPubkeyB64);
         const sigBytes    = base64ToBytes(manifest.sig);
@@ -363,10 +419,7 @@ async function fetchCidBytes(cidPath, relays, ipfsGateway) {
  * @returns {Promise<string>}  base58-encoded PDA address
  */
 async function derivePda(programId, seeds) {
-    // Find program address: try nonces 255..0 until we get an off-curve point
-    // Implementation omitted in Phase 0 (PDA unused until Phase 1 programs deployed)
-    // Placeholder — will be filled with proper findProgramAddress in Phase 1
-    throw new Error('PDA derivation not yet implemented — Phase 1 required');
+    return findProgramAddress(seeds, programId).address;
 }
 
 // ── Gateway validation ────────────────────────────────────────────────────────

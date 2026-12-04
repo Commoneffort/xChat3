@@ -86,7 +86,20 @@ let _turnServersCache = null; // { servers: [...], expiresAt }
 async function getTurnServers() {
     if (_turnServersCache && Date.now() < _turnServersCache.expiresAt) return _turnServersCache.servers;
     try {
-        const res = await fetch(`${window.API_BASE || ''}/api/turn-credentials`, { signal: AbortSignal.timeout(5000) });
+        // Credentials are issued only against a signed request from our registered identity
+        // (the relay refuses anonymous callers — that made coturn a free relay for anyone).
+        const contactId = window.xchat?.getMyContactId();
+        if (!contactId) return [];
+        const timestamp = Math.floor(Date.now() / 1000);
+        const msg = new TextEncoder().encode(`turn-credentials:${contactId}:${timestamp}`);
+        const sigBytes = await window.xchat.signNonce(msg);
+        let sig2 = null;
+        try { sig2 = window.xchat.signRequestPQ('turn-credentials', msg); } catch (_) {}
+        const res = await fetch(`${window.API_BASE || ''}/api/turn-credentials`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ contactId, timestamp, sig: btoa(String.fromCharCode(...sigBytes)), sig2 }),
+            signal: AbortSignal.timeout(5000),
+        });
         if (!res.ok) return [];
         const { urls, username, credential, ttl } = await res.json();
         if (!Array.isArray(urls) || urls.length === 0) return [];
@@ -355,43 +368,32 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
     }
     if (res === 'ok') {
         rememberPeerSigned(fromAddress);   // from now on, unsigned SDP from them is refused
-        // ANTI-DOWNGRADE, same rule as the message path: once a peer has proven they can
-        // produce an ML-DSA signature, one arriving WITHOUT it is a strip, not an old
-        // client. Peers we have never seen sign PQ still work, which is what keeps a
-        // partially-upgraded network callable.
+        // POST-QUANTUM RULE (same as the message path): once we know this peer's ML-DSA key
+        // -- pinned on their contact, itself verified against the on-chain v2 commitment by
+        // vetPeerPqKey() -- a valid ML-DSA signature is REQUIRED on every signal. Ed25519
+        // alone proves nothing against an adversary who has broken Ed25519, and the SDP
+        // carries the DTLS fingerprint, so accepting it would hand that adversary a MITM
+        // on the call. Peers whose PQ key we do not know yet are accepted on Ed25519 (the
+        // only way a partially-upgraded network stays callable) and flagged as such.
+        //
+        // This replaces a per-device "has signed PQ before" pin, which accepted a missing
+        // or failing ML-DSA signature from any peer this particular device had not yet
+        // seen sign -- i.e. on every new device, for every peer, forever until first call.
+        const knowsPqKey = !!window.xchat?.peerHasPqKey?.(fromAddress);
         const pqRes = (sigV3 && signedBytes)
             ? (window.xchat?.verifyPeerSignalPQ?.(fromAddress, signedBytes, sigV3) || 'bad')
             : 'absent';
         if (pqRes === 'ok') { rememberPeerSignedPQ(fromAddress); return true; }
-        if (pqRes === 'bad') {
-            // A signature that does not verify is only evidence of TAMPERING once this peer
-            // has previously produced one that did. Before that, the overwhelmingly likely
-            // cause is version skew — a peer on an older build whose PQ signature we cannot
-            // parse — and refusing outright makes every call to an un-upgraded contact fail
-            // with a security error they cannot act on. That is exactly what happened: a
-            // build that double-encoded sigV3 made every call between mismatched versions
-            // impossible, and the Ed25519 signature had ALREADY verified in both cases, so
-            // authenticity was never actually in doubt.
-            //
-            // Same rule the Ed25519 layer already uses: refuse a DOWNGRADE from a peer who
-            // has demonstrated the capability; tolerate a peer who never has.
-            if (peerHasSignedPQBefore(fromAddress)) {
-                console.error(`[Call] SECURITY: ML-DSA signature from ${String(fromAddress).slice(0, 8)} `
-                    + `FAILED, and they have signed correctly before — REFUSED as tampering.`);
-                showCallToast('Call signal failed post-quantum verification — refusing');
-                return false;
-            }
-            console.warn(`[Call] ML-DSA signature from ${String(fromAddress).slice(0, 8)} did not verify `
-                + `and they have never sent a valid one — treating as an un-upgraded client. `
-                + `Ed25519 verified, so the signal is accepted; it is not post-quantum protected.`);
-            return true;
-        }
-        if (carriesSdp && peerHasSignedPQBefore(fromAddress)) {
-            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has sent ML-DSA-signed `
-                + `signals before, but this SDP arrived without one — downgrade. REFUSED.`);
-            showCallToast('Call refused — post-quantum signature was stripped in transit');
+        if (knowsPqKey || peerHasSignedPQBefore(fromAddress)) {
+            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has a known ML-DSA key, `
+                + `but this signal's post-quantum signature is ${pqRes === 'absent' ? 'MISSING' : 'INVALID'} — REFUSED.`);
+            showCallToast(pqRes === 'absent'
+                ? 'Call refused — post-quantum signature missing (stripped in transit, or the caller must update the app)'
+                : 'Call refused — post-quantum signature failed (tampering, or the caller must update the app)');
             return false;
         }
+        console.warn(`[Call] ${String(fromAddress).slice(0, 8)} has no known ML-DSA key — accepted on Ed25519 `
+            + `only. This call setup is NOT post-quantum authenticated.`);
         return true;
     }
     if (res === 'no-key') {
@@ -471,6 +473,8 @@ window.startCall = async function(isVideo = false) {
     if (isVideo) attachLocalVideo(callState.localStream);
 
     // Create offer
+    // Arm BEFORE the offer: frames are dropped until the signed answer delivers keys.
+    callState.mediaKex = armMediaE2ee(callState.pc, callState.peerName) ? beginMediaKex() : null;
     const offer = await callState.pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: isVideo });
     await callState.pc.setLocalDescription(offer);
 
@@ -480,6 +484,7 @@ window.startCall = async function(isVideo = false) {
         callId: callState.callId,
         isVideo,
         sdp: offer.sdp,
+        ...(callState.mediaKex ? { mediaKex: callState.mediaKex.ephPub } : {}),
         from: window.state?.pqIdentity?.contactIdB58 || window.state.wallet,
         fromName: window.shortenAddress?.(window.state.wallet) || window.state.wallet.slice(0,8),
     });
@@ -518,6 +523,7 @@ function handleIncomingCall(signal, fromAddress) {
     callState.isVideo = !!signal.isVideo;
     callState.callId = signal.callId;
     callState._pendingOffer = signal.sdp;
+    callState._pendingMediaKex = typeof signal.mediaKex === 'string' ? signal.mediaKex : null;
 
     stopRingtone();
     playRingtone(false);
@@ -544,6 +550,9 @@ window.answerCall = async function() {
 
     callState.pc = await createPeerConnection(callState.peerId);
     callState.localStream.getTracks().forEach(t => callState.pc.addTrack(t, callState.localStream));
+    // Arm BEFORE applying the offer: on the answerer the encoder exists as soon as the offer
+    // is applied, and a transform attached after that is bypassed — frames would go out clear.
+    armMediaE2ee(callState.pc, callState.peerName);
 
     if (callState.isVideo) attachLocalVideo(callState.localStream);
 
@@ -558,6 +567,14 @@ window.answerCall = async function() {
     }
     callState._pendingIceCandidates = [];
 
+    // Post-quantum media keys — derived before the answer exists, attached before media flows.
+    const myIdA = window.xchat?.getMyContactId?.();
+    const kexA = answerMediaKex(callState._pendingMediaKex, callState.callId, callState.peerId, myIdA);
+    delete callState._pendingMediaKex;
+    const armedA = armMediaE2ee(callState.pc, callState.peerName);
+    const mediaE2eeOn = !!kexA && armedA && setMediaKeys(callState.pc, kexA.keys.send, kexA.keys.recv);
+    if (!mediaE2eeOn) setMediaClear(callState.pc);   // their signed offer carried no exchange
+
     // Create answer
     const answer = await callState.pc.createAnswer();
     await callState.pc.setLocalDescription(answer);
@@ -570,7 +587,10 @@ window.answerCall = async function() {
         type: 'call-answer',
         callId: callState.callId,
         sdp: answer.sdp,
+        ...(mediaE2eeOn ? { mediaKexCt: kexA.kemCt } : {}),
     });
+    callState.mediaE2ee = mediaE2eeOn;
+    reportMediaE2ee(mediaE2eeOn, callState.peerName);
 
     showActiveCallUI();
     playCallTone(880, 0.1);
@@ -642,6 +662,159 @@ function _installCallRecoveryListeners() {
     document.addEventListener('visibilitychange', () => { if (!document.hidden) nudge(); }, { passive: true });
 }
 try { _installCallRecoveryListeners(); } catch (_) {}
+
+// ============================================================================
+// POST-QUANTUM MEDIA ENCRYPTION (audio, video, screen share)
+// ============================================================================
+// DTLS-SRTP alone is classical (ECDHE), so recorded call media is harvest-now-decrypt-later.
+// Every peer connection therefore runs its own ephemeral ML-KEM-768 exchange inside the
+// hybrid-signed offer/answer (`mediaKex` / `mediaKexCt`) and encrypts each encoded frame
+// with AES-256-GCM in xchat-call-e2ee-worker.js via RTCRtpScriptTransform.
+//
+// Negotiation is all-or-nothing per connection: keys are only attached once BOTH sides
+// have shown support (offer carries mediaKex AND answer carries mediaKexCt), so an old
+// client still gets a working call — flagged as classical-only — instead of silence.
+// A relay cannot strip either field: both ride inside the payload the signals' Ed25519 +
+// ML-DSA signatures cover.
+//
+// Transforms belong to the RTCRtpSender, and screen sharing swaps tracks on existing
+// senders with replaceTrack(), so shared screens are encrypted with no extra work. The
+// one case that ADDS a transceiver (screen share from a 1:1 voice call) re-attaches after
+// renegotiation.
+const MEDIA_E2EE_SUPPORTED = typeof window.RTCRtpScriptTransform === 'function'
+    && typeof window.RTCRtpSender === 'function';
+let _mediaE2eeWorker = null;
+const _mediaE2eeWarned = new Set();
+
+function mediaE2eeWorker() {
+    if (_mediaE2eeWorker) return _mediaE2eeWorker;
+    _mediaE2eeWorker = new Worker('xchat-call-e2ee-worker.js?v=20261203c', { name: 'xchat-call-e2ee' });
+    _mediaE2eeWorker.onmessage = ({ data }) => {
+        if (window.__mediaE2eeDebug) window.__mediaE2eeDebug.push(data);
+        if (data?.type === 'transform-error') {
+            console.error(`[Call] media encryption pipeline (${data.dir}, ${data.label}) failed: ${data.error}`);
+        } else if (data?.type === 'decrypt-failures' && !_mediaE2eeWarned.has(data.label)) {
+            _mediaE2eeWarned.add(data.label);
+            console.warn(`[Call] ${data.count} media frames from ${data.label} failed decryption — dropped`);
+            showCallToast('Some call media could not be decrypted and was dropped (keys mismatch or tampering)');
+        }
+    };
+    return _mediaE2eeWorker;
+}
+
+// Encrypted payloads break codecs whose packetiser parses the bitstream (H.264 NAL units),
+// and Opus RED wraps frames in a way the transform would scramble. Pin VP8 + Opus.
+function preferMediaE2eeCodecs(pc) {
+    if (!MEDIA_E2EE_SUPPORTED || !pc?.getTransceivers) return;
+    for (const t of pc.getTransceivers()) {
+        const kind = t.receiver?.track?.kind;
+        if (!kind || typeof t.setCodecPreferences !== 'function' || t.stopped) continue;
+        const caps = window.RTCRtpReceiver?.getCapabilities?.(kind)?.codecs || [];
+        const keep = kind === 'video'
+            ? caps.filter((c) => /^video\/(vp8|rtx)$/i.test(c.mimeType))
+            : caps.filter((c) => /^audio\/(opus|telephone-event)$/i.test(c.mimeType));
+        if (!keep.some((c) => /vp8|opus/i.test(c.mimeType))) continue;
+        try { t.setCodecPreferences(keep); } catch (e) { console.warn('[Call] setCodecPreferences failed:', e.message); }
+    }
+}
+
+/**
+ * Attach transforms to every transceiver that lacks one, in the PENDING state (frames
+ * dropped until keys or 'clear' arrive). Must run BEFORE createOffer/createAnswer and after
+ * addTrack — Chrome routes a sender through its transform only if it exists when the
+ * encoder starts. Idempotent; also pins the codecs encryption is compatible with.
+ */
+function armMediaE2ee(pc, label) {
+    if (!MEDIA_E2EE_SUPPORTED || !pc?.getTransceivers) return false;
+    if (!pc._xE2eeId) {
+        pc._xE2eeId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        pc._xE2eeLabel = label || 'peer';
+    }
+    preferMediaE2eeCodecs(pc);
+    const w = mediaE2eeWorker();
+    for (const t of pc.getTransceivers()) {
+        const kind = t.receiver?.track?.kind;
+        if (!kind || t.stopped) continue;
+        const opts = { kind, id: pc._xE2eeId, label: pc._xE2eeLabel };
+        try {
+            if (!t.sender.transform)   t.sender.transform   = new RTCRtpScriptTransform(w, { ...opts, dir: 'send' });
+            if (!t.receiver.transform) t.receiver.transform = new RTCRtpScriptTransform(w, { ...opts, dir: 'recv' });
+        } catch (e) { console.warn('[Call] arming media encryption failed:', e.message); }
+    }
+    return true;
+}
+
+/** Keys agreed — start encrypting/decrypting on this connection. Re-keying is the same call. */
+function setMediaKeys(pc, send, recv) {
+    if (!MEDIA_E2EE_SUPPORTED || !pc?._xE2eeId || !send || !recv) return false;
+    mediaE2eeWorker().postMessage({ type: 'keys', id: pc._xE2eeId, send, recv });
+    pc._xMediaE2ee = true;
+    return true;
+}
+
+/** Forget this connection's keys in the worker. pc.close() fires no state event, so every
+ *  close site calls this explicitly. */
+function releaseMediaE2ee(pc) {
+    if (pc?._xE2eeId && _mediaE2eeWorker) _mediaE2eeWorker.postMessage({ type: 'close', id: pc._xE2eeId });
+}
+
+/** The peer provably cannot encrypt frames (no exchange in its SIGNED signal): pass through. */
+function setMediaClear(pc) {
+    if (pc?._xE2eeId) mediaE2eeWorker().postMessage({ type: 'clear', id: pc._xE2eeId });
+    if (pc) pc._xMediaE2ee = false;
+}
+
+/** Offerer side: start an exchange if this browser can encrypt frames. */
+function beginMediaKex() {
+    if (!MEDIA_E2EE_SUPPORTED || !window.xchat?.callKexOffer) return null;
+    try { return window.xchat.callKexOffer(); } catch (e) { console.warn('[Call] media key exchange unavailable:', e.message); return null; }
+}
+
+/** Answerer side: returns { kemCt, keys:{send,recv} } or null if the offer carried no exchange. */
+function answerMediaKex(mediaKex, callId, offererId, answererId) {
+    if (!mediaKex || typeof mediaKex !== 'string' || !MEDIA_E2EE_SUPPORTED || !window.xchat?.callKexAnswer) return null;
+    try {
+        const r = window.xchat.callKexAnswer(mediaKex, callId, offererId, answererId);
+        return { kemCt: r.kemCt, keys: { send: r.answererToOfferer, recv: r.offererToAnswerer } };
+    } catch (e) { console.warn('[Call] media key exchange (answer) failed:', e.message); return null; }
+}
+
+/** Offerer side, on the answer: returns {send,recv} or null. Always consumes the handle. */
+function completeMediaKex(kex, mediaKexCt, callId, offererId, answererId) {
+    if (!kex) return null;
+    if (!mediaKexCt || typeof mediaKexCt !== 'string') { window.xchat?.callKexDrop?.(kex.handle); return null; }
+    try {
+        const r = window.xchat.callKexComplete(kex.handle, mediaKexCt, callId, offererId, answererId);
+        return { send: r.offererToAnswerer, recv: r.answererToOfferer };
+    } catch (e) { console.warn('[Call] media key exchange (complete) failed:', e.message); return null; }
+}
+
+/**
+ * Offerer, on the answer. Three outcomes, deliberately treated differently:
+ *   keys        → encrypting (already set by the caller)
+ *   no ct at all → the peer's SIGNED answer shows it cannot encrypt: pass media in the clear
+ *   ct present but unusable → the peer IS encrypting and we cannot read it. Stay pending
+ *                 (silence) rather than fall back: falling back would make our own media
+ *                 clear on a connection the peer believes is protected.
+ */
+function applyKexOutcome(pc, offered, mediaKexCt, keys) {
+    if (keys) return 'keys';
+    if (!offered || !mediaKexCt) { setMediaClear(pc); return 'clear'; }
+    console.error('[Call] SECURITY: the peer sent a media key exchange that could not be completed — media stays blocked');
+    showCallToast('Call media could not be secured — no audio/video will be sent. Hang up and try again.');
+    return 'blocked';
+}
+
+function reportMediaE2ee(ok, who) {
+    if (ok) {
+        console.log(`[Call] media with ${who} is end-to-end encrypted (ML-KEM-768 + AES-256-GCM per frame)`);
+        return;
+    }
+    const why = MEDIA_E2EE_SUPPORTED ? 'their app does not support it yet' : 'this browser cannot encrypt call frames';
+    console.warn(`[Call] media with ${who} is protected by DTLS-SRTP only (classical) — ${why}`);
+    showCallToast(`Call with ${who}: not post-quantum encrypted — ${why}`);
+}
+window.__mediaE2ee = { supported: MEDIA_E2EE_SUPPORTED, armMediaE2ee, setMediaKeys, setMediaClear };
 
 async function createPeerConnection(peerId) {
     const pc = new RTCPeerConnection(await getIceConfig(false));
@@ -731,7 +904,17 @@ window.processCallSignal = async function(signal, fromAddress) {
         case 'call-answer':
             if (callState.status !== 'outgoing' || signal.callId !== callState.callId) return;
             stopRingtone();
+            {
+                const offered = !!callState.mediaKex;
+                const keys = completeMediaKex(callState.mediaKex, signal.mediaKexCt, callState.callId,
+                                              window.xchat?.getMyContactId?.(), callState.peerId);
+                callState.mediaKex = null;
+                callState.mediaE2ee = !!keys && setMediaKeys(callState.pc, keys.send, keys.recv);
+                callState._kexOutcome = applyKexOutcome(callState.pc, offered, signal.mediaKexCt, keys);
+            }
             await callState.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+            armMediaE2ee(callState.pc);
+            if (callState._kexOutcome !== 'blocked') reportMediaE2ee(callState.mediaE2ee, callState.peerName);
             // Connection will establish via ICE — onconnectionstatechange fires active UI
             break;
 
@@ -742,6 +925,7 @@ window.processCallSignal = async function(signal, fromAddress) {
             if (signal.callId !== callState.callId || !callState.pc) return;
             try {
                 await callState.pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+                armMediaE2ee(callState.pc);   // a transceiver added mid-call (screen share)
                 const ans = await callState.pc.createAnswer();
                 await callState.pc.setLocalDescription(ans);
                 await sendSignal(callState.peerId, { type: 'call-renegotiate-answer', callId: callState.callId, sdp: ans.sdp });
@@ -750,7 +934,7 @@ window.processCallSignal = async function(signal, fromAddress) {
 
         case 'call-renegotiate-answer':
             if (signal.callId !== callState.callId || !callState.pc) return;
-            try { await callState.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp }); }
+            try { await callState.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp }); armMediaE2ee(callState.pc); }
             catch (e) { console.warn('[Call] renegotiate setRemote failed:', e.message); }
             break;
 
@@ -802,6 +986,7 @@ window.endCall = function(reason = 'local') {
         callState.pc.onicecandidate = null;
         callState.pc.ontrack = null;
         callState.pc.onconnectionstatechange = null;
+        releaseMediaE2ee(callState.pc);
         callState.pc.close();
         callState.pc = null;
     }
@@ -852,6 +1037,9 @@ function resetCallState() {
         callState._disconnectTimeout = null;
     }
     callState.status = 'idle';
+    if (callState.mediaKex) { window.xchat?.callKexDrop?.(callState.mediaKex.handle); callState.mediaKex = null; }
+    callState.mediaE2ee = false;
+    callState._pendingMediaKex = null;
     callState.peerId = null;
     callState.peerName = null;
     callState.isVideo = false;
@@ -979,6 +1167,9 @@ async function startScreenShare() {
             // 1:1 voice call — no video transceiver exists, so add one and renegotiate.
             callState.pc.addTrack(screenTrack, stream);
             screenShareState.addedToVoiceCall = true;
+            // The new transceiver must be encrypted like the rest of the call, BEFORE any
+            // frame is sent on it.
+            armMediaE2ee(callState.pc);
             const offer = await callState.pc.createOffer();
             await callState.pc.setLocalDescription(offer);
             await sendSignal(callState.peerId, { type: 'call-renegotiate', callId: callState.callId, sdp: offer.sdp });
@@ -1494,6 +1685,7 @@ window.leaveGroupCall = function() {
         if (entry.disconnectTimeout) clearTimeout(entry.disconnectTimeout);
         if (entry.pc) {
             entry.pc.onicecandidate = null; entry.pc.ontrack = null; entry.pc.onconnectionstatechange = null;
+            releaseMediaE2ee(entry.pc);
             entry.pc.close();
         }
     }
@@ -1519,6 +1711,7 @@ function resetGroupCallState() {
     if (groupCallState.timerInterval) clearInterval(groupCallState.timerInterval);
     for (const [, entry] of groupCallState.peers) {
         if (entry.disconnectTimeout) clearTimeout(entry.disconnectTimeout);
+        if (entry.mediaKex) { window.xchat?.callKexDrop?.(entry.mediaKex.handle); entry.mediaKex = null; }
     }
     groupCallState.status = 'idle';
     groupCallState.groupKey = null;
@@ -1623,6 +1816,7 @@ async function ensureGroupPeerConnection(peerId) {
 
     if (groupCallState.localStream) {
         groupCallState.localStream.getTracks().forEach(t => pc.addTrack(t, groupCallState.localStream));
+        armMediaE2ee(pc, name);   // before any offer/answer touches this connection — see answerCall
         // The call just got bigger: retune EVERY sender, not only this new one, so uplink
         // stays roughly flat as people join. No renegotiation, so this is invisible.
         applyAdaptiveVideoQuality('peer joined').catch(() => {});
@@ -1671,10 +1865,14 @@ async function ensureGroupPeerConnection(peerId) {
 
 async function initiateGroupOfferTo(peerId) {
     const pc = await ensureGroupPeerConnection(peerId);
+    const entry = groupCallState.peers.get(peerId);
+    const armedG = armMediaE2ee(pc, entry?.name);
+    if (entry && armedG) { if (entry.mediaKex) window.xchat?.callKexDrop?.(entry.mediaKex.handle); entry.mediaKex = beginMediaKex(); }
     const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: groupCallState.isVideo });
     await pc.setLocalDescription(offer);
     await sendSignal(peerId, {
         type: 'group-call-offer', callId: groupCallState.callId, groupId: groupCallState.groupId, sdp: offer.sdp,
+        ...(entry?.mediaKex ? { mediaKex: entry.mediaKex.ephPub } : {}),
     });
 }
 
@@ -1694,8 +1892,10 @@ function removeGroupPeer(peerId, reason) {
     const entry = groupCallState.peers.get(peerId);
     if (!entry) return;
     if (entry.disconnectTimeout) clearTimeout(entry.disconnectTimeout);
+    if (entry.mediaKex) { window.xchat?.callKexDrop?.(entry.mediaKex.handle); entry.mediaKex = null; }
     if (entry.pc) {
         entry.pc.onicecandidate = null; entry.pc.ontrack = null; entry.pc.onconnectionstatechange = null;
+        releaseMediaE2ee(entry.pc);
         entry.pc.close();
     }
     groupCallState.peers.delete(peerId);
@@ -1734,11 +1934,19 @@ async function handleGroupCallSignal(signal, fromAddress) {
             const pc = await ensureGroupPeerConnection(fromAddress);
             await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
             await flushPendingGroupIce(fromAddress);
+            const gEntry = groupCallState.peers.get(fromAddress);
+            const gKex = answerMediaKex(signal.mediaKex, groupCallState.callId, fromAddress, window.xchat?.getMyContactId?.());
+            const gArmed = armMediaE2ee(pc, gEntry?.name || fromAddress.slice(0, 8));
+            const gOn = !!gKex && gArmed && setMediaKeys(pc, gKex.keys.send, gKex.keys.recv);
+            if (!gOn) setMediaClear(pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             await sendSignal(fromAddress, {
                 type: 'group-call-answer', callId: groupCallState.callId, groupId: groupCallState.groupId, sdp: answer.sdp,
+                ...(gOn ? { mediaKexCt: gKex.kemCt } : {}),
             });
+            if (gEntry) gEntry.mediaE2ee = gOn;
+            reportMediaE2ee(gOn, gEntry?.name || fromAddress.slice(0, 8));
             break;
         }
 
@@ -1746,7 +1954,17 @@ async function handleGroupCallSignal(signal, fromAddress) {
             if (groupCallState.status !== 'active' || signal.callId !== groupCallState.callId) return;
             const entry = groupCallState.peers.get(fromAddress);
             if (!entry?.pc) return;
+            {
+                const offered = !!entry.mediaKex;
+                const keys = completeMediaKex(entry.mediaKex, signal.mediaKexCt, groupCallState.callId,
+                                              window.xchat?.getMyContactId?.(), fromAddress);
+                entry.mediaKex = null;
+                entry.mediaE2ee = !!keys && setMediaKeys(entry.pc, keys.send, keys.recv);
+                entry._kexOutcome = applyKexOutcome(entry.pc, offered, signal.mediaKexCt, keys);
+            }
             await entry.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+            armMediaE2ee(entry.pc);
+            if (entry._kexOutcome !== 'blocked') reportMediaE2ee(entry.mediaE2ee, entry.name);
             await flushPendingGroupIce(fromAddress);
             break;
         }

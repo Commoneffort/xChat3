@@ -12,30 +12,31 @@ import {
     deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
     signAuthChallengePQ, signRegistrationPQ,
     MLDSA_PUBKEY_LEN,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw, signRawPQ, verifyRawPQ,
-    deriveStealthAddress, claimStealthAddress,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw, signRawPQ, verifyRawPQ, signRequestPQ, signManifestHybrid,
+    deriveStealthAddressV2, claimStealthAddress, claimStealthAddressV2,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveArchiveAuthSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
-} from './xchat-pq-crypto.js?v=20260806e';
+    callKemKeygen, deriveCallMediaKeys, CALL_KEX_PUB_LEN, CALL_KEX_CT_LEN,
+} from './xchat-pq-crypto.js?v=20261203b';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
-         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20260805a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20260806b';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20260805a';
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20260804d';
+         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261203b';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261204b';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20261204b';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261204c';
 import {
-    encryptAndUpload, fetchAndDecrypt,
+    fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
     encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
-} from './ipfs-upload.js?v=20260805a';
+} from './ipfs-upload.js?v=20261204b';
 import { ed25519, edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
@@ -986,8 +987,45 @@ async function catchUpPqAnchor() {
     } catch (e) {
         _pqAnchorChecked = false;   // transient (RPC/funding) — retry next login
         console.warn('[PQ] on-chain ML-DSA anchor skipped:', e.message);
+    } finally {
+        checkMyPqAnchor().catch(() => {});
     }
 }
+
+// ── Is MY post-quantum commitment on chain (v2, possession-proofed)? ─────────────────────
+// Peers now refuse Ed25519-only messages from anyone with a PQ commitment and accept them
+// from anyone without one — so an identity whose v2 anchor never landed is exactly as
+// impersonable as before the PQ upgrade, and nothing told its owner. Surface it.
+let _pqAnchorWarningShown = false;
+async function checkMyPqAnchor() {
+    if (!state.pqIdentity) return null;
+    let res;
+    try {
+        res = await lookupPqSigningAnchor(state.pqIdentity.contactId, { rpcUrl: X1_MAINNET_RPC, web3: await getWeb3() });
+    } catch { return null; }   // chain unreachable — do not cry wolf
+    const ours = res.found && res.keyHash
+        && b64encode(res.keyHash) === b64encode(mlDsaKeyHash(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaPubKey));
+    if (res.found && res.version === 2 && ours) { _pqAnchorWarningShown = false; return true; }
+    if (_pqAnchorWarningShown) return false;
+    _pqAnchorWarningShown = true;
+    const why = res.found && !ours
+        ? 'The chain holds a post-quantum key for your identity that is <b>not yours</b>. Contact the relay operator.'
+        : 'Your post-quantum signing key is not committed on X1 yet. Until it is, someone who can break '
+          + 'classical (Ed25519) signatures could impersonate you.';
+    showToastHtml(
+        `<div style="line-height:1.6"><b>Post-quantum protection incomplete.</b><br>${why}<br>
+           <button onclick="window.retryPqAnchor()" style="margin-top:8px;background:rgba(0,255,255,0.15);
+             border:1px solid rgba(0,255,255,0.5);color:#00ffff;padding:4px 12px;cursor:pointer;
+             font-family:inherit;font-size:12px;">Retry</button></div>`, 'error', 30000);
+    return false;
+}
+window.checkMyPqAnchor = checkMyPqAnchor;
+window.retryPqAnchor = async function () {
+    _pqAnchorChecked = false; _pqAnchorWarningShown = false;
+    showToast('Committing your post-quantum key on X1…', 'info');
+    await catchUpPqAnchor();
+    if (await checkMyPqAnchor()) showToast('Post-quantum key committed on X1', 'success');
+};
 
 /**
  * Anchor the ML-DSA commitment WITH a possession proof (v2).
@@ -1187,6 +1225,40 @@ async function vetPeerPqKey(contactId, keyB64) {
         console.log('[PQ] no on-chain commitment yet for', contactId.slice(0, 8), '— accepting TOFU');
     }
     return keyB64;
+}
+
+/**
+ * Close the "no known PQ key" downgrade. A contact can end up with no ML-DSA key because the
+ * relay withheld it, served one that failed vetPeerPqKey, or the contact predates the PQ
+ * upgrade. If we then verify their messages on Ed25519 alone, an adversary who has broken
+ * Ed25519 (and runs or sits on the relay) is indistinguishable from them. So before accepting
+ * an Ed25519-only message, ask the chain: if this identity HAS an ML-DSA commitment, a valid
+ * sig2 is required, and we fetch + vet the key now; if the key cannot be obtained the message
+ * is refused. Only a definitive "no commitment" answer keeps the Ed25519-only (TOFU) path,
+ * cached for 10 minutes so it does not cost an RPC per message.
+ * @returns {Promise<{status:'ok', key:string}|{status:'none'}|{status:'refuse', why:string}>}
+ */
+const _pqNoCommitmentAt = new Map();
+async function requirePqKeyIfCommitted(contactId) {
+    const seen = _pqNoCommitmentAt.get(contactId);
+    if (seen && Date.now() - seen < 10 * 60 * 1000) return { status: 'none' };
+    let chain;
+    try {
+        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: await getWeb3() });
+    } catch (e) {
+        return { status: 'refuse', why: 'could not reach the chain to check for a PQ commitment: ' + e.message };
+    }
+    if (!chain.found) { _pqNoCommitmentAt.set(contactId, Date.now()); return { status: 'none' }; }
+    const keys = await lookupContactKey(contactId).catch(() => null);
+    const keyB64 = await vetPeerPqKey(contactId, keys?.mlDsaPubKey);
+    if (!keyB64) return { status: 'refuse', why: 'identity has an on-chain ML-DSA commitment but no matching key is available' };
+    const c = state.contacts.get(contactId);
+    if (c && !c.mlDsaPubKey) {
+        c.mlDsaPubKey = keyB64;
+        persistContact(contactId, c);
+        console.log('[PQ] Adopted on-chain-verified ML-DSA key for', contactId.slice(0, 8));
+    }
+    return { status: 'ok', key: keyB64 };
 }
 
 // POST an already-encrypted envelope to /api/relay with proper failure detection and one
@@ -2178,7 +2250,15 @@ async function processIncomingMessage(msg) {
         // attacker who broke Ed25519 could simply strip sig2 and be indistinguishable
         // from a legacy client. Senders whose PQ key we don't know yet still verify
         // Ed25519-only, which is what keeps a partially-upgraded network working.
-        const senderMlDsaPub = safeMlDsaPub(senderContact?.mlDsaPubKey);
+        let senderMlDsaPub = safeMlDsaPub(senderContact?.mlDsaPubKey);
+        if (!senderMlDsaPub) {
+            const pq = await requirePqKeyIfCommitted(contactAddress);
+            if (pq.status === 'refuse') {
+                console.error('[Process] SECURITY: refusing Ed25519-only message from', contactAddress.slice(0, 8), '—', pq.why);
+                return null;
+            }
+            if (pq.status === 'ok') senderMlDsaPub = safeMlDsaPub(pq.key);
+        }
         const verdict = verifyContentHybrid(
             { signPubKey: senderPubKey, mlDsaPubKey: senderMlDsaPub },
             payload, content, payload.timestamp, bindId,
@@ -2803,6 +2883,7 @@ async function submitX1nsClaim(name) {
 
     // Sign with xchat Ed25519 signPrivKey (proves contactId ownership)
     const xchatSigBytes = await signRaw(state.pqIdentity.signPrivKey, claimMsg);
+    const xchatSig2 = signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'claim-name', claimMsg);
 
     // Sign with Solana wallet (proves X1NS domain ownership — wallet controls domain)
     let walletSigBytes;
@@ -2823,7 +2904,7 @@ async function submitX1nsClaim(name) {
     const btn = document.getElementById('x1nsClaimConfirmBtn');
     const statusEl = document.getElementById('x1nsNameStatus');
     if (btn) btn.disabled = true;
-    if (statusEl) statusEl.textContent = 'Verifying with X1NS…';
+    if (statusEl) statusEl.textContent = 'Verifying ownership on id.x1.xyz…';
 
     try {
         const res = await fetch(`${API_BASE}/api/identity/claim-name`, {
@@ -2834,6 +2915,7 @@ async function submitX1nsClaim(name) {
                 contactId,
                 walletPubkey: b64encode(walletPubBytes),
                 xchatSig:     b64encode(xchatSigBytes),
+                xchatSig2,
                 walletSig:    b64encode(walletSigBytes),
                 timestamp,
             }),
@@ -2884,20 +2966,22 @@ window.onX1nsNameInput = function() {
     _updateX1nsConfirmBtn();
     if (!val) return;
     if (!isX1nsName(val)) {
-        statusEl.textContent = 'Format: alice.x1, bob.xnt, or carol.xen';
+        statusEl.textContent = 'Format: alice.x1';
         statusEl.style.color = '#ff6666';
         return;
     }
     if (availBadge) { availBadge.textContent = '…'; availBadge.style.color = '#aaa'; }
     checkX1nsAvailability(val).then(result => {
         if (!result) { if (availBadge) { availBadge.textContent = 'lookup failed'; availBadge.style.color = '#ff6666'; } return; }
+        // .x1 lives at id.x1.xyz (preferred registry); .xnt/.xen still at x1ns.xyz.
+        const registry = result.registry || (val.endsWith('.x1') ? 'id.x1.xyz' : 'x1ns.xyz');
         if (result.available === false || result.available === 'false') {
-            if (availBadge) { availBadge.textContent = 'taken'; availBadge.style.color = '#ffaa44'; }
-            statusEl.textContent = `${val} is taken — register it at x1ns.xyz, then come back to link it`;
+            if (availBadge) { availBadge.textContent = 'registered'; availBadge.style.color = '#ffaa44'; }
+            statusEl.textContent = `${val} is registered on ${registry} — if it is yours, link it below`;
             statusEl.style.color = '#ffaa44';
         } else {
             if (availBadge) { availBadge.textContent = 'available'; availBadge.style.color = '#00ffcc'; }
-            statusEl.textContent = `${val} is available — register it at x1ns.xyz first, then link here`;
+            statusEl.textContent = `${val} is available — register it at ${registry} first, then link here`;
             statusEl.style.color = '#00ffcc';
         }
         _updateX1nsConfirmBtn();
@@ -3600,6 +3684,15 @@ function safeUrl(url) {
         if (u.protocol !== 'https:' && u.protocol !== 'http:') return '#';
         return u.toString().replace(/'/g, '%27').replace(/"/g, '%22');
     } catch { return '#'; }
+}
+
+/** Explorer link for a transaction, built ONLY from a well-formed signature.
+ *  Payment confirmations are sender-written, so a peer-supplied `explorerUrl` must never be
+ *  used: safeUrl only filters schemes, and a look-alike "explorer" showing a fake confirmed
+ *  transfer is exactly the lie the on-chain payment check exists to catch. */
+function txExplorerUrl(sig) {
+    return (typeof sig === 'string' && /^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(sig))
+        ? `https://explorer.x1.xyz/tx/${sig}` : null;
 }
 
 function seenIdsKey() { return `xchat-seen-ids-${state.wallet}`; }
@@ -4338,7 +4431,7 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const xntWhole = (xntRaw / 1_000_000_000n).toString();
             const xntFrac = (xntRaw % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
             const xnt = xntFrac ? `${xntWhole}.${xntFrac} XNT` : `${xntWhole} XNT`;
-            const explorerUrl = conf.explorerUrl || `https://explorer.x1.xyz/tx/${conf.txSignature}`;
+            const explorerUrl = txExplorerUrl(conf.txSignature);
             const hdr = isSent ? PAY_HDR_SENT : PAY_HDR_RECV;
             // Only OUR OWN sent-payment card is self-evidently true; an incoming one is the
             // counterparty's unverified claim until the chain confirms it (see
@@ -4357,14 +4450,14 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             const confB64 = btoa(JSON.stringify(conf));
             // Received: show receipt buttons only after claim (claimSig available)
             const receivedClaimSig = !isSent && state.claimSigs.get(conf.txSignature);
-            const claimBtn = (!isSent && conf.stealthEphPub && !state.claimedStealthTxs.has(conf.txSignature))
+            const claimBtn = (!isSent && (conf.stealthKemCt || conf.stealthEphPub) && !state.claimedStealthTxs.has(conf.txSignature))
                 ? `<div style="margin-top:10px;"><button onclick="claimStealthPayment(this)" data-conf="${confB64}" style="background:linear-gradient(135deg,#00ffff,#00cccc);border:none;color:#000;font-size:13px;padding:7px 18px;cursor:pointer;border-radius:8px;font-weight:700;box-shadow:0 0 14px rgba(0,255,255,0.35);letter-spacing:0.3px;width:100%;">⬇ Claim to Wallet</button></div>`
-                : (!isSent && conf.stealthEphPub && state.claimedStealthTxs.has(conf.txSignature))
+                : (!isSent && (conf.stealthKemCt || conf.stealthEphPub) && state.claimedStealthTxs.has(conf.txSignature))
                     ? `<div style="margin-top:8px;color:rgba(0,255,255,0.6);font-size:12px;">✓ Claimed</div>`
                     : '';
             // Footer bar: explorer + receipt download buttons
             const footerItems = [];
-            if (conf.txSignature && conf.txSignature !== 'pending') {
+            if (explorerUrl) {
                 footerItems.push(`<button data-explorer-url="${escapeHtml(safeUrl(explorerUrl))}" onclick="window.open(this.dataset.explorerUrl,'_blank','noopener')" style="${BTN_FOOTER}">↗ Explorer</button>`);
             }
             if (isSent) {
@@ -5815,7 +5908,7 @@ function updateWalletDisplay() {
                 stealthEl.textContent = displayName;
                 stealthEl.style.cursor = 'pointer';
                 stealthEl.dataset.tooltip = state.x1nsName
-                    ? `Your X1NS name: ${state.x1nsName}\nYour Kryptark ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull Kryptark ID:\n${cid}\n\nClick to copy Kryptark ID bundle`
+                    ? `Your X1 ID: ${state.x1nsName}\nYour Kryptark ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull Kryptark ID:\n${cid}\n\nClick to copy Kryptark ID bundle`
                     : `Your Kryptark ID — share this to be contacted.\nWallet-unlinkable: no one can derive your wallet from this.\n\nFull Kryptark ID:\n${cid}\n\nClick to copy`;
                 stealthEl.onclick = async (e) => {
                     e.stopPropagation(); // prevent walletBadge onclick (copyWalletAddress)
@@ -5847,7 +5940,7 @@ function updateWalletDisplay() {
                     lbl.textContent = `⬡ ${state.x1nsName}`;
                     x1nsBtn.classList.add('x1ns-active');
                 } else {
-                    lbl.textContent = 'Get X1NS Name';
+                    lbl.textContent = 'Get X1 ID';
                     x1nsBtn.classList.remove('x1ns-active');
                 }
             }
@@ -6121,7 +6214,13 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
         }
 
         // Derive one-time stealth address — recipient's real wallet never appears on-chain
-        const { stealthPubKey, ephX25519Pub } = deriveStealthAddress(existingContact.signPubKey);
+        // v2: ML-KEM-768 stealth derivation (see deriveStealthAddressV2). No classical fallback --
+        // a contact without an ML-KEM key cannot be paid until they update.
+        if (!existingContact.mlKemPubKey) {
+            showToast('This contact has no post-quantum key on record — ask them to update Kryptark first', 'error');
+            return;
+        }
+        const { stealthPubKey, stealthKemCt } = deriveStealthAddressV2(existingContact.mlKemPubKey);
         const stealthAddress = b58encode(stealthPubKey);
 
         showToast('Preparing transaction...', 'info');
@@ -6186,7 +6285,8 @@ async function sendDirectXNT(recipientAddress, amountXnt, memo) {
             memo: memo || '',
             fromContactId: state.pqIdentity?.contactIdB58 || null,
             stealthAddress,
-            stealthEphPub: b64encode(ephX25519Pub),
+            stealthVersion: 2,
+            stealthKemCt: b64encode(stealthKemCt),
             paidAt: Date.now(),
             explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
         };
@@ -6236,7 +6336,12 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             state.paidRequestIds.delete(requestId);
             return;
         }
-        const { stealthPubKey: sPub, ephX25519Pub: sEph } = deriveStealthAddress(existingKey.signPubKey);
+        if (!existingKey.mlKemPubKey) {
+            showToast('This contact has no post-quantum key on record — ask them to update Kryptark first', 'error');
+            state.paidRequestIds.delete(requestId);
+            return;
+        }
+        const { stealthPubKey: sPub, stealthKemCt: sKemCt } = deriveStealthAddressV2(existingKey.mlKemPubKey);
         const stealthAddress = b58encode(sPub);
 
         showToast('Preparing transaction...', 'info');
@@ -6308,7 +6413,8 @@ window.confirmPayment = async function(requestId, recipientAddress, amountStr, m
             memo: memo || '',
             fromContactId: state.pqIdentity?.contactIdB58 || null,
             stealthAddress,
-            stealthEphPub: b64encode(sEph),
+            stealthVersion: 2,
+            stealthKemCt: b64encode(sKemCt),
             paidAt: Date.now(),
             explorerUrl: `https://explorer.x1.xyz/tx/${txSig}`
         };
@@ -6422,8 +6528,8 @@ ${pqAttestationRows(recSigPq).rows}
     const xnt      = xntFrac ? `${xntWhole}.${xntFrac}` : xntWhole;
     const paidDate = new Date(r.paidAt || conf.paidAt).toLocaleString();
     const memo     = escapeHtml(r.memo || conf.memo || '\u2014');
-    const tx1Sig   = conf.txSignature || '\u2014';
-    const tx1Url   = safeUrl(conf.explorerUrl || `https://explorer.x1.xyz/tx/${tx1Sig}`);
+    const tx1Sig   = escapeHtml(conf.txSignature || '\u2014');
+    const tx1Url   = txExplorerUrl(conf.txSignature) || '#';
     // Sender identity: contactId is what travels in conf (wallet-unlinkable).
     // The sender's actual wallet is only known locally (state.wallet on sender's device).
     const senderContactId = r.fromContactId || conf.fromContactId || '\u2014';
@@ -6546,9 +6652,17 @@ window.claimStealthPayment = async function(btn) {
             return;
         }
 
-        const ephX25519Pub = b64decode(conf.stealthEphPub);
-        if (ephX25519Pub.length !== 32) throw new Error('Invalid stealth ephemeral key length');
-        const { stealthPubKey, stealthSeed } = claimStealthAddress(state.pqIdentity.signPrivKey, ephX25519Pub);
+        let stealthPubKey, stealthSeed;
+        if (conf.stealthKemCt) {
+            // v2: ML-KEM-768 (post-quantum)
+            if (!state.pqIdentity.mlKemSecretKey) throw new Error('ML-KEM secret key not available — please reconnect');
+            ({ stealthPubKey, stealthSeed } = claimStealthAddressV2(state.pqIdentity.mlKemSecretKey, b64decode(conf.stealthKemCt)));
+        } else {
+            // v1: X25519 — CLAIM-ONLY, for payments sent before v2. Never produced any more.
+            const ephX25519Pub = b64decode(conf.stealthEphPub);
+            if (ephX25519Pub.length !== 32) throw new Error('Invalid stealth ephemeral key length');
+            ({ stealthPubKey, stealthSeed } = claimStealthAddress(state.pqIdentity.signPrivKey, ephX25519Pub));
+        }
         if (conf.stealthAddress && b58encode(stealthPubKey) !== conf.stealthAddress) {
             throw new Error('Stealth address mismatch — this payment was not sent to your identity');
         }
@@ -6863,12 +6977,6 @@ function _wlLog(msg, color) {
     el.scrollTop = el.scrollHeight;
 }
 
-function _wlCanonicalize(manifest) {
-    const { sig: _, ...rest } = manifest;
-    const sorted = Object.fromEntries(Object.keys(rest).sort().map(k => [k, rest[k]]));
-    return new TextEncoder().encode(JSON.stringify(sorted));
-}
-
 window.wlCopy = function(btn) {
     navigator.clipboard.writeText(btn.dataset.copy).then(() => showToast('Copied', 'success'));
 };
@@ -6944,9 +7052,8 @@ window.wlPublish = async function() {
             sig_pubkey: sigPubkeyB64,
             sig:        null,
         };
-        _wlLog('Signing manifest with Kryptark Ed25519 key…');
-        const sigBytes  = await signRaw(state.pqIdentity.signPrivKey, _wlCanonicalize(manifest));
-        manifest.sig    = b64encode(sigBytes);
+        _wlLog('Signing manifest (Ed25519 + ML-DSA-65)…');
+        signManifestHybrid(manifest, state.pqIdentity.signPrivKey);
         _wlLog(`  sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
 
         const manifestJson = JSON.stringify(manifest, null, 2);
@@ -6978,7 +7085,17 @@ window.wlPublish = async function() {
                 upRes = await fetch(vaultUrl, { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
             }
         } else {
-            upRes = await fetch(vaultUrl, { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
+            // Vault first, relay's own node if vault is down or refuses (it used to be the
+            // only target, so a vault outage made publishing impossible).
+            try {
+                upRes = await fetch(vaultUrl, { method: 'POST', body: fd, signal: AbortSignal.timeout(60000) });
+                if (!upRes.ok) throw new Error(`vault ${upRes.status}`);
+            } catch (_) {
+                _wlLog('  vault.x1.xyz unavailable — using this relay\'s IPFS node', '#ffaa44');
+                upRes = await fetch(`${API_BASE}/api/ipfs-add?pin=true&wrap-with-directory=true`, {
+                    method: 'POST', body: fd, signal: AbortSignal.timeout(120000),
+                });
+            }
         }
         if (!upRes.ok) throw new Error(`IPFS upload failed: ${upRes.status} ${await upRes.text()}`);
 
@@ -6995,16 +7112,17 @@ window.wlPublish = async function() {
         const mHashHex  = [...new Uint8Array(mHashBuf)].map(b => b.toString(16).padStart(2,'0')).join('');
         const annTimestamp = Math.floor(Date.now()/1000);
         // Sign the announce to prove domain ownership (required for .x1 domains)
-        let announceSig = null;
+        let announceSig = null, announceSig2 = null;
         if (domain) {
             const announceMsg = new TextEncoder().encode(`site-announce:v1:${domain}:${cid}:${annTimestamp}`);
             announceSig = b64encode(await signRaw(state.pqIdentity.signPrivKey, announceMsg));
+            announceSig2 = signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'site-announce', announceMsg);
         }
         try {
             const annRes = await fetch(`${API_BASE}/api/relay/site-announce`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, announceSig, timestamp: annTimestamp }),
+                body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, announceSig, announceSig2, timestamp: annTimestamp }),
                 signal: AbortSignal.timeout(10000),
             });
             _wlLog(annRes.ok ? '  Relay announced — gossip replication started' : `  Relay: ${annRes.status} (site still published)`,
@@ -7539,21 +7657,19 @@ async function uploadFile(file) {
         const contact = state.contacts.get(state.activeChat);
         if (!contact?.signPubKey) throw new Error('Contact key not available');
 
-        if (contact.mlKemPubKey) {
-            // v3: ML-KEM-768 — post-quantum file key exchange
-            attachment = await encryptAndUploadV3(file, contact.mlKemPubKey, ({ pct, msg: m }) => {
-                progressFill.style.width = pct + '%';
-                progressText.textContent = m;
-            });
-        } else {
-            // v1/v2 fallback: X25519 ECDH (legacy contacts without ML-KEM key on record)
-            const ourX25519Priv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
-            const theirX25519Pub = edwardsToMontgomeryPub(contact.signPubKey);
-            attachment = await encryptAndUpload(file, ourX25519Priv, theirX25519Pub, ({ pct, msg: m }) => {
-                progressFill.style.width = pct + '%';
-                progressText.textContent = m;
-            });
+        // Files are only ever sent with the ML-KEM-768 (v3) key exchange. The old v1/v2
+        // fallback derived a STATIC X25519 key from both parties' Ed25519 signing keys --
+        // anyone who breaks Ed25519/X25519 from the public keys reads every such file, now or
+        // from a recording. A contact with no ML-KEM key on record cannot receive files
+        // until they update; that is the price of never sending a classical-only file.
+        if (!contact.mlKemPubKey) {
+            throw new Error('This contact has no post-quantum (ML-KEM) key on record — ask them to update '
+                + 'Kryptark and sign in again before sending files.');
         }
+        attachment = await encryptAndUploadV3(file, contact.mlKemPubKey, ({ pct, msg: m }) => {
+            progressFill.style.width = pct + '%';
+            progressText.textContent = m;
+        });
 
         fileState.uploading = false;
         progressBar.classList.remove('visible');
@@ -7625,7 +7741,10 @@ window.xchatDownloadIpfsFile = async function(msgId) {
                 throw new Error('ML-KEM secret key not available — please reconnect');
             ({ bytes, name, mime } = await fetchAndDecryptV3(attachment, state.pqIdentity.mlKemSecretKey));
         } else {
-            // v1/v2: X25519 ECDH
+            // v1/v2: X25519 ECDH. RECEIVE-ONLY, kept so files already in a user's history
+            // still open. Nothing sends this format any more (see uploadFile); these files
+            // were never post-quantum and are labelled as such in the UI.
+            console.warn('[File] Opening a legacy v1/v2 file (X25519, not post-quantum protected)');
             const ourPriv  = edwardsToMontgomeryPriv(state.pqIdentity.signPrivKey);
             const theirPub = edwardsToMontgomeryPub(contact.signPubKey);
             ({ bytes, name, mime } = await fetchAndDecrypt(attachment, ourPriv, theirPub));
@@ -9185,7 +9304,8 @@ async function announceRelayMigration(targetRelayBase, newRelayDomain) {
         await fetch(`${targetRelayBase}/api/identity/update`, {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
-            body:    JSON.stringify({ contactId: cid, relayDomain: newRelayDomain, timestamp: ts, sig: b64encode(sig) }),
+            body:    JSON.stringify({ contactId: cid, relayDomain: newRelayDomain, timestamp: ts, sig: b64encode(sig),
+                                      sig2: signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'identity-update', msg) }),
             signal:  AbortSignal.timeout(5000),
         });
     } catch (_) { /* non-fatal — federation will route eventually */ }
@@ -9316,9 +9436,52 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('searchInput')?.addEventListener('input', () => updateContactsList());
 });
 
+// Ephemeral ML-KEM secrets for in-flight call key exchanges, keyed by an opaque handle.
+// Kept in this closure so the secret key is never reachable from window.
+const _callKex = new Map();
+function _wipeCallKex(handle) {
+    const e = _callKex.get(handle);
+    if (e) { e.secretKey.fill(0); _callKex.delete(handle); }
+}
+
 // ── Narrow cross-module interface (does NOT expose private keys) ──────────────
 // xchat-archive.js and xchat-calls.js use this instead of accessing state directly.
 window.xchat = Object.freeze({
+    // ── Call media key exchange (see deriveCallMediaKeys in xchat-pq-crypto.js) ──
+    /** Offerer: fresh ML-KEM-768 keypair. Returns only the PUBLIC key + an opaque handle. */
+    callKexOffer() {
+        const { publicKey, secretKey } = callKemKeygen();
+        const handle = b64encode(crypto.getRandomValues(new Uint8Array(16)));
+        _callKex.set(handle, { publicKey, secretKey });
+        // A handle whose answer never arrives must not keep its secret forever.
+        setTimeout(() => _wipeCallKex(handle), 10 * 60 * 1000);
+        return { handle, ephPub: b64encode(publicKey) };
+    },
+    /** Answerer: encapsulate to the offerer's ephemeral key. Returns the ciphertext to send
+     *  back and this connection's two direction keys. */
+    callKexAnswer(ephPubB64, callId, offererId, answererId) {
+        const ephPub = b64decode(ephPubB64);
+        if (ephPub.length !== CALL_KEX_PUB_LEN) throw new Error('bad call KEM public key');
+        const { kemCt, sharedSecret } = xchatEncapsulate(ephPub);
+        const keys = deriveCallMediaKeys(sharedSecret, ephPub, kemCt, callId, offererId, answererId);
+        sharedSecret.fill(0);
+        return { kemCt: b64encode(kemCt), ...keys };
+    },
+    /** Offerer: decapsulate the answer and wipe the ephemeral secret (single use). */
+    callKexComplete(handle, kemCtB64, callId, offererId, answererId) {
+        const e = _callKex.get(handle);
+        if (!e) throw new Error('unknown or expired call key exchange');
+        try {
+            const kemCt = b64decode(kemCtB64);
+            if (kemCt.length !== CALL_KEX_CT_LEN) throw new Error('bad call KEM ciphertext');
+            const ss = xchatDecapsulate(kemCt, e.secretKey);
+            const keys = deriveCallMediaKeys(ss, e.publicKey, kemCt, callId, offererId, answererId);
+            ss.fill(0);
+            return keys;
+        } finally { _wipeCallKex(handle); }
+    },
+    callKexDrop(handle) { if (handle) _wipeCallKex(handle); },
+
     // PUBLIC half of the archive-authorisation key, for reading v2 archive anchors.
     // Deliberately the public key only: xchat-archive.js needs it to derive the v2 PDA,
     // and handing it the seed would put a signing secret on window for the same reason
@@ -9340,6 +9503,11 @@ window.xchat = Object.freeze({
         } catch { return null; }
     },
     // Sign a raw byte array with the identity signing key (for call signal auth)
+    /** ML-DSA-65 companion for an identity-authenticated relay request (see signRequestPQ). */
+    signRequestPQ(purpose, bytes) {
+        if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
+        return signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, purpose, bytes);
+    },
     async signNonce(bytes) {
         if (!state.pqIdentity?.signPrivKey) throw new Error('Not connected');
         return signRaw(state.pqIdentity.signPrivKey, bytes);
@@ -9389,6 +9557,11 @@ window.xchat = Object.freeze({
     },
     /** Recipient-side ML-DSA verification. 'no-key' when we have not learned the peer's
      *  PQ key yet, which keeps a partially-upgraded network working. */
+    /** True when we hold a (vetted) ML-DSA public key for this peer. Call-signal and other
+     *  signature checks REQUIRE a valid ML-DSA signature from such a peer. */
+    peerHasPqKey(contactId) {
+        try { return !!safeMlDsaPub(state.contacts.get(contactId)?.mlDsaPubKey); } catch { return false; }
+    },
     verifyPeerSignalPQ(fromContactId, messageBytes, sigB64) {
         try {
             const c = state.contacts.get(fromContactId);

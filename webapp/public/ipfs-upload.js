@@ -25,7 +25,7 @@
 import { x25519 } from '@noble/curves/ed25519';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
-import { xchatEncapsulate, xchatDecapsulate } from './xchat-pq-crypto.js?v=20260806e';
+import { xchatEncapsulate, xchatDecapsulate } from './xchat-pq-crypto.js?v=20261203b';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -94,6 +94,7 @@ function pinToRelay(cid) {
 // through their relay's own IPFS node (localStorage 'xchat-upload-via-relay' = '1'), which hides
 // their IP from vault. Either way the payload is already AES-256-GCM ciphertext — no host ever
 // sees plaintext. See window.setUploadViaRelay in xchat.js.
+const VAULT_TIMEOUT_MS = 20000;
 function _preferRelayUpload() {
     try { return localStorage.getItem('xchat-upload-via-relay') === '1'; } catch { return false; }
 }
@@ -109,7 +110,8 @@ async function _addToRelayIpfs(form) {
 async function _addToVault(form) {
     // No custom headers — vault.x1.xyz CORS policy only allows standard headers.
     // The filename is embedded in the FormData part itself (second arg to append).
-    const res = await fetch(`${IPFS_API}/api/v0/add?pin=true`, { method: 'POST', body: form });
+    // Bounded: with no timeout a down vault hung every upload until the browser gave up.
+    const res = await fetch(`${IPFS_API}/api/v0/add?pin=true`, { method: 'POST', body: form, signal: AbortSignal.timeout(VAULT_TIMEOUT_MS) });
     if (!res.ok) {
         const msg = await res.text().catch(() => res.statusText);
         throw new Error(`IPFS upload failed (${res.status}): ${msg}`);
@@ -128,7 +130,13 @@ async function ipfsUpload(ciphertextBytes, filename) {
         try { cid = await _addToRelayIpfs(form); }
         catch (_) { cid = await _addToVault(form); } // relay has no node / errored → vault
     } else {
-        cid = await _addToVault(form); // default: vault (unchanged behavior)
+        // Default: vault, falling back to the relay's own node. vault used to be the ONLY
+        // target, so when it went down every file send failed outright.
+        try { cid = await _addToVault(form); }
+        catch (vaultErr) {
+            try { cid = await _addToRelayIpfs(form); }
+            catch (_) { throw vaultErr; }
+        }
     }
     pinToRelay(cid);
     return cid;
@@ -139,7 +147,8 @@ async function ipfsFetch(cid) {
     for (const gateway of _currentGateways()) {
         try {
             // Kubo RPC API — cat is at /api/v0/cat?arg=<cid>
-            const res = await fetch(`${gateway}/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST' });
+            // Per-gateway bound: a dead gateway (vault.x1.xyz has gone down) must cost seconds, not a hang.
+            const res = await fetch(`${gateway}/api/v0/cat?arg=${encodeURIComponent(cid)}`, { method: 'POST', signal: AbortSignal.timeout(30000) });
             if (!res.ok) throw new Error(`IPFS fetch failed (${res.status})`);
             // Guard against malicious CIDs pointing to unbounded blobs — check Content-Length first
             const contentLength = parseInt(res.headers.get('content-length') || '0', 10);

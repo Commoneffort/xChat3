@@ -9,7 +9,7 @@
  *   --domain  <vero.x1>          X1NS domain to update on-chain (optional)
  *   --keypair <keypair.json>      Solana keypair file for signing (optional — skips on-chain step)
  *   --ipfs-gateway <url>          IPFS gateway base URL (default: https://vault.x1.xyz)
- *   --rpc <url>                   X1 RPC URL (default: https://rpc.testnet.x1.xyz)
+ *   --rpc <url>                   X1 mainnet RPC URL (default: https://rpc.mainnet.x1.xyz)
  *   --dry-run                     Compute CID and manifest without uploading
  *
  * Security model:
@@ -19,10 +19,16 @@
  *   - IPFS is content-addressed: the CID is the hash of the content — tampering changes the CID
  *   - Privacy: use --ipfs-gateway with a self-hosted node or Tor proxy to hide your IP
  *
- * Quantum note:
- *   Ed25519 signing is used today. When ML-DSA (CRYSTALS-Dilithium) is stable
- *   in @noble/post-quantum, a second ml_dsa_sig field will be added to manifest.json.
- *   The resolver will verify both; Ed25519 is kept for backward compatibility.
+ * Post-quantum (hybrid Ed25519 + ML-DSA-65):
+ *   The manifest carries `ml_dsa_pubkey` and `ml_dsa_sig` (ML-DSA-65, FIPS 204, derived from
+ *   the same keypair seed) as well as the Ed25519 `sig`, which covers both. Ed25519 alone is
+ *   not enough against an attacker who can recover the scalar from the public key: they could
+ *   re-sign with a fresh ML-DSA key of their own. So the ML-DSA key is also COMMITTED on X1
+ *   mainnet (xchat_pq_v2 anchor_sign_key + anchor_pq_signing_v2, write-once, possession-
+ *   proven) under a publisher ID derived from the Ed25519 key — see
+ *   tools/site-pq/site-publisher-pq.mjs. Verifiers (relay gateway, X1 extension, bootstrap)
+ *   then REQUIRE the ML-DSA signature for this publisher. The commitment costs ~0.003 XNT of
+ *   rent, paid once by the keypair, on mainnet (--rpc, or --pq-rpc to override).
  */
 
 import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'fs';
@@ -46,11 +52,16 @@ Options:
   --domain  <vero.x1>         X1NS domain to register/update on-chain
   --keypair <keypair.json>    Solana keypair JSON file (64-byte array)
   --ipfs-gateway <url>        IPFS gateway (default: https://vault.x1.xyz)
-  --rpc <url>                 X1 RPC (default: https://rpc.testnet.x1.xyz)
+  --rpc <url>                 X1 mainnet RPC (default: https://rpc.mainnet.x1.xyz)
   --home-relay <url>          Relay base URL to announce the publish to (optional)
                               e.g. https://193.34.212.186:9443
                               Triggers gossip replication across the relay network.
   --dry-run                   Print manifest without uploading
+  --pq-rpc <url>              X1 MAINNET RPC for the post-quantum key commitment
+                              (default: https://rpc.mainnet.x1.xyz)
+  --manifest-out <file>       Also write the signed manifest.json to <file>
+  --no-pq-anchor              Sign with ML-DSA but do not write the on-chain commitment
+                              (verifiers will then treat the site as classical-only)
 
 Privacy tip:
   Use --ipfs-gateway https://your-own-node to avoid revealing your IP to vault.x1.xyz.
@@ -62,17 +73,22 @@ const siteDir     = resolve(args[0]);
 const opts        = {};
 for (let i = 1; i < args.length; i++) {
     if (args[i] === '--dry-run')          opts.dryRun     = true;
+    else if (args[i] === '--no-pq-anchor') opts.noPqAnchor = true;
     else if (args[i+1] && !args[i+1].startsWith('--')) {
         if (args[i] === '--domain')       opts.domain       = args[++i];
         else if (args[i] === '--keypair') opts.keypair      = resolve(args[++i]);
         else if (args[i] === '--ipfs-gateway') opts.gateway = args[++i];
         else if (args[i] === '--rpc')     opts.rpc          = args[++i];
         else if (args[i] === '--home-relay') opts.homeRelay = args[++i];
+        else if (args[i] === '--pq-rpc')  opts.pqRpc        = args[++i];
+        else if (args[i] === '--manifest-out') opts.manifestOut = resolve(args[++i]);
     }
 }
 
 const IPFS_GATEWAY = opts.gateway || 'https://vault.x1.xyz';
-const RPC_URL      = opts.rpc     || 'https://rpc.testnet.x1.xyz';
+const RPC_URL      = opts.rpc     || 'https://rpc.mainnet.x1.xyz';
+// One network now: --rpc also drives the PQ commitment unless --pq-rpc overrides it.
+const PQ_RPC_URL   = opts.pqRpc   || RPC_URL;
 
 // ── Collect files ─────────────────────────────────────────────────────────────
 
@@ -126,6 +142,10 @@ for (const { rel, full } of files) {
 // last 32 are the public key. We use the seed for Ed25519 signing.
 let sigPubkeyB64 = null;
 let signFn       = null;
+let keypairBytes = null;   // full 64-byte Solana keypair (pays for the PQ commitment)
+let edSeed       = null;   // 32-byte Ed25519 seed (signs both halves of the manifest)
+let edPub        = null;
+let mlDsaPubB64  = null;
 
 if (opts.keypair) {
     if (!existsSync(opts.keypair)) {
@@ -159,6 +179,16 @@ if (opts.keypair) {
         const { sign: cryptoSign } = await import('crypto');
         signFn = (data) => cryptoSign(null, data, privKeyCapture).toString('base64');
 
+        keypairBytes = keyBytes;
+        edSeed       = new Uint8Array(privSeed);
+        edPub        = new Uint8Array(pubBytes);
+        const { ed25519 } = await import('@noble/curves/ed25519');
+        if (Buffer.compare(Buffer.from(ed25519.getPublicKey(edSeed)), Buffer.from(edPub)) !== 0) {
+            throw new Error('keypair file is inconsistent: its public half does not match its secret half');
+        }
+        const { deriveMlDsaKeypair, b64encode } = await import('../webapp/public/xchat-pq-crypto.js');
+        mlDsaPubB64 = b64encode(deriveMlDsaKeypair(edSeed).mlDsaPubKey);
+
         console.log(`\nKeypair loaded. Signing pubkey: ${sigPubkeyB64.slice(0,20)}...`);
     } catch (e) {
         console.error('Error loading keypair:', e.message);
@@ -176,6 +206,9 @@ const manifest = {
     sig_pubkey:    sigPubkeyB64,
     sig:           null,
 };
+// Carried in the manifest so offline verifiers have the key; trusted only once its SHA-256
+// matches the publisher's on-chain commitment (see the header comment).
+if (mlDsaPubB64) manifest.ml_dsa_pubkey = mlDsaPubB64;
 
 // Canonical manifest for signing: JSON with keys sorted, `sig` field omitted.
 // Deterministic: same content always produces same bytes → same signature.
@@ -193,9 +226,18 @@ function canonicalize(obj) {
 }
 
 if (signFn) {
-    const canonical = canonicalize(manifest);
-    manifest.sig = signFn(canonical);
-    console.log(`Manifest signed. Sig: ${manifest.sig.slice(0,20)}...`);
+    // Hybrid: ml_dsa_sig over the manifest minus sig/ml_dsa_sig, then Ed25519 over the
+    // manifest minus sig (so it covers ml_dsa_sig too — older verifiers still pass).
+    const { signManifestHybrid } = await import('../webapp/public/xchat-pq-crypto.js');
+    signManifestHybrid(manifest, edSeed);
+    // Belt and braces: the Ed25519 half must equal what this file's canonicalize() expects,
+    // which is what every pre-existing verifier recomputes.
+    const { verify: cryptoVerify, createPublicKey: cpk } = await import('crypto');
+    const spki = cpk({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(edPub)]), format: 'der', type: 'spki' });
+    if (!cryptoVerify(null, canonicalize(manifest), spki, Buffer.from(manifest.sig, 'base64'))) {
+        throw new Error('internal: hybrid manifest signature does not verify — refusing to publish');
+    }
+    console.log(`Manifest signed (Ed25519 + ML-DSA-65). Sig: ${manifest.sig.slice(0,20)}...`);
 } else {
     console.log('\nNo keypair provided — manifest will be unsigned.');
     console.log('Unsigned sites: the resolver will show a warning to visitors.');
@@ -204,12 +246,83 @@ if (signFn) {
 
 // Inject manifest.json into the file set (overwrite if already in site dir)
 const manifestJson = JSON.stringify(manifest, null, 2);
+if (opts.manifestOut) writeFileSync(opts.manifestOut, manifestJson);
 console.log('\nmanifest.json:');
-console.log(manifestJson);
+// The ML-DSA key and signature are ~7 KB of base64 — show them shortened.
+console.log(JSON.stringify(manifest, (k, v) => (k === 'ml_dsa_pubkey' || k === 'ml_dsa_sig') && typeof v === 'string'
+    ? `${v.slice(0, 24)}… (${v.length} chars)` : v, 2));
 
 if (opts.dryRun) {
-    console.log('\n[dry-run] Skipping upload.');
+    console.log('\n[dry-run] Skipping upload and the on-chain post-quantum commitment.');
     process.exit(0);
+}
+
+// ── Post-quantum key commitment (X1 mainnet) ──────────────────────────────────
+// Must happen BEFORE upload: if the chain already pins a DIFFERENT ML-DSA key for this
+// publisher, every verifier would refuse the site, so we stop here instead.
+let pqStatus = 'none';
+if (edSeed) pqStatus = await ensurePqCommitment();
+
+async function ensurePqCommitment() {
+    const { lookupPublisherPqCommitment, publisherIdFor } = await import('./site-pq/site-publisher-pq.mjs');
+    const { mlDsaKeyHash, deriveMlDsaKeypair } = await import('../webapp/public/xchat-pq-crypto.js');
+    const myHash = mlDsaKeyHash(deriveMlDsaKeypair(edSeed).mlDsaPubKey);
+    const rpc = async (method, params) => {
+        const r = await fetch(PQ_RPC_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+        if (!r.ok) throw new Error(`RPC HTTP ${r.status}`);
+        const j = await r.json();
+        if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
+        return j.result;
+    };
+    const same = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
+
+    console.log(`\nPost-quantum commitment (${PQ_RPC_URL})...`);
+    let c;
+    try { c = await lookupPublisherPqCommitment(edPub, rpc); }
+    catch (e) {
+        console.warn(`  Could not read the commitment: ${e.message}`);
+        console.warn('  Publishing anyway; re-run later to anchor. Until then verifiers treat the site as classical-only.');
+        return 'unknown';
+    }
+    if (c.found) {
+        if (same(c.keyHash, myHash)) { console.log('  Already anchored — verifiers will require the ML-DSA signature.'); return 'anchored'; }
+        console.error('  ERROR: the chain pins a DIFFERENT ML-DSA key for this publisher. Verifiers would refuse');
+        console.error('  this site. Use the keypair that made the original commitment.');
+        process.exit(1);
+    }
+    if (c.squatted) {
+        console.warn('  WARNING: this publisher ID was bound on chain to someone else\'s key before you anchored it.');
+        console.warn('  Verifiers ignore that binding, so the site still verifies — but only as classical (Ed25519).');
+        console.warn('  The binding is write-once and cannot be reclaimed; a fresh keypair avoids it.');
+        return 'squatted';
+    }
+    if (opts.noPqAnchor) {
+        console.warn('  --no-pq-anchor: not anchoring. Verifiers will treat this site as classical-only.');
+        return 'skipped';
+    }
+    try {
+        const web3 = await import('@solana/web3.js');
+        const { anchorSignKey, anchorPqSigningKeyV2 } = await import('../webapp/public/xchat-pq-chain.js');
+        const payer = web3.Keypair.fromSecretKey(keypairBytes);
+        const contactId = publisherIdFor(edPub);
+        if (!c.bound) {
+            const r = await anchorSignKey({ rpcUrl: PQ_RPC_URL, keypair: payer, contactId, signPrivKey: edSeed, web3 });
+            console.log(r.alreadyAnchored ? '  Key binding already present.' : `  Bound publisher key: ${r.sig}`);
+        }
+        const r2 = await anchorPqSigningKeyV2({ rpcUrl: PQ_RPC_URL, keypair: payer, contactId, mlDsaKeyHash: myHash, signPrivKey: edSeed, web3 });
+        console.log(`  Committed ML-DSA-65 key: ${r2.sig || '(already present)'}`);
+        const after = await lookupPublisherPqCommitment(edPub, rpc);
+        if (!after.found || !same(after.keyHash, myHash)) throw new Error('commitment not visible after anchoring');
+        console.log('  Verified on chain — verifiers will now require the ML-DSA signature for this publisher.');
+        return 'anchored';
+    } catch (e) {
+        const addr = (await import('@solana/web3.js')).Keypair.fromSecretKey(keypairBytes).publicKey.toBase58();
+        console.warn(`  Anchoring failed: ${e.message}`);
+        console.warn(`  Fund ${addr} with ~0.004 XNT on X1 MAINNET and re-run (publishing continues; the site`);
+        console.warn('  verifies as classical-only until the commitment exists).');
+        return 'failed';
+    }
 }
 
 // ── Upload to IPFS ────────────────────────────────────────────────────────────
@@ -359,7 +472,9 @@ Normal-browser gateway (after DNS records are set):
   https://${dnsDomain}.to           (requires GATEWAY_HOST_SUFFIX=.to on relay)
   https://<relay>/x1dns/${dnsDomain}  (always works — no wildcard DNS needed)
 
-  Browser → DNS TXT → CID → manifest Ed25519 verified → per-file SHA-256 verified → served
+  Browser → DNS TXT → CID → manifest Ed25519 verified → ML-DSA-65 verified against the
+  on-chain commitment → per-file SHA-256 verified → served
+  Post-quantum commitment: ${pqStatus === 'anchored' ? 'ANCHORED (verifiers require ML-DSA)' : pqStatus.toUpperCase() + ' — classical-only until anchored'}
 
 Register on-chain:
   Pass the Directory CID above to registerX1NsRecord() or updateX1NsRecord()

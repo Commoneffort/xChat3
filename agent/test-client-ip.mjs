@@ -40,9 +40,11 @@ function cut(name) {
 function build(trusted = ['127.0.0.1', '::1']) {
     const fn = new Function('TRUSTED_PROXY_IPS', 'console', `
         ${cut('canonIp')}
+        ${cut('ipRateKey')}
         let _warnedNoProxyHeader = false;
         ${cut('getClientIp')}
-        return { getClientIp, canonIp, warned: () => _warnedNoProxyHeader };
+        ${cut('clientAddress')}
+        return { getClientIp, canonIp, ipRateKey, warned: () => _warnedNoProxyHeader };
     `);
     return fn(new Set(trusted), { warn() {}, log() {} });
 }
@@ -72,7 +74,7 @@ console.log('\n[2] forged headers from a NON-proxy peer are ignored');
       getClientIp(req('198.51.100.5', { 'x-forwarded-for': '1.2.3.4' })) === '198.51.100.5');
     t('an untrusted IPv6 client cannot forge either',
       getClientIp(req('2001:db8::1', { 'x-real-ip': '203.0.113.7', 'x-forwarded-for': '1.2.3.4' }))
-      === '2001:db8::1');
+      === '2001:db8:0:0::/64');   // its own /64 bucket — never the forged header
 }
 
 console.log('\n[3] X-Forwarded-For uses the RIGHTMOST hop');
@@ -124,6 +126,21 @@ console.log('\n[5] the per-IP call sites actually use it');
     const direct = codeLines.filter((l) => l.includes('req.socket.remoteAddress'));
     t('no per-IP limiter reads req.socket.remoteAddress directly any more',
       direct.length === 1, `only getClientIp itself should touch it (found ${direct.length})`);
+}
+
+console.log('\n[IPv6] one /64 is one client — rotating within it buys nothing');
+{
+    const { getClientIp, ipRateKey } = build();
+    const k1 = getClientIp(req('127.0.0.1', { 'x-real-ip': '2001:db8:1:2::1' }));
+    const k2 = getClientIp(req('127.0.0.1', { 'x-real-ip': '2001:db8:1:2:dead:beef:0:7' }));
+    const k3 = getClientIp(req('127.0.0.1', { 'x-real-ip': '2001:db8:1:3::1' }));
+    t('two addresses in the same /64 share a bucket', k1 === k2, k1);
+    t('a different /64 is a different bucket', k1 !== k3);
+    t('compressed and expanded forms agree', ipRateKey('2001:0db8:0001:0002:0000:0000:0000:0009') === k1);
+    t('direct (unproxied) IPv6 peers are bucketed too', getClientIp(req('2001:db8:1:2::99')) === k1);
+    t('IPv4 unchanged', getClientIp(req('127.0.0.1', { 'x-real-ip': '203.0.113.7' })) === '203.0.113.7');
+    t('v4-mapped IPv6 collapses to the IPv4 address', getClientIp(req('::ffff:203.0.113.7')) === '203.0.113.7');
+    t('garbage is not mistaken for IPv6', ipRateKey('not:an:address') === 'not:an:address');
 }
 
 console.log(`\n${pass}/${pass + fail} checks passed`);

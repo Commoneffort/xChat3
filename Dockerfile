@@ -17,7 +17,7 @@
 #   docker run --rm xchat-relay node -e \
 #   "const {Keypair}=require('@solana/web3.js'); console.log(JSON.stringify(Array.from(Keypair.generate().secretKey)))"
 
-FROM node:20-alpine
+FROM node:22-alpine
 
 # Install openssl for self-signed cert generation
 RUN apk add --no-cache openssl

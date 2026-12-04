@@ -29,16 +29,16 @@ import {
     deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
-    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash,
+    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash, signRequestPQ, signManifestHybrid,
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20260806e';
+} from './xchat-pq-crypto.js?v=20261203b';
 import {
     storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
-    anchorIdentityWithKeypair, lookupIdentityAnchor,
-  anchorPqSigningKey,
-} from './xchat-pq-chain.js?v=20260803g';
+    anchorIdentityWithKeypair, lookupIdentityAnchor, lookupPqSigningAnchor,
+  anchorSignKey, anchorPqSigningKeyV2,
+} from './xchat-pq-chain.js?v=20261203b';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
@@ -383,7 +383,7 @@ export const AGENT_WALLET_TOOLS = [
     },
     {
         name: 'x1ns_check_name',
-        description: 'Check whether an X1NS name (.x1/.xnt/.xen) is already linked to an xChat identity. Read-only.',
+        description: 'Check whether a name is registered (.x1 → id.x1.xyz, .xnt/.xen → X1NS) and whether it is linked to a Kryptark identity. Read-only.',
         parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
     },
 ];
@@ -478,7 +478,7 @@ export const AGENT_SIGNING_TOOLS = [
         name: 'x1ns_claim_name',
         description: 'OWNER ONLY: link an X1NS name (.x1/.xnt/.xen) to this agent\'s identity — ONLY works if the '
             + 'name is already registered on-chain to the agent\'s OWN wallet (ask x1_agent_wallet for the address; '
-            + 'registering a NEW name happens externally at x1ns.xyz, not through this tool — there is no on-chain '
+            + 'registering a NEW name happens externally (id.x1.xyz for .x1, x1ns.xyz for .xnt/.xen), not through this tool — there is no on-chain '
             + 'purchase capability here). Once linked, website_publish can use it as the domain.',
         parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
     },
@@ -1018,7 +1018,7 @@ export class BrowserAgent {
             return j.Hash;
         };
         const vaultAdd = async () => {
-            const res = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true', { method: 'POST', body: form });
+            const res = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true', { method: 'POST', body: form, signal: AbortSignal.timeout(20000) });
             if (!res.ok) throw new Error(`vault add ${res.status}`);
             const j = await res.json();
             if (!j.Hash) throw new Error('vault add: no Hash');
@@ -1271,18 +1271,37 @@ export class BrowserAgent {
             if (payerReady) {
                 try {
                     const { mlDsaPubKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
+                    // Already committed with v2 → nothing to do. Checked BEFORE funding: the
+                    // catch-up used to claim from the shared faucet on every registration,
+                    // anchored or not, draining it for no transaction at all.
+                    const pqNow = await lookupPqSigningAnchor(b58decode(this.contactId), { rpcUrl, web3: w3 });
+                    if (pqNow?.found && pqNow.version === 2) {
+                        if (b64encode(pqNow.keyHash) !== b64encode(mlDsaKeyHash(mlDsaPubKey))) {
+                            this.log('SECURITY: on-chain ML-DSA commitment does not match this agent\'s key — peers will refuse its PQ key');
+                        }
+                        throw Object.assign(new Error('already anchored (v2)'), { benign: true });
+                    }
                     if (already) {
                         // Fresh-anchor path funded the payer above; the catch-up path didn't.
                         const f = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3: w3, allowFaucet: true });
                         if (!f.funded) throw new Error(`fee payer ${feePayer.publicKey.toBase58()} unfunded — ${f.error || 'insufficient balance'}`);
                     }
-                    const pq = await anchorPqSigningKey({
-                        rpcUrl, keypair: feePayer,
-                        contactId: b58decode(this.contactId), mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), web3: w3,
+                    // v2 only (possession-proven), same two transactions as the human client.
+                    // The old v1 `anchor_pq_signing` could be written first by anyone for any
+                    // contactId; both helpers read their PDA first, so an agent that already
+                    // has a v1 record or a binding is simply upgraded.
+                    const cidBytes = b58decode(this.contactId);
+                    await anchorSignKey({
+                        rpcUrl, keypair: feePayer, contactId: cidBytes,
+                        signPrivKey: this.identity.signPrivKey, web3: w3,
+                    });
+                    const pq = await anchorPqSigningKeyV2({
+                        rpcUrl, keypair: feePayer, contactId: cidBytes,
+                        mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), signPrivKey: this.identity.signPrivKey, web3: w3,
                     });
                     this.log(pq.alreadyAnchored ? `ML-DSA key already anchored (${pq.pda})`
                                                 : `ML-DSA key anchored on-chain — ${pq.pda}`);
-                } catch (pqErr) { this.log('ML-DSA on-chain anchor skipped — ' + pqErr.message); }
+                } catch (pqErr) { if (!pqErr.benign) this.log('ML-DSA on-chain anchor skipped — ' + pqErr.message); }
             }
         } catch (e) {
             this.log('identity anchor attempt failed — ' + e.message + '; registration may be rejected if this relay requires on-chain anchoring');
@@ -1329,7 +1348,27 @@ export class BrowserAgent {
                     return null;
                 }
 
-                const rec = { mlKemPubKey, signPubKey, relayDomain: d.relayDomain || null };
+                // ML-DSA key, vetted against the on-chain PQ commitment exactly like the Node
+                // agent and the human client: commitment present -> the relay's key must match
+                // it (a missing or mismatched key refuses the peer); no commitment -> TOFU;
+                // RPC failure -> refuse. Without this the browser agent stored NO PQ key at all,
+                // so every incoming message was checked on Ed25519 alone.
+                let mlDsaPubKey = (typeof d.mlDsaPubKey === 'string' && d.mlDsaPubKey) ? b64decode(d.mlDsaPubKey) : null;
+                if (mlDsaPubKey && mlDsaPubKey.length !== 1952) mlDsaPubKey = null;
+                let pq;
+                try {
+                    pq = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: this._rpcUrl(), web3: await this._web3() });
+                } catch (e) {
+                    console.warn('[Agent] SECURITY: could not check the PQ commitment for', contactId.slice(0, 8), '— refusing:', e.message);
+                    return null;
+                }
+                if (pq.found && (!mlDsaPubKey || b64encode(mlDsaKeyHash(mlDsaPubKey)) !== b64encode(pq.keyHash))) {
+                    console.warn('[Agent] SECURITY:', contactId.slice(0, 8), 'has an on-chain ML-DSA commitment but the relay',
+                        mlDsaPubKey ? 'served a key that does NOT match it' : 'withheld the key', '— refusing');
+                    return null;
+                }
+
+                const rec = { mlKemPubKey, signPubKey, mlDsaPubKey, pqVerified: !!pq.found, relayDomain: d.relayDomain || null };
                 this._contactKeys.set(contactId, rec);
                 return rec;
             }
@@ -2000,11 +2039,12 @@ export class BrowserAgent {
                 try { u = new URL(input.url); } catch { throw new Error(`"${input.url}" is not a valid absolute URL`); }
                 if (!['http:', 'https:'].includes(u.protocol)) throw new Error('only http and https URLs can be fetched');
                 const timestamp = Math.floor(Date.now() / 1000);
-                const sig = b64encode(signRaw(this.identity.signPrivKey,
-                    new TextEncoder().encode(`agent-web-fetch:${this.contactId}:${u.toString()}:${timestamp}`)));
+                const fetchMsg = new TextEncoder().encode(`agent-web-fetch:${this.contactId}:${u.toString()}:${timestamp}`);
+                const sig = b64encode(signRaw(this.identity.signPrivKey, fetchMsg));
+                const sig2 = signRequestPQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, 'agent-web-fetch', fetchMsg);
                 const r = await fetch(`${this.apiBase}/api/agent/web-fetch`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ from: this.contactId, url: u.toString(), timestamp, sig }),
+                    body: JSON.stringify({ from: this.contactId, url: u.toString(), timestamp, sig, sig2 }),
                     signal: AbortSignal.timeout(30000),
                 });
                 // Relay-level vs page-level failures must be unmistakable — see tools-browse.js.
@@ -2367,6 +2407,7 @@ export class BrowserAgent {
                         name: normName, contactId: this.contactId,
                         walletPubkey: b64encode(wallet.publicKey.toBytes()),
                         xchatSig: b64encode(xchatSig), walletSig: b64encode(walletSig), timestamp,
+                        xchatSig2: signRequestPQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, 'claim-name', claimMsg),
                     }),
                 });
                 const data = await res.json();
@@ -2410,9 +2451,7 @@ export class BrowserAgent {
             created_at: Math.floor(Date.now() / 1000),
             sig_pubkey: b64encode(this.identity.signPubKey), sig: null,
         };
-        const { sig: _s, ...rest } = manifest;
-        const canonical = enc.encode(JSON.stringify(Object.fromEntries(Object.keys(rest).sort().map((k) => [k, rest[k]]))));
-        manifest.sig = b64encode(signRaw(this.identity.signPrivKey, canonical));
+        signManifestHybrid(manifest, this.identity.signPrivKey);   // Ed25519 + ML-DSA-65
         const manifestJson = JSON.stringify(manifest, null, 2);
 
         const form = new FormData();
@@ -2421,7 +2460,7 @@ export class BrowserAgent {
 
         let res = await fetch(`${this.apiBase}/api/ipfs-add?pin=true&wrap-with-directory=true`, { method: 'POST', body: form });
         if (res.status === 503) {
-            res = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true&wrap-with-directory=true', { method: 'POST', body: form });
+            res = await fetch('https://vault.x1.xyz/ipfs/api/v0/add?pin=true&wrap-with-directory=true', { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
         }
         if (!res.ok) throw new Error(`IPFS upload failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
         const lines = (await res.text()).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
@@ -2438,6 +2477,7 @@ export class BrowserAgent {
             announceBody.domain = normDomain;
             announceBody.sigPubkey = b64encode(this.identity.signPubKey);
             announceBody.announceSig = b64encode(signRaw(this.identity.signPrivKey, announceMsg));
+            announceBody.announceSig2 = signRequestPQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, 'site-announce', announceMsg);
         }
         const annRes = await fetch(`${this.apiBase}/api/relay/site-announce`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(announceBody),

@@ -38,22 +38,33 @@ export function canonicalize(manifest) {
 // ── Manifest Ed25519 verification ─────────────────────────────────────────────
 
 /**
- * Verify manifest Ed25519 signature and SHA-256 file hashes.
- * Returns { verified: true } on success.
- * Returns { verified: false, unsigned: true } if manifest has no sig or sig_pubkey.
- * Throws with a descriptive error on tamper detection or unsupported state.
+ * Verify a manifest's Ed25519 signature against the domain's AUTHORITATIVE key — the
+ * `sig_pubkey` in its on-chain X1NS record — never against a key the manifest names itself.
+ *
+ * This used to verify against `manifest.sig_pubkey`, so whoever produced the manifest
+ * supplied both the key and the signature: any substituted manifest, signed with the
+ * attacker's own key, got a green VERIFIED badge on someone else's domain. Same defect the
+ * relay gateway had (see verifyManifestSig in server.js), same fix.
+ *
+ * Returns { verified: true } on success, { verified: false, unsigned: true } when the
+ * record has no signing key. Throws on any mismatch.
  */
-export async function verifyManifest(manifest) {
+export async function verifyManifest(manifest, authoritativeSigPubkey) {
     if (!manifest || typeof manifest !== 'object') throw new Error('Invalid manifest: not an object');
 
-    // Unsigned manifests: warn but do not throw — caller decides whether to render
-    if (!manifest.sig_pubkey || !manifest.sig) {
-        return { verified: false, unsigned: true };
+    // No key in the record: nothing to bind a signature to, so a self-declared key proves
+    // only that someone signed something. Report unsigned rather than verified.
+    if (!authoritativeSigPubkey) return { verified: false, unsigned: true };
+    if (manifest.sig_pubkey && manifest.sig_pubkey !== authoritativeSigPubkey) {
+        throw new Error('Manifest is signed by a key that does not belong to this domain');
+    }
+    if (!manifest.sig) {
+        throw new Error('This domain requires a signed manifest, but manifest.json has no signature');
     }
 
     let pubKeyBytes;
     try {
-        pubKeyBytes = b64ToBytes(manifest.sig_pubkey);
+        pubKeyBytes = b64ToBytes(authoritativeSigPubkey);
     } catch (e) {
         throw new Error('Manifest sig_pubkey is not valid base64: ' + e.message);
     }
