@@ -355,7 +355,7 @@ def build_story(styles, doc_w):
         ['Message Archive',    'HKDF-SHA256 self-derived (v2)',            'PQ-safe, no DH/KEM'],
         ['Sovereign Identity',  'contactId via HKDF',                       'Wallet-unlinkable'],
         ['Mobile Onboarding',  'Soft wallet + WebAuthn passkey',           'FIDO2 PRF extension'],
-        ['Federation',         'xCFP relay protocol',                      'RFC-style Ed25519'],
+        ['Federation',         'xCFP relay protocol',                      'Ed25519 + ML-DSA-65'],
         ['Human-readable names','X1 ID (.x1, id.x1.xyz) + X1NS (.xnt/.xen)', 'NFT-holder ownership'],
         ['Transport',          'TLS 1.3 X25519MLKEM768 (hybrid)',          'Relay + federation'],
         ['Group Conversations','Pairwise fan-out, no shared key',          'No re-keying on removal'],
@@ -551,7 +551,7 @@ def build_story(styles, doc_w):
          'Derive keys, encrypt/decrypt\nall messages and files', 'YES only layer'],
         ['Relay (Server)', 'server.js WebSocket /ws',
          'Route ciphertext by contactId\nQueue offline messages', 'NO opaque blobs only'],
-        ['Federation (xCFP)', 'POST /api/relay/inbound\nEd25519 signed envelope',
+        ['Federation (xCFP)', 'POST /api/relay/inbound\nEd25519 + ML-DSA signed envelope',
          'Relay-to-relay message delivery\nGossip peer discovery', 'NO ciphertext only'],
         ['Blockchain (X1)', 'xchat_pq_v2 (F3ydfN...KGh8) + xchat-sovereign\nPDA per contactId',
          'Commit identity key_hash\nBind signing key + PQ key commitment\nAnchor IPFS CIDs; relay trust chain', 'NO hashes only'],
@@ -1476,8 +1476,8 @@ def build_story(styles, doc_w):
         P('xCFP is the relay-to-relay message delivery protocol described in Section 16. '
           'It replaces centralised email servers with a federated network of independently '
           'operated xchat relays. Each relay announces itself via gossip, relays look up '
-          'recipient relayDomain from identityMap, and forward messages using Ed25519-signed '
-          'envelopes with a per-request challenge-response. No single operator controls '
+          'recipient relayDomain from identityMap, and forward messages in envelopes signed with Ed25519 '
+          'and ML-DSA-65, with a per-request challenge-response. No single operator controls '
           'message routing.', S['body']),
         P('Layer 1: The xchat-sovereign Name + Content Registry (DNS Analogue)', S['h2']),
         P('Separately from the names in Section 17, the xchat-sovereign Anchor program '
@@ -1581,8 +1581,8 @@ def build_story(styles, doc_w):
     for num, title, desc in [
         ('1', 'Fetch manifest',
          'GET /.well-known/xchat-agent.json -- obtain relay base URL, WebSocket URL and endpoints'),
-        ('2', 'Generate Ed25519 keypair',
-         'EVM/secp256k1 agents: generate fresh Ed25519 keypair (no chain connection required).\nSolana agents: use existing wallet or derive from HKDF like human users.'),
+        ('2', 'Generate a root keypair',
+         'EVM/secp256k1 agents: generate a fresh Ed25519 keypair as the root seed (no chain connection required); step 3 derives the ML-DSA-65 key from it.\nSolana agents: use existing wallet or derive from HKDF like human users.'),
         ('3', 'Derive identity',
          'Same HKDF derivation as human users: seed -> ML-KEM + Ed25519 + ML-DSA keypairs -> contactId.'),
         ('4', 'Anchor on chain',
@@ -1931,8 +1931,8 @@ def build_story(styles, doc_w):
         P('Matrix is the closest philosophical cousin: federated, open, E2E via Megolm ratchet. '
           'Federation leaks metadata across homeservers, accounts require server registration, '
           'and there is no PQC, no blockchain identity, no stealth payments. Matrix federation '
-          'uses DNS (centralised infrastructure); xCFP federation uses on-chain relay registry '
-          'and Ed25519-signed envelopes with no centralised name resolution required to route.', S['body']),
+          'uses DNS (centralised infrastructure); xCFP federation uses relay keys committed on chain '
+          'and Ed25519 + ML-DSA-65 signed envelopes with no centralised name resolution required to route.', S['body']),
         SP(6),
     ]
     ext_data = [
@@ -2064,7 +2064,7 @@ def build_story(styles, doc_w):
          'so no single storage provider is required (Section 11).'),
         ('xCFP Federation: Decentralised Relay Network',
          'The xCFP protocol brings SMTP-style federation to post-quantum encrypted messaging. '
-         'Multiple independent relay operators interoperate via Ed25519-signed envelopes and '
+         'Multiple independent relay operators interoperate via Ed25519 + ML-DSA-65 signed envelopes and '
          'per-request challenge-response authentication, now strengthened by an on-chain '
          'relay-pubkey trust chain (identity v3) that lets clients detect DNS hijacking or relay '
          'impersonation.'),
