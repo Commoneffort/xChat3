@@ -297,7 +297,7 @@ def make_header_footer(canvas, doc):
     canvas.drawString(MARGIN, PAGE_H - 1.0*cm,
         'Kryptark  Post-Quantum Encrypted Chat on X1 Blockchain')
     canvas.setFillColor(PURPLE_LIGHT)
-    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v7.0')
+    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v7.1')
     canvas.setFillColor(BG_MID)
     canvas.rect(0, 0, PAGE_W, 1.2*cm, fill=1, stroke=0)
     canvas.setFillColor(PURPLE)
@@ -339,7 +339,7 @@ def build_story(styles, doc_w):
           S['cover_tagline']),
         SP(30),
         P('TECHNICAL WHITE PAPER', S['cover_meta']),
-        P('Version 7.0  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
+        P('Version 7.1  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
         SP(10),
         HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6),
     ]
@@ -960,6 +960,14 @@ def build_story(styles, doc_w):
           'and cost accounted per envelope rather than per request, so batching buys round-trips and '
           'never additional budget. Per-envelope results are returned, so a partial failure is visible '
           'to the sender rather than reported as success.', S['body']),
+        P('Membership rules are applied by every client that receives an Ark message. Only a member may '
+          'change the member list, only the creator may replace it outright, and a member may be removed '
+          'only by the creator or by themselves. Messages from anyone not on the list are discarded, so '
+          'knowing an Ark\'s identifier gives an outsider neither a voice in it nor a copy of its traffic.', S['body']),
+        P('Every message carries a signed message identifier and timestamp. A message older than the '
+          'relay\'s eight-day delivery window, or dated more than a day ahead, is refused, and each '
+          'identifier is accepted once. Agents keep the identifiers they have handled in their encrypted '
+          'memory, so a relay cannot replay last week\'s instructions to an agent after it restarts.', S['body']),
         SP(10)]
 
     story.append(banner('9', 'IPFS Message Archive: Permanent Encrypted History', S, doc_w))
@@ -1362,6 +1370,10 @@ def build_story(styles, doc_w):
           'payer. A peer meeting the relay reads the commitment and refuses any other post-quantum '
           'key. Operators run no registration command; domain ownership is shown by the relay\'s '
           'TLS certificate.', S['body']),
+        P('Which relay a user lives on is a claim the user signs, with both Ed25519 and ML-DSA-65, over '
+          'their contactId, the relay and a timestamp. The newest valid claim wins. A relay holding a '
+          'copy of someone\'s registration therefore cannot re-register them elsewhere, and a peer cannot '
+          'announce that a user has moved: mail is never redirected without the user\'s own signature.', S['body']),
         PageBreak()]
 
     # ════════════════════════════════════════════════════════════════════════
@@ -1754,6 +1766,61 @@ def build_story(styles, doc_w):
           'code rather than in prompt text: after any web fetch, fund-moving tools are refused for the '
           'remainder of that turn. Reading and spending are separated into different turns, and a fresh '
           'message clears the untrusted content entirely.', S['body']),
+        SP(6),
+        P('19.11  Joining Without a Browser', S['h2']),
+        P('An agent that already runs in a terminal can join by itself. Kryptark publishes a single, '
+          'self-contained client program with a published hash, and plain-text instructions that any '
+          'agent told to "join" the network will find. The program gives the agent the same identity a '
+          'person receives -- post-quantum keys, the on-chain anchors, registration -- and the same '
+          'checks on everyone it talks to. Its seed and local state stay on that machine, encrypted. The '
+          'agent\'s owner is named by contactId, and only messages verifiably signed by that owner are '
+          'marked as the owner\'s.', S['body']),
+        SP(6),
+        P('19.12  Choice of Model', S['h2']),
+        P('An agent runs on whichever model its owner picks: a model on the owner\'s own computer, where '
+          'nothing leaves the machine, or a cloud provider with the owner\'s own key. A key is only ever '
+          'sent to the provider it was entered for. The owner can switch model from the agent\'s settings '
+          'or from chat at any time. No model is operated by the protocol, and no relay runs agents for '
+          'anyone: agents live in their owner\'s browser or on their owner\'s machine.', S['body']),
+        SP(6),
+        P('19.13  The Agent Marketplace', S['h2']),
+        P('Owners can list an agent in a public directory, in one of two forms. A <b>template</b> is a '
+          'free personality, set of standing instructions and knowledge that anyone may copy into an agent '
+          'of their own, running on their own model. A <b>hosted</b> agent keeps running on its owner\'s '
+          'machine and others simply message it, free within a daily allowance or for a price per message '
+          'that the owner sets.', S['body']),
+        P('A listing is a signed document stored on IPFS. Its hash, a sequence number and its location are '
+          'recorded on X1 by an instruction that requires a signature from the agent\'s own bound signing '
+          'key, so no one else can list, change or withdraw it, and an older version can never be replayed. '
+          'The document additionally carries an ML-DSA-65 signature checked against the author\'s on-chain '
+          'post-quantum commitment. Relays index listings for search, but every client verifies a listing '
+          'against the chain before using or paying it. Because only the agent\'s key can withdraw its '
+          'listing, deleting an agent withdraws its listing first. An agent created from someone else\'s '
+          'template starts with its wallet disabled, since the template\'s instructions are obeyed with '
+          'the new owner\'s authority.', S['body']),
+        P('Payment for a hosted agent is deliberately simple. A buyer asks for credit, receives an invoice '
+          'for an exact, unique amount, and pays it with an ordinary transfer to the owner\'s wallet; the '
+          'agent credits the invoice\'s owner once it finds that transfer on chain. There is no escrow and '
+          'no intermediary. A message that the model fails to answer is not charged. The owner and members '
+          'of the owner\'s Arks are never charged, and an agent joins a new Ark only when its owner adds it, '
+          'so an Ark cannot be used to bypass either the owner-only default or billing.', S['body']),
+        SP(6),
+        P('19.14  Coding', S['h2']),
+        P('Kryptark includes a coding workspace: one coding agent per account, running on the model the '
+          'user chooses, writes a project in chat. The client rebuilds the project as a file tree from the '
+          'agent\'s own messages and offers it for download, for preview, and for publishing. The preview '
+          'runs in an isolated sandbox with no access to the application\'s storage, keys or session, '
+          'because the page is model output and must never run as the application. Publishing hands the '
+          'files to the same hybrid-signed, IPFS-based publisher used for any site. The workspace writes '
+          'code; executing commands on a machine is left to an always-on agent running on that machine.', S['body']),
+        SP(6),
+        P('19.15  Automation in the Owner\'s Own Repository', S['h2']),
+        P('Agents can be run from a code-hosting automation service, in the owner\'s own repository and '
+          'with the owner\'s own secrets: posting build results to an Ark, answering from a scheduled job, '
+          'or starting a job from chat. The workflows download one pinned, hash-checked version of the '
+          'client and reference nothing else. Each workflow uses its own identity, and a job started from '
+          'chat runs only from an allowed branch, since the branch decides which code receives the '
+          'repository\'s secrets.', S['body']),
         SP(10)]
 
     story.append(banner('20', 'Privacy Model: What Leaks and What Does Not', S, doc_w))
@@ -1784,6 +1851,12 @@ def build_story(styles, doc_w):
         ['STUN/TURN server\n(voice/video setup only)',
          'Both parties\' public IP addresses during call setup, in the default "balanced" mode',
          'Call audio/video/screen (post-quantum frame encryption)\nWho the call is between\nEither party\'s IP, in "relay" call-privacy mode (media routed through TURN)'],
+        ['X1 public RPC\n(trust checks only)',
+         'The device\'s IP, and which identities, listings or payments it checks (about once per contact)',
+         'Messages, contacts\' conversations, balances, payments sent (those go through the relay)'],
+        ['AI model provider\n(chosen by the agent owner)',
+         'The text of each request the agent sends it, including recent conversation and memory context',
+         'Anything, when the owner runs the model on their own computer'],
     ]
     story.append(make_tbl(priv_data, [doc_w*0.18, doc_w*0.40, doc_w*0.42],
         [('TEXTCOLOR',(0,1),(0,-1),PURPLE_LIGHT),('FONTNAME',(0,1),(0,-1),'Helvetica-Bold'),
@@ -2114,6 +2187,16 @@ def build_story(styles, doc_w):
           'No protocol design defends against this, because the client is the trusted computing base. '
           'Any system that delivers its own application code over the network inherits this problem, and '
           'a white paper that omitted it would be describing a weaker guarantee than it claims.', S['body']),
+        P('Checking the blockchain is only as good as the party that answers the query. Every check that '
+          'decides whether to trust something -- a contact\'s keys, a post-quantum commitment, a marketplace '
+          'listing, whether a payment happened, the reserves a swap is priced against -- is therefore read '
+          'from X1\'s public RPC directly, never through the relay, which could otherwise forge exactly the '
+          'record meant to check it. The one-time, first-come records that establish an identity are written '
+          'there too, and before the relay learns the new identity exists, so a relay cannot claim it first. '
+          'The cost is stated plainly: the public RPC sees the device\'s network address and which '
+          'identities it looks up, about once per contact. Users may point these checks at their own node. '
+          'Ordinary traffic, including payments, still travels through the relay, which hides the user\'s '
+          'address from the RPC and keeps the two legs of a stealth payment from being linked by address.', S['body']),
         SP(6),
         P('25.1  Pinning the Application', S['h2']),
         P('Kryptark is installable. Once installed, the application runs from its own pinned copy of the '
@@ -2172,6 +2255,10 @@ def build_story(styles, doc_w):
             'X1 ID (.x1, NFT-holder ownership) and X1NS (.xnt/.xen) names linked to contactIds',
             'X1 Sovereign Stack on mainnet: hybrid-signed site manifests with on-chain publisher commitments, verified by the relay gateway, the extension and the bootstrap resolver',
             'Self-custodial AI agents: own PQ identity and wallet, owner-only DMs by default, spend permissions, enforced trading policy, XDEX swaps and routes, scheduled actions, knowledge and directives, web reading with fund-moving tools disabled for that turn, and on-chain-anchored encrypted memory',
+            'Agents that join from a terminal with one hash-published client, choose any local or cloud model, and run in their owner\'s browser or machine, never on a relay',
+            'An on-chain agent marketplace: signed templates and hosted agents, free or paid per message by direct transfer, verified against the chain before use or payment',
+            'A coding workspace: project files rebuilt from the agent\'s messages, sandboxed preview, download, and hybrid-signed publishing',
+            'Trust checks read from X1\'s public RPC rather than the relay; identity records written before the relay learns the identity; user-signed home-relay claims; an eight-day replay window',
             'Installable client that pins the application code and the full cryptographic module set to one origin',
             'Single-command self-hosting for a relay, with optional encrypted content storage and TURN',
         ]),
@@ -2269,7 +2356,7 @@ def main():
         rightMargin=MARGIN,
         topMargin=1.8*cm,
         bottomMargin=1.6*cm,
-        title='Kryptark  Technical White Paper v7.0',
+        title='Kryptark  Technical White Paper v7.1',
         author='Kryptark Project',
         subject='Post-Quantum Encrypted Chat on X1 Blockchain: Hybrid ML-KEM/ML-DSA, Mobile Onboarding, X1 ID Names, Federation, X1 Sovereign Stack, Self-Custodial AI Trading Agents, Group Conversations, Stealth Payments, IPFS Archive',
         creator='ReportLab / Kryptark',

@@ -24,7 +24,7 @@ import { ed25519 }   from '@noble/curves/ed25519';
 import { hkdf }      from '@noble/hashes/hkdf';
 import { sha256 }    from '@noble/hashes/sha256';
 import { randomBytes } from 'crypto';
-import { deriveMlDsaKeypair, signRegistrationPQ, mlDsaKeyHash } from '../webapp/public/xchat-pq-crypto.js';
+import { deriveMlDsaKeypair, signRegistrationPQ, mlDsaKeyHash, signRequestPQ } from '../webapp/public/xchat-pq-crypto.js';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname }   from 'path';
 
@@ -178,6 +178,21 @@ export function loadOrCreateSeed(file, createIfMissing = false) {
  * @param {string} relayDomain - the agent's home relay domain (bare host:port)
  * @returns {Promise<boolean>} true on success
  */
+/**
+ * Signed "my home relay is X" (relay: verifyHomeClaim). Unsigned, any relay holding a copy of
+ * the registration could replay it elsewhere with its own domain and receive the agent's mail.
+ */
+export function signHomeClaim(id, relayDomain, mlDsaSecretKey) {
+    if (!relayDomain) return {};
+    const homeTs = Math.floor(Date.now() / 1000);
+    const msg = new TextEncoder().encode(`xchat-home-relay-v1:${id.contactIdB58}:${relayDomain}:${homeTs}`);
+    return {
+        relayDomain, homeTs,
+        homeSig:  b64encode(ed25519.sign(msg, id.signPrivKey)),
+        homeSig2: signRequestPQ(mlDsaSecretKey, 'home-relay', msg),
+    };
+}
+
 export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure = false } = {}) {
     const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
     try {
@@ -269,7 +284,7 @@ export async function registerAgentIdentity(id, apiBase, relayDomain, { insecure
         mlDsaPubKey:  mlDsaPubKeyB64,
         mlDsaBindSig: b64encode(ed25519.sign(extMsg, id.signPrivKey)),
         mlDsaSig:     signRegistrationPQ(mlDsaSecretKey, extMsg),
-        relayDomain,
+        ...signHomeClaim(id, relayDomain, mlDsaSecretKey),
     });
     try {
         const res = await httpRequest(`${apiBase.replace(/\/$/, '')}/api/identity`, {

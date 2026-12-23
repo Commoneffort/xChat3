@@ -183,7 +183,9 @@ ok('verifyRequestPQ agrees with the relay', verifyRequestPQ(ak.mlDsaPubKey, 'arc
 
 const purposes = ['identity-update', 'archive-hint', 'archive-hint-read', 'claim-name', 'agent-declare',
                   'agent-undeclare', 'agent-topup', 'agent-llm', 'agent-web-fetch'];
-for (const p of purposes) ok(`relay requires sig2 for "${p}"`, server.includes(`requirePqSig(`) && new RegExp(`requirePqSig\\([^)]*'${p}'`).test(server));
+// requirePqSigChain also refuses Ed25519-only when the stored entry lacks the key but the chain holds one.
+for (const p of purposes) ok(`relay requires sig2 for "${p}"`, new RegExp(`await requirePqSigChain\\([^)]*'${p}'`).test(server));
+ok('no endpoint still uses the stored-entry-only check', !/[^.\w]requirePqSig\((?!identity, purpose)/.test(server.replace(/function requirePqSig\(/, '')));
 ok('relay refuses an unsigned call signal from an identity with a PQ key',
    /else if \(fromIdentity\.mlDsaPubKey\)\s*\{\s*return res\.status\(401\)/.test(server));
 ok('CORS allows the X-Xchat-Sig2 header', /Access-Control-Allow-Headers'[^)]*X-Xchat-Sig2/.test(server));

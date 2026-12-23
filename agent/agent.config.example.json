@@ -19,9 +19,11 @@
     "provider": "anthropic",
     "apiKey": "",
     "_apiKeyNote": "Leave empty to read from AGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY) env.",
-    "_providers": "anthropic | openai | grok | glm | qwen | kimi | gemini | default. All but anthropic are OpenAI-compatible. Just set provider + your key for that vendor; baseUrl/model default per provider.",
+    "_providers": "anthropic | openai | grok | glm | qwen | kimi | gemini | openrouter | ollama-cloud | ollama | lmstudio | llamacpp | default. All but anthropic are OpenAI-compatible. ollama/lmstudio/llamacpp run on your own machine: free, no key, nothing leaves it.",
+    "keys": {},
+    "_keysNote": "Optional keys for OTHER providers, so the owner can switch from chat (/provider openrouter, /model <name>, /models). Example: {\"openrouter\": \"sk-or-...\"}. Or use env AGENT_KEY_OPENROUTER etc. A key is only ever sent to its own provider.",
     "model": "",
-    "_modelNote": "Optional. Defaults: anthropic=claude-sonnet-5, openai=gpt-4o-mini, grok=grok-2-latest, glm=glm-4-plus, qwen=qwen-plus, kimi=moonshot-v1-8k, gemini=gemini-2.0-flash.",
+    "_modelNote": "Optional. Defaults: anthropic=claude-opus-5-6, openai=gpt-6.3-astra, grok=grok-4.7, glm=glm-5.4, qwen=qwen3.7-plus, kimi=kimi-k3.1-pro, gemini=gemini-4-carbon, ollama=qwen2.5:7b. Send your agent /models to list what your key can use.",
     "baseUrl": "",
     "_baseUrlNote": "Optional override. Point any provider at http://localhost:… for a self-hosted model (zero third-party plaintext exposure). Required for provider 'default'.",
     "maxTokens": 700
@@ -47,9 +49,19 @@
     "allowCodeExec": false,
     "_allowCodeExecNote": "Enables run_code (javascript/python/bash) locally, with a timeout and a clean env (can't read secrets). For untrusted use, run the whole agent in a container.",
     "execTimeoutMs": 15000,
+    "opencode": null,
+    "_opencodeNote": "Owner-only coding bridge. {\"dir\": \"/path/to/project\", \"model\": \"ollama/qwen2.5-coder\"} lets the owner send /code <task> (and the model call code_task) to run OpenCode (https://opencode.ai, install it separately) in that directory. Runs with a clean environment, one task at a time, time-limited.",
     "mcpServers": [],
     "_mcpServersNote": "Plug in any MCP tool servers, spawned locally with a MINIMAL environment (PATH/HOME/LANG only, not the agent's full env — an MCP server is a third-party package running with the agent's own process privileges, so it never automatically sees AGENT_API_KEY/etc.). If a server needs its own secrets/env vars, add them explicitly via its own `env` object. Example: [{\"name\":\"fs\",\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/some/dir\"],\"env\":{\"SOME_VAR\":\"value\"}}]"
   },
+
+  "github": null,
+  "_githubNote": "Start workflows from chat with /run <workflow> [branch]. {\"repo\": \"you/app\", \"workflows\": [\"deploy.yml\"], \"allowed\": [\"<contactId>\"], \"ref\": \"main\", \"refs\": [\"main\", \"staging\"]}. Only listed workflows, only the owner and 'allowed', only from 'ref' or 'refs'. Token from env GITHUB_TOKEN (fine-grained, Actions: write on that repo only), never this file.",
+
+  "billing": null,
+  "_billingNote": "Let strangers use this agent (marketplace). {\"pricePerMessageXnt\": \"0.001\", \"freeMessagesPerDay\": 3} — price \"0\" = free with a daily quota. Payments go to payTo (default: the agent's own wallet). Strangers get /buy, /paid, /balance, /price. Ark members and the owner are never billed.",
+  "listing": { "description": "", "tags": [] },
+  "_listingNote": "Text for /publish (owner command), which lists the agent in the on-chain marketplace. Needs 'billing'. /unpublish withdraws it.",
 
   "verbose": false
 }

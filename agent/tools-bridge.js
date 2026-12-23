@@ -18,6 +18,7 @@
  * walk a user through bridging in their own wallet — not initiate them.
  */
 
+import { makeRpc, makeVerifyRpc } from './agent-anchor.js';
 import { PublicKey } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { httpRequest } from './agent-http.js';
@@ -30,16 +31,13 @@ const KNOWN_MINTS = {
 };
 
 export function buildBridgeTools({ apiBase, insecure = false }) {
+    // Reads that decide something (balances, pool reserves, transactions) and sends go to the
+    // public X1 RPC, never through the relay, which could forge them. Pool discovery is the
+    // one exception (public RPCs may refuse program scans); every pool found is re-read here.
+    const _verify = makeVerifyRpc({ apiBase, insecure });
+    const _relay = makeRpc({ apiBase, insecure });
     async function rpc(method, params = []) {
-        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
-        const res = await httpRequest(`${apiBase}/api/rpc`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-            body, insecure, timeout: 25000,
-        });
-        const data = res.json();
-        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-        return data.result;
+        return (method === 'getProgramAccounts' ? _relay : _verify)(method, params);
     }
 
     /** Decode one bridge tx (json encoding) into a human-readable summary, or null. */

@@ -43,7 +43,7 @@ import {
 import { deriveAgentIdentity, loadOrCreateSeed, registerAgentIdentity } from './agent-identity.js';
 import { httpRequest } from './agent-http.js';
 import { AgentMemory } from './agent-memory.js';
-import { AgentLLM, consolidateMemory } from './agent-llm.js';
+import { AgentLLM, consolidateMemory, PROVIDERS, keyFor } from './agent-llm.js';
 import { resolveSoul, composeSystemPrompt, CHARACTERS, DEFAULT_CHARACTER } from './agent-soul.js';
 import { ToolRegistry } from './agent-tools.js';
 import { AgentPermissions, buildPermissionTools } from './agent-permissions.js';
@@ -61,6 +61,10 @@ import { buildBridgeTools } from './tools-bridge.js';
 import { buildWebTools } from './tools-web.js';
 import { buildBrowseTools } from './tools-browse.js';
 import { buildExecTools } from './tools-exec.js';
+import { AgentBilling } from './agent-billing.js';
+import { publishListing, withdrawListing } from './agent-market.js';
+import { makeRpc, makeVerifyRpc } from './agent-anchor.js';
+import { buildDevTools, runOpenCode, canTriggerWorkflows, dispatchWorkflow } from './tools-dev.js';
 import { connectMcpServers } from './tools-mcp.js';
 
 // ── CLI / config ────────────────────────────────────────────────────────────────
@@ -120,7 +124,16 @@ const cfg = {
         allowCodeExec: !!fileCfg.tools?.allowCodeExec,             // local sandboxed code exec: opt-in
         execTimeoutMs: fileCfg.tools?.execTimeoutMs || 15000,
         mcpServers:    Array.isArray(fileCfg.tools?.mcpServers) ? fileCfg.tools.mcpServers : [],
+        // OpenCode bridge (owner-only): { dir: "/path/to/project", model?: "provider/model", timeoutMs? }
+        opencode:      fileCfg.tools?.opencode?.dir ? fileCfg.tools.opencode : null,
     },
+    // GitHub workflow_dispatch from chat: { repo: "owner/name", workflows: ["deploy.yml"], allowed: [contactIds], ref?: "main" }
+    // Token comes from env GITHUB_TOKEN on the machine running the agent (never the config file).
+    github: fileCfg.github?.repo ? fileCfg.github : null,
+    // Paid service (marketplace): { pricePerMessageXnt, freeMessagesPerDay, payTo? } — see agent-billing.js
+    billing: fileCfg.billing || null,
+    // Marketplace listing text for /publish: { description, tags: [] }
+    listing: fileCfg.listing || {},
     // Accept self-signed relay certs (dev / self-hosted relays only). Off by default so
     // production (valid cert, e.g. kryptark.com) verifies TLS. LLM calls ALWAYS verify.
     insecureTLS: hasFlag('--insecure') || !!fileCfg.insecureTLS,
@@ -237,6 +250,20 @@ if (restored) {
 }
 if (!restored) console.log('[Memory] Fresh memory.');
 
+// Model chosen by the owner from chat (/model, /provider) survives restarts: it lives in
+// the encrypted memory, so it also follows the seed to another host. Config stays the
+// fallback if the saved choice can no longer work (e.g. its key was removed).
+function apiKeyFor(provider) {
+    return keyFor(provider, cfg.llm) || (provider === cfg.llm.provider ? cfg.llm.apiKey : '');
+}
+if (memory.state.llm?.provider) {
+    try {
+        const o = memory.state.llm;
+        llm.switchTo({ provider: o.provider, model: o.model, baseUrl: o.baseUrl, apiKey: apiKeyFor(o.provider) });
+        console.log(`[LLM] using owner-selected ${o.provider} / ${o.model}`);
+    } catch (e) { console.warn('[LLM] saved model choice no longer works, using config:', e.message); }
+}
+
 // ── Permissions: owner + per-member spend grants, persisted encrypted in memory ──
 const permissions = new AgentPermissions({ owner: cfg.owner, memory });
 if (cfg.tools.allowSigning && !cfg.owner) {
@@ -313,6 +340,7 @@ registry.registerMany(buildBrowseTools({ apiBase: API_BASE, insecure: cfg.insecu
 registry.registerMany(buildKnowledgeTools(knowledge));
 registry.registerMany(buildDirectiveTools(directives));
 registry.registerMany(buildExecTools({ allowCodeExec: cfg.tools.allowCodeExec, timeoutMs: cfg.tools.execTimeoutMs, permissions }));
+registry.registerMany(buildDevTools({ opencode: cfg.tools.opencode, permissions }));
 let mcpClients = [];
 if (cfg.tools.mcpServers.length) {
     const { tools, clients } = await connectMcpServers(cfg.tools.mcpServers, { permissions });
@@ -325,6 +353,16 @@ console.log(`[Tools] ${registry.size} available: ${registry.names().join(', ') |
 // the private key never enters LLM context and has no disclosure path from chat.
 const { Keypair } = await import('@solana/web3.js');
 const agentWalletAddress = Keypair.fromSeed(id.walletSeed.slice(0, 32)).publicKey.toBase58();
+
+// Public access for strangers (marketplace). Payments go to the agent's own wallet unless
+// billing.payTo says otherwise.
+let billing = null;
+if (cfg.billing) {
+    try {
+        billing = new AgentBilling({ memory, cfg: { ...cfg.billing, payTo: cfg.billing.payTo || agentWalletAddress }, rpc: makeVerifyRpc({ apiBase: API_BASE, insecure: cfg.insecureTLS }) });
+        console.log(`[Billing] public DMs open: ${billing.priceText()}`);
+    } catch (e) { console.error('[Billing] disabled —', e.message); }
+}
 console.log(`[Wallet] agent address: ${agentWalletAddress} (fund this for on-chain actions)`);
 if (cfg.tools.allowSigning) {
     console.log(`[Wallet] signing ENABLED — owner uncapped, granted members ≤ ${cfg.tools.maxXntPerTx} XNT/tx + their grant limits`);
@@ -412,7 +450,31 @@ async function getContactKeys(contactId) {
 }
 
 // ── Replay protection + reply state ─────────────────────────────────────────────
-const seenMids = new Set();
+// Replay bounds for incoming messages. A relay keeps every envelope it carries and can deliver
+// it again later; the seen-`mid` record stops that only while it still holds the id. Nothing
+// legitimate arrives after the relay queue's 7-day TTL, so a signed timestamp older than 8 days
+// (or more than a day ahead) is a replay or a forgery. `mid` is required: every client sets it,
+// and without it there is no inner replay protection at all.
+const MSG_MAX_AGE_MS    = 8 * 24 * 3600_000;
+const MSG_MAX_FUTURE_MS = 24 * 3600_000;
+const SEEN_MIDS_CAP     = 20000;
+// Seen ids live in the agent's ENCRYPTED memory and are saved before the message is acted on.
+// In memory only, a restart forgot them, and a relay could replay the owner's instructions of
+// the past week — spends included — to an agent that would carry them out again.
+function seenMid(mid) { return !!memory.state.seenMids?.[mid]; }
+function rememberMid(mid, ts) {
+    const m = memory.state.seenMids || (memory.state.seenMids = {});
+    m[mid] = ts;
+    const keys = Object.keys(m);
+    if (keys.length > SEEN_MIDS_CAP || Math.random() < 0.02) {
+        const cutoff = Date.now() - MSG_MAX_AGE_MS;
+        for (const k of keys) if (m[k] < cutoff) delete m[k];
+        const left = Object.keys(m);
+        if (left.length > SEEN_MIDS_CAP) for (const k of left.sort((a, b) => m[a] - m[b]).slice(0, left.length - SEEN_MIDS_CAP)) delete m[k];
+    }
+    memory.touch();
+    try { memory.saveLocal(); } catch (e) { log(`could not save memory: ${e.message}`); }
+}
 const lastReplyAt = new Map(); // convKey -> ts (per-conversation cooldown, anti-loop)
 const REPLY_COOLDOWN_MS = 1500;
 
@@ -527,6 +589,8 @@ async function reply(convKey, content, { groupId, senderContactId } = {}) {
 // (xchat.js's state.knownNames) — no new receive-side handling needed anywhere.
 async function sendProfileTo(contactId, groupId = null) {
     await sendTo(contactId, `__NAME__:${cfg.name.slice(0, 60)}`, groupId ? { groupId } : {});
+    // Self-declared, signed like any message: clients show a robot badge next to the name.
+    await sendTo(contactId, '__AGENT__:1', groupId ? { groupId } : {});
 }
 async function broadcastProfile() {
     const targets = new Set(Object.keys(memory.state.conversations || {}).filter((k) => !k.startsWith('group:')));
@@ -563,6 +627,85 @@ function shouldRespond(content, isGroup) {
 }
 
 // ── Core message handler ─────────────────────────────────────────────────────────
+// ── Owner commands ──────────────────────────────────────────────────────────────
+const OWNER_HELP = [
+    '/status — current model and provider',
+    '/models — models the current endpoint serves',
+    '/model <name> — switch model',
+    '/provider <name> [model] — switch provider (' + Object.keys(PROVIDERS).filter((k) => k !== 'default').join(', ') + ')',
+    '/code <task> — hand a coding task to OpenCode (if enabled)',
+    '/run <workflow> [ref] — trigger a GitHub workflow (if enabled)',
+    '/publish [description] — list this agent in the public marketplace (on chain)',
+    '/unpublish — withdraw the listing',
+].join('\n');
+
+async function ownerCodeCommand(task, say) {
+    if (!cfg.tools.opencode) { await say('OpenCode is not enabled. Set tools.opencode.dir in agent.config.json to the project it may work in.'); return true; }
+    await say('Working on it with OpenCode…');
+    const r = await runOpenCode(task, cfg.tools.opencode);
+    await say((r.ok ? '' : 'OpenCode failed:\n') + r.output);
+    return true;
+}
+
+async function ownerRunCommand(args, say, sentAt) {
+    // Queued while the agent was down (the relay keeps messages 7 days)? Don't deploy hours later.
+    if (!(Date.now() - (sentAt || 0) <= 60 * 60 * 1000)) { await say('Ignored that /run — it is more than an hour old. Send it again.'); return true; }
+    if (!cfg.github) { await say('Workflows are not enabled. Set github.repo and github.workflows in agent.config.json, and GITHUB_TOKEN in the environment.'); return true; }
+    if (!args[0]) { await say('Usage: /run <workflow> [branch]\nAllowed: ' + cfg.github.workflows.join(', ')); return true; }
+    await say(await dispatchWorkflow(cfg.github, args[0], args[1]));
+    return true;
+}
+
+async function handleOwnerCommand(content, { isGroup, groupId, senderContactId, sentAt }) {
+    const [cmd, ...rest] = content.trim().split(/\s+/);
+    const say = (t) => reply(isGroup ? `group:${groupId}` : senderContactId, t, { groupId: isGroup ? groupId : undefined, senderContactId });
+    const save = () => { memory.state.llm = { provider: llm.provider, model: llm.model, baseUrl: llm.baseUrl }; memory.touch?.(); memory.saveLocal(); };
+    try {
+        switch (cmd.toLowerCase()) {
+            case '/help': await say(OWNER_HELP); return true;
+            case '/status': { const d = llm.describe(); await say(`Model: ${d.model}\nProvider: ${d.label}\nEndpoint: ${d.baseUrl}`); return true; }
+            case '/models': {
+                const list = await llm.listModels();
+                await say(list.length ? `Models on ${llm.provider}:\n` + list.slice(0, 60).join('\n') : 'The endpoint returned no models.');
+                return true;
+            }
+            case '/model': {
+                if (!rest[0]) { await say('Usage: /model <name>  (see /models)'); return true; }
+                const d = llm.switchTo({ model: rest[0] }); save();
+                await say(`Switched to ${d.model} on ${d.label}.`); return true;
+            }
+            case '/provider': {
+                if (!rest[0]) { await say('Usage: /provider <name> [model]\n' + OWNER_HELP.split('\n')[3]); return true; }
+                const p = rest[0].toLowerCase();
+                const d = llm.switchTo({ provider: p, model: rest[1], apiKey: apiKeyFor(p) }); save();
+                await say(`Switched to ${d.label}, model ${d.model}.`); return true;
+            }
+            case '/code': return await ownerCodeCommand(rest.join(' '), say);
+            case '/publish': {
+                if (!billing) { await say('Set a "billing" block in agent.config.json first (price and/or free messages per day) — without it strangers cannot use the agent, so a listing would only frustrate them.'); return true; }
+                const description = rest.join(' ') || cfg.listing.description || '';
+                if (!description) { await say('Usage: /publish <one-line description of what this agent does>'); return true; }
+                await say('Publishing on chain…');
+                const r = await publishListing({ apiBase: API_BASE, insecure: cfg.insecureTLS, identity: id, fields: {
+                    kind: 'hosted', name: cfg.name.slice(0, 60), description: description.slice(0, 600),
+                    tags: (cfg.listing.tags || []).slice(0, 8), models: [llm.model].filter(Boolean),
+                    relay: RELAY_DOMAIN, price: { perMessageXnt: String(cfg.billing.pricePerMessageXnt ?? '0'), freePerDay: billing.freePerDay },
+                    ...(billing.paid ? { payTo: billing.payTo } : {}),
+                } });
+                await say(`Listed (seq ${r.seq}). Anyone can now find it in the Agents marketplace or with: kchat agents`);
+                return true;
+            }
+            case '/unpublish': {
+                const r = await withdrawListing({ apiBase: API_BASE, insecure: cfg.insecureTLS, identity: id });
+                await say(r.already ? 'This agent is not listed.' : 'Listing withdrawn.');
+                return true;
+            }
+            case '/run':  return await ownerRunCommand(rest, say, sentAt);
+            default: return false;   // not a command: let the model see it
+        }
+    } catch (e) { await say(`Could not do that: ${e.message}`); return true; }
+}
+
 async function handlePqMessage(msg) {
     // Decapsulate with OUR secret key — done here, in the agent, never on the relay.
     let sharedSecret;
@@ -580,12 +723,15 @@ async function handlePqMessage(msg) {
     const senderContactId = payload.from;
     if (!senderContactId || senderContactId === id.contactIdB58) return; // ignore our own echoes
 
-    // Inner replay protection (mid is inside the authenticated blob)
-    if (payload.mid) {
-        if (seenMids.has(payload.mid)) return;
-        seenMids.add(payload.mid);
-        if (seenMids.size > 5000) seenMids.delete(seenMids.values().next().value);
+    // Inner replay protection (mid is inside the authenticated blob) — see MSG_MAX_AGE_MS.
+    if (typeof payload.mid !== 'string' || !payload.mid || payload.mid.length > 128) return;
+    const sentAt = Number(payload.timestamp);
+    if (!Number.isFinite(sentAt) || sentAt < Date.now() - MSG_MAX_AGE_MS || sentAt > Date.now() + MSG_MAX_FUTURE_MS) {
+        log(`Dropped a message from ${senderContactId.slice(0, 8)}…: timestamp outside the replay window`);
+        return;
     }
+    if (seenMid(payload.mid)) return;
+    rememberMid(payload.mid, sentAt);
 
     // Verify Ed25519 signature — fail closed, exactly like the browser client.
     const senderKeys = await getContactKeys(senderContactId);
@@ -606,8 +752,8 @@ async function handlePqMessage(msg) {
 
     // Control messages — membership management, not conversation.
     if (content.startsWith('__GROUP_INVITE__:')) return handleGroupInvite(content, senderContactId);
-    if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return handleMemberChange(content, false);
-    if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return handleMemberChange(content, true);
+    if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return handleMemberChange(content, false, senderContactId);
+    if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return handleMemberChange(content, true, senderContactId);
     if (content.startsWith('__')) return; // reactions/edits/payments/call events — ignore for now
 
     // ── Direct-message access control ────────────────────────────────────────────
@@ -618,8 +764,43 @@ async function handlePqMessage(msg) {
     //
     // Enforced against the Ed25519/ML-DSA-VERIFIED payload.from above, never against
     // anything the message text claims, so it can't be talked around by prompt injection.
-    if (!isGroup && senderContactId !== cfg.owner && !cfg.allowPublicDms) {
+    let charged = null;   // what billing took for this message; refunded if no answer is delivered
+    if (!isGroup && senderContactId !== cfg.owner && billing) {
+        // Public hosted agent: free quota and/or paid credits decide, not allowPublicDms.
+        const say = (t) => sendTo(senderContactId, t, {});
+        const [cmd, arg] = content.trim().split(/\s+/);
+        const c = (cmd || '').toLowerCase();
+        try {
+            if (c === '/buy') {
+                const r = await billing.buy(senderContactId, arg);
+                await say(r.text);
+                if (r.invoice) await sendTo(senderContactId, '__INVOICE__:' + JSON.stringify({ id: r.invoice.id, lamports: r.invoice.lamports, payTo: r.invoice.payTo, messages: r.invoice.messages, expiresAt: r.invoice.expiresAt }), {});
+                return;
+            }
+            if (c === '/paid') { await say((await billing.claim(senderContactId, arg)).text); return; }
+            if (c === '/balance' || c === '/price') {
+                const st = billing.status(senderContactId);
+                await say(`Pricing: ${billing.priceText()}.\nYou have ${st.credits} paid message${st.credits === 1 ? '' : 's'} and ${st.freeLeft} free left today.`);
+                return;
+            }
+        } catch (e) { await say(`Could not do that: ${e.message}`); return; }
+        const gate = billing.admit(senderContactId);
+        if (!gate.allow) { if (gate.notice) await say(gate.notice); return; }
+        charged = gate.charged;
+    } else if (!isGroup && senderContactId !== cfg.owner && !cfg.allowPublicDms) {
         if (cfg.verbose) console.log(`[Recv] ignored DM from ${senderContactId.slice(0, 8)} — public DMs are off (owner-only)`);
+        return;
+    }
+
+    // Owner slash-commands (/model, /provider, /code …) are handled by the runtime, never by
+    // the model, and only for the signature-verified owner.
+    if (cfg.owner && senderContactId === cfg.owner && content.startsWith('/')) {
+        const handled = await handleOwnerCommand(content, { isGroup, groupId: payload.groupId, senderContactId, sentAt: payload.timestamp });
+        if (handled) return;
+    } else if (content.startsWith('/run') && canTriggerWorkflows(cfg.github, senderContactId, cfg.owner)) {
+        // Allow-listed Ark members may trigger allow-listed workflows — nothing else.
+        const say = (t) => reply(isGroup ? `group:${payload.groupId}` : senderContactId, t, { groupId: isGroup ? payload.groupId : undefined, senderContactId });
+        try { await ownerRunCommand(content.trim().split(/\s+/).slice(1), say, payload.timestamp); } catch (e) { await say(`Could not do that: ${e.message}`); }
         return;
     }
 
@@ -640,6 +821,10 @@ async function handlePqMessage(msg) {
         if (pendingGroupMsgs.size > 20) pendingGroupMsgs.delete(pendingGroupMsgs.keys().next().value);
         return;
     }
+    if (isGroup && !isArkMember(memory.getGroup(payload.groupId), senderContactId)) {
+        if (cfg.verbose) console.log(`[Recv] ignored a message in ${payload.groupId.slice(0, 8)} from a non-member`);
+        return;
+    }
 
     // A conversation partner met after this session's one-shot broadcastProfile() (fired
     // on connect) would otherwise never learn the agent's name — it has no x1nsName, so
@@ -653,14 +838,24 @@ async function handlePqMessage(msg) {
     // isOwner tag threads through to consolidateMemory's authority check (see agent-memory.js).
     memory.recordTurn(convKey, 'user', senderName, content, permissions.isOwner(senderContactId));
 
-    if (!shouldRespond(content, isGroup)) { memory.saveLocal(); return; }
+    // A billed message that gets no answer is given back, and the buyer is told why —
+    // otherwise a model outage silently eats paid credits.
+    const refund = async (why) => {
+        if (!charged) return;
+        billing.refund(senderContactId, charged);
+        charged = null;
+        await sendTo(senderContactId, `${why} You were not charged for that message.`, {}).catch(() => {});
+    };
+
+    if (!shouldRespond(content, isGroup)) { memory.saveLocal(); await refund('I did not answer that message.'); return; }
 
     // Anti-loop cooldown per conversation.
     const now = Date.now();
-    if (now - (lastReplyAt.get(convKey) || 0) < REPLY_COOLDOWN_MS) return;
+    if (now - (lastReplyAt.get(convKey) || 0) < REPLY_COOLDOWN_MS) { await refund('That arrived too soon after your last message to answer — send it again in a moment.'); return; }
     lastReplyAt.set(convKey, now);
 
-    await respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId: payload.groupId, content });
+    const r = await respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId: payload.groupId, content });
+    if (!r?.sent) await refund(r?.error ? 'My AI model is unavailable right now, so I could not answer. Try again later.' : 'I could not answer that message.');
 }
 
 // Extracted from handlePqMessage so the pre-invite buffer flush (below) can generate the
@@ -673,7 +868,7 @@ async function respondInConversation({ convKey, senderContactId, senderName, isG
         if (streak.count >= MAX_REPLY_STREAK) {
             if (cfg.verbose) console.warn(`[Loop guard] pausing replies to ${senderContactId.slice(0, 8)} in ${convKey} — ${streak.count} consecutive turns, no one else has spoken`);
             memory.saveLocal();
-            return;
+            return { sent: false };
         }
     } else if (streak) {
         replyStreak.delete(streakKey); // long gap since the last exchange — treat as a fresh conversation
@@ -712,39 +907,70 @@ async function respondInConversation({ convKey, senderContactId, senderName, isG
         answer = await llm.chat({ system, messages, temperature: soul.temperature, registry, toolCtx });
     } catch (e) {
         console.error('[LLM]', e.message);
-        return;
+        return { sent: false, error: e.message };
     }
-    if (!answer) return;
+    if (!answer) return { sent: false };
 
     console.log(`[${isGroup ? 'group ' + groupId.slice(0, 6) : senderName}] ${senderName}: ${content.slice(0, 80)}`);
     console.log(`  ↳ ${answer.slice(0, 120)}`);
 
     memory.recordTurn(convKey, 'assistant', cfg.name, answer);
-    await reply(convKey, answer, { groupId, senderContactId });
+    try { await reply(convKey, answer, { groupId, senderContactId }); }
+    catch (e) { console.error('[Reply]', e.message); return { sent: false, error: e.message }; }
     replyStreak.set(streakKey, { count: (replyStreak.get(streakKey)?.count || 0) + 1, lastAt: Date.now() });
 
     // Consolidate long-term memory when the ring overflows (rolling summary + durable facts).
+    // The answer is already delivered, so a model failure here must not undo that.
     if (memory.needsSummary(convKey)) {
-        const { summary, facts } = await consolidateMemory(llm, {
-            priorSummary: memCtx.summary,
-            overflowTurns: memory.overflowTurns(convKey),
-            contextLabel: memCtx.contextLabel,
-        });
-        memory.setSummary(convKey, summary);
-        memory.addLongTerm(convKey, facts);
-        memory.trim(convKey);
+        try {
+            const { summary, facts } = await consolidateMemory(llm, {
+                priorSummary: memCtx.summary,
+                overflowTurns: memory.overflowTurns(convKey),
+                contextLabel: memCtx.contextLabel,
+            });
+            memory.setSummary(convKey, summary);
+            memory.addLongTerm(convKey, facts);
+            memory.trim(convKey);
+        } catch (e) { console.warn('[Memory] consolidation skipped:', e.message); }
     }
     memory.saveLocal();
+    return { sent: true };
 }
 
 // ── Group membership control handlers ────────────────────────────────────────────
+/** A member of this Ark as we know it (the roster includes us; the creator counts). */
+function isArkMember(g, cid) { return !!g && !!cid && (g.members.includes(cid) || g.createdBy === cid); }
+
 function handleGroupInvite(content, fromContactId) {
     try {
         const invite = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
         if (!invite.groupId || !Array.isArray(invite.members)) return;
-        memory.setGroup(invite.groupId, { name: invite.name || '', members: invite.members });
+        const members = invite.members.filter((m) => typeof m === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)).slice(0, 256);
+        if (!members.includes(id.contactIdB58)) return;
+        const existing = memory.getGroup(invite.groupId);
+        if (existing?.members?.length) {
+            // Roster refresh: only from someone already in it. The creator may replace the
+            // roster; anyone else may only add. Otherwise anyone who learned the groupId
+            // could swap the roster and receive every reply the agent fans out.
+            if (!isArkMember(existing, fromContactId)) { console.warn(`[Group] ignored a roster change for ${invite.groupId.slice(0, 8)} from a non-member`); return; }
+            const next = existing.createdBy === fromContactId ? members : [...new Set([...existing.members, ...members])];
+            memory.setGroup(invite.groupId, { members: next });
+            memory.saveLocal();
+            return;
+        }
+        // A new Ark. Joining one opens a conversation that bypasses the DM gate and billing,
+        // so accept it only when the OWNER sends the invite — unless this agent is deliberately
+        // public (public DMs on, no billing). "The owner is in the member list" is not enough:
+        // the list is written by whoever sends the invite, and the owner's ID is not secret.
+        const open = cfg.allowPublicDms && !billing;
+        if (!open && !(cfg.owner && fromContactId === cfg.owner)) {
+            console.log(`[Group] declined an invite from ${fromContactId.slice(0, 8)}: only the owner can add this agent to an Ark`);
+            pendingGroupMsgs.delete(invite.groupId);
+            return;
+        }
+        memory.setGroup(invite.groupId, { name: invite.name || '', members, createdBy: invite.createdBy || fromContactId });
         console.log(`[Group] Joined "${invite.name || invite.groupId.slice(0, 8)}" `
-            + `(${invite.members.length} members, invited by ${fromContactId.slice(0, 8)})`);
+            + `(${members.length} members, invited by ${fromContactId.slice(0, 8)})`);
         memory.saveLocal();
         flushPendingGroupMsgs(invite.groupId).catch((e) => { if (cfg.verbose) console.warn('[Group] flush pending msgs error:', e.message); });
     } catch (e) { if (cfg.verbose) console.warn('[Group] bad invite:', e.message); }
@@ -758,20 +984,28 @@ async function flushPendingGroupMsgs(groupId) {
     if (!buf || !buf.length) return;
     pendingGroupMsgs.delete(groupId);
     const convKey = `group:${groupId}`;
-    for (const m of buf) memory.recordTurn(convKey, 'user', m.name, m.content, permissions.isOwner(m.from));
-    const last = buf[buf.length - 1];
+    const g = memory.getGroup(groupId);
+    const fromMembers = buf.filter((m) => isArkMember(g, m.from));   // buffered before we knew who belongs
+    if (!fromMembers.length) return;
+    for (const m of fromMembers) memory.recordTurn(convKey, 'user', m.name, m.content, permissions.isOwner(m.from));
+    const last = fromMembers[fromMembers.length - 1];
     if (!shouldRespond(last.content, true)) { memory.saveLocal(); return; }
     const now = Date.now();
     if (now - (lastReplyAt.get(convKey) || 0) < REPLY_COOLDOWN_MS) { memory.saveLocal(); return; }
     lastReplyAt.set(convKey, now);
     await respondInConversation({ convKey, senderContactId: last.from, senderName: last.name, isGroup: true, groupId, content: last.content });
-    console.log(`[Group] caught up on ${buf.length} buffered message(s) in ${groupId.slice(0, 6)}`);
+    console.log(`[Group] caught up on ${fromMembers.length} buffered message(s) in ${groupId.slice(0, 6)}`);
 }
-function handleMemberChange(content, removed) {
+function handleMemberChange(content, removed, fromContactId) {
     try {
         const marker = removed ? '__GROUP_MEMBER_REMOVED__:' : '__GROUP_MEMBER_ADDED__:';
         const info = JSON.parse(content.slice(marker.length));
         if (!info.groupId || !info.memberContactId) return;
+        const g = memory.getGroup(info.groupId);
+        // Same rules as the web client: only a member may change the roster, and only the
+        // creator or the member themselves may remove someone.
+        if (!isArkMember(g, fromContactId)) return;
+        if (removed && info.memberContactId !== fromContactId && g.createdBy !== fromContactId) return;
         if (removed) memory.removeGroupMember(info.groupId, info.memberContactId);
         else         memory.addGroupMember(info.groupId, info.memberContactId);
         memory.saveLocal();
@@ -800,6 +1034,7 @@ function connect() {
                     type: 'auth_response',
                     sig:  b64encode(ed25519.sign(buildAuthChallengeDigest(nonce), id.signPrivKey)),
                     sig2: signAuthChallengePQ(deriveMlDsaKeypair(id.signPrivKey).mlDsaSecretKey, nonce),
+                    mlDsaPubKey: b64encode(deriveMlDsaKeypair(id.signPrivKey).mlDsaPubKey),
                 }));
                 break;
             }

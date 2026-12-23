@@ -1,0 +1,67 @@
+# Kryptark agent — answers the bot's messages every 10 minutes with your model
+#
+# Runs entirely on YOUR GitHub (your runner, your secrets). It references nothing on
+# Kryptark's GitHub. kchat is downloaded from a versioned, immutable URL and checked
+# against the SHA-256 pinned below; to upgrade, change both lines yourself.
+# You operate this workflow and the bot identity it uses; Kryptark does not.
+# One-time setup (about two minutes):
+#   1. Anywhere with Node 20+:  curl -fsSL https://kryptark.com/kchat.mjs -o kchat.mjs
+#        KRYPTARK_HOME=./bot node kchat.mjs join kryptark.com --name "My bot" --owner <YOUR contact ID>
+#      --owner makes the bot accept your Ark invites by itself (it is saved in identity.json).
+#      Use a NEW bot for each Kryptark workflow — they must not share an identity.
+#   2. Invite the bot to your Ark (or skip this to message just yourself).
+#   3. Repository → Settings → Secrets and variables → Actions → New repository secret:
+#        KRYPTARK_AGENT_ID  the full contents of ./bot/identity.json
+#      and a variable (same page, "Variables" tab):
+#        KRYPTARK_TO         ark:<ARK ID>   (an Ark)   or   <contact ID>   (one person)
+#      Then delete ./bot, or keep it somewhere safe — whoever has identity.json IS the bot.
+#   Who can take the bot over: anyone who can push a workflow to this repository can read
+#   that secret. Treat repo write access as control of the bot (and of its wallet, if you
+#   ever fund it). The bot can never act as YOU: your authority comes from your own key.
+#   4. Model (any OpenAI-compatible API — OpenAI, OpenRouter, Groq, Ollama Cloud…):
+#        secret   KCHAT_LLM_KEY     your API key
+#        variable KCHAT_LLM_BASE    e.g. https://openrouter.ai/api/v1
+#        variable KCHAT_LLM_MODEL   e.g. meta-llama/llama-3.3-70b-instruct
+#        variable KCHAT_SYSTEM      optional: who the agent is and what it should do
+#      Only the owner, Ark members and (if you ran "kchat publish") paying/free-quota
+#      strangers reach the model.
+#      Do NOT publish a PAID agent from here: credits people bought live in the cached
+#      state file, and GitHub evicts caches unused for 7 days. Run paid agents on a server. GitHub's scheduler runs every 10 minutes at best, so
+#      replies are not instant; run "kchat answer --listen" on a server for that.
+name: Kryptark agent
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency: kryptark-agent
+jobs:
+  answer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Get kchat 1.1.11 (pinned and hash-checked)
+        run: |
+          curl -fsSL "https://kryptark.com/kchat/kchat-1.1.11.mjs" -o kchat.mjs
+          echo "a03a85c40c42a1143c496e8774e2c9ad7bd34c7d0a931c810d1953be055d2bef  kchat.mjs" | sha256sum -c -
+      # The state file is AES-256-GCM encrypted under the bot's own key, so caching it on
+      # GitHub reveals nothing. It remembers Arks, names and which messages were seen.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.kryptark/state.enc
+          key: kryptark-agent-state-${{ github.run_id }}
+          restore-keys: kryptark-agent-state-
+      - name: Load the bot identity
+        env:
+          KRYPTARK_IDENTITY: ${{ secrets.KRYPTARK_AGENT_ID }}
+        run: |
+          mkdir -p -m 700 ~/.kryptark
+          printf '%s' "$KRYPTARK_IDENTITY" > ~/.kryptark/identity.json
+          chmod 600 ~/.kryptark/identity.json
+      - name: Answer new messages
+        env:
+          KCHAT_LLM_KEY: ${{ secrets.KCHAT_LLM_KEY }}
+          KCHAT_LLM_BASE: ${{ vars.KCHAT_LLM_BASE }}
+          KCHAT_LLM_MODEL: ${{ vars.KCHAT_LLM_MODEL }}
+          KCHAT_SYSTEM: ${{ vars.KCHAT_SYSTEM }}
+        run: node kchat.mjs answer --wait 20

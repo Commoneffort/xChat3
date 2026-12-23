@@ -26,17 +26,18 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
-         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261204b';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261204d';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson } from './xchat-browser-agent.js?v=20261204d';
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261204d';
+         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261222b';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261222b';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261223h';
+import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261223c';
 import {
     fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
     encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
-} from './ipfs-upload.js?v=20261204b';
+} from './ipfs-upload.js?v=20261223a';
 import { ed25519, edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
@@ -253,6 +254,33 @@ function _rpcProxyUrl() {
 }
 let X1_MAINNET_RPC = _rpcProxyUrl();
 
+// First-come-first-served on chain (anchor_identity, anchor_sign_key, anchor_pq_signing_v2):
+// whoever lands a write for a contactId first owns that record forever. Sending these through
+// the relay's /api/rpc proxy would show a hostile relay the contactId and the transaction
+// BEFORE it lands, letting it withhold ours and land its own first — destroying the identity
+// (anchor) or the PQ guarantee (binding). So these one-time writes go straight to the public
+// X1 RPC. Cost: at sign-up, the X1 RPC operator sees this browser's IP next to a fee payer
+// that is used for nothing else. Reads and every other transaction still use the proxy.
+const FIRST_WRITE_RPC = X1_MAINNET_RPC_DIRECT;
+
+// Chain reads that DECIDE something — a contact's keys, a PQ commitment, whether you are
+// anchored, whether a payment happened — must not be answered by the relay: its /api/rpc
+// proxy could forge exactly the record meant to check it (a fake key for a new contact plus a
+// matching fake anchor = a silent man-in-the-middle). They go to the public X1 RPC. Cost: X1's
+// RPC sees this browser's IP and which identities it looks up (results are cached). A relay
+// on this machine (tests) keeps the proxy; localStorage 'xchat-chain-rpc' = <https url> (your
+// own node) | 'relay' overrides.
+function verifyRpcUrl() {
+    try {
+        const o = localStorage.getItem('xchat-chain-rpc');
+        if (o === 'relay') return X1_MAINNET_RPC;
+        if (o && /^https:\/\//.test(o)) return o;
+        const host = new URL(X1_MAINNET_RPC, location.origin).hostname;
+        if (/^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(.+\.)?localtest\.me)$/i.test(host)) return X1_MAINNET_RPC;
+    } catch (_) {}
+    return X1_MAINNET_RPC_DIRECT;
+}
+
 // Switch the active relay at runtime (used by failover).
 // Updates API_BASE, the stored preference, and the window.API_BASE export.
 function setActiveRelay(absoluteUrl) {
@@ -320,8 +348,8 @@ const state = {
 // LINK PREVIEW
 // ============================================================================
 
-const URL_REGEX = /https?:\/\/[^\s<>"']+/i;
-const URL_REGEX_G = /https?:\/\/[^\s<>"']+/gi;
+const URL_REGEX = /https?:\/\/[^\s<>"'\u0000]+/i;
+const URL_REGEX_G = /https?:\/\/[^\s<>"'\u0000]+/gi;
 
 // Cache: url → { title, description, image, siteName } | null (failed)
 const _ogCache = new Map();
@@ -645,17 +673,13 @@ async function xchatRegisterKey(wallet, identity, provider) {
     // a 32-byte contactId commitment for censorship-resistant identity anchoring.
     // contactId is wallet-unlinkable — derived from signPrivKey, not from wallet address.
 
-    // Announce first — may be rejected by relay if REQUIRE_ONCHAIN_REGISTRATION=true and
-    // PDA not yet created (new user). Error is silently swallowed; we re-announce after anchor.
+    // Anchor FIRST, announce after. anchor_identity is first-come-first-served for any
+    // contactId (the program cannot tell who owns one — see programs/xchat_pq_v2), so telling
+    // a relay about a brand-new contactId before it is on chain would let a hostile relay
+    // anchor it with a garbage key hash first, making the identity permanently unusable.
+    // Returning users are already anchored, so this costs them nothing.
+    await xchatAnchorIdentity(identity);
     await relayAnnounceIdentity(identity.contactIdB58, identity);
-
-    const anchored = await xchatAnchorIdentity(identity);
-
-    // For new users: first announce may have been rejected (no PDA yet). Re-announce now that
-    // the PDA exists, so the relay can verify and store the identity.
-    if (anchored === true) {
-        await relayAnnounceIdentity(identity.contactIdB58, identity);
-    }
 
     // Best-effort redundancy: mirror the registration onto other known relays so
     // this contactId's keys are still discoverable if the home relay goes down.
@@ -735,12 +759,16 @@ async function xchatAnchorIdentity(identity) {
     // If the RPC lookup fails (network error), return false — non-blocking for returning users.
     let existingPda = null;
     try {
-        existingPda = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3);
+        existingPda = await lookupIdentityAnchor(identity.contactIdB58, verifyRpcUrl(), web3);
         if (existingPda) {
             if (b64encode(existingPda.keyHash) === b64encode(keyHash)) {
                 console.log('[Anchor] Identity already on-chain with matching keyHash');
             } else {
-                console.warn('[Anchor] PDA exists but keyHash mismatch — keys rotated, login allowed');
+                // Keys never rotate in this protocol (one seed → one identity), so a different
+                // hash means someone else anchored this contactId first. Every peer checks keys
+                // against this record and will refuse ours. Login still works, but say so.
+                console.error('[Anchor] the on-chain record for this contactId holds DIFFERENT keys');
+                setTimeout(() => warnIdentityAnchorMismatch(), 0);
             }
             return true;
         }
@@ -760,7 +788,7 @@ async function xchatAnchorIdentity(identity) {
     }
     try {
         await anchorIdentityWithKeypair({
-            rpcUrl:        X1_MAINNET_RPC,
+            rpcUrl:        FIRST_WRITE_RPC,
             keypair:       feePayer,
             walletAddress: feePayer.publicKey.toBase58(),
             contactId:     contactIdBytes,
@@ -797,7 +825,7 @@ async function xchatAnchorIdentity(identity) {
         // on anchor failure by design. Re-read the chain before treating the error as
         // fatal: if an anchor now exists committing to OUR keys, the race was benign and
         // the identity is anchored exactly as intended.
-        const settled = await lookupIdentityAnchor(identity.contactIdB58, X1_MAINNET_RPC, web3).catch(() => null);
+        const settled = await lookupIdentityAnchor(identity.contactIdB58, verifyRpcUrl(), web3).catch(() => null);
         if (settled && b64encode(settled.keyHash) === b64encode(keyHash)) {
             console.log('[Anchor] Anchor race resolved — identity already anchored with our keys');
             return true;
@@ -866,10 +894,23 @@ async function buildIdentityAnnounceBody(contactId, identity) {
         mlDsaBindSig:  b64encode(await signRaw(identity.signPrivKey, extMsg)),
         mlDsaSig:      signRegistrationPQ(mlDsaSecretKey, extMsg),
     };
-    // Include home relay domain so federated relays can route to us when offline.
+    // Include home relay domain so federated relays can route to us when offline — SIGNED,
+    // so a relay holding a copy of this body cannot replay it elsewhere with its own domain
+    // and have our mail delivered to it (server.js verifyHomeClaim).
     const relayDomain = await getRelayDomain();
-    if (relayDomain) body.relayDomain = relayDomain;
+    if (relayDomain) Object.assign(body, signHomeClaim(identity, contactId, relayDomain));
     return body;
+}
+
+/** `{relayDomain, homeTs, homeSig, homeSig2}` — this identity's signed "my home relay is X". */
+function signHomeClaim(identity, contactId, relayDomain) {
+    const homeTs = Math.floor(Date.now() / 1000);
+    const msg = new TextEncoder().encode(`xchat-home-relay-v1:${contactId}:${relayDomain}:${homeTs}`);
+    return {
+        relayDomain, homeTs,
+        homeSig:  b64encode(signRaw(identity.signPrivKey, msg)),
+        homeSig2: signRequestPQ(deriveMlDsaKeypair(identity.signPrivKey).mlDsaSecretKey, 'home-relay', msg),
+    };
 }
 
 // The passphrase is read straight off the connect screen and never persisted. We DO
@@ -958,15 +999,16 @@ async function catchUpPqAnchor() {
         //    without an on-chain anchor to verify keys against — refused to message this
         //    user at all ("no on-chain anchor … refusing unverified relay-supplied keys").
         // Re-announcing is idempotent and cheap, so do it on every restore.
-        try { await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity); } catch (_) {}
-
-        // Catch up the CORE IDENTITY anchor too, not just the PQ one. xchatAnchorIdentity
-        // is a no-op when the PDA already exists, so this is safe to call every time.
+        // Catch up the CORE IDENTITY anchor too, not just the PQ one, and do it BEFORE
+        // announcing: an unanchored contactId must not reach a relay before the chain, or a
+        // hostile relay could anchor it first (see xchatRegisterKey). xchatAnchorIdentity is
+        // a no-op when the PDA already exists, so this is safe to call every time.
         try {
             await xchatAnchorIdentity(state.pqIdentity);
         } catch (e) {
             console.warn('[Anchor] identity catch-up failed:', e.message);
         }
+        try { await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity); } catch (_) {}
 
         const web3 = await getWeb3();
         const feePayer = web3.Keypair.fromSeed(deriveCoreIdentityFeePayerSeed(state.pqIdentity.signPrivKey));
@@ -1001,7 +1043,7 @@ async function checkMyPqAnchor() {
     if (!state.pqIdentity) return null;
     let res;
     try {
-        res = await lookupPqSigningAnchor(state.pqIdentity.contactId, { rpcUrl: X1_MAINNET_RPC, web3: await getWeb3() });
+        res = await lookupPqSigningAnchor(state.pqIdentity.contactId, { rpcUrl: verifyRpcUrl(), web3: await getWeb3() });
     } catch { return null; }   // chain unreachable — do not cry wolf
     const ours = res.found && res.keyHash
         && b64encode(res.keyHash) === b64encode(mlDsaKeyHash(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaPubKey));
@@ -1045,14 +1087,14 @@ window.retryPqAnchor = async function () {
 async function anchorPqCommitment(feePayer, contactIdBytes, signPrivKey, web3) {
     const { mlDsaPubKey } = deriveMlDsaKeypair(signPrivKey);
     const bind = await anchorSignKey({
-        rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+        rpcUrl: FIRST_WRITE_RPC, keypair: feePayer,
         contactId: contactIdBytes, signPrivKey, web3,
     });
     console.log(bind.alreadyAnchored
         ? `[PQ] signing key already bound on-chain (${bind.pda})`
         : `[PQ] signing key bound on-chain — PDA ${bind.pda} tx ${bind.sig}`);
     const res = await anchorPqSigningKeyV2({
-        rpcUrl: X1_MAINNET_RPC, keypair: feePayer,
+        rpcUrl: FIRST_WRITE_RPC, keypair: feePayer,
         contactId: contactIdBytes, mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), signPrivKey, web3,
     });
     console.log(res.alreadyAnchored
@@ -1207,7 +1249,7 @@ async function vetPeerPqKey(contactId, keyB64) {
     let chain;
     try {
         const web3v = await getWeb3();
-        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: web3v });
+        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: verifyRpcUrl(), web3: web3v });
     } catch (e) {
         console.error('[PQ] REFUSING ML-DSA key for', contactId.slice(0, 8),
                       '— could not reach the blockchain to check its commitment:', e.message);
@@ -1244,7 +1286,7 @@ async function requirePqKeyIfCommitted(contactId) {
     if (seen && Date.now() - seen < 10 * 60 * 1000) return { status: 'none' };
     let chain;
     try {
-        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: X1_MAINNET_RPC, web3: await getWeb3() });
+        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: verifyRpcUrl(), web3: await getWeb3() });
     } catch (e) {
         return { status: 'refuse', why: 'could not reach the chain to check for a PQ commitment: ' + e.message };
     }
@@ -1597,6 +1639,10 @@ window.createGroup = async function(name, memberContactIds) {
 
 // Accept a pending group invite — creates the local group entry and resolves every
 // member's keys (needed for both sending and signature verification).
+/** True if `cid` is in this Ark as we know it (members exclude ourselves; the creator counts). */
+function _isArkMember(group, cid) {
+    return !!cid && !!group && ((group.members || []).includes(cid) || group.createdBy === cid);
+}
 window.acceptGroupInvite = async function(groupId) {
     const invite = state.pendingGroupInvites.get(groupId);
     if (!invite) return;
@@ -1631,8 +1677,11 @@ window.acceptGroupInvite = async function(groupId) {
         // markers so the name/avatar/PQ key still register.
         const chatOnly = [];
         for (const bm of buffered) {
+            // Buffered before we knew the roster: keep only what members sent.
+            if (!_isArkMember(group, bm.senderContactId || bm.from)) continue;
             const c = typeof bm.content === 'string' ? bm.content : '';
             if (c.startsWith('__NAME__:')) { setKnownName(bm.from || bm.senderContactId, c.slice('__NAME__:'.length)); continue; }
+            if (c.startsWith('__AGENT__:')) { setKnownAgent(bm.from || bm.senderContactId); continue; }
             if (c.startsWith('__AVATAR__:')) {
                 const url = c.slice('__AVATAR__:'.length);
                 if (isValidAvatarDataUrl(url)) setKnownAvatar(bm.from || bm.senderContactId, url);
@@ -2032,7 +2081,7 @@ async function verifyContactKeysOnChain(contactId, mlKemPubKey, signPubKey) {
     try {
         const web3 = await getWeb3();
         if (!web3) throw new Error('web3 unavailable');
-        const anchor = await lookupIdentityAnchor(contactId, X1_MAINNET_RPC, web3);
+        const anchor = await lookupIdentityAnchor(contactId, verifyRpcUrl(), web3);
         if (!anchor?.keyHash) {
             result = { ok: false, reason: 'no on-chain anchor — this identity has not been registered on X1' };
         } else {
@@ -2208,14 +2257,27 @@ async function processIncomingMessage(msg) {
         // The relay cannot change it without breaking decryption.
         // Reject if we've already processed this mid — prevents relay from re-delivering
         // the same encrypted blob under a new outer msg.id.
-        if (payload.mid && state.seenMessageIds.has('mid:' + payload.mid)) {
+        // The seen-id cache holds 5000 ids, so on its own it stops a replay only until the id
+        // is evicted — after that a relay could deliver an old envelope again and its control
+        // message would take effect again (an old Ark roster re-adding a removed member, an old
+        // edit reverting text). Nothing legitimate arrives after the relay queue's 7-day TTL, so
+        // a signed timestamp older than 8 days (or a day ahead) is refused. `mid` is required:
+        // every client sets it, and without it there is no inner replay protection at all.
+        if (typeof payload.mid !== 'string' || !payload.mid || payload.mid.length > 128) {
+            console.warn('[Process] message without an inner mid — refused');
+            return null;
+        }
+        const _sentAt = Number(payload.timestamp);
+        if (!Number.isFinite(_sentAt) || _sentAt < Date.now() - 8 * 86400_000 || _sentAt > Date.now() + 86400_000) {
+            console.warn('[Process] message timestamp outside the replay window — refused');
+            return null;
+        }
+        if (state.seenMessageIds.has('mid:' + payload.mid)) {
             console.warn('[Process] Duplicate inner mid — relay replay rejected', payload.mid);
             return null;
         }
-        if (payload.mid) {
-            state.seenMessageIds.add('mid:' + payload.mid);
-            persistSeenId('mid:' + payload.mid);
-        }
+        state.seenMessageIds.add('mid:' + payload.mid);
+        persistSeenId('mid:' + payload.mid);
 
         const content = payload.content || '';
         const isGroupMsg = !!payload.groupId;
@@ -2327,6 +2389,13 @@ async function processIncomingMessage(msg) {
                 }
                 return null;
             }
+            // SECURITY: an Ark message must come from someone in that Ark. The signature
+            // proves who sent it, not that they belong here; without this anyone who learned
+            // a groupId could post into it under any display name they chose.
+            if (!_isArkMember(group, senderContactId) && !content.startsWith('__GROUP_INVITE__:')) {
+                console.warn('[Group] Dropping a message in', payload.groupId, 'from a non-member');
+                return null;
+            }
             contactAddress = groupKey;
         }
 
@@ -2354,12 +2423,22 @@ async function processIncomingMessage(msg) {
 
                     const existing = state.contacts.get(groupKey);
                     if (existing?.type === 'group') {
-                        // Already a member — this is a roster refresh (someone else was
-                        // added/removed), not a new invite. Apply directly, no accept step.
-                        await Promise.allSettled(myMembers.map(cid => getOrCreateContact(cid)));
-                        existing.name = invite.name || existing.name;
-                        existing.members = myMembers;
-                        existing.createdBy = invite.createdBy || existing.createdBy;
+                        // Already a member — this is a roster refresh, not a new invite.
+                        // SECURITY: the same bar as __GROUP_MEMBER_ADDED__/REMOVED__ below.
+                        // Without it, anyone who learned the groupId could send an "invite"
+                        // naming themselves (and themselves as creator) and replace every
+                        // member's roster, receiving the Ark's fan-out from then on.
+                        if (!_isArkMember(existing, senderContactId)) {
+                            console.warn('[Group] Ignoring roster refresh for', invite.groupId, '— sender is not a member');
+                            return null;
+                        }
+                        // Only the creator may replace the roster; any other member may only add.
+                        const isCreator = !!existing.createdBy && existing.createdBy === senderContactId;
+                        const next = isCreator ? myMembers : [...new Set([...existing.members, ...myMembers])];
+                        await Promise.allSettled(next.map(cid => getOrCreateContact(cid)));
+                        existing.name = (isCreator && invite.name) || existing.name;
+                        existing.members = next;
+                        existing.createdBy = existing.createdBy || invite.createdBy;   // never re-assigned
                         persistGroup(groupKey, existing);
                         updateContactsList();
                     } else {
@@ -2465,6 +2544,13 @@ async function processIncomingMessage(msg) {
                 updateContactsList();
                 if (state.activeChat === contactAddress) renderMessages();
             } catch (_) {}
+            return null;
+        }
+        if (content.startsWith('__AGENT__:')) {
+            if (setKnownAgent(senderContactId)) {
+                updateContactsList();
+                if (state.activeChat === contactAddress) renderMessages();
+            }
             return null;
         }
         if (content.startsWith('__PQKEY__:')) {
@@ -2758,6 +2844,37 @@ function setKnownName(contactId, name) {
     const key = knownNamesKey();
     if (key) lsSet(key, Object.fromEntries(state.knownNames));
 }
+// contactIds that told us, in a signed message of their own (__AGENT__:), that they are an
+// AI agent. Shown as a robot badge next to the name. It is the sender's own claim: the relay
+// never sees it, so it can neither add nor remove the badge. A human claiming to be an
+// agent gains nothing; an agent that never says so shows as an ordinary contact.
+const KNOWN_AGENTS_MAX = 2000;
+function knownAgentsKey() { return state.wallet ? `xchat-known-agents-${state.wallet}` : null; }
+function loadKnownAgents() {
+    const key = knownAgentsKey();
+    const saved = key ? lsGet(key, []) : [];
+    state.knownAgents = new Set(Array.isArray(saved) ? saved.filter((v) => typeof v === 'string' && v.length <= 64) : []);
+}
+function setKnownAgent(contactId) {
+    if (!contactId || typeof contactId !== 'string' || contactId.length > 64) return false;
+    if (!state.knownAgents) state.knownAgents = new Set();
+    if (state.knownAgents.has(contactId)) return false;
+    state.knownAgents.add(contactId);
+    if (state.knownAgents.size > KNOWN_AGENTS_MAX) state.knownAgents.delete(state.knownAgents.values().next().value);
+    const key = knownAgentsKey();
+    if (key) lsSet(key, [...state.knownAgents]);
+    return true;
+}
+function isAgentContact(contactId) {
+    return !!contactId && (state.knownAgents?.has(contactId) || _myAgentContactIds().has(contactId));
+}
+// Small inline robot icon placed right after an agent's name.
+// ONE robot badge, after the name: for agents that say so (__AGENT__) and for your own agents
+// (which you know are agents even before their marker arrives).
+function agentNameBadgeHtml(contactId, mine = false) {
+    return (mine || isAgentContact(contactId)) ? `<span class="agent-name-badge" title="AI agent">${agentBadgeIconHtml()}</span>` : '';
+}
+
 // Best display name for a contactId: a broadcast name (agents), then x1nsName (humans
 // who opted in), then a shortened address as the last resort.
 function bestDisplayName(contactId) {
@@ -3087,7 +3204,10 @@ function connectRelay() {
                 // an auth signature can never be replayed as a message-content signature.
                 const { mlDsaSecretKey } = deriveMlDsaKeypair(state.pqIdentity.signPrivKey);
                 const sig2 = signAuthChallengePQ(mlDsaSecretKey, nonce);
-                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig), sig2 }));
+                // The public key rides along so a relay holding an older entry without it can
+                // check it against the on-chain commitment and adopt it.
+                const mlDsaPubKey = b64encode(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaPubKey);
+                ws.send(JSON.stringify({ type: 'auth_response', sig: b64encode(sig), sig2, mlDsaPubKey }));
                 return;
 
             } else if (data.type === 'auth_success') {
@@ -3345,6 +3465,7 @@ function getMessagePreview(content) {
     if (content.startsWith('__PAYMENT_REQUEST__:'))  return '💸 Payment request';
     if (content.startsWith('__PAYMENT_CONFIRM__:'))  return '✅ Payment sent';
     if (content.startsWith('__PAYMENT_CANCEL__:'))   return '❌ Payment cancelled';
+    if (content.startsWith('__INVOICE__:'))          return '🧾 Invoice';
     if (content.startsWith('__REACTION__:') || content.startsWith('__EDIT__:')) return '';
     if (content.startsWith('__CALL_EVENT__:')) {
         try {
@@ -3626,9 +3747,9 @@ function updateContactsList() {
                 : ` oncontextmenu="showContactSidebarCtxMenu(event,this.dataset.addr)"`;
             html += `
                 <div class="contact-item ${isActive ? 'active' : ''}" data-addr="${escapedAddress}" onclick="selectChat(this.dataset.addr)"${ctxAttr}>
-                    <div class="contact-avatar ${avatarClass}">${contact.avatar ? `<img src="${contact.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">` : avatarLetters}${isMyAgent ? `<span class="agent-badge" title="Your AI agent">${agentBadgeIconHtml()}</span>` : ''}</div>
+                    <div class="contact-avatar ${avatarClass}">${contact.avatar ? `<img src="${contact.avatar}" alt="" style="width:100%;height:100%;object-fit:cover;">` : avatarLetters}</div>
                     <div class="contact-info">
-                        <div class="contact-name">${isGroup ? '👥 ' : ''}${displayName}</div>
+                        <div class="contact-name">${isGroup ? '👥 ' : ''}${displayName}${isGroup ? '' : agentNameBadgeHtml(address, isMyAgent)}</div>
                         <div class="contact-preview ${contact._streaming ? 'streaming' : ''}">${escapeHtml(preview.slice(0, 30))}${preview.length > 30 ? '...' : ''}</div>
                     </div>
                     <div class="contact-meta">
@@ -3737,11 +3858,17 @@ function linkifyHtml(html) {
 }
 
 function renderMarkdown(text) {
-    // Escape HTML first
-    let html = escapeHtml(text);
+    // Escape HTML first. NUL is reserved for the code-block placeholders below, so a peer
+    // can't forge one, and a URL can't run into one (linkify stops at NUL).
+    let html = escapeHtml(String(text ?? '').replace(/\u0000/g, ''));
 
-    // Code blocks (```...```)
-    html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
+    // Code blocks (```...```). Pulled out first and put back at the end, so bold/italic and
+    // the line-break pass below can't rewrite code (a `**` or `*` in code used to vanish).
+    const blocks = [];
+    html = html.replace(/```([\w+#.-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+        blocks.push(`<div class="code-block"><div class="code-bar"><span>${lang || 'code'}</span><span><button type="button" onclick="window.copyCodeBlock(this)">Copy</button><button type="button" onclick="window.saveCodeBlock(this)" data-lang="${lang}">Save</button></span></div><pre><code>${code.replace(/\n$/, '')}</code></pre></div>`);
+        return `\u0000CB${blocks.length - 1}\u0000`;
+    });
 
     // Inline code (`...`)
     html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -3807,7 +3934,7 @@ function renderMarkdown(text) {
     }
     if (inList) result.push(inList === 'ol' ? '</ol>' : '</ul>');
 
-    return linkifyHtml(result.join(''));
+    return (linkifyHtml(result.join(''))).replace(/(?:<br>)?\u0000CB(\d+)\u0000(?:<br>)?/g, (_, n) => blocks[n] ?? "");
 }
 
 const MSG_STORAGE_MAX        = 200; // messages per conversation kept in localStorage
@@ -4098,7 +4225,7 @@ async function verifyIncomingPayment(conf) {
     let verdict = 'unconfirmed';
     try {
         const web3 = await getWeb3();
-        const conn = new web3.Connection(X1_MAINNET_RPC, 'confirmed');
+        const conn = new web3.Connection(verifyRpcUrl(), 'confirmed');
         const tx = await conn.getTransaction(conf.txSignature, {
             maxSupportedTransactionVersion: 0, commitment: 'confirmed',
         });
@@ -4388,6 +4515,24 @@ function renderMessageContent(content, isSent, fulfilledIds = new Set(), time = 
             return `<span style="color:rgba(255,255,255,0.6);font-style:italic;">${icon} ${escapeHtml(text)}</span>`;
         } catch (_) {}
     }
+    if (content.startsWith('__INVOICE__:')) {
+        try {
+            const inv = JSON.parse(content.slice('__INVOICE__:'.length));
+            const lam = BigInt(inv.lamports);
+            const whole = (lam / 1_000_000_000n).toString();
+            const frac = (lam % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+            const xnt = frac ? `${whole}.${frac}` : whole;
+            const expired = Date.now() > Number(inv.expiresAt);
+            const paid = _paidInvoices().has(String(inv.id));
+            const btn = isSent || expired || paid ? ''
+                : `<button class="confirm-btn" style="margin-top:8px;width:100%;" data-invoice="${escapeHtml(JSON.stringify(inv))}" onclick="window.payAgentInvoice(this)">Pay ${escapeHtml(xnt)} XNT</button>`;
+            return `<div style="border:1px solid rgba(0,255,255,0.35);padding:12px;min-width:220px;">
+                <div style="font-weight:800;">🧾 Invoice — ${escapeHtml(String(inv.messages))} messages</div>
+                <div style="font-size:20px;font-weight:900;margin:4px 0;">${escapeHtml(xnt)} XNT</div>
+                <div style="font-size:10px;color:rgba(255,255,255,0.5);line-height:1.5;">${paid ? 'Paid ✓' : expired ? 'Expired — send /buy again.' : 'A plain transfer from your wallet to the agent’s wallet. It is public on chain. The amount must be exact: it identifies your payment.'}</div>
+                ${btn}${timeHtml}</div>`;
+        } catch (_) {}
+    }
     if (content.startsWith('__PAYMENT_REQUEST__:')) {
         try {
             const req = JSON.parse(content.slice(20));
@@ -4522,6 +4667,7 @@ function buildLinkPreviewHtml(lp, fallbackUrl) {
 }
 
 function renderMessages() {
+    if (_apTab === 'files' && _apAgentId && _apAgentId === state.activeChat) setTimeout(() => { try { renderAgentPanel(); } catch (_) {} }, 0);
     try {
         const container = document.getElementById('messagesContainer');
         if (!container) return;
@@ -4601,7 +4747,7 @@ function renderMessages() {
                 const senderAvatarHtml = isValidAvatarDataUrl(senderPic)
                     ? `<img src="${senderPic}" alt="" class="message-sender-avatar">`
                     : '';
-                senderHtml = `<div class="message-sender">${senderAvatarHtml}${senderName}</div>`;
+                senderHtml = `<div class="message-sender">${senderAvatarHtml}${senderName}${agentNameBadgeHtml(msg.senderContactId)}</div>`;
             }
 
             // Parse message content - may contain file data
@@ -7056,7 +7202,8 @@ window.wlPublish = async function() {
         };
         _wlLog('Signing manifest (Ed25519 + ML-DSA-65)…');
         signManifestHybrid(manifest, state.pqIdentity.signPrivKey);
-        _wlLog(`  sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
+        _wlLog(`  Ed25519 sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
+        _wlLog(`  ML-DSA-65 sig (post-quantum): ${String(manifest.ml_dsa_sig || '').slice(0,20)}…`, '#00ffcc');
 
         const manifestJson = JSON.stringify(manifest, null, 2);
 
@@ -7413,7 +7560,7 @@ window.startNewChat = async function() {
                     try {
                         const web3 = await getWeb3();
                         if (web3) {
-                            const anchor = await lookupIdentityAnchor(contactId, X1_MAINNET_RPC, web3);
+                            const anchor = await lookupIdentityAnchor(contactId, verifyRpcUrl(), web3);
                             if (anchor?.keyHash) {
                                 const mlKemB = typeof directKeys.mlKemPubKey === 'string'
                                     ? b64decode(directKeys.mlKemPubKey) : directKeys.mlKemPubKey;
@@ -7752,7 +7899,13 @@ window.xchatDownloadIpfsFile = async function(msgId) {
             ({ bytes, name, mime } = await fetchAndDecrypt(attachment, ourPriv, theirPub));
         }
 
-        if (mime?.startsWith('image/') || mime?.startsWith('video/')) {
+        // The MIME type is whatever the SENDER wrote inside the file. A blob: URL carries this
+        // page's origin, so anything a browser renders as a document (SVG, HTML, XML) would run
+        // its scripts as the app and could read the session keys. Inline-display only formats
+        // that cannot carry script; everything else downloads as inert bytes.
+        const INLINE_SAFE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|video\/(mp4|webm|ogg))$/;
+        if (INLINE_SAFE.test(String(mime || '').trim().toLowerCase())) {
+            mime = String(mime).trim().toLowerCase();
             // Show inline
             const blob = new Blob([bytes], { type: mime });
             const url  = URL.createObjectURL(blob);
@@ -7765,7 +7918,7 @@ window.xchatDownloadIpfsFile = async function(msgId) {
                 btn.remove();
             }
         } else {
-            ipfsDownloadFile(bytes, name, mime);
+            ipfsDownloadFile(bytes, name, 'application/octet-stream');
             if (btn) { btn.textContent = 'Downloaded'; }
         }
         showToast('File decrypted', 'success');
@@ -8350,7 +8503,7 @@ window.passkeyDirectSignUpOrIn = async function() {
 const SIGNED_OUT_ALLOWED = new RegExp([
     String.raw`^\s*(window\.)?(openFaqPanel|renderFaq|openSelfHostPanel|copySelfHostCmd|toggleContactsPanel`,
     String.raw`|selectDemo|openSignIn|toggleMoreConnectOptions|toggleWalletPassphrase|toggleWalletPassphraseVisible`,
-    String.raw`|installApp)\b`,
+    String.raw`|installApp|copyCodeBlock|saveCodeBlock|openCodeWorkspace|codeProviderChange|_modelMenuPick|_modelSelChanged)\b`,
     String.raw`|^\s*if\s*\(event\.target===this\)`,      // backdrop click closes a panel
     String.raw`|^\s*(window\.)?close[A-Z]\w*\(`,         // any close*()
     String.raw`|^\s*hide\w*\(`,
@@ -8359,6 +8512,7 @@ const SIGN_IN_REASONS = [
     [/openNewChatModal|startNewChat/,                 'add a contact'],
     [/NewGroup|GroupInvites|GroupMember|Group\w*Modal/, 'create or join an Ark'],
     [/openVaultPanel/,                                'use your vault'],
+    [/codeStart/,                                     'start a coding agent'],
     [/openWebLauncherPanel|wlPublish/,                'publish a website'],
     [/openStarredPanel/,                              'see your starred messages'],
     [/Agent|agentWizard/,                             'create an AI agent'],
@@ -8854,9 +9008,8 @@ window.finishSoftWalletConnect = async function() {
             console.warn('[SoftWallet] No faucetPayer configured on this relay');
         }
 
-        // Announce to relay + verify on-chain anchor (relay checks PDA)
+        // Anchor on chain, then announce to the relay (xchatRegisterKey does both, in that order)
         if (btn) btn.textContent = 'Connecting…';
-        await relayAnnounceIdentity(identity.contactIdB58, identity);
         try {
             await xchatRegisterKey(walletAddress, identity, null);
         } catch (e) {
@@ -8982,7 +9135,7 @@ function _completeSoftWalletLogin(toastMsg = 'Account created!') {
     loadPendingGroupMessages();
     loadDeclinedGroupIds();
     state.seenMessageIds = loadSeenIds();
-    loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames();
+    loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames(); loadKnownAgents();
     updateContactsList();
     connectSSE();
     initArchive();
@@ -9087,9 +9240,8 @@ window.connectWallet = async function() {
         }
         const identity = state.pqIdentity;
 
-        // Announce to relay first (must complete before connectSSE so contacts can find us immediately)
-        await relayAnnounceIdentity(identity.contactIdB58, identity);
-        // On-chain registration is required for new users.
+        // xchatRegisterKey anchors on chain and THEN announces to the relay — before connectSSE,
+        // so contacts can find us immediately. On-chain registration is required for new users.
         // Returns false if RPC is unreachable (non-blocking). Throws if unregistered and anchor fails.
         try {
             await xchatRegisterKey(walletAddress, identity, provider);
@@ -9122,7 +9274,7 @@ window.connectWallet = async function() {
         loadX1nsName();
         loadMyAvatar();
         loadKnownAvatars();
-        loadKnownNames();
+        loadKnownNames(); loadKnownAgents();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -9298,7 +9450,7 @@ async function tryAutoReconnect() {
             loadPendingGroupMessages();
             loadDeclinedGroupIds();
             state.seenMessageIds = loadSeenIds();
-            loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames();
+            loadPersistedReactions(); loadClaimedStealth(); loadClaimSigs(); loadX1nsName(); loadMyAvatar(); loadKnownAvatars(); loadKnownNames(); loadKnownAgents();
             updateContactsList();
             connectSSE();
             initArchive();
@@ -9368,7 +9520,7 @@ async function tryAutoReconnect() {
         loadX1nsName();
         loadMyAvatar();
         loadKnownAvatars();
-        loadKnownNames();
+        loadKnownNames(); loadKnownAgents();
         updateContactsList();
         connectSSE();
         attachWalletListeners(provider);
@@ -9401,7 +9553,8 @@ async function announceRelayMigration(targetRelayBase, newRelayDomain) {
             method:  'POST',
             headers: { 'Content-Type': 'application/json' },
             body:    JSON.stringify({ contactId: cid, relayDomain: newRelayDomain, timestamp: ts, sig: b64encode(sig),
-                                      sig2: signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'identity-update', msg) }),
+                                      sig2: signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'identity-update', msg),
+                                      ...signHomeClaim(state.pqIdentity, cid, newRelayDomain) }),
             signal:  AbortSignal.timeout(5000),
         });
     } catch (_) { /* non-fatal — federation will route eventually */ }
@@ -9812,6 +9965,22 @@ window.isGroupKey = isGroupKey; // xchat-calls.js (separate script) needs this f
 window.escapeHtml = escapeHtml;
 // FAQ panel (xchat-faq.js) — inline onclick handlers in index.html need these globals.
 window.openFaqPanel = openFaqPanel;
+
+const _CODE_EXT = { js: 'js', javascript: 'js', ts: 'ts', typescript: 'ts', tsx: 'tsx', jsx: 'jsx', py: 'py', python: 'py', rust: 'rs', rs: 'rs',
+    go: 'go', sh: 'sh', bash: 'sh', shell: 'sh', html: 'html', css: 'css', json: 'json', yaml: 'yml', yml: 'yml', sql: 'sql', java: 'java',
+    c: 'c', cpp: 'cpp', 'c++': 'cpp', cs: 'cs', php: 'php', rb: 'rb', ruby: 'rb', swift: 'swift', kotlin: 'kt', md: 'md', toml: 'toml', sol: 'sol' };
+window.copyCodeBlock = function (btn) {
+    const code = btn.closest('.code-block')?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(code).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); });
+};
+window.saveCodeBlock = function (btn) {
+    const code = btn.closest('.code-block')?.querySelector('code')?.textContent || '';
+    const ext = _CODE_EXT[String(btn.dataset.lang || '').toLowerCase()] || 'txt';
+    // Always a plain-text download: never rendered, so saving HTML can't run it as this app.
+    const url = URL.createObjectURL(new Blob([code], { type: 'application/octet-stream' }));
+    const a = document.createElement('a'); a.href = url; a.download = `snippet.${ext}`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+};
 window.closeFaqPanel = closeFaqPanel;
 window.renderFaq = renderFaq;
 
@@ -9869,9 +10038,13 @@ async function checkMyIdentityAnchored({ quiet = false } = {}) {
     if (!state.pqIdentity) return null;
     try {
         const web3 = await getWeb3();
-        const anchor = await lookupIdentityAnchor(state.pqIdentity.contactIdB58, X1_MAINNET_RPC, web3);
+        const anchor = await lookupIdentityAnchor(state.pqIdentity.contactIdB58, verifyRpcUrl(), web3);
         const ok = !!anchor?.keyHash;
-        if (ok) { _anchorWarningShown = false; return true; }
+        if (ok) {
+            const mine = computeKeyHash(state.pqIdentity.mlKemPubKey, state.pqIdentity.signPubKey);
+            if (b64encode(anchor.keyHash) !== b64encode(mine)) { if (!quiet) warnIdentityAnchorMismatch(); return false; }
+            _anchorWarningShown = false; return true;
+        }
         if (!quiet) warnIdentityNotAnchored();
         return false;
     } catch (e) {
@@ -9880,6 +10053,19 @@ async function checkMyIdentityAnchored({ quiet = false } = {}) {
     }
 }
 window.checkMyIdentityAnchored = checkMyIdentityAnchored;
+
+let _anchorMismatchShown = false;
+function warnIdentityAnchorMismatch() {
+    if (_anchorMismatchShown) return;
+    _anchorMismatchShown = true;
+    showToastHtml(
+        `<div style="line-height:1.6">
+           <b>This account's ID was registered on X1 by someone else, with different keys.</b><br>
+           Other people check your keys against that record, so they will refuse your messages.
+           It cannot be repaired — the record is permanent. Create a new account, and if you
+           were using a relay you don't run yourself, consider using a different one.
+         </div>`, 'error', 60000);
+}
 
 function warnIdentityNotAnchored() {
     if (_anchorWarningShown) return;
@@ -10260,6 +10446,12 @@ window.installApp = async function () {
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run);
     else run();
+    // Pasting a second invite link into an already-open tab changes only the fragment, which
+    // does not reload the page — without this the new invite was silently ignored.
+    window.addEventListener('hashchange', () => {
+        if (!location.hash.startsWith('#j=')) return;
+        try { handleArkInviteLinkFromUrl(); } catch (e) { console.warn('[Ark] invite link', e); }
+    });
 })();
 
 // ============================================================================
@@ -10443,6 +10635,7 @@ function updateAgentPanelForChat(address) {
         return;
     }
     _apExpanded = new Set();
+    if (address === _codeAgentId()) window.agentPanelTab('files');   // the coding agent opens on its project
     let wantOpen = true;
     try { wantOpen = lsGet('xchat-agent-panel-open', true) !== false; } catch (_) {}
     // Never auto-open on a phone — it would cover the conversation the user just tapped.
@@ -10476,7 +10669,8 @@ function renderAgentPanel() {
         }
     }
 
-    if (_apTab === 'knowledge')  body.innerHTML = _apRenderKnowledge(agent);
+    if (_apTab === 'files')      body.innerHTML = _apRenderFiles();
+    else if (_apTab === 'knowledge')  body.innerHTML = _apRenderKnowledge(agent);
     else if (_apTab === 'directives') body.innerHTML = _apRenderDirectives(agent);
     else if (_apTab === 'memory') body.innerHTML = _apRenderMemory(agent, cfg);
     else body.innerHTML = _apRenderActivity(agent);
@@ -10624,6 +10818,153 @@ function _apRenderMemory(agent, cfg) {
     return h;
 }
 
+// ── Files: the project an agent has written, rebuilt from its own replies ─────────
+// A file is a fenced code block whose line above names a relative path. The latest block for a
+// path wins. Paths come from model output, so they are cleaned (no absolute paths, no "..",
+// a safe character set) before they reach the tree or a zip.
+const _FILE_PATH = /^[\w@+.-]+(?:\/[\w@+.-]+)*\.[\w-]{1,12}$|^(?:Dockerfile|Makefile|Procfile|README|LICENSE)$|^[\w@+.-]+(?:\/[\w@+.-]+)*\/(?:Dockerfile|Makefile)$/;
+function _cleanFilePath(raw) {
+    let p = String(raw || '').trim().replace(/^[*_`"'\s]+|[*_`"':\s]+$/g, '').replace(/^(?:file|path|filename)\s*[:=]\s*/i, '').replace(/^`|`$/g, '').trim();
+    p = p.replace(/^\.\//, '').replace(/\\/g, '/');
+    if (!p || p.length > 160 || p.startsWith('/') || p.split('/').some((seg) => seg === '..' || seg === '.' || !seg)) return null;
+    return _FILE_PATH.test(p) ? p : null;
+}
+function _projectFiles(address) {
+    const files = new Map();
+    for (const m of state.messages.get(address) || []) {
+        if (m.direction !== 'received' || typeof m.content !== 'string' || !m.content.includes('```')) continue;
+        const re = /```([\w+#.-]*)[^\n]*\n([\s\S]*?)```/g;
+        let mm;
+        while ((mm = re.exec(m.content))) {
+            const before = m.content.slice(0, mm.index).replace(/\s+$/, '');
+            const lastLine = before.slice(before.lastIndexOf('\n') + 1);
+            const inline = lastLine.match(/`([^`\n]+)`\s*:?\s*$/);
+            let path = _cleanFilePath(inline ? inline[1] : lastLine);
+            let code = mm[2];
+            if (!path) {   // fallback: a "// path: x" / "# file: x" first line inside the block
+                const first = code.split('\n', 1)[0].match(/^\s*(?:\/\/|#|--|<!--)\s*(?:file|path)?\s*:?\s*([\w@+./-]+\.[\w-]+)\s*(?:-->)?\s*$/i);
+                if (first) path = _cleanFilePath(first[1]);
+            }
+            if (path) files.set(path, { lang: mm[1], code: code.replace(/\n$/, ''), at: m.timestamp || 0 });
+        }
+    }
+    return files;
+}
+let _apOpenFile = null;
+function _apRenderFiles() {
+    const files = _projectFiles(_apAgentId);
+    let h = `<div class="ap-section-note">Files this agent has written in this chat. When it sends a file again, the newest version replaces the old one. They stay on this device; download them to run them.</div>`;
+    if (!files.size) return h + `<div class="ap-empty">No files yet.<br>Ask it to build something, e.g. “a Python CLI that renames photos by date”.</div>`;
+    const site = _projectEntryHtml(files);
+    h += `<div class="ap-files-actions"><button onclick="window.apDownloadProject()">Download .zip</button>`
+       + (site ? `<button onclick="window.apPreviewProject()">Preview</button><button onclick="window.apPublishProject()">Publish</button>` : '')
+       + `<span>${files.size} file${files.size === 1 ? '' : 's'}</span></div>`;
+    if (!site) h += `<div class="ap-section-note" style="margin-top:0;">Preview and Publish appear when the project has an HTML page (e.g. <code>index.html</code>).</div>`;
+    else h += `<div class="ap-section-note" style="margin-top:0;">Preview runs the page sandboxed, cut off from your account. Scripts loaded from other sites (CDNs) only work once it's published.</div>`;
+    // tree: folders first, then files, alphabetical
+    const root = {};
+    for (const p of [...files.keys()].sort()) { let n = root; const parts = p.split('/'); parts.slice(0, -1).forEach((d) => { n = n[d + '/'] = n[d + '/'] || {}; }); n[parts.at(-1)] = p; }
+    const walk = (node, depth) => Object.keys(node).sort((a, b) => (b.endsWith('/') - a.endsWith('/')) || a.localeCompare(b)).map((k) => {
+        const pad = `style="padding-left:${8 + depth * 14}px"`;
+        if (k.endsWith('/')) return `<div class="ap-tree-dir" ${pad}>▾ ${escapeHtml(k)}</div>` + walk(node[k], depth + 1);
+        const p = node[k];
+        return `<div class="ap-tree-file${p === _apOpenFile ? ' sel' : ''}" ${pad} data-path="${escapeHtml(p)}" onclick="window.apOpenFile(this.dataset.path)">${escapeHtml(k)}</div>`;
+    }).join('');
+    h += `<div class="ap-tree">${walk(root, 0)}</div>`;
+    const f = _apOpenFile && files.get(_apOpenFile);
+    if (f) h += `<div class="code-block ap-file-view"><div class="code-bar"><span>${escapeHtml(_apOpenFile)}</span><span><button type="button" onclick="window.copyCodeBlock(this)">Copy</button></span></div><pre><code>${escapeHtml(f.code)}</code></pre></div>`;
+    return h;
+}
+function _projectEntryHtml(files) {
+    if (files.has('index.html')) return 'index.html';
+    return [...files.keys()].find((p) => /(^|\/)index\.html$/.test(p)) || [...files.keys()].find((p) => p.endsWith('.html')) || null;
+}
+// Live preview. The page is written by a model, so it never runs as this app: a sandboxed
+// srcdoc iframe WITHOUT allow-same-origin gets an opaque origin — no access to this app's
+// storage, keys or cookies, no top navigation, no popups. Local CSS/JS files are inlined
+// because an opaque document can't fetch them; external scripts are blocked by the app's CSP.
+function _resolveRel(base, rel) {
+    if (/^(?:[a-z]+:|\/\/|#|data:)/i.test(rel)) return null;
+    const parts = base.split('/').slice(0, -1);
+    for (const seg of rel.replace(/^\//, '').split('/')) { if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg); }
+    return parts.join('/');
+}
+function _buildPreviewDoc(files, entry) {
+    let html = files.get(entry)?.code || '';
+    const get = (rel) => { const p = _resolveRel(entry, rel.split(/[?#]/)[0]); return p && files.has(p) ? files.get(p).code : null; };
+    html = html.replace(/<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi, (tag, href) => {
+        if (!/rel\s*=\s*["']?stylesheet/i.test(tag)) return tag;
+        const css = get(href); return css == null ? tag : `<style>/* ${href.replace(/\*\//g, '')} */\n${css.replace(/<\/style/gi, '<\\/style')}\n</style>`;
+    });
+    html = html.replace(/<script\b([^>]*)\bsrc\s*=\s*["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (tag, a, src, b) => {
+        const js = get(src); if (js == null) return tag;
+        const mod = /type\s*=\s*["']module["']/i.test(a + b) ? ' type="module"' : '';
+        return `<script${mod}>\n${js.replace(/<\/script/gi, '<\\/script')}\n</script>`;
+    });
+    return html;
+}
+window.apPreviewProject = function () {
+    const files = _projectFiles(_apAgentId); const entry = _projectEntryHtml(files); if (!entry) return;
+    let ov = document.getElementById('projectPreview');
+    if (!ov) {
+        ov = document.createElement('div'); ov.id = 'projectPreview'; ov.className = 'project-preview';
+        ov.innerHTML = `<div class="pp-bar"><span id="ppTitle"></span><span><button onclick="window.apPreviewProject()">Reload</button><button onclick="window.closeProjectPreview()">Close</button></span></div><iframe id="ppFrame" sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer"></iframe>`;
+        document.body.appendChild(ov);
+    }
+    document.getElementById('ppTitle').textContent = `Preview · ${entry} · sandboxed, can't reach your account`;
+    document.getElementById('ppFrame').srcdoc = _buildPreviewDoc(files, entry);
+    ov.classList.remove('hidden');
+};
+window.closeProjectPreview = function () {
+    const ov = document.getElementById('projectPreview'); if (!ov) return;
+    ov.classList.add('hidden'); const f = document.getElementById('ppFrame'); if (f) f.srcdoc = '';
+};
+// Publish: hand the project to the Web Launcher, which signs, uploads to IPFS and announces it.
+window.apPublishProject = function () {
+    const files = _projectFiles(_apAgentId); let entry = _projectEntryHtml(files); if (!entry) return;
+    const prefix = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/') + 1) : '';   // site root = the entry page's folder
+    const enc = new TextEncoder();
+    wlState.files = new Map();
+    for (const [p, f] of files) {
+        if (prefix && !p.startsWith(prefix)) continue;
+        const data = enc.encode(f.code + '\n');
+        wlState.files.set(p.slice(prefix.length), { size: data.length, data });
+    }
+    if (!wlState.files.has('index.html')) {   // a single page not named index.html becomes the index
+        const only = entry.slice(prefix.length); const d = wlState.files.get(only);
+        if (d) { wlState.files.delete(only); wlState.files.set('index.html', d); }
+    }
+    window.openWebLauncherPanel();
+    showToast(`${wlState.files.size} file${wlState.files.size === 1 ? '' : 's'} loaded into the Web Launcher. Check them, then Publish.`, 'info', 7000);
+};
+window.apOpenFile = function (p) { _apOpenFile = _apOpenFile === p ? null : p; renderAgentPanel(); };
+// Minimal store-only .zip (no compression): small, dependency-free, and opened by every OS.
+const _CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function _crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = _CRC_TABLE[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function _zipFiles(entries) {
+    const enc = new TextEncoder(), parts = [], central = [];
+    let off = 0;
+    const u16 = (v) => [v & 255, (v >>> 8) & 255], u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+    for (const [name, text] of entries) {
+        const nb = enc.encode(name), db = enc.encode(text), crc = _crc32(db);
+        const common = [...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(db.length), ...u32(db.length), ...u16(nb.length), ...u16(0)];
+        const local = new Uint8Array([...u32(0x04034b50), ...common]);
+        parts.push(local, nb, db);
+        central.push(new Uint8Array([...u32(0x02014b50), ...u16(20), ...common, ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off)]), nb);
+        off += local.length + nb.length + db.length;
+    }
+    const csize = central.reduce((a, b) => a + b.length, 0);
+    const end = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(entries.length), ...u16(entries.length), ...u32(csize), ...u32(off), ...u16(0)]);
+    return new Blob([...parts, ...central, end], { type: 'application/zip' });
+}
+window.apDownloadProject = function () {
+    const files = _projectFiles(_apAgentId); if (!files.size) return;
+    const name = ((_getAgentManager().list() || []).find((a) => a.contactId === _apAgentId)?.name || 'project').replace(/[^\w-]+/g, '-').toLowerCase();
+    const url = URL.createObjectURL(_zipFiles([...files].map(([p, f]) => [`${name}/${p}`, f.code + '\n'])));
+    const a = document.createElement('a'); a.href = url; a.download = `${name}.zip`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+};
+
 function _apRenderActivity(agent) {
     const convs = Object.entries(agent._mem?.conversations || {});
     let h = `<div class="ap-section-note">Recent conversations this agent has had, newest first. `
@@ -10752,6 +11093,177 @@ const LOCAL_LLM_CANDIDATES = [
     { name: 'llama.cpp server', url: 'http://localhost:8080/v1/models', baseUrl: 'http://localhost:8080/v1' },
 ];
 let _localLlmDetected = null;
+
+// ── Local model setup: is it installed, running, and allowing this site? ─────────
+// A model on the person's own computer is the free, private choice, but three different
+// things stop the browser reaching it and they need different fixes:
+//   down     nothing answers on the port (not installed, or not started)
+//   blocked  it answers, but refuses this site (Ollama without OLLAMA_ORIGINS, LM Studio
+//            without "Enable CORS"). A normal request fails exactly like "down", so a second
+//            no-cors request tells them apart: it succeeds whenever anything answers at all.
+//   denied   the browser itself is refusing local-network access for this site.
+//   ask      the browser hasn't been given that permission yet, so we can't tell.
+function _userOs() {
+    const p = `${navigator.userAgentData?.platform || ''} ${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+    if (/android|iphone|ipad|ipod/.test(p)) return 'mobile';
+    if (/win/.test(p)) return 'windows';
+    if (/mac/.test(p)) return 'mac';
+    return 'linux';
+}
+async function _localNetworkPermission() {
+    for (const name of ['local-network-access', 'loopback-network']) {
+        try { return (await navigator.permissions.query({ name })).state; } catch { /* unknown name in this browser */ }
+    }
+    return 'unknown';
+}
+async function probeLocalRuntime(provider, baseUrl = '') {
+    const prov = (AGENT_PROVIDERS || {})[provider] || {};
+    const base = (baseUrl || prov.base || '').replace(/\/$/, '');
+    // A long timeout only matters while the browser's "allow local network" prompt is open;
+    // a closed port fails immediately.
+    const timed = (ms) => { const c = new AbortController(); setTimeout(() => c.abort(), ms); return c.signal; };
+    try {
+        const res = await fetch(base + '/models', { signal: timed(15000) });
+        if (res.ok) {
+            const d = await res.json().catch(() => ({}));
+            return { state: 'ok', models: (d.data || d.models || []).map((m) => m.id || m.name).filter(Boolean) };
+        }
+        return { state: 'blocked', status: res.status };
+    } catch { /* fall through */ }
+    const perm = await _localNetworkPermission();
+    if (perm === 'denied') return { state: 'denied' };
+    try {
+        await fetch(base.replace(/\/v1$/, '') + '/', { mode: 'no-cors', signal: timed(4000) });
+        return { state: 'blocked' };
+    } catch {
+        // Chrome refuses every local request until the person allows "local network access"
+        // for this site, so without that answer a running model looks exactly like none.
+        return { state: perm === 'prompt' ? 'ask' : 'down' };
+    }
+}
+
+const SUGGESTED_LOCAL_MODEL = 'llama3.2';   // the 3B one; also the Ollama provider's default
+function _ollamaAllowCmd(os, origin) {
+    if (os === 'linux') return `sudo mkdir -p /etc/systemd/system/ollama.service.d && printf '[Service]\\nEnvironment="OLLAMA_ORIGINS=${origin}"\\n' | sudo tee /etc/systemd/system/ollama.service.d/kryptark.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart ollama`;
+    if (os === 'mac') return `launchctl setenv OLLAMA_ORIGINS "${origin}"`;
+    return `setx OLLAMA_ORIGINS "${origin}"`;
+}
+/** Steps for one runtime on one OS. `only` limits them to what the current state needs. */
+function _localSetupSteps(provider, os, only) {
+    const origin = location.origin;
+    const S = (title, cmd, note) => ({ title, cmd, note, key: title });
+    if (provider === 'ollama') {
+        const install = os === 'linux' ? S('Install Ollama', 'curl -fsSL https://ollama.com/install.sh | sh', 'It starts in the background by itself.')
+            : os === 'mac' ? S('Install Ollama', 'brew install --cask ollama', 'Or download it from ollama.com/download, then open it once.')
+            : S('Install Ollama', 'winget install Ollama.Ollama', 'Or download it from ollama.com/download.');
+        const allow = S('Let this site use it', _ollamaAllowCmd(os, origin),
+            os === 'linux' ? 'Ollama blocks websites unless you allow them. This allows only this site, and restarts Ollama.'
+            : os === 'mac' ? 'Then quit Ollama from the menu bar and open it again.'
+            : 'Run in a terminal, then quit Ollama from the system tray and start it again.');
+        const pull = S('Download a model', `ollama pull ${SUGGESTED_LOCAL_MODEL}`, 'About 2 GB, runs well on most laptops. Bigger models answer better but slower.');
+        return only === 'allow' ? [allow] : only === 'model' ? [pull] : [install, allow, pull];
+    }
+    if (provider === 'lmstudio') {
+        const install = S('Install LM Studio', null, 'Download it from lmstudio.ai and open it.');
+        const model = S('Download a model', null, 'In the Discover tab, pick a small one (3B–8B), e.g. Qwen2.5 3B Instruct.');
+        const allow = S('Start the server with CORS on', 'lms server start --cors', 'Or in the Developer tab: start the server and turn on "Enable CORS". That setting is what lets this site reach it.');
+        return only === 'allow' ? [allow] : only === 'model' ? [model] : [install, model, allow];
+    }
+    // llama.cpp
+    const install = S('Install llama.cpp', os === 'windows' ? 'winget install llama.cpp' : 'brew install llama.cpp',
+        os === 'linux' ? 'Homebrew works on Linux too, or download a release from github.com/ggml-org/llama.cpp.' : 'Or download a release from github.com/ggml-org/llama.cpp.');
+    const run = S('Start it with a model', 'llama-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080', 'Downloads a small model the first time. Keep this terminal open while you chat.');
+    return only === 'model' || only === 'allow' ? [run] : [install, run];
+}
+
+/** The setup card shown in the wizard and in Manage. `prefix` keeps element ids apart. */
+function renderLocalSetupCard(prefix, provider, probe, os) {
+    const prov = (AGENT_PROVIDERS || {})[provider] || {};
+    const name = (prov.label || provider).replace(/ \(.*/, '');
+    const port = (prov.base || '').match(/:(\d+)/)?.[1] || '';
+    const recheck = `<button type="button" class="wiz-back local-recheck" onclick="window.localSetupRecheck('${prefix}')">Check again</button>`;
+    if (os === 'mobile') {
+        return `<div class="wiz-hint warn">${escapeHtml(name)} runs on a desktop or laptop, not on a phone. Here, pick a cloud provider instead, or run the model on your computer and use the computer's agent from there.</div>`;
+    }
+    let head, only, cls = 'warn';
+    const st = probe?.state;
+    if (!probe) { cls = ''; head = `Checking for ${escapeHtml(name)} on this computer…`; }
+    else if (st === 'ok' && probe.models?.length) {
+        return `<div class="wiz-hint ok">Connected to ${escapeHtml(name)} on this computer: ${probe.models.length} model${probe.models.length === 1 ? '' : 's'} ready. Free, and nothing leaves your machine.<br><span>Small models (3B–8B) answer in seconds; bigger ones can take minutes on a laptop.</span></div>`;
+    }
+    else if (st === 'ok') { head = `${escapeHtml(name)} is running but has no models yet.`; only = 'model'; }
+    else if (st === 'blocked') { head = `${escapeHtml(name)} is running, but it isn't allowing this site yet.`; only = 'allow'; }
+    else if (st === 'denied') {
+        return `<div class="wiz-hint warn">Your browser is blocking this site from reaching programs on your computer.<br><span>Click the icon left of the address bar → Site settings → <b>Local network access</b> → Allow, then reload the page.</span><div style="margin-top:8px;">${recheck}</div></div>`;
+    }
+    else if (st === 'ask') {
+        head = `Your browser needs your OK before this site can reach ${escapeHtml(name)} on your computer. Click <b>Check again</b> and choose <b>Allow</b> when the browser asks.<br><span>No question shown? Click the icon left of the address bar → Site settings → Local network access → Allow. Not installed yet? Set it up first:</span>`;
+    }
+    else { head = `${escapeHtml(name)} isn't running on this computer${port ? ` (nothing answers on port ${port})` : ''}. Set it up once:`; }
+    const steps = probe ? _localSetupSteps(provider, os, only) : [];
+    const osTabs = ['linux', 'mac', 'windows'].map((o) =>
+        `<button type="button" class="local-os${o === os ? ' sel' : ''}" onclick="window.localSetupOs('${prefix}','${o}')">${{ linux: 'Linux', mac: 'macOS', windows: 'Windows' }[o]}</button>`).join('');
+    const stepsHtml = steps.map((s, i) => `
+        <div class="local-step">
+            <div class="local-step-t"><b>${steps.length > 1 ? `${i + 1}. ` : ''}${escapeHtml(s.title)}</b></div>
+            ${s.cmd ? `<div class="local-cmd"><pre>${escapeHtml(s.cmd)}</pre><button type="button" onclick="window.localSetupCopy(this)">Copy</button></div>` : ''}
+            ${s.note ? `<div class="local-step-n">${escapeHtml(s.note)}</div>` : ''}
+        </div>`).join('');
+    return `<div class="wiz-hint ${cls} local-setup">
+        <div>${head}</div>
+        ${probe && steps.some((x) => x.cmd) && !(provider === 'lmstudio' && only) ? `<div class="local-os-row">${osTabs}</div>` : ''}
+        ${stepsHtml}
+        ${probe ? `<div class="local-foot">${recheck}<span>This page checks again by itself every few seconds. If the browser asks to allow access to your local network, click Allow.</span></div>` : ''}
+    </div>`;
+}
+
+// Per-prefix state: which provider/endpoint the card is about, the chosen OS, a poll timer.
+const _localSetup = {};
+window.localSetupCopy = function (btn) {
+    const text = btn.previousElementSibling?.textContent || '';
+    navigator.clipboard?.writeText(text).then(() => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); })
+        .catch(() => showToast('Select the command and copy it by hand', 'warning'));
+};
+window.localSetupOs = function (prefix, os) {
+    const s = _localSetup[prefix]; if (!s) return;
+    s.os = os;
+    const el = document.getElementById(s.mountId);
+    if (el) el.innerHTML = renderLocalSetupCard(prefix, s.provider, s.probe, s.os);
+};
+window.localSetupRecheck = (prefix) => _localSetup[prefix]?.run(true);
+/** Show the setup card for a local provider in `mountId`, and keep checking until it
+ *  connects or the card goes away. `onConnected(models)` refreshes the model list. */
+function startLocalSetup(prefix, mountId, provider, baseUrl, onConnected) {
+    stopLocalSetup(prefix);
+    const s = _localSetup[prefix] = { provider, baseUrl, mountId, os: _userOs(), probe: null, timer: null, busy: false };
+    const draw = () => { const el = document.getElementById(mountId); if (el) { el.style.display = 'block'; el.innerHTML = renderLocalSetupCard(prefix, provider, s.probe, s.os); } return !!el; };
+    s.run = async (manual = false) => {
+        if (s.busy || _localSetup[prefix] !== s) return;
+        const el = document.getElementById(mountId);
+        if (!el) return stopLocalSetup(prefix);          // its panel was closed / re-rendered
+        if (!el.offsetParent && !manual) return;          // not on screen right now: don't probe
+        s.busy = true;
+        if (manual) { s.probe = null; draw(); }
+        const prev = s.probe?.state, prevN = s.probe?.models?.length || 0;
+        try { s.probe = await probeLocalRuntime(provider, baseUrl); } finally { s.busy = false; }
+        if (_localSetup[prefix] !== s) return;
+        const changed = manual || prev !== s.probe.state || prevN !== (s.probe.models?.length || 0);
+        if (changed) draw();
+        if (s.probe.state === 'ok' && s.probe.models?.length) {
+            clearInterval(s.timer); s.timer = null;
+            if (changed) onConnected?.(s.probe.models);
+        }
+    };
+    draw();
+    if (s.os === 'mobile') return;
+    s.run();
+    s.timer = setInterval(() => s.run(), 5000);
+}
+function stopLocalSetup(prefix) {
+    const s = _localSetup[prefix];
+    if (s?.timer) clearInterval(s.timer);
+    delete _localSetup[prefix];
+}
 async function _detectLocalLlm() {
     const found = [];
     await Promise.all(LOCAL_LLM_CANDIDATES.map(async (c) => {
@@ -10801,6 +11313,7 @@ window.openAgentsModal = function () {
     renderAgentsList();
     const m = document.getElementById('agentsModal');
     if (m) m.classList.remove('hidden');
+    window.marketLoad?.();
     // The guided wizard markup lives in index.html. xchat.html (the legacy variant)
     // doesn't have it, and agentCreatePanel is hidden by default to make room for the
     // wizard — so without this fallback that page would show NEITHER, silently losing
@@ -10861,10 +11374,29 @@ window.agentToggle = function (contactId) {
     else mgr.startOne(contactId).catch((e) => showToast('Start failed: ' + e.message, 'error'));
     renderAgentsList();
 };
-window.agentDelete = function (contactId) {
-    if (!confirm('Delete this agent? Its identity and memory on this device are removed.')) return;
-    _getAgentManager().remove(contactId);
+// Deleting removes the agent's key, and a marketplace listing can only ever be withdrawn with
+// that key — so a listed agent is withdrawn FIRST, or it would stay listed for good.
+window.agentDelete = async function (contactId) {
+    const mgr = _getAgentManager();
+    const agent = mgr.get(contactId) || mgr.peek(contactId);
+    let listed = null;
+    try { listed = agent ? await agent.isListed() : false; } catch (e) { listed = null; }
+    if (listed === null) {
+        if (!confirm('Could not check whether this agent is listed in the marketplace (the chain did not answer).\n\nIf it is, deleting it now leaves the listing up forever, because only this agent\'s key can withdraw it. Delete anyway?')) return;
+    } else if (listed) {
+        if (!confirm('This agent is listed in the marketplace. Withdraw the listing and delete the agent?\n\nIts identity and memory on this device are removed.')) return;
+        try {
+            showToast('Withdrawing the listing…', 'info');
+            await agent.publishListing(null);
+        } catch (e) {
+            if (e.fundAddress) showToastHtml(`Withdrawing needs a tiny fee. Send ~0.001 XNT to this agent's fee address, then delete again:<br><code style="user-select:all;word-break:break-all;">${escapeHtml(e.fundAddress)}</code>`, 'info', 30000);
+            else showToast('Could not withdraw the listing, so the agent was NOT deleted: ' + e.message, 'error', 9000);
+            return;
+        }
+    } else if (!confirm('Delete this agent? Its identity and memory on this device are removed.')) return;
+    mgr.remove(contactId);
     renderAgentsList();
+    if (listed) showToast('Listing withdrawn and agent deleted', 'success');
 };
 
 // Durably enable/disable browser auto-start — see BrowserAgentManager.setAutoStart's doc
@@ -10978,14 +11510,17 @@ function renderAgentManage() {
         <input type="text" id="agentMgName" value="${escapeHtml(cfg.name)}" style="${inStyle}">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
             <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">Character</label><select id="agentMgCharacter" style="${inStyle}">${charOpts}</select></div>
-            <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">LLM provider</label><select id="agentMgProvider" style="${inStyle}">${provOpts}</select></div>
+            <select id="agentMgProvider" style="display:none;" onchange="window.agentMgListModels('${escapeHtml(_agentManageId)}', true)">${provOpts}</select>
         </div>
-        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Model override (blank = provider default: ${escapeHtml(AGENT_PROVIDERS[cfg.provider]?.model || '')})</label>
-        <input type="text" id="agentMgModel" value="${escapeHtml(cfg.model || '')}" placeholder="${escapeHtml(AGENT_PROVIDERS[cfg.provider]?.model || '')}" style="${inStyle}">
+        <label style="font-size:10px;color:rgba(255,255,255,0.4);">Model — open a provider to see all its models</label>
+        ${_modelMenuHtml('agentMg')}
+        ${_modelPickerHtml('agentMg', cfg.model || '', inStyle + ';display:none')}
+        <div id="agentMgLocalSetup" style="display:none;"></div>
+        <div style="font-size:10px;color:rgba(255,255,255,0.35);">Tip: you can also switch from chat — send your agent <code>/models</code>, <code>/model &lt;name&gt;</code> or <code>/provider ollama</code>.</div>
         <label style="font-size:10px;color:rgba(255,255,255,0.4);">Custom base URL (self-hosted / local model — overrides provider)</label>
         <input type="text" id="agentMgBaseUrl" value="${escapeHtml(cfg.baseUrl || '')}" placeholder="e.g. http://localhost:11434/v1 (Ollama)" style="${inStyle}">
         <label style="font-size:10px;color:rgba(255,255,255,0.4);">API key (blank = keep current key)</label>
-        <input type="password" id="agentMgApiKey" value="" placeholder="•••••••• (unchanged)" style="${inStyle}">
+        <input type="password" id="agentMgApiKey" value="" placeholder="•••••••• (unchanged)" style="${inStyle}" oninput="window._modelPickerDebounce(() => window.agentMgListModels('${escapeHtml(_agentManageId)}'))">
         <label style="font-size:10px;color:rgba(255,255,255,0.4);">Persona / extra instructions</label>
         <textarea id="agentMgPersona" rows="2" style="${inStyle}resize:vertical;">${escapeHtml(cfg.persona || '')}</textarea>
         <label style="font-size:10px;color:rgba(255,255,255,0.4);">Group reply mode</label>
@@ -10993,6 +11528,11 @@ function renderAgentManage() {
             <option value="mention"${cfg.groupReplyMode !== 'all' ? ' selected' : ''}>Only when @mentioned</option>
             <option value="all"${cfg.groupReplyMode === 'all' ? ' selected' : ''}>Every message</option>
         </select>
+        <label style="display:flex;align-items:flex-start;gap:8px;font-size:11px;margin:6px 0;">
+            <input type="checkbox" id="agentMgUseTools" ${(cfg.useTools ?? !AGENT_PROVIDERS[cfg.provider]?.keyless) ? 'checked' : ''} style="width:auto;margin:2px 0 0 0;">
+            <span>Let the model use tools (X1 lookups, web pages, wallet)
+              <span style="display:block;color:rgba(255,255,255,0.45);font-size:10px;line-height:1.5;">On by default for cloud models. Off by default for local ones: the tool list makes a home-computer model several times slower.</span></span>
+        </label>
         <label style="font-size:11px;display:flex;align-items:center;gap:6px;margin:6px 0;">
             <input type="checkbox" id="agentMgAllowSigning" ${cfg.allowSigning ? 'checked' : ''}> Enable wallet & trading (signing)
           </label>
@@ -11080,6 +11620,30 @@ function renderAgentManage() {
         + `<div style="font-size:10px;color:rgba(255,255,255,0.4);margin:4px 0 8px;">Snapshots are AES-256-GCM ciphertext on IPFS; the chain stores only the latest CID pointer (anchor fee paid by the agent's wallet). A funded wallet + anchor = memory recoverable on any device from the seed alone.</div>`
         + `<button onclick="window.agentSnapshotNow()" style="${btnStyle}">Snapshot & anchor now</button>`);
 
+    const bill = cfg.billing || {};
+    const hostedNow = !!cfg.billing;
+    html += section('LIST IN THE MARKETPLACE',
+        `<div class="mg-list-kinds">
+            <label><input type="radio" name="agentMgListKind" value="hosted" ${hostedNow ? 'checked' : ''} onchange="window.agentMgListKindChanged()"> <b>People chat with this agent</b><span>It answers them on your model; you can charge per message.</span></label>
+            <label><input type="radio" name="agentMgListKind" value="template" ${hostedNow ? '' : 'checked'} onchange="window.agentMgListKindChanged()"> <b>Share it as a free template</b><span>Others copy its personality, directives and knowledge and run it on their own model.</span></label>
+        </div>
+        <div id="agentMgPriceBox" style="${hostedNow ? '' : 'display:none;'}">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">Price per message (XNT, 0 = free)</label><input type="text" id="agentMgPrice" inputmode="decimal" value="${escapeHtml(String(bill.pricePerMessageXnt ?? '0'))}" style="${inStyle}"></div>
+                <div><label style="font-size:10px;color:rgba(255,255,255,0.4);">Free messages per person per day</label><input type="number" id="agentMgFree" min="0" max="10000" value="${escapeHtml(String(bill.freeMessagesPerDay ?? 5))}" style="${inStyle}"></div>
+            </div>
+            <label style="font-size:10px;color:rgba(255,255,255,0.4);">Payments go to (blank = this agent's own wallet)</label>
+            <input type="text" id="agentMgPayTo" value="${escapeHtml(bill.payTo || '')}" placeholder="X1 wallet address" style="${inStyle}">
+            <div style="font-size:10.5px;color:#ffcc80;line-height:1.45;margin-top:4px;">It only answers while it is running: in this tab, or always-on (below). People pay with a plain XNT transfer after <code>/buy</code>; there is no escrow, refunds are your call. You and Ark members are never charged.</div>
+        </div>
+        <input type="text" id="agentMgListDesc" maxlength="600" placeholder="What does this agent do? (shown in the marketplace)" style="${inStyle};margin-top:8px;">
+        <input type="text" id="agentMgListTags" maxlength="200" placeholder="Tags, comma-separated (e.g. trading, research)" style="${inStyle};margin-top:6px;">
+        <div style="font-size:10.5px;color:rgba(255,255,255,0.45);margin-top:4px;">Memory, keys, wallet and conversations are never included. Listing is signed (Ed25519 + ML-DSA-65) and recorded on X1 (~0.004 XNT rent, once).</div>
+        <div style="display:flex;gap:6px;margin-top:8px;">
+            <button id="agentMgPublish" onclick="window.agentPublishListing(false)" style="${btnStyle}">List in the marketplace</button>
+            <button id="agentMgUnpublish" onclick="window.agentPublishListing(true)" style="${btnStyle}">Withdraw listing</button>
+        </div>`);
+
     html += section('RUN ALWAYS-ON <span style="color:rgba(255,255,255,0.4);font-size:10px;">— the actual fix for "can\'t trade in the browser effectively"</span>',
         `<div style="font-size:11px;color:rgba(255,255,255,0.6);line-height:1.5;margin-bottom:8px;">
             This browser agent stops the moment the tab closes — no scheduled trades, no DCA, nothing while
@@ -11119,6 +11683,7 @@ function renderAgentManage() {
         <button onclick="window.agentExportSeed()" style="${btnStyle}color:#ff5566;border-color:rgba(255,85,102,0.4);">Reveal seed</button>`);
 
     body.innerHTML = html;
+    window.agentMgListModels(_agentManageId);
 
     // Async fills: wallet address + balance via the RPC privacy proxy.
     (async () => {
@@ -11173,6 +11738,11 @@ window.agentSaveSettings = async function () {
             allowSigning: !!document.getElementById('agentMgAllowSigning')?.checked,
             allowPublicDms: !!document.getElementById('agentMgAllowPublicDms')?.checked,
             maxXntPerTx: parseFloat(document.getElementById('agentMgMaxTx')?.value),
+            useTools: (() => {
+                const el = document.getElementById('agentMgUseTools'); if (!el) return undefined;
+                const dflt = !(AGENT_PROVIDERS[document.getElementById('agentMgProvider')?.value] || {}).keyless;
+                return el.checked === dflt ? null : el.checked;
+            })(),
         });
         showToast('Agent settings saved', 'success');
         renderAgentManage();
@@ -11357,21 +11927,38 @@ const _wiz = { step: 0, character: '', provider: '', dms: false, wallet: false }
 const WIZ_STEPS = 5;
 
 window.agentWizardOpen = function () {
-    Object.assign(_wiz, { step: 0, character: '', provider: '', dms: false, wallet: false });
+    Object.assign(_wiz, { step: 0, character: '', provider: '', dms: false, wallet: false, fromTemplate: null, providerTouched: false });
     document.getElementById('agentWizardStart')?.classList.add('hidden');
     document.getElementById('agentWizard')?.classList.remove('hidden');
     // Take over the whole modal. Leaving the title, blurb and agent list stacked above
     // meant the personality step (6 cards) ran off the bottom of the screen.
     _wizChrome(false);
-    ['wizName', 'wizApiKey', 'wizBaseUrl', 'wizMaxXnt'].forEach((id) => {
+    ['wizName', 'wizApiKey', 'wizBaseUrl', 'wizMaxXnt', 'wizModel'].forEach((id) => {
         const el = document.getElementById(id); if (el) el.value = '';
     });
     _wizRenderCharacters();
     _wizRenderProviders();
     _wizShow(0);
-    try { _runLocalLlmDetection?.(); } catch (_) {}
+    window.agentWizardProviderChange();
+    // A model already on this computer is the free, private choice: preselect it. One that
+    // is running but blocking this site counts too, since the card then shows the one fix.
+    // Only when the browser already allows local access: otherwise this would pop Chrome's
+    // permission question at someone about to pick a cloud model. Picking a local provider
+    // asks instead.
+    _localNetworkPermission().then((perm) => (perm === 'granted' || perm === 'unknown')
+        ? Promise.all(['ollama', 'lmstudio', 'llamacpp'].map(async (k) => [k, await probeLocalRuntime(k).catch(() => ({ state: 'down' }))]))
+        : [])
+        .then((res) => {
+            const pick = res.find(([, r]) => r.state === 'ok' && r.models?.length) || res.find(([, r]) => r.state === 'ok')
+                || res.find(([, r]) => r.state === 'blocked');
+            const sel = document.getElementById('wizProvider');
+            if (!pick || !sel || _wiz.step > 2 || _wiz.providerTouched) return;
+            sel.value = pick[0];
+            window.agentWizardProviderChange();
+        }).catch(() => {});
 };
 window.agentWizardCancel = function () {
+    stopLocalSetup('wiz');
     document.getElementById('agentWizard')?.classList.add('hidden');
     document.getElementById('agentWizardStart')?.classList.remove('hidden');
     _wizChrome(true);
@@ -11403,6 +11990,7 @@ function _wizShow(n) {
             `<div class="wiz-dot ${i < n ? 'done' : i === n ? 'current' : ''}"></div>`).join('');
     }
     if (n === WIZ_STEPS - 1) _wizRenderReview();
+    if (n === 2) _localSetup.wiz?.run();   // the setup card only checks while it is on screen
     window.agentWizardValidate();
 }
 window.agentWizardBack = () => _wizShow(Math.max(0, _wiz.step - 1));
@@ -11425,14 +12013,193 @@ window.agentWizardPickCharacter = function (k) {
 
 function _wizRenderProviders() {
     const sel = document.getElementById('wizProvider'); if (!sel) return;
-    sel.innerHTML = Object.entries(AGENT_PROVIDERS || {}).map(([k, p]) =>
-        `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`).join('');
+    const opt = ([k, p]) => `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`;
+    const all = Object.entries(AGENT_PROVIDERS || {});
+    sel.innerHTML = `<optgroup label="Cloud: needs an API key">${all.filter(([, p]) => !p.keyless).map(opt).join('')}</optgroup>`
+        + `<optgroup label="Free: runs on your computer (one-time setup)">${all.filter(([, p]) => p.keyless).map(opt).join('')}</optgroup>`;
     _wiz.provider = sel.value;
+    _renderModelMenu('wiz');
 }
-window.agentWizardProviderChange = function () {
+window.agentWizardProviderChange = function (byUser = false) {
+    if (byUser) _wiz.providerTouched = true;
     _wiz.provider = document.getElementById('wizProvider')?.value || '';
+    const prov = (AGENT_PROVIDERS || {})[_wiz.provider] || {};
+    const key = document.getElementById('wizApiKey');
+    _keyFollowsProvider(key, _wiz.provider);
+    if (key) { key.style.display = prov.keyless ? 'none' : ''; key.placeholder = `${(prov.label || 'Provider').replace(/ \(.*/, '')} API key`; }
+    const hint = document.getElementById('wizLocalHint');
+    if (hint) hint.style.display = 'none';
+    _renderModelMenu('wiz');
+    window.agentWizardLoadModels();
     window.agentWizardValidate();
 };
+
+// ── Model menu: every provider as a collapsible section listing all its models ──────
+// The provider <select> and model <select> stay as the state the save paths read; the menu
+// drives them. A provider's section shows its known models until a key (or a running local
+// runtime) lets us list what the account actually serves.
+const _MODEL_MENU = {
+    wiz:     { prov: 'wizProvider',     change: () => window.agentWizardProviderChange(true) },
+    agentMg: { prov: 'agentMgProvider', change: () => window.agentMgListModels(_agentManageId, true) },
+    code:    { prov: 'codeProvider',    change: () => window.codeProviderChange(true) },
+};
+const _liveModels = {};      // provider → models the endpoint itself listed
+const _menuWanted = {};      // prefix → model picked in the menu, applied once the list loads
+function _modelMenuHtml(prefix) { return `<div class="model-menu" id="${prefix}ModelMenu"></div>`; }
+function _renderModelMenu(prefix) {
+    const box = document.getElementById(prefix + 'ModelMenu'); if (!box) return;
+    const cur = document.getElementById(_MODEL_MENU[prefix].prov)?.value || '';
+    const sel = document.getElementById(prefix + 'ModelSel');
+    const curModel = sel?.value === '__other' ? (document.getElementById(prefix + 'Model')?.value || '') : (sel?.value || '');
+    const open = new Set([...box.querySelectorAll('details[open]')].map((d) => d.dataset.p));
+    const section = ([k, p]) => {
+        const live = _liveModels[k];
+        const models = live || p.models || (p.model ? [p.model] : []);
+        const tag = p.keyless ? 'free · on your computer' : live ? `${models.length} on your account` : 'needs a key';
+        const items = models.map((m) => `<button type="button" class="mm-model${k === cur && m === curModel ? ' sel' : ''}" data-p="${escapeHtml(k)}" data-m="${escapeHtml(m)}" onclick="window._modelMenuPick('${prefix}', this.dataset.p, this.dataset.m)">${escapeHtml(m)}</button>`).join('');
+        const empty = p.keyless && !live ? `<div class="mm-empty">Pick this to find the models installed on your computer.</div>` : '';
+        return `<details class="mm-prov${k === cur ? ' cur' : ''}" data-p="${escapeHtml(k)}"${k === cur || open.has(k) ? ' open' : ''}>
+            <summary><span>${escapeHtml((p.label || k).replace(/ \((local, free|key[^)]*)\)/, ''))}</span><span class="mm-tag">${escapeHtml(tag)}</span></summary>
+            <div class="mm-list">${items}${empty}<button type="button" class="mm-model mm-other" data-p="${escapeHtml(k)}" onclick="window._modelMenuPick('${prefix}', this.dataset.p, '__other')">${p.keyless && !live ? 'Use ' + escapeHtml((p.label || k).replace(/ \(.*/, '')) : 'Other model…'}</button></div>
+        </details>`;
+    };
+    const all = Object.entries(AGENT_PROVIDERS || {});
+    box.innerHTML = `<div class="mm-group">Free — runs on your computer</div>${all.filter(([, p]) => p.keyless).map(section).join('')}
+        <div class="mm-group">Cloud — your own API key</div>${all.filter(([, p]) => !p.keyless).map(section).join('')}`;
+}
+window._modelMenuPick = function (prefix, provider, model) {
+    const cfg = _MODEL_MENU[prefix]; const provSel = document.getElementById(cfg.prov);
+    if (!provSel) return;
+    if (provSel.value !== provider) {
+        provSel.value = provider;
+        if (model !== '__other') _menuWanted[prefix] = model;
+        cfg.change();               // reloads the list for that provider, then applies _menuWanted
+    } else {
+        const sel = document.getElementById(prefix + 'ModelSel');
+        if (sel && model !== '__other' && ![...sel.options].some((o) => o.value === model)) sel.insertAdjacentHTML('afterbegin', `<option value="${escapeHtml(model)}">${escapeHtml(model)}</option>`);
+        if (sel) sel.value = model;
+        window._modelSelChanged(prefix);
+    }
+    if (model === '__other') setTimeout(() => { const s2 = document.getElementById(prefix + 'ModelSel'); if (s2) { s2.value = '__other'; window._modelSelChanged(prefix); } }, 0);
+    _renderModelMenu(prefix);
+    (prefix === 'wiz' ? window.agentWizardValidate : prefix === 'code' ? window.codeValidate : () => {})?.();
+};
+
+// ── Model picker (wizard + Manage) ─────────────────────────────────────────────
+// A real <select> filled from what the provider serves, with "Other" for a typed name.
+// The chosen name always ends up in <prefix>Model, which is what the save paths read.
+function _modelPickerHtml(prefix, current, style = '') {
+    return `<select id="${prefix}ModelSel" style="${style}" onchange="window._modelSelChanged('${prefix}')">
+            <option value="${escapeHtml(current)}">${escapeHtml(current || 'Loading models…')}</option></select>
+        <input type="text" id="${prefix}Model" value="${escapeHtml(current)}" placeholder="Type the model name" autocomplete="off" style="${style};display:none;margin-top:6px;">
+        <div id="${prefix}ModelNote" style="font-size:10.5px;color:rgba(255,255,255,0.45);margin-top:4px;line-height:1.45;"></div>`;
+}
+window._modelSelChanged = function (prefix) {
+    const sel = document.getElementById(prefix + 'ModelSel');
+    const inp = document.getElementById(prefix + 'Model');
+    if (!sel || !inp) return;
+    const other = sel.value === '__other';
+    inp.style.display = other ? '' : 'none';
+    if (other) { inp.value = ''; inp.focus(); } else inp.value = sel.value;
+    _renderModelMenu(prefix);
+};
+let _modelPickerTimer = null;
+window._modelPickerDebounce = function (fn) { clearTimeout(_modelPickerTimer); _modelPickerTimer = setTimeout(fn, 600); };
+
+/** Fill a picker. Returns { ok, error }. A provider that can't be listed yet (no key) still
+ *  shows its known models, so nobody has to type a model id from memory. */
+async function _fillModelPicker(prefix, { provider, baseUrl, apiKey, current }) {
+    const sel = document.getElementById(prefix + 'ModelSel');
+    const note = document.getElementById(prefix + 'ModelNote');
+    const prov = (AGENT_PROVIDERS || {})[provider] || {};
+    if (!sel) return { ok: false };
+    const name = (prov.label || provider).replace(/ \(.*/, '');
+    let models = [], error = '', live = false;
+    if (!prov.keyless && !apiKey && !baseUrl && prov.type !== 'anthropic') {
+        models = prov.model ? [prov.model] : [];
+        if (note) note.textContent = `Enter your ${name} API key above to see every model it offers.`;
+    } else {
+        sel.innerHTML = '<option>Loading models…</option>';
+        try {
+            models = await listProviderModels({ provider, baseUrl, apiKey });
+            live = !!apiKey || prov.keyless || !!baseUrl;
+            if (live && models.length) _liveModels[provider] = models.slice();
+            if (note) note.textContent = models.length
+                ? (live ? `${models.length} model${models.length === 1 ? '' : 's'} from ${name}.` : `Current ${name} models. Enter your key to load your account's full list.`)
+                : (prov.keyless ? `${name} is running but has no models yet${provider === 'ollama' ? ' — download one first, e.g. ollama pull qwen2.5:7b' : ''}.` : `${name} listed no models.`);
+        } catch (e) {
+            error = e.message;
+            models = prov.models ? prov.models.slice() : (prov.model ? [prov.model] : []);
+            if (note) note.textContent = prov.keyless ? '' : `Couldn't load the list (${error}). Showing the usual choices.`;
+        }
+    }
+    if (_menuWanted[prefix]) { current = _menuWanted[prefix]; delete _menuWanted[prefix]; }
+    // A reload for the same provider (e.g. the key was just typed) keeps what was picked.
+    else if (!current && sel.dataset.provider === provider) current = document.getElementById(prefix + 'Model')?.value.trim() || '';
+    sel.dataset.provider = provider;
+    const pick = current && models.includes(current) ? current
+        : current ? current
+        : (prov.model && models.includes(prov.model) ? prov.model : models[0] || '');
+    const all = pick && !models.includes(pick) ? [pick, ...models] : models;
+    sel.innerHTML = all.map((m) => `<option value="${escapeHtml(m)}"${m === pick ? ' selected' : ''}>${escapeHtml(m)}</option>`).join('')
+        + '<option value="__other">Other — type a model name…</option>';
+    if (!all.length) sel.value = '__other';
+    window._modelSelChanged(prefix);
+    return { ok: !error, error, models };
+}
+
+/** Wizard: fill the model list for the chosen provider. For local runtimes this is also the
+ *  reachability check, so the hint says exactly what to fix. */
+window.agentWizardLoadModels = async function () {
+    const prov = (AGENT_PROVIDERS || {})[_wiz.provider] || {};
+    const baseUrl = document.getElementById('wizBaseUrl')?.value.trim() || '';
+    const apiKey = document.getElementById('wizApiKey')?.value.trim() || '';
+    const hint = document.getElementById('wizLocalHint');
+    const current = document.getElementById('wizModelSel')?.value === '__other' ? (document.getElementById('wizModel')?.value.trim() || '') : '';
+    if (!prov.keyless) {
+        stopLocalSetup('wiz');
+        if (hint) { hint.style.display = 'none'; hint.className = 'wiz-hint'; }
+        await _fillModelPicker('wiz', { provider: _wiz.provider, baseUrl, apiKey, current });
+        return;
+    }
+    // Local runtime: the card checks it, explains the setup for this OS, and fills the model
+    // list the moment it connects.
+    const provider = _wiz.provider;
+    if (hint) hint.className = '';
+    startLocalSetup('wiz', 'wizLocalHint', provider, baseUrl, () => {
+        if (_wiz.provider === provider) _fillModelPicker('wiz', { provider, baseUrl, apiKey: '', current: '' });
+    });
+    await _fillModelPicker('wiz', { provider, baseUrl, apiKey: '', current });
+};
+
+window.agentMgListModels = async function (contactId, providerChanged = false) {
+    const agent = _getAgentManager().peek(contactId);
+    const cfg = agent?.config; if (!cfg) return;
+    const provider = document.getElementById('agentMgProvider')?.value || cfg.provider;
+    const baseUrl = document.getElementById('agentMgBaseUrl')?.value.trim() || (provider === cfg.provider ? cfg.baseUrl : '');
+    _keyFollowsProvider(document.getElementById('agentMgApiKey'), provider);
+    const typedKey = document.getElementById('agentMgApiKey')?.value.trim();
+    const apiKey = typedKey || (provider === (cfg.keyProvider || cfg.provider) ? cfg.apiKey : '');
+    const current = providerChanged ? '' : (document.getElementById('agentMgModel')?.value.trim() || cfg.model || '');
+    if (!(AGENT_PROVIDERS[provider] || {}).keyless) {
+        stopLocalSetup('agentMg');
+        const m = document.getElementById('agentMgLocalSetup'); if (m) m.style.display = 'none';
+        await _fillModelPicker('agentMg', { provider, baseUrl, apiKey, current });
+        return;
+    }
+    // Local runtime: same setup card as the wizard. Once connected, flag a configured model
+    // that isn't downloaded — that is a silent agent too.
+    const refill = async () => {
+        const r = await _fillModelPicker('agentMg', { provider, baseUrl, apiKey: '', current });
+        const note = document.getElementById('agentMgModelNote');
+        if (r.ok && current && r.models?.length && !r.models.includes(current) && note) {
+            note.innerHTML = `<span style="color:#ffcc80;">This agent is set to <b>${escapeHtml(current)}</b>, which isn't downloaded. Pick one from the list and Save, or download it first.</span>`;
+        }
+    };
+    startLocalSetup('agentMg', 'agentMgLocalSetup', provider, baseUrl, refill);
+    await refill();
+};
+
 window.agentWizardToggle = function (which) {
     _wiz[which] = !_wiz[which];
     const el = document.getElementById(which === 'dms' ? 'wizCardDms' : 'wizCardWallet');
@@ -11449,7 +12216,7 @@ window.agentWizardValidate = function () {
     set('wizNext0', !!name);
     set('wizNext1', !!_wiz.character);
     // A local endpoint needs no key — that's the whole point of self-hosting.
-    set('wizNext2', !!(key || base));
+    set('wizNext2', !!(key || base || (AGENT_PROVIDERS || {})[_wiz.provider]?.keyless));
 };
 
 function _wizRenderReview() {
@@ -11460,7 +12227,9 @@ function _wizRenderReview() {
     box.innerHTML =
         row('Name', document.getElementById('wizName')?.value.trim() || '—')
       + row('Personality', ch?.label || _wiz.character || '—')
-      + row('Model', prov?.label || _wiz.provider || '—')
+      + row('Model', `${(prov?.label || _wiz.provider || '—').replace(/ \(.*/, '')} · ${document.getElementById('wizModel')?.value.trim() || prov?.model || 'default'}`)
+      + (prov?.keyless && _localSetup.wiz?.probe?.state !== 'ok'
+          ? row('Connection', 'Not connected yet: it will answer once the model is running (Back for setup steps)') : '')
       + row('Public DMs', _wiz.dms ? 'Anyone can DM' : 'Owner only')
       + row('Wallet & trading', _wiz.wallet ? 'Enabled' : 'Disabled')
       + row('Identity', 'ML-KEM-768 + ML-DSA-65, anchored on X1');
@@ -11471,6 +12240,12 @@ window.agentWizardSubmit = async function () {
     const name = document.getElementById('wizName')?.value.trim();
     if (!name) { _wizShow(0); return; }
     if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
+    // A published template is a stranger's text that becomes this agent's standing
+    // directives — and the agent obeys directives with the OWNER's authority. Start such an
+    // agent with its wallet off, so nothing in it can move funds until the owner has read
+    // its directives in Manage and turned the wallet on deliberately.
+    const thirdParty = !!(_wiz.fromTemplate && !_wiz.fromBuiltIn);
+    const signing = _wiz.wallet && !thirdParty;
     try {
         const { config } = await _getAgentManager().create({
             name,
@@ -11478,16 +12253,379 @@ window.agentWizardSubmit = async function () {
             provider: _wiz.provider,
             apiKey: document.getElementById('wizApiKey')?.value.trim() || '',
             baseUrl: document.getElementById('wizBaseUrl')?.value.trim() || '',
-            allowSigning: _wiz.wallet,
+            model: document.getElementById('wizModel')?.value.trim() || '',
+            allowSigning: signing,
             allowPublicDms: _wiz.dms,
             maxXntPerTx: Number(document.getElementById('wizMaxXnt')?.value) || 1,
         });
+        await window._agentApplyTemplateAfterCreate?.(config.contactId);
         showToast(`${config.name} is online`, 'success');
+        if (thirdParty && _wiz.wallet) showToast('Wallet & trading were left off because this agent came from someone else\'s template. Read its directives in Manage, then turn the wallet on there.', 'info', 10000);
         window.agentWizardCancel();
         renderAgentsList();
     } catch (e) {
         showToast('Could not create agent: ' + e.message, 'error');
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Create Agent'; }
+    }
+};
+
+
+// ── Agent marketplace (Agents modal) ────────────────────────────────────────────
+let _marketCache = [];
+function _paidInvoices() {
+    try { return new Set(JSON.parse(localStorage.getItem('xchat-paid-invoices') || '[]')); } catch { return new Set(); }
+}
+function _markInvoicePaid(id) {
+    const s = _paidInvoices(); s.add(String(id));
+    try { localStorage.setItem('xchat-paid-invoices', JSON.stringify([...s].slice(-200))); } catch {}
+}
+function _priceText(l) {
+    if (l.kind !== 'hosted') return 'Free template';
+    const per = Number(l.price?.perMessageXnt || 0), free = l.price?.freePerDay || 0;
+    if (!per) return 'Free';
+    return `${l.price.perMessageXnt} XNT / message${free ? ` · ${free} free a day` : ''}`;
+}
+
+// ── Code screen: pick an agent, pick a model, start ──────────────────────────────
+// Built-in coding agents ship with the app (no on-chain check). They write, review and explain
+// code in chat; running commands or editing files needs the always-on agent with OpenCode.
+// One general coding agent: debugging, reviews, X1/Solana, frontend and shell are all part of
+// the same job, and splitting them only made people choose before they could start.
+// The file-path convention below is what the Files panel reads to build the project tree.
+const CODE_AGENT = { starter: true, kind: 'template', name: 'Coder', tags: ['code'], models: [],
+    description: 'Builds, debugs and reviews code in any language, and keeps the files it writes as a project.',
+    template: { character: 'professional', knowledge: [],
+        persona: 'You are a senior software engineer pairing with the user. You build features, debug errors, review code, write shell/DevOps steps, web frontends and X1/Solana (Anchor, web3.js) programs. '
+            + 'Ask at most one or two questions, and only when the goal is genuinely ambiguous; otherwise build. '
+            + 'FILES: every file you write goes in its own fenced code block with a language tag, and the line directly above the block is the file path in backticks, for example `src/main.py`. '
+            + 'Always write the COMPLETE file, never a partial one: the user\'s project keeps the latest version of each path, so a partial file would replace the full one. '
+            + 'Use the same path again when you change a file. Use relative paths only. '
+            + 'After the files, say briefly how to run it and what to check. When debugging, state the cause before the fix. When reviewing, list problems most serious first. '
+            + 'On X1: RPC https://rpc.mainnet.x1.xyz, fees are charged per reserved compute unit (always set a compute-unit limit), and the associated token program is ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL.',
+        directives: ['Never leave placeholders like "rest of the code here": write the whole file.',
+            'Point out security problems in the code you are given or write; escape untrusted input.',
+            'Never ask for or handle private keys or seed phrases; use placeholders like ~/.config/solana/id.json.',
+            'Warn before any command that deletes data, changes permissions broadly or exposes a service.'] } };
+
+// The Code screen reuses ONE coding agent per account (created the first time), so the project
+// and its chat history carry on; picking another model just switches that agent's model.
+function _codeAgentKey() { return 'xchat-code-agent-' + (state.pqIdentity?.contactIdB58 || ''); }
+function _codeAgentId() {
+    try {
+        const id = localStorage.getItem(_codeAgentKey());
+        return id && (_getAgentManager().list() || []).some((a) => a.contactId === id) ? id : null;
+    } catch (_) { return null; }
+}
+window.openCodeWorkspace = function () {
+    document.getElementById('codeOverlay')?.classList.remove('hidden');
+    const sel = document.getElementById('codeProvider');
+    const existing = state.pqIdentity ? (_getAgentManager().list() || []).find((a) => a.contactId === _codeAgentId()) : null;
+    if (sel && !sel.options.length) {
+        sel.innerHTML = Object.entries(AGENT_PROVIDERS || {}).map(([k, p]) => `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`).join('');
+        sel.value = existing?.provider && AGENT_PROVIDERS[existing.provider] ? existing.provider : 'anthropic';
+        if (existing?.model) _menuWanted.code = existing.model;
+        window.codeProviderChange();
+    } else _renderModelMenu('code');
+    window.codeValidate();
+};
+window.closeCodeWorkspace = function () {
+    stopLocalSetup('code');
+    document.getElementById('codeOverlay')?.classList.add('hidden');
+};
+// A key belongs to the provider it was typed for: switching provider clears it, or the next
+// model-list request would send one company's key to another.
+function _keyFollowsProvider(keyEl, provider) {
+    if (!keyEl) return;
+    if (keyEl.dataset.provider && keyEl.dataset.provider !== provider) keyEl.value = '';
+    keyEl.dataset.provider = provider;
+}
+window.codeProviderChange = function () {
+    const provider = document.getElementById('codeProvider')?.value || '';
+    const prov = AGENT_PROVIDERS[provider] || {};
+    const key = document.getElementById('codeApiKey');
+    _keyFollowsProvider(key, provider);
+    if (key) { key.style.display = prov.keyless ? 'none' : ''; key.placeholder = `${(prov.label || 'Provider').replace(/ \(.*/, '')} API key`; }
+    _renderModelMenu('code');
+    window.codeLoadModels();
+    window.codeValidate();
+};
+window.codeLoadModels = async function () {
+    const provider = document.getElementById('codeProvider')?.value || '';
+    const apiKey = document.getElementById('codeApiKey')?.value.trim() || '';
+    const hint = document.getElementById('codeLocalHint');
+    if (!(AGENT_PROVIDERS[provider] || {}).keyless) {
+        stopLocalSetup('code'); if (hint) hint.style.display = 'none';
+        await _fillModelPicker('code', { provider, baseUrl: '', apiKey, current: '' });
+    } else {
+        startLocalSetup('code', 'codeLocalHint', provider, '', () => {
+            if (document.getElementById('codeProvider')?.value === provider) _fillModelPicker('code', { provider, baseUrl: '', apiKey: '', current: '' });
+        });
+        await _fillModelPicker('code', { provider, baseUrl: '', apiKey: '', current: '' });
+    }
+    window.codeValidate();
+};
+window.codeValidate = function () {
+    const btn = document.getElementById('codeStart'), note = document.getElementById('codeNote');
+    const provider = document.getElementById('codeProvider')?.value || '';
+    const prov = AGENT_PROVIDERS[provider] || {};
+    const model = document.getElementById('codeModel')?.value.trim() || '';
+    const key = document.getElementById('codeApiKey')?.value.trim() || '';
+    const existing = state.pqIdentity && _codeAgentId() ? (_getAgentManager().list() || []).find((a) => a.contactId === _codeAgentId()) : null;
+    const keyKnown = existing && (existing.keyProvider || existing.provider) === provider && existing.apiKey;
+    let why = '';
+    if (!model) why = 'Pick a model.';
+    else if (!prov.keyless && !key && !keyKnown) why = `Enter your ${(prov.label || provider).replace(/ \(.*/, '')} API key — it stays encrypted on this device.`;
+    if (btn) { btn.disabled = !!why; btn.textContent = existing ? 'Continue coding' : 'Start coding'; }
+    if (note) note.innerHTML = (why ? `<div style="color:#ffcc80;margin-bottom:6px;">${escapeHtml(why)}</div>` : '')
+        + 'One coding agent builds, debugs and reviews in any language. The files it writes appear as a project tree in the panel on the right of its chat, ready to view or download as a .zip. '
+        + 'From the browser it cannot run commands or edit files on your computer. For that, run it always-on with OpenCode: <b>Manage → Run Always-On</b>. '
+        + 'The model provider sees what you send it; a local model (Ollama, LM Studio) keeps everything on your computer.';
+};
+async function _openChatWith(contactId) {
+    const inp = document.getElementById('newChatAddress');
+    if (inp) { inp.value = contactId; await window.startNewChat(); }
+}
+window.codeStart = async function () {
+    const btn = document.getElementById('codeStart');
+    const provider = document.getElementById('codeProvider')?.value;
+    const model = document.getElementById('codeModel')?.value.trim() || '';
+    const apiKey = document.getElementById('codeApiKey')?.value.trim() || '';
+    const mgr = _getAgentManager();
+    if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
+    try {
+        let id = _codeAgentId();
+        if (id) {
+            const cur = (mgr.list() || []).find((a) => a.contactId === id) || {};
+            const patch = {};
+            if (cur.provider !== provider) patch.provider = provider;
+            if (cur.model !== model) patch.model = model;
+            if (apiKey) patch.apiKey = apiKey;
+            if (Object.keys(patch).length) await mgr.update(id, patch);
+        } else {
+            const taken = new Set((mgr.list() || []).map((a) => a.name));
+            let name = CODE_AGENT.name; for (let n = 2; taken.has(name); n++) name = `${CODE_AGENT.name} ${n}`;
+            const { config } = await mgr.create({ name, character: CODE_AGENT.template.character, provider, apiKey, model,
+                allowSigning: false, allowPublicDms: false });
+            await _applyTemplate(config.contactId, CODE_AGENT);
+            id = config.contactId;
+            try { localStorage.setItem(_codeAgentKey(), id); } catch (_) {}
+            showToast(`${name} is ready — describe what you want to build.`, 'success', 6000);
+        }
+        window.closeCodeWorkspace();
+        await _openChatWith(id);
+        window.agentPanelTab?.('files');
+        window.toggleAgentPanel?.(window.innerWidth > 768);
+    } catch (e) {
+        showToast('Could not start the agent: ' + e.message, 'error', 8000);
+    } finally {
+        if (btn) btn.disabled = false;
+        window.codeValidate();
+    }
+};
+
+let _marketKind = '';
+window.marketSetKind = function (k) {
+    _marketKind = k || '';
+    document.querySelectorAll('#marketTabs .market-tab').forEach((b) => b.classList.toggle('active', b.dataset.kind === _marketKind));
+    window.marketLoad();
+};
+// "List your agent": pick one of your agents and go straight to its listing settings.
+window.marketListYours = function () {
+    const box = document.getElementById('marketListPick'); if (!box) return;
+    const mine = state.pqIdentity ? (_getAgentManager().list() || []) : [];
+    if (!mine.length) { showToast('Create an agent first, then list it here.', 'info', 6000); window.agentWizardOpen(); return; }
+    if (mine.length === 1) return window.agentManageListing(mine[0].contactId);
+    window.marketFocus?.();
+    box.innerHTML = `<div class="market-pick"><span>Which agent?</span>${mine.map((a) =>
+        `<button type="button" data-id="${escapeHtml(a.contactId)}" onclick="window.agentManageListing(this.dataset.id)">${escapeHtml(a.name || 'Agent')}</button>`).join('')}
+        <button type="button" class="ghost" onclick="document.getElementById('marketListPick').innerHTML=''">Cancel</button></div>`;
+};
+window.agentManageListing = function (contactId) {
+    const pick = document.getElementById('marketListPick'); if (pick) pick.innerHTML = '';
+    window.agentManage(contactId);
+    setTimeout(() => document.getElementById('agentMgListDesc')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150);
+};
+window.marketFocus = function () {
+    const sec = document.getElementById('marketSection'); if (!sec) return;
+    sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    sec.classList.remove('flash'); void sec.offsetWidth; sec.classList.add('flash');
+    setTimeout(() => document.getElementById('marketQuery')?.focus({ preventScroll: true }), 400);
+};
+function _marketCard(l, i) {
+    const badge = _priceText(l);
+    const kindLabel = l.kind === 'hosted' ? 'Hosted' : 'Template';
+    const meta = [...(l.tags || []), ...(l.models || [])].join(' · ') + (l.pq ? ' · PQ-signed' : '');
+    return `<div class="market-card">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
+                <b>${escapeHtml(l.name || '')}</b>
+                <span class="market-kind ${l.kind === 'hosted' ? 'hosted' : 'template'}">${kindLabel}</span>
+            </div>
+            <div style="font-size:11.5px;color:rgba(255,255,255,0.68);margin:5px 0;line-height:1.45;">${escapeHtml(l.description || '')}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <span style="font-size:10px;color:rgba(255,255,255,0.4);">${escapeHtml(badge)}${meta ? ' · ' + escapeHtml(meta) : ''}</span>
+                <button class="confirm-btn" style="margin:0;white-space:nowrap;" onclick="window.marketUse(${i})">${l.kind === 'hosted' ? 'Chat' : 'Use template'}</button>
+            </div>
+        </div>`;
+}
+window.marketLoad = async function () {
+    const box = document.getElementById('marketList'); if (!box) return;
+    const q = (document.getElementById('marketQuery')?.value.trim() || '');
+    const ql = q.toLowerCase();
+    box.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);">Loading…</div>';
+    let published = [], err = '';
+    // `starter` is decided by us, never by the relay: a listing claiming it would skip the
+    // on-chain check in marketUse.
+    try { published = (await fetchMarketIndex(API_BASE, { q, kind: _marketKind })).map(({ starter, ...l }) => l); }
+    catch (e) { err = e.message; }
+    const starters = [];
+    _marketCache = [...published, ...starters];
+    const cnt = document.getElementById('marketCount'); if (cnt) cnt.textContent = _marketCache.length ? String(_marketCache.length) : '';
+    let html = '';
+    if (published.length) html += published.map((l, i) => _marketCard(l, i)).join('');
+    else html += `<div class="market-empty">${err ? escapeHtml('Marketplace unavailable: ' + err) : (q ? 'Nothing matches that search.' : 'Nothing is listed here yet.')} Use <b>List your agent</b> to be the first.</div>`;
+    if (starters.length) {
+        html += `<div class="market-group">${published.length ? 'Starter templates' : 'Starter templates — free, run on the model you choose'}</div>`;
+        html += starters.map((l, j) => _marketCard(l, published.length + j)).join('');
+    }
+    box.innerHTML = html;
+};
+window.marketUse = async function (i) {
+    const l = _marketCache[i]; if (!l) return;
+    const builtIn = false;   // every listing comes from someone else: always verified on chain
+    let doc;
+    if (builtIn) doc = l; // shipped with the app, nothing to verify
+    else {
+        showToast('Checking the listing on chain…', 'info');
+        let v;
+        try { v = await verifyMarketListing(API_BASE, l.contactId); } catch (e) { v = { ok: false, reason: e.message }; }
+        if (!v.ok) { showToast(`Not using this listing: ${v.reason}`, 'error', 7000); return; }
+        doc = v.doc;
+    }
+    if (doc.kind === 'hosted') {
+        window.closeAgentsModal?.();
+        const inp = document.getElementById('newChatAddress');
+        if (inp) { inp.value = doc.contactId; await window.startNewChat(); }
+        const free = doc.price?.freePerDay || 0, per = Number(doc.price?.perMessageXnt || 0);
+        showToast(per ? `Chat with ${doc.name}: ${free ? free + ' free messages a day, then ' : ''}${doc.price.perMessageXnt} XNT each. Send /price or /buy 20.` : `Chat with ${doc.name} — free.`, 'info', 9000);
+        return;
+    }
+    // Template: create our own agent from it. It runs on OUR model, so ask which one.
+    window.agentWizardOpen();
+    const nameEl = document.getElementById('wizName'); if (nameEl) nameEl.value = doc.name;
+    window.agentWizardPickCharacter(AGENT_CHARACTERS[doc.template.character] ? doc.template.character : 'sage');
+    _wiz.fromTemplate = doc;
+    _wiz.fromBuiltIn = builtIn;
+    _wizShow(2); // name and personality come from the template: go straight to the model
+    window.agentWizardValidate();
+    showToast(builtIn ? `Template "${doc.name}" loaded. Pick the model it should run on, then create.` : `Template "${doc.name}" verified. Pick the model it should run on, then create.`, 'success', 7000);
+};
+// After create: copy a verified template's persona, directives and knowledge into the agent.
+async function _applyTemplate(contactId, doc) {
+    const mgr = _getAgentManager();
+    const agent = mgr.peek(contactId); if (!agent) return;
+    const owner = agent.config.owner;
+    if (doc.template.persona) await mgr.update(contactId, { persona: doc.template.persona });
+    const a = mgr.peek(contactId);
+    for (const t of doc.template.directives || []) { try { a.directives.add(owner, { text: t }); } catch (_) {} }
+    for (const k of doc.template.knowledge || []) { try { a.knowledge.add(owner, { title: k.title, content: k.body }); } catch (_) {} }
+    a._saveMemory?.();
+}
+window._agentApplyTemplateAfterCreate = async function (contactId) {
+    const doc = _wiz.fromTemplate; _wiz.fromTemplate = null;
+    if (doc) { try { await _applyTemplate(contactId, doc); } catch (e) { showToast('Template partly applied: ' + e.message, 'error'); } }
+};
+
+window.agentMgListKindChanged = function () {
+    const hosted = document.querySelector('input[name=agentMgListKind]:checked')?.value === 'hosted';
+    const box = document.getElementById('agentMgPriceBox'); if (box) box.style.display = hosted ? '' : 'none';
+};
+window.agentPublishListing = async function (withdraw = false) {
+    let agent = _agentManageId && _getAgentManager().peek(_agentManageId); if (!agent) return;
+    const btn = document.getElementById(withdraw ? 'agentMgUnpublish' : 'agentMgPublish');
+    let fields = null;
+    if (!withdraw) {
+        const description = document.getElementById('agentMgListDesc')?.value.trim() || '';
+        const tags = (document.getElementById('agentMgListTags')?.value || '').split(',');
+        if (!description) { showToast('Describe what the agent does first', 'error'); return; }
+        const hosted = document.querySelector('input[name=agentMgListKind]:checked')?.value === 'hosted';
+        if (hosted) {
+            const price = (document.getElementById('agentMgPrice')?.value || '0').trim();
+            const free = parseInt(document.getElementById('agentMgFree')?.value || '0', 10) || 0;
+            const payTo = (document.getElementById('agentMgPayTo')?.value || '').trim();
+            if (!/^\d+(\.\d{1,9})?$/.test(price)) { showToast('Price must be a number of XNT, e.g. 0.01', 'error'); return; }
+            if (payTo && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(payTo)) { showToast('That payout address is not a valid X1 address', 'error'); return; }
+            const paid = Number(price) > 0;
+            if (!confirm(`List "${agent.config.name}" for people to chat with?\n\n${paid ? `${price} XNT per message` : 'Free'}${free ? `, ${free} free message${free === 1 ? '' : 's'} per person per day` : ''}. Strangers will be able to message it, and every answer runs on YOUR model and key.`)) return;
+            await _getAgentManager().update(agent.contactId, { billing: { pricePerMessageXnt: price, freeMessagesPerDay: free, ...(payTo ? { payTo } : {}) } });
+            agent = _getAgentManager().get(agent.contactId) || _getAgentManager().peek(agent.contactId);
+            let relay = '';
+            try { relay = new URL(API_BASE || location.origin, location.origin).host; } catch (_) {}
+            fields = await agent.hostedFields({ description, tags, relay });
+        } else {
+            fields = agent.templateFields({ description, tags });
+            const nKb = fields.template.knowledge.length, nDir = fields.template.directives.length;
+            if (!confirm(`Publish "${fields.name}" as a free public template?\n\nAnyone will be able to read and copy its personality, ${nDir} directive(s) and ${nKb} knowledge entr${nKb === 1 ? 'y' : 'ies'}. Its memory, keys, wallet and conversations are NOT included.`)) return;
+            if (agent.config.billing) await _getAgentManager().update(agent.contactId, { billing: null });
+        }
+    }
+    if (btn) { btn.disabled = true; btn.textContent = withdraw ? 'Withdrawing…' : 'Publishing…'; }
+    try {
+        const r = await agent.publishListing(fields);
+        // Withdrawn = closed to strangers again (back to owner-only DMs unless set otherwise).
+        if (withdraw && agent.config.billing) await _getAgentManager().update(agent.contactId, { billing: null });
+        showToast(withdraw ? 'Listing withdrawn' : `Listed in the marketplace (version ${r.seq})`, 'success');
+    } catch (e) {
+        if (e.fundAddress) {
+            showToastHtml(`Publishing needs a one-time ~0.004 XNT for on-chain rent. Send it to this agent's fee address (not your own wallet):<br><code style="user-select:all;word-break:break-all;">${escapeHtml(e.fundAddress)}</code>`, 'info', 30000);
+        } else showToast('Could not publish: ' + e.message, 'error', 8000);
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = withdraw ? 'Withdraw listing' : 'List in the marketplace'; }
+    }
+};
+
+window.payAgentInvoice = async function (btn) {
+    let inv;
+    try { inv = JSON.parse(btn.dataset.invoice); } catch { return; }
+    const agentId = state.activeChat;
+    if (!agentId || isGroupKey(agentId)) { showToast('Invoices can only be paid in a direct chat with the agent', 'error'); return; }
+    if (!state.wallet) { showToast('Connect a wallet first', 'error'); return; }
+    if (Date.now() > Number(inv.expiresAt)) { showToast('This invoice expired — send /buy again', 'error'); return; }
+    btn.disabled = true; btn.textContent = 'Checking…';
+    try {
+        // The invoice is written by the agent. Only pay the wallet its signed, on-chain
+        // listing names, and never more than its listed price allows.
+        const v = await verifyMarketListing(API_BASE, agentId);
+        if (!v.ok) throw new Error(`this agent's listing could not be verified (${v.reason})`);
+        if (v.doc.kind !== 'hosted' || v.doc.payTo !== inv.payTo) throw new Error('the invoice pays a wallet the listing does not name');
+        const per = xntToLamportsExact(v.doc.price.perMessageXnt);   // exact, never via a float
+        if (!Number.isSafeInteger(inv.messages) || inv.messages < 1) throw new Error('the invoice is malformed');
+        const max = per * BigInt(inv.messages) + 1_000_000n;
+        const lamports = BigInt(inv.lamports);
+        if (lamports <= 0n || lamports > max) throw new Error('the invoice amount is higher than the listed price');
+        if (lamports > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('amount too large');
+        const amountXnt = Number(lamports) / 1e9;
+        if (!confirm(`Pay ${amountXnt} XNT to ${v.doc.name} for ${inv.messages} messages?\n\nTo: ${inv.payTo}\nThis is a public transfer from your wallet.`)) { btn.disabled = false; btn.textContent = `Pay ${amountXnt} XNT`; return; }
+        const { Connection, PublicKey, SystemProgram, Transaction } = await getWeb3();
+        const connection = new Connection(X1_MAINNET_RPC, 'confirmed');
+        const fromPubkey = new PublicKey(state.wallet);
+        const tx = new Transaction().add(SystemProgram.transfer({ fromPubkey, toPubkey: new PublicKey(inv.payTo), lamports: Number(lamports) }));
+        const { blockhash } = await connection.getLatestBlockhash('confirmed');
+        tx.recentBlockhash = blockhash; tx.feePayer = fromPubkey;
+        btn.textContent = 'Approve in wallet…';
+        let sig;
+        if (state.walletProvider) ({ signature: sig } = await state.walletProvider.signAndSendTransaction(tx, { preflightCommitment: 'confirmed' }));
+        else { tx.sign(state.walletKeypair); sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' }); }
+        btn.textContent = 'Confirming…';
+        await confirmWithPolling(connection, sig);
+        _markInvoicePaid(inv.id);
+        const input = document.getElementById('messageInput');
+        input.value = `/paid ${sig}`;   // the signature lets the agent find it even among many transfers
+        await sendMessage();
+        btn.textContent = 'Paid ✓';
+        showToast('Paid. The agent will credit your messages.', 'success');
+    } catch (e) {
+        btn.disabled = false; btn.textContent = 'Pay';
+        showToast('Payment not sent: ' + (e.message || e), 'error', 8000);
     }
 };

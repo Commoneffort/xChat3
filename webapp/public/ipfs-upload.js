@@ -320,7 +320,10 @@ export async function fetchAndDecrypt(attachment, ourPrivateKey, theirPublicKey,
  * Trigger a browser download of decrypted file bytes.
  */
 export function downloadFile(bytes, name, mime) {
-    const blob = new Blob([bytes], { type: mime });
+    // Always inert: the type comes from the sender, and a same-origin blob: URL that a browser
+    // decides to render (rather than save) would run as this app. See xchatDownloadIpfsFile.
+    void mime;
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href     = url;

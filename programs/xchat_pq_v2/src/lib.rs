@@ -53,6 +53,11 @@ pub const PQ_SCHEME_ML_DSA_65:    u8 = 1;
 pub const SIGN_BIND_PREFIX: &[u8] = b"xchat-sign-bind-v1:";
 pub const PQ_ANCHOR_PREFIX: &[u8] = b"xchat-pq-anchor-v2:";
 pub const ARCHIVE_PREFIX:   &[u8] = b"xchat-archive-v2:";
+pub const LISTING_PREFIX:   &[u8] = b"xchat-listing-v1:";
+/// Longest IPFS CID accepted for a marketplace listing (CIDv1 base32 is 59 chars).
+pub const LISTING_CID_MAX: usize = 64;
+// discriminator(8) + contact_id(32) + seq(8) + listing_hash(32) + cid_len(1) + cid(64) + updated_at(8) + bump(1)
+pub const XCHAT_LISTING_SIZE: usize = 8 + 32 + 8 + 32 + 1 + LISTING_CID_MAX + 8 + 1; // 154
 
 /// Header of an Ed25519 precompile instruction: num_signatures(1) + padding(1) + a
 /// 14-byte offsets struct.
@@ -340,6 +345,64 @@ pub mod xchat_pq_v2 {
         Ok(())
     }
 
+    /// Publish, update or withdraw this identity's public agent-marketplace listing.
+    ///
+    /// The account holds only a pointer: the SHA-256 of the listing document and the IPFS
+    /// CID it lives at. Readers fetch the document, hash it, and accept it only on an exact
+    /// match, so neither IPFS nor any relay that caches the document can alter a listing.
+    ///
+    /// AUTHORITY. Only the key bound to `contact_id` by `anchor_sign_key` can write, proven
+    /// by an Ed25519 precompile signature over
+    /// `"xchat-listing-v1:" ‖ contact_id ‖ seq(le8) ‖ listing_hash ‖ cid`.
+    /// The fee payer is the usual disposable key and has no authority.
+    ///
+    /// REPLAY. `seq` must strictly increase and is inside the signed message, so an old
+    /// signature can never roll a listing back to stale terms (an older, lower price, say).
+    ///
+    /// WITHDRAWAL is a write with an empty `cid` and a zero hash. The account is never
+    /// closed on purpose: closing would reset `seq`, letting anyone who saw an earlier
+    /// signed listing replay it and resurrect a listing its owner withdrew. The rent this
+    /// keeps (about 0.002 XNT) is the price of that guarantee.
+    pub fn publish_listing(
+        ctx:          Context<PublishListing>,
+        contact_id:   [u8; 32],
+        seq:          u64,
+        listing_hash: [u8; 32],
+        cid:          Vec<u8>,
+    ) -> Result<()> {
+        require!(cid.len() <= LISTING_CID_MAX, XChatError::CidTooLong);
+        // A withdrawal must be a clean one: no CID and no hash, so readers never see a
+        // half-withdrawn listing that still points at a document.
+        require!(!cid.is_empty() || listing_hash == [0u8; 32], XChatError::CidTooLong);
+
+        let bound = &ctx.accounts.xchat_sign_key;
+        require!(bound.contact_id == contact_id, XChatError::SignKeyMismatch);
+        require!(bound.anchored_at != 0, XChatError::SignKeyNotAnchored);
+
+        let l = &mut ctx.accounts.xchat_listing;
+        require!(l.updated_at == 0 || seq > l.seq, XChatError::SeqNotIncreasing);
+
+        let mut msg = Vec::with_capacity(17 + 32 + 8 + 32 + cid.len());
+        msg.extend_from_slice(LISTING_PREFIX);
+        msg.extend_from_slice(&contact_id);
+        msg.extend_from_slice(&seq.to_le_bytes());
+        msg.extend_from_slice(&listing_hash);
+        msg.extend_from_slice(&cid);
+        require_ed25519_proof(&ctx.accounts.instructions_sysvar, &bound.sign_pub, &msg)?;
+
+        let mut buf = [0u8; LISTING_CID_MAX];
+        buf[..cid.len()].copy_from_slice(&cid);
+        l.contact_id   = contact_id;
+        l.seq          = seq;
+        l.listing_hash = listing_hash;
+        l.cid_len      = cid.len() as u8;
+        l.cid          = buf;
+        l.updated_at   = Clock::get()?.unix_timestamp;
+        l.bump         = ctx.bumps.xchat_listing;
+        emit!(XChatListingPublished { contact_id, seq, withdrawn: cid.is_empty(), timestamp: l.updated_at });
+        Ok(())
+    }
+
     /// Store an archive CID, PROVEN to come from whoever owns the archive.
     /// The authenticated replacement for `store_message_cid`, used by humans for
     /// conversation archives and by agents for their encrypted memory alike.
@@ -533,6 +596,37 @@ pub struct AnchorPqSigningV2<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(contact_id: [u8; 32])]
+pub struct PublishListing<'info> {
+    #[account(mut)]
+    pub wallet: Signer<'info>,
+
+    /// The key that owns this contactId. Required: an identity that never bound a key
+    /// cannot list, because there would be nothing to check the proof against.
+    #[account(
+        seeds = [b"xchat-sign-v1", contact_id.as_ref()],
+        bump = xchat_sign_key.bump
+    )]
+    pub xchat_sign_key: Account<'info, XChatSignKey>,
+
+    #[account(
+        init_if_needed,
+        payer = wallet,
+        space = XCHAT_LISTING_SIZE,
+        seeds = [b"xchat-listing-v1", contact_id.as_ref()],
+        bump
+    )]
+    pub xchat_listing: Account<'info, XChatListing>,
+
+    /// CHECK: address-constrained to the instructions sysvar; read only via
+    /// load_instruction_at_checked, never deserialized as program data.
+    #[account(address = INSTRUCTIONS_SYSVAR_ID)]
+    pub instructions_sysvar: UncheckedAccount<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 #[instruction(auth_pub: [u8; 32], contact_id: [u8; 32])]
 pub struct StoreMessageCidV2<'info> {
     /// Fee payer only — the disposable, faucet-funded key. Authority comes from the
@@ -631,6 +725,27 @@ pub struct XChatSignKey {
     pub bump:        u8,
 }
 
+/// Public agent-marketplace listing pointer. See `publish_listing`.
+#[account]
+pub struct XChatListing {
+    pub contact_id:   [u8; 32],
+    pub seq:          u64,
+    /// SHA-256 of the listing document; all zero when withdrawn.
+    pub listing_hash: [u8; 32],
+    pub cid_len:      u8,
+    pub cid:          [u8; LISTING_CID_MAX],
+    pub updated_at:   i64,
+    pub bump:         u8,
+}
+
+#[event]
+pub struct XChatListingPublished {
+    pub contact_id: [u8; 32],
+    pub seq:        u64,
+    pub withdrawn:  bool,
+    pub timestamp:  i64,
+}
+
 #[event]
 pub struct XChatSignKeyAnchored {
     pub contact_id: [u8; 32],
@@ -667,4 +782,6 @@ pub enum XChatError {
     SignKeyMismatch,
     #[msg("No signing key is bound to this contactId — call anchor_sign_key first")]
     SignKeyNotAnchored,
+    #[msg("Listing CID too long, or a withdrawal that still carries a hash")]
+    CidTooLong,
 }

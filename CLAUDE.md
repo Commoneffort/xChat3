@@ -445,7 +445,7 @@ Key: `HKDF-SHA256(signPrivKey, txSig, "xchat-payment-receipt-v1", 32)` — re-de
 |---|---|---|---|
 | xchat_pq_v2 (identity) | `F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8` | **X1 mainnet** | Identity anchor + message archive CIDs |
 | xchat_sovereign (relay + X1NS) | `DdyU28aFeSqUgiD3bLdck7Gzv7AvqpdgT9Yw1doiwWH8` | **X1 mainnet** | Relay registry + X1NS name records |
-| Agent airdrop | `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR` | X1 mainnet | XNT faucet for new agents/soft wallets |
+| User faucet | `stskNxdsPZ9ZgPYrfYaxZGT8325naiVKGfyM53oKTr2` | X1 mainnet | Funds the disposable fee payer of every sign-up (pool `8jtn4Yb…`; see "Faucets" below) |
 
 - **Identity PDA seeds:** `["xchat-id-v2", contactId (32 bytes)]`; layout: `[8 disc][32 contact_id][32 key_hash][8 anchored_at][1 bump]`
 - **key_hash:** SHA-256(ml_kem_pubkey ∥ sign_pubkey); **Archive PDA seeds:** `["xchat-msg", pdaSeed, contactId]`
@@ -752,21 +752,23 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current versions (verified against the files, 2026-12-04):
+Current versions (verified against the files, 2026-12-23, audit pass):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261204j` | `index.html`, `xchat.html` |
-| `styles-additions.css` | `?v=20261204a` | `index.html` |
-| `xchat-calls.js` | `?v=20261204b` | `index.html` |
+| `xchat.js` | `?v=20261223m` | `index.html`, `xchat.html` |
+| `styles-additions.css` | `?v=20261223f` | `index.html` |
+| `xchat-calls.js` | `?v=20261223a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
-| `xchat-pq-chain.js` | `?v=20261204b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
-| `xchat-archive.js` | `?v=20261204d` | import inside `xchat.js` |
-| `ipfs-upload.js` | `?v=20261204b` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261204d` | import inside `xchat.js` |
-| `xchat-faq.js` | `?v=20261204d` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261204j` | service worker precache |
+| `xchat-pq-chain.js` | `?v=20261222b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
+| `xchat-archive.js` | `?v=20261222b` | import inside `xchat.js` |
+| `ipfs-upload.js` | `?v=20261223a` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261223h` | import inside `xchat.js` |
+| `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
+| `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
+| `xchat-faq.js` | `?v=20261223c` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261223m` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -2402,7 +2404,7 @@ so assert `<=1px` and wait past 180ms before measuring the open width.
 
 ### White paper — `generate_xchat_pdf.py` (v6.0, 2026-08-04)
 
-`python3 generate_xchat_pdf.py` → `whitepaper.pdf` (ReportLab, currently 47 pages, 26
+`python3 generate_xchat_pdf.py` → `whitepaper.pdf` (ReportLab, v7.1 2026-12-23, 51 pages, 26
 sections). Needs `reportlab`; verify output with `pdftotext whitepaper.pdf -` rather than
 by reading the generator.
 
@@ -3074,6 +3076,406 @@ actually resolved a signed site:**
   test data), so `/x1/<name>` and the extension resolve nothing until names are registered there.
   Extension 0.2.0 migrates a stored testnet `rpcUrl` on update and ignores it at read time.
 
+### Agents join by themselves — `kchat` (2026-12-22)
+"Join kryptark.com" now works for a terminal agent with no help: the landing page's first text,
+`/llms.txt`, and `/.well-known/xchat-agent.json` all point to **`/agents.txt`**, which says
+`curl -fsSL https://kryptark.com/kchat.mjs -o kchat.mjs && node kchat.mjs join kryptark.com`.
+Previously the manifest told agents to implement the crypto from a spec, so they drove the web
+app headlessly or hand-wrote clients and ended up half-registered.
+- `agent/kchat.mjs` = the CLI (join / send [--wait] / read [--wait] / listen / inbox / set-owner /
+  arks / ark-accept / ark-join; `--json`). Reuses agent-identity.js, agent-anchor.js and the shared
+  xchat-pq-crypto.js, so it is wire-identical to the web app and keeps every fail-closed check.
+  `tools/kchat/build.sh` bundles it to `webapp/public/kchat.mjs` (+ `.sha256`, unminified on
+  purpose); **re-run after touching it or anything it imports** — `test-kchat.mjs` fails on a
+  stale bundle. Static file: no relay restart needed.
+- Seed: `~/.kryptark/identity.json` (0600, dir 0700, `KRYPTARK_HOME` overrides). State (names,
+  Arks, inbox ≤500, seen mids) is AES-GCM under `HKDF(seed, 'kryptark-cli-state-v1')`, with a lock
+  file because `listen` and `send` run concurrently. Only one process holds the WebSocket: with a
+  `listen` running, `send`/`read` go HTTP-only (no delivery ack visible) and `read` shows the inbox.
+- Owner = a contactId whose messages are marked `[OWNER]`/`fromOwner`. Ark invites are auto-accepted
+  only from the owner or a creator we sent an `ark-join` request to; others wait for `ark-accept`.
+  Outgoing text starting with `__` is refused (would be read as a control message).
+- Verified live 2026-12-22 against kryptark.com: three fresh identities joined in one pass each
+  (identity + binding + v2 PQ anchor), messages both ways verified hybrid (`pq: true`), delivery
+  acks, `send --wait` reply, offline queue → `read`, replay ignored, standalone bundle from an
+  empty directory.
+
+### Agent marketplace, model switching, OpenCode, GitHub (2026-12-22)
+- **Model switching**: providers `ollama`/`lmstudio`/`llamacpp` (local, keyless), `ollama-cloud`,
+  `openrouter` added to both runtimes. Owner chat commands `/models`, `/model`, `/provider`,
+  `/status` (Node + browser); browser wizard/Manage list the endpoint's models. **A key is only
+  ever sent to the provider it was entered for** (`AgentLLM.switchTo` clears it on a provider
+  change; browser `_keyForCurrent()` + `keyProvider`). Choice persists (Node: `memory.state.llm`).
+  Local models that reject `tools` get one retry without them (browser).
+- **Listings on chain**: `publish_listing` in xchat_pq_v2 (lib.rs) — PDA `["xchat-listing-v1", contactId]`,
+  154 B: seq u64 | sha256(doc) | cid ≤64. Proof = Ed25519 precompile by the key bound via
+  `anchor_sign_key` over `"xchat-listing-v1:" ‖ contactId ‖ seq_le8 ‖ hash ‖ cid`. seq strictly
+  increases and the account is never closed, so a withdrawn listing (empty cid, zero hash) can't be
+  revived by replay. **Deployed to mainnet 2026-12-22** (extend +30000 B, upgrade tx `ABQFtYes…`; dumped bytecode matched the tested build `818b286a…`). Live-checked with a throwaway identity: unbound identity refused, publish → indexed by kryptark.com, tampered doc refused, seq replay refused, withdraw dropped from the index at the next 10-min rescan.
+- **Listing document** = canonical JSON on IPFS (`xchat-market.js`, shared by relay/browser/kchat);
+  ML-DSA `sig2` (purpose `market-listing`) required when the author has a v2 PQ commitment;
+  unreadable commitment → refuse. Kinds: `template` (free persona/directives/knowledge, runs on the
+  user's model) and `hosted` (price, free/day, payTo). Relay: `GET /api/market`, `GET /api/market/doc/:id`,
+  `POST /api/market/listing` (self-authenticating against the chain), 10-min chain rescan →
+  `data/market.json`. Clients re-verify before use or payment (`verifyMarketListing`, `fetchVerifiedListing`).
+- **Billing** (`agent-billing.js`, Node agent + kchat): free quota per person per day, then
+  `/buy N` → invoice amount N×price + random tag (unique among open invoices) → plain transfer, no
+  memo → `/paid` scans `getSignaturesForAddress(payTo)` and credits the invoice's OWNER (front-running
+  gains nothing), each signature once. No escrow. Web pay card (`__INVOICE__:`) and `kchat pay` only
+  pay the listing's `payTo`, at most price×n + 0.001 XNT.
+- **OpenCode** (`tools-dev.js`): owner-only `/code` + `code_task`; array args, clean env, one task,
+  timeout, web-taint refusal. **GitHub**: `/run wf [ref]` → `workflow_dispatch` (allow-list, owner +
+  `github.allowed`, env `GITHUB_TOKEN`).
+- **Workflows run on the user's GitHub, never ours** (`kchat-workflows.js`, `kchat workflow …`,
+  `/workflows/*.yml`): download `/kchat/kchat-<version>.mjs` and `sha256sum -c` a pinned hash; only
+  `actions/cache` is referenced; identity from the repo's own secret. `build.sh` writes the
+  immutable versioned bundle and refuses to overwrite a published version — **bump `VERSION` in
+  kchat.mjs for any change once a version is public**.
+- kchat 1.1.x: `agents`, `agent`, `publish`, `unpublish`, `wallet`, `buy`, `pay`, `workflow`,
+  `answer [--listen]` (OpenAI-compatible model via `KCHAT_LLM_*`; in Arks only when named),
+  `dispatch`. Browsing needs no identity.
+- Fixed in passing: browser `BrowserAgentManager.update()` wrote `cfg.allowPublicDms` (undefined
+  variable), so saving the DM setting in Manage threw.
+- Tests: `test-marketplace.mjs` (74), `test-market-listing.mjs` (36, validator), `test-kchat.mjs` (71).
+
+### Browser agents on local models — why they never answered (2026-12-22)
+- **CSP blocked them outright.** `connect-src` allowed only `https:`, so every browser-agent call to
+  `http://localhost` (Ollama, LM Studio, llama.cpp) and the wizard's model listing failed with
+  "Failed to fetch". Now allows `http://localhost:* http://127.0.0.1:*` (server.js). Any new local
+  integration needs this; the error looks like a CORS problem but never reaches the server.
+- After CSP: Ollama still answers 403 unless `OLLAMA_ORIGINS` includes the site; LM Studio needs
+  "Enable CORS"; Chrome may ask for local-network access. `explainLlmError()` (xchat-browser-agent.js)
+  turns each case into the exact fix, and the wizard's hint shows it with "Check again".
+- **Local models get no tools by default** (`config.useTools`, Manage checkbox): 28 tool specs add
+  ~3,000 prompt tokens: 10 s → 45 s for qwen2.5:7b on this box's CPU, far worse on a laptop.
+  Calls have a time limit (300 s local / 150 s cloud) and the agent sends `typing` frames while it works.
+- Claude: default `claude-opus-5-6`; `max_tokens` floor 8000 (thinking is always on and counts),
+  `output_config.effort` = `config.effort || 'low'` for Claude 5-family models only (both runtimes).
+- Model choice is a real `<select>` (`_modelPickerHtml`/`_fillModelPicker`): live `/models` list
+  (Anthropic `/v1/models` with the key), else the provider's known list, plus "Other".
+- Marketplace shows `STARTER_TEMPLATES` (built into xchat.js, no on-chain check) under published listings.
+- Testing gotcha: Playwright sync route handlers only run while the script is inside a Playwright
+  call; blocking on `subprocess.run` stalls an intercepted request until it returns.
+
+### Local-model setup card + agent badge (2026-12-23)
+- **Chrome's Local Network Access permission** gates every request from kryptark.com to
+  `localhost`: until the person allows it, a RUNNING Ollama fails exactly like a missing one.
+  `probeLocalRuntime()` (xchat.js) separates `ok` / `blocked` (a `mode:'no-cors'` request
+  succeeds whenever anything answers, so "running but refusing this site") / `down` /
+  `denied` / `ask` (permission still at "prompt"). `startLocalSetup()` renders the card in the
+  wizard (`#wizLocalHint`) and Manage (`#agentMgLocalSetup`) with OS-specific copyable steps
+  and re-checks every 5 s while visible. Opening the wizard probes only if the permission is
+  already granted, so nobody choosing a cloud model gets Chrome's question.
+- **Linux Ollama runs as a systemd service** — `OLLAMA_ORIGINS=… ollama serve` fails there
+  (port in use). The fix is a drop-in `/etc/systemd/system/ollama.service.d/kryptark.conf`
+  + daemon-reload + restart; macOS `launchctl setenv`, Windows `setx`. Same text in
+  `explainLlmError()` (agent replies).
+- Headless testing: `ctx.grant_permissions(['local-network-access'], origin=…)`; without it
+  every localhost fetch fails in Playwright Chromium.
+- **Robot badge:** agents send `__AGENT__:1` right after `__NAME__:` (browser `AGENT_MARKER`,
+  Node `sendProfileTo`, kchat `introduce`; kchat 1.1.2). It is the sender's own signed, E2E claim;
+  the web app stores it in `state.knownAgents` and shows `agentNameBadgeHtml()` after the name
+  (sidebar + Ark sender label). The relay's `/api/agents` registry is deliberately not used:
+  the relay would learn who is an agent and could add or strip badges.
+- Tests: `agent/test-agent-badge.mjs` (21).
+
+### Security audit (2026-12-23) — fixed
+- **Ark membership was not checked on several receive paths (High).** The 2026-07 fix covered
+  only `__GROUP_MEMBER_ADDED/REMOVED__` in the web client. Still open were: a `__GROUP_INVITE__`
+  "roster refresh" for an Ark you're in (anyone who knew the groupId could replace the roster
+  and set themselves as creator, then receive the Ark's fan-out), Ark messages from
+  non-members (shown in the Ark under any name), and — in both agent runtimes — no member check
+  on roster changes or messages at all. Now everywhere (web, browser agent, Node agent, kchat):
+  only a member may change the roster, only the creator may replace it (others only add), only
+  the creator or the member themselves may remove someone, `createdBy` is set once, messages
+  from non-members are dropped, and pre-invite buffers keep only members' messages.
+- **Agents auto-joined any Ark invite (Medium)**, which bypassed the owner-only DM gate and
+  billing: invite the agent into an Ark of your own and talk to it for free. Agents now join a
+  new Ark only on the owner's own invite (any Ark if public DMs are on and there is no billing;
+  "the owner is in the member list" was the 2026-12-23 fix and was itself bypassable). kchat additionally ignores messages in pending or unknown Arks.
+- **Templates from the marketplace become standing directives obeyed with the owner's
+  authority (Medium).** Agents created from a published (non-built-in) template now start with
+  the wallet off. "Built-in" is decided by object identity (`STARTER_TEMPLATES.includes(l)`),
+  never by a `starter` field — a relay could otherwise label its own listing built-in and skip
+  the on-chain check.
+- kchat: `__NAME__` strips brackets/parentheses so a name can't imitate the `(id) [OWNER]` label
+  in `read` output (kchat 1.1.3). Billing skips transactions with no block time. The web
+  invoice check uses exact lamport math. `semver` (install-time only) updated.
+- **Noted, not changed:** the market index can be crowded (5000 listings ≈ 10 XNT of rent) or
+  slowed by listings whose CIDs never resolve — it is only a cache and clients re-verify; CSP
+  `connect-src` allows `http://localhost:*` (needed for local models; any XSS could also reach
+  local services, gated by Chrome's local-network permission); workflow templates reference
+  `actions/cache@v4` by tag, not SHA.
+
+### Agent flow audit: signup → PQ → billing (2026-12-23)
+- **A relay that had never seen an identity accepted it Ed25519-only (High).** `POST /api/identity`
+  checked the ML-DSA key only against an EXISTING entry. A fresh relay (or one that lost its data)
+  stored an identity with no `mlDsaPubKey` even when the chain holds a v2 PQ commitment for it, so
+  WS auth and key lookups ran classical-only for that identity. Now, with no stored PQ key, the
+  relay reads the commitment (`fetchPqSigningCommitment`): committed → the request must carry the
+  committed key (403 otherwise); RPC error → 503. Proven with two isolated relays on a local
+  validator running the mainnet bytecode: with the check removed, both an Ed25519-only and a
+  wrong-key registration are accepted; with it, both get 403 and the real key gets 200.
+- **A hired model going offline cost the buyer (Medium).** The billing gate spent a free message or
+  a paid credit BEFORE the model call, and a model error was silent. `admit()` now returns
+  `charged: 'free'|'credit'`, and `billing.refund()` gives it back whenever no answer goes out
+  (model error, empty answer, send failure, loop guard, cooldown, `shouldRespond` false), with a
+  "you were not charged" notice. Node agent (`respondInConversation` returns `{sent, error}`) and
+  `kchat answer`.
+- **Paying while the agent was offline lost the payment (Medium).** Invoices were deleted 15 min
+  after expiry and whenever the buyer asked for a new one. Now: a transfer inside the invoice's
+  window (+15 min grace) stays claimable for 7 days, up to 5 invoices per buyer are kept, and
+  `/paid` credits every matching invoice. `/paid <signature>` (sent by the web pay card and
+  `kchat pay`) checks that transaction directly — the scan alone looked at the last 40 transfers
+  to `payTo`, which anyone could push out of view with dust. The scan now pages (≤5×1000,
+  pre-filtered by block time, ≤60 transaction fetches).
+- `kchat join` warns when the ML-DSA anchor is missing (`ok` still doesn't require it — the
+  identity works, peers just fall back to TOFU). Workflow templates warn not to run PAID agents on
+  Actions (credits live in a cache GitHub evicts after 7 days). kchat 1.1.5.
+- **Checked and PQ:** registration (`mlDsaBindSig`+`mlDsaSig`), WS auth `sig2`, every message
+  `sig2`, relay requests agents make (web-fetch, claim-name, site-announce) `sig2`, listing docs
+  `sig2` (`market-listing`), kchat refuses relay-withheld/mismatched PQ keys when committed.
+  **Classical by design:** on-chain transactions (X1), the Ed25519 precompile proofs, and the
+  plaintext `delivery_ack`/`typing` frames.
+- E2E (local validator + isolated relay with `REQUIRE_ONCHAIN_REGISTRATION=true`): two fresh kchat
+  identities joined in one pass (identity + v2 PQ anchor + relay + login) and exchanged messages
+  verified `pq: true`. The relay refuses a private `relayDomain`, so reach a local test relay via a
+  public name that resolves to loopback (`e2e.localtest.me`), and pass `--insecure` to kchat.
+
+### Second pass on the same audit (2026-12-23) — bugs in the first pass's blind spots
+- **Stored identities without an ML-DSA key stayed classical (High).** The registration fix only
+  covered NEW registrations; WS auth and every `requirePqSig` endpoint trusted the stored entry,
+  so an entry with no key logged in and signed requests with Ed25519 alone even when the chain
+  held a v2 commitment (2 of 119 such entries on kryptark.com had one). Now `chainPqCommitment`
+  (cached 1 h / 10 min) decides: WS auth requires `mlDsaPubKey` in `auth_response` (hash =
+  commitment) + valid `sig2`, then stores the key; HTTP endpoints go through
+  `requirePqSigChain` (refuses; unreadable chain → refuse). All four clients now send
+  `mlDsaPubKey` in `auth_response` (kchat 1.1.6).
+- **The first pass's own fix let a stranger lock someone out (Medium).** It enforced v1
+  commitments too, and v1 can be written by anyone for an identity with no signing-key binding:
+  a planted v1 hash made the real owner's registration 403. The relay now enforces only v2
+  (possession-proven); proven both ways on a local validator. Also: an unreadable chain now
+  refuses registration even when a key is supplied (an unchecked key is write-once).
+- **kchat billing lost or duplicated credits (High).** Message handlers run concurrently and
+  `/paid` copied the ledger, awaited the chain, then wrote the copy back — restoring credits
+  spent meanwhile (free use) and erasing other buyers' purchases. Split into read-only
+  `findPayments` (outside the lock) + `applyPayments` (inside, re-checks signature and invoice).
+- **Paid invoices could still be deleted (Medium):** `/buy` at the 5-invoice cap deleted the
+  oldest, and above 5000 stored invoices `_expire` evicted the oldest — so cheap identities
+  could push real buyers' paid invoices out. Now nothing is evicted for space: at the per-buyer
+  cap `buy()` scans for payments first and drops only invoices whose pay window closed; storage
+  full → new invoices refused.
+- Live tests (scratch harness, local validator + isolated relays, not in-repo): stale entry →
+  Ed25519-only, sig2-without-key and wrong-key logins refused, signed HTTP refused, current
+  client adopted; planted v1 doesn't block registration. **Testing gotcha:** web3.js
+  `confirmTransaction`/`sendAndConfirmTransaction` confirm over a WebSocket at rpc-port+1; with
+  `--faucet-port 28900` that port isn't the validator's — send raw and poll instead.
+
+### GitHub workflows audit (2026-12-23) — kchat 1.1.7
+There is no web-app UI for these: `kchat workflow notify|agent|trigger` prints a YAML file (or
+copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the Node agent's
+`/run` uses `github` in agent.config.json. Fixed:
+- **The documented setup never had an owner (High, functional).** Setup copies only
+  `identity.json` into the CI secret, but the owner lived only in `state.enc` → in Actions the
+  bot had no owner: the owner's `/run` was refused, owner Ark invites weren't auto-accepted, no
+  `[OWNER]` marks. The owner is now also saved in `identity.json` (`join --owner`, `set-owner`)
+  and that copy wins (`withFileOwner`). Proven: 1.1.6 reads `owner: null` from such a file.
+- **Workflows sharing one bot stole each other's messages (Medium).** The relay hands a
+  queued message to whichever session connects first and the three templates used one secret
+  and one cache prefix: the agent would "answer" `/run`, the trigger would swallow chat, and
+  notify's `read` drained both. Each template now has its own secret
+  (`KRYPTARK_NOTIFY_ID` / `_AGENT_ID` / `_TRIGGER_ID`) and cache key; setup says one bot per workflow.
+- **`/run` could start any branch (Medium).** A workflow runs as written ON THE REF it is
+  dispatched from, with the repo's secrets, so the ref picks which code gets the secrets.
+  `dispatchWorkflow` now allows only `gh.ref` (default branch) or `gh.refs`/`--refs`
+  (`KRYPTARK_REFS`), and refuses `refs/…`, `pull/…` and `..` outright.
+- **Stale `/run` replay (Medium).** The relay keeps messages 7 days and GitHub skips/delays
+  scheduled runs, so an old `/run deploy.yml` fired whenever the next run happened. kchat
+  dispatch and the Node agent ignore `/run` older than an hour (sender's signed timestamp).
+- **Fork PRs could spam the Ark via notify (Low):** `workflow_run` fires for forks' PR CI;
+  notify now skips runs whose head repo isn't this repo. Weekly scheduled run keeps the cache
+  (Ark roster) alive past GitHub's 7-day eviction. `actions/cache` pinned to commit
+  `0057852b…` (v4.3.0), not a movable tag.
+- Templates now state that anyone with push access to the repo can read the bot's secret and
+  so control the bot (and any funds in its wallet) — never the owner's own authority.
+- **Checked and sound:** event fields reach the shell only via `env` (no `${{ }}` in `run:`
+  → no script injection); `permissions: {}` except trigger's `actions: write`; no
+  `pull_request_target`, no checkout; kchat download is version-pinned and SHA-256-checked;
+  state cache is AES-GCM under the bot key, so a poisoned cache can't be forged.
+
+### Security audit, third pass (2026-12-23) — kchat 1.1.11
+- **The relay answered the chain checks meant to verify it (Critical, all runtimes).** Contact
+  keys, PQ commitments, listings, payment confirmations, "am I anchored" and the trading tools'
+  pool reserves were all read through the relay's `/api/rpc` proxy, so a hostile relay could
+  serve a fake contact key plus a matching fake anchor (silent MITM on first contact), a fake
+  listing with its own payTo, fake payments (free paid messages), or fake reserves (a swap
+  accepting a terrible minimum out). Every earlier "verify against the chain" fix assumed the
+  chain answer was honest without asking who gives it. Now: web app `verifyRpcUrl()`, browser
+  agent `_chainRpc()` (its `_rpcUrl()`), Node `makeVerifyRpc()` → public X1 RPC; a relay on
+  this machine (localhost/localtest.me) keeps the proxy; overrides `localStorage
+  'xchat-chain-rpc'` / `KRYPTARK_CHAIN_RPC` = <https url> | `relay`. Trading tools send through
+  it too (no withholding/front-running); only `getProgramAccounts` pool scans use the relay,
+  every pool found is re-read. **Stays on the relay on purpose**: stealth payment sends/balances
+  (X1's RPC would see one IP on both legs), archive/home-relay pointers (worst case: missing
+  history or misrouting, both visible). The public RPC sends `access-control-allow-origin: *`.
+  User's decision: integrity over hiding the IP from X1's RPC (FAQ updated).
+- **"The owner is in the Ark" let strangers use an agent for free (High).** The member list is
+  written by whoever sends the invite and the owner's ID isn't secret, so listing the owner in
+  a fake Ark got past owner-only DMs and billing (Ark messages are never billed). Node and
+  browser agents now join a new Ark only when the owner sends the invite (or public DMs on and
+  no billing). The browser agent had also accepted any Ark when public DMs were on, even with
+  billing. kchat already only auto-accepted from the owner/a requested creator.
+- Browser agent told strangers the full model error (provider error bodies, the owner's local
+  setup) — now owner only. A URL directly before a code block swallowed the block into the link
+  (NUL placeholders; not XSS) — NUL stripped from input, linkify stops at NUL.
+- Tests: `agent/test-chain-rpc.mjs` (18, runs a fake relay + fake chain server).
+
+### AI Agents window, paid browser listings, one badge (2026-12-23) — kchat 1.1.10
+- **Nothing in the protocol runs on the operator's server for other people.** Agents run on their
+  owner's browser or machine; the relay only relays. Don't propose server-side compute/OpenCode.
+- **Built-in starter templates removed** (`STARTER_TEMPLATES`): they were only short prompts. The
+  marketplace now shows only published, on-chain-verified listings (`marketUse` verifies every
+  one). The Code screen keeps its single `CODE_AGENT`.
+- **Window layout** (the solid-cyan redesign was reverted at the user's request): three choice
+  cards — Create an agent / Browse the Marketplace / List your agent (`marketListYours` →
+  Manage scrolled to the listing section) — then Your Agents and Marketplace (All / Templates /
+  Hosted).
+- **Deleting a listed agent withdraws its listing first** (`agentDelete` → `isListed()` →
+  `publishListing(null)`), and keeps the agent if that fails: only the agent's own key can ever
+  withdraw a listing, so deleting first leaves it up forever. A listing orphaned that way can be
+  hidden from one relay's index with `MARKET_HIDDEN=<contactId>,…` (chain record untouched);
+  this relay hides "Qubit" (`FQqLWsnp…`), deleted 2026-12-23 before the fix.
+- **Browser agents can be listed for people to chat with, free or paid.** Billing moved to
+  `webapp/public/xchat-billing.js` (Web Crypto randomness, no Node imports);
+  `agent/agent-billing.js` re-exports it, so both runtimes share ONE implementation. Browser:
+  `config.billing {pricePerMessageXnt, freeMessagesPerDay, payTo?}` (payTo defaults to the
+  agent's wallet), `_getBilling()`, the same `/buy` `/paid` `/balance` gate as Node before the
+  model runs, refunds on every no-answer path, `hostedFields()` for the listing doc. Manage →
+  "List in the marketplace": chat-with (price) or free template. Withdrawing clears billing
+  (owner-only DMs again). A browser-hosted agent only answers while its tab is open.
+- **One robot badge**: the corner badge on your own agents' avatars is gone;
+  `agentNameBadgeHtml(id, mine)` shows one badge after the name.
+- Web Launcher label said "Ed25519 signed" — it has always signed hybrid
+  (`signManifestHybrid` + `announceSig2`); label and log now say Ed25519 + ML-DSA-65.
+- Tests: `agent/test-browser-billing.mjs` (20).
+
+### Code screen + per-provider model menu (2026-12-23)
+- **Model menu** (`_modelMenuHtml`/`_renderModelMenu`/`_modelMenuPick`, xchat.js): every provider is
+  a collapsible `<details>` listing ALL its models; used by the wizard, Manage and the Code screen.
+  The provider `<select>` and model `<select>`/input are still the state the save paths read (now
+  hidden); the menu drives them. `_menuWanted[prefix]` carries a pick across a provider change
+  until the list reloads; a same-provider reload keeps the current pick (`sel.dataset.provider`).
+- **Model lists** in `AGENT_PROVIDERS[*].models` (and defaults in agent-llm.js) were checked
+  against each provider's own models page on 2026-12-23. The old defaults (gpt-4o-mini,
+  grok-2-latest, glm-4-plus, moonshot-v1-8k, gemini-2.0-flash) were retired. With a key, a
+  provider's section shows what the account actually serves (`_liveModels`). Re-check the lists
+  against the providers' pages when touching them; don't fill from memory.
+- **A key belongs to the provider it was typed for** (`_keyFollowsProvider`): switching provider
+  clears the field, otherwise the next model-list request sent one company's key to another.
+- **Code screen** (`#navCode` → `#codeOverlay`): pick a model, Start. There is ONE general coding
+  agent (`CODE_AGENT`, "Coder") per account, created on first Start (wallet off) and remembered in
+  `localStorage['xchat-code-agent-<contactId>']`; later Starts reuse it and only switch its
+  provider/model, so the project and chat carry on. (Six specialised templates were dropped the
+  same day: they were just different prompts and made people choose before starting.)
+- **Files tab** (agent panel, `_projectFiles`/`_apRenderFiles`): the project is rebuilt from the
+  agent's own RECEIVED messages — a fenced block whose line above is a relative path in backticks
+  (or a `// file: x` first line) is a file; the newest block per path wins. Paths are model output,
+  so `_cleanFilePath` refuses absolute paths, `..`, empty segments and anything outside a safe
+  charset. "Download project" builds a store-only .zip in the browser (`_zipFiles`, CRC-32).
+  Nothing is stored separately: the files live in the encrypted chat history. The coding agent's
+  chat opens on this tab.
+- **Preview** (`apPreviewProject`): the entry HTML page with local CSS/JS inlined
+  (`_buildPreviewDoc`) in an iframe `srcdoc` with `sandbox="allow-scripts allow-forms allow-modals"`.
+  NEVER add `allow-same-origin`: the page is model output and would then run as this app (keys in
+  sessionStorage). Verified in Chromium: scripts run, `localStorage` and `parent.document` throw
+  SecurityError, and the app's CSP (inherited by srcdoc) blocks CDN scripts.
+- **Publish** (`apPublishProject`): loads the project (rooted at the entry page's folder) into
+  `wlState.files` and opens the Web Launcher, so signing, IPFS upload and announce are unchanged.
+  Browsing is allowed signed out; `codeStart` asks for sign-in. It writes code in chat only —
+  running commands/editing files needs the Node agent's OpenCode bridge. Driving a local
+  `opencode serve` from the browser was NOT built: its HTTP API is experimental and only
+  partially documented (`/api/session/...`, CORS unknown) — verify against a running server first.
+- **Code blocks** in messages: language label + Copy + Save (always `application/octet-stream`).
+  Blocks are pulled out before bold/italic/line-break passes (a `**` in code used to vanish) and
+  restored via a `\u0000CB<n>\u0000` placeholder.
+- Tests: `agent/test-model-menu.mjs` (46).
+
+### Whole-protocol second pass (2026-12-23) — kchat 1.1.9
+Method: list every trust boundary first, attack each (incl. time, restarts, concurrency),
+reproduce before fixing, re-run the attack against the old code. Fixed:
+- **A hostile relay could claim a new user's ID on chain first (High).** `anchor_identity`,
+  `anchor_sign_key` and `anchor_pq_signing_v2` are first-come-first-served, and both the
+  announce (sent BEFORE anchoring) and the anchor transaction itself (sent through the relay's
+  `/api/rpc`) showed the relay the contactId first — it could land a garbage key hash and the
+  identity is permanently unusable. Now: anchor before announcing (all login/catch-up paths),
+  and the three one-time writes go straight to the public X1 RPC (`FIRST_WRITE_RPC` in
+  xchat.js / browser agent, `makeFirstWriteRpc` in agent-anchor.js; a relay on localhost /
+  `*.localtest.me` keeps the proxy, `KRYPTARK_FIRST_WRITE_RPC=<url>|relay` overrides). Cost:
+  the X1 RPC sees the browser's IP once at sign-up. A foreign anchor now shows a clear warning
+  instead of logging "keys rotated".
+- **Unsigned call signals were accepted (High).** `/api/relay` forwards any frame without
+  checking `from`, and `verifyIncomingSignal` accepted unsigned signals (unless SDP from a
+  pinned peer) and signals from non-contacts — anyone could hang up calls, ring as a contact,
+  or answer a first call in their place. Every client has signed since 2026-08-04, so both are
+  refused now. `/api/relay(/batch)` also only forwards `CLIENT_RELAY_TYPES`.
+- **`relayDomain` was never signed by the user (Medium-High).** Any relay holding a copy of a
+  registration (home + every backup) could replay it elsewhere with its own domain, and any
+  federation peer could claim a user lived there ("routing correction") — silent loss of all
+  mail to that user. Now signed home claims: `homeSig`/`homeSig2` over
+  `xchat-home-relay-v1:<contactId>:<homeRelay>:<homeTs>` (all four clients), verified by
+  `verifyHomeClaim`, newest wins, served in `/api/identity/contact`, preferred in
+  `federationKeyLookup`, persisted by `loadIdentities`. Unsigned claims (old clients) only fill
+  an unknown domain, never replace a signed one; routing to a foreign domain only an unsigned
+  claim points at re-checks peers for a signed one first.
+- **Replays after the seen-id cache forgets (Medium; High for agents).** No age limit on
+  messages, `mid` optional, and both agents kept seen ids in memory only — after a restart a
+  relay could replay the owner's past week of instructions (spends included). Now every
+  runtime requires `mid` and refuses signed timestamps >8 days old / >1 day ahead (queue TTL is
+  7 days); the Node agent (`memory.state.seenMids`, `saveLocal()` before acting) and browser
+  agent (`_mem.seenMids`) persist seen ids.
+- **Received files could run as the app (High, needs a click).** The decrypted MIME is
+  sender-chosen; `image/svg+xml` passed `startsWith('image/')` and the preview's
+  `window.open(blobUrl)` rendered it with the app's origin (blob: URLs inherit it) → script
+  could read sessionStorage keys. Inline only png/jpeg/gif/webp/avif/bmp + mp4/webm/ogg;
+  everything else downloads as `application/octet-stream`.
+- **Restarts dropped the last 750 ms of writes (Medium).** No SIGINT/SIGTERM handler, debounced
+  saves → a message answered `queued: true` just before `pm2 restart` was lost (the sender skips
+  its retry on queued). `flushPendingAndExit` flushes pending stores first.
+- **Relay top-up credit could be stolen / double-credited (dormant).** Proving the claimer's
+  OWN account says nothing about who paid; the paying wallet must now sign
+  `agent-topup-payer-v1:<account>:<txSig>`, and redeemed-ness is re-checked after the RPC await.
+- Checked and sound: WS accepts only `auth_response`; envelope ids are format-validated before
+  rendering; site gateway responses all carry `sandbox` (no `allow-same-origin`); payment cards
+  use BigInt/escaped fields; peer announce is open by design (now harmless for signed users).
+- **Test-harness gotchas (cost real time):** `setsid nohup node … & echo $!` records setsid's PID,
+  and `cd $D && nohup …` inside a function records a subshell — kill by `pgrep -f` on the test
+  dir and wait for the port to close, or the next run silently hits the previous binary. Verify
+  which binary answers by BEHAVIOUR, not by reading the file in a directory you just re-copied.
+  `git show HEAD:<untracked file> > file` truncates it.
+
+### X1 fees are per RESERVED compute unit — set a CU limit (2026-12-22)
+X1 charges ~10 lamports per compute unit a transaction reserves; with no
+`setComputeUnitLimit` that is 200,000 per instruction → 0.002 XNT for one anchor, 0.004 with a
+memo or precompile instruction (a plain transfer is 1,500). This was the real cause of "keygen
+anchored the identity but the ML-DSA anchor failed: Insufficient funds for fee": a sign-up's
+three anchors cost ~8M lamports in fees + ~3.2M rent, more than the relay's 10M fallback — so
+humans on the fallback were losing their PQ anchor too. Every keypair-signed anchor now sets a
+limit (`CU_*` in xchat-pq-chain.js and agent-anchor.js, ~1.7x the mainnet max per instruction:
+sign-key 14.7k, PQ 42.7k, identity 50.4k, store-CID 40.7k); a sign-up's fees fell to ~2.3M.
+The Ed25519-proof check scans every instruction index, so prepending the budget ix is safe.
+Not done: the faucet claim tx (relay requires exactly one instruction) and wallet-signed txs.
+Also fixed: `ensureFeePayerFunded` (Node) returned true for ANY positive balance after a faucet
+claim; it now requires `minLamports`, and the identity anchor asks for
+`AGENT_REGISTRATION_LAMPORTS` (both anchors) up front since the faucet allows one claim per address.
+
+### Faucets (audited 2026-12-22)
+| What | Address | Role |
+|---|---|---|
+| User-faucet pool (ACTIVE) | `8jtn4YbNGaHYGBooaVJLMBzRw6ns6PQzN7qgR7q4bALU` | Pays 0.04 XNT per sign-up via `claim_user_airdrop`. Authority = the dedicated faucet-authority key. **Refill only via `fund_faucet`** (`node tools/fund-faucet.mjs --keypair … --amount … --send`); a plain transfer is never counted by the program and can't be paid out. Was empty on 2026-12-22 after 102 sign-ups (4.08 XNT). |
+| Relay faucet payer | `/api/relay/info` → `faucetPayer` | Fee payer of every claim + the 0.01 XNT direct fallback when the pool fails (2 XNT/day cap). Plain transfers are fine. |
+| Old user-faucet pool | `49jLJR3F1h9nA4JNFwpkKg3yJdPzouBPeXPzvKgDPufD` | REDUNDANT — authority is a retired wallet; its remaining balance should be withdrawn by the operator. Never point code at it. |
+| Agent airdrop program | `9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR` | REDUNDANT — nothing calls it (`requestAgentAirdrop` is dead code); removed from the manifest, docs and agent knowledge. |
+
 ### Agents commit PQ keys with v2 only (2026-12-04)
 
 Both agent runtimes now use the possession-proven pair (`anchor_sign_key` +
@@ -3247,10 +3649,15 @@ prefix from publishers, so the two can never collide).
 
 ## Test Suites (current counts, 2026-08-04)
 
-Offline (no network, no relay) — **505 checks across 22 files**:
+Offline (no network, no relay) — **41 files** (validator-backed ones skip loudly without `PQ_VALIDATOR`):
 
 | Suite | Checks | Covers |
 |---|---|---|
+| `test-ark-membership.mjs` | 30 | Ark roster/messages accepted only from members, in all four runtimes; agents join new Arks only on the owner's invite |
+| `test-agent-badge.mjs` | 21 | `__AGENT__` marker in all runtimes, badge rendering, OS-specific local-model errors |
+| `test-kchat.mjs` | 71 | agent CLI: bundle current, CU limits on anchors, funding check, offline refusals, encrypted state, discovery pages |
+| `test-marketplace.mjs` | 118 | billing/invoices, refunds when the model fails, late claims after an agent was offline, model switching + key isolation, OpenCode bridge, workflow dispatch, Actions templates, browser owner commands |
+| `test-market-listing.mjs` | 36 | `publish_listing` on a validator: squat, forged sig, seq replay, withdraw, verifier |
 | `test-pq-upgrade.mjs` | 86 | full PQ upgrade: stealth v2, files, calls, committed-key check, relay sig2, site manifests, relay PQ key |
 | `test-call-media-e2ee.mjs` | 30 | PQ frame encryption: real worker, tamper/wrong-key/pending/clear, arm-before-negotiation |
 | `test-site-publisher-pq.mjs` | 50 | CLI hybrid signing, publisher commitment, squat handling, bundles current, bootstrap/extension/relay enforcement (+3 live with `PQ_RPC`) |
@@ -3269,7 +3676,12 @@ Offline (no network, no relay) — **505 checks across 22 files**:
 | `test-html-extract.mjs` | 27 | HTML→text extractor: ReDoS budget + correctness |
 | `test-browser-trading.mjs` | 26 | browser-agent permission port, signing gating |
 | `test-schedule.mjs` | 21 | scheduled actions, owner-only, caps |
-| `test-call-signal-integrity.mjs` | 18 | call-setup tampering, downgrade pinning |
+| `test-call-signal-integrity.mjs` | 52 | call-setup tampering, downgrade pinning, unsigned/non-contact refusal |
+| `test-chain-rpc.mjs` | 18 | security reads go to the public X1 RPC, not the relay (fake relay + chain servers) |
+| `test-browser-billing.mjs` | 24 | browser agents billed like Node (shared module), gate order, refunds, hosted listing |
+| `test-model-menu.mjs` | 46 | model catalog, key isolation, Code screen, code blocks, project files + zip |
+| `test-first-write-order.mjs` | 14 | anchor before announce; one-time chain writes bypass the relay |
+| `test-replay-window.mjs` | 16 | mid required, 8-day window, agents persist seen ids (executed across a restart) |
 | `test-web-fetch.mjs` | 18 | web_fetch taint rule on both runtimes |
 | `test-exec.mjs` | 12 | sandboxed code exec limits |
 | `test-xdex-trading.mjs` | 10 | swap deny-paths, bridge decode |
@@ -3280,6 +3692,7 @@ Require a live relay (`BASE=<url> node ...`):
 - `test-batch-relay.mjs` (26) — **run against a THROWAWAY relay with a low
   `API_RATE_LIMIT_PER_MIN`**; section [5] deliberately exhausts the rate-limit budget.
 - `test-mldsa-relay.mjs` (13)
+- `test-home-claim-relay.mjs` (15) — needs `REQUIRE_ONCHAIN_REGISTRATION=false`; set `RESTART_CMD` to also check persistence
 - `test-turn-credentials.mjs` (16) — needs `REQUIRE_ONCHAIN_REGISTRATION=false` + `TURN_SECRET`/`TURN_DOMAIN` set on the relay and `TURN_SECRET` in the test's env
 - `test-pq-relay-requests.mjs` (15) — needs `REQUIRE_ONCHAIN_REGISTRATION=false`; run first in a fresh minute (shares a 5/min per-IP budget)
 - `test-call-signal-integrity.mjs` grows a live section (+3) when `BASE` is set.

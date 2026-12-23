@@ -1127,6 +1127,21 @@ body {
 .wallet-badge-avatar { overflow: hidden !important; }
 .gm-avatar { overflow: hidden !important; }
 
+/* Robot icon right after an agent's name (sidebar + Ark sender label). */
+.agent-name-badge {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    width: 14px !important;
+    height: 14px !important;
+    margin-left: 5px !important;
+    vertical-align: -2px !important;
+    border: 1px solid rgba(0,255,255,0.45) !important;
+    background: rgba(0,255,255,0.06) !important;
+    flex: none !important;
+}
+.agent-name-badge svg { width: 11px !important; height: 11px !important; }
+
 /* Small 🤖 badge on the avatar of a contact that's an agent you created/manage. */
 .contact-avatar { position: relative !important; }
 .agent-badge {
@@ -1150,7 +1165,7 @@ body {
    desktop instead of the generic 360-540px form-modal width. */
 @media (min-width: 900px) {
     #agentManageModal .modal { max-width: 880px !important; width: 82vw !important; }
-    #agentsModal .modal { max-width: 560px !important; }
+    #agentsModal .modal { max-width: 620px !important; width: 92vw !important; }
 }
 
 .modal input {
@@ -1931,6 +1946,80 @@ body.signed-out .signed-out-hint p { font-size: 13px !important; line-height: 1.
 #connectMessage.signin-reason { color: #00ffff !important; }
 
 
+/* ── Model menu: one collapsible section per provider ── */
+.model-menu { max-height: 330px; overflow-y: auto; border: 1px solid rgba(0,255,255,0.18); background: rgba(0,0,0,0.35); padding: 4px 6px; margin-top: 6px; }
+.model-menu .mm-group { font-size: 10px !important; letter-spacing: 1.5px; text-transform: uppercase; color: rgba(0,255,255,0.6) !important; margin: 8px 2px 4px; }
+.model-menu .mm-prov { border-top: 1px solid rgba(255,255,255,0.06); }
+.model-menu .mm-prov > summary { cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 7px 4px; font-size: 13px; list-style: none; }
+.model-menu .mm-prov > summary::-webkit-details-marker { display: none; }
+.model-menu .mm-prov > summary::before { content: '▸'; color: #00ffff !important; margin-right: 6px; transition: transform .15s; display: inline-block; }
+.model-menu .mm-prov[open] > summary::before { transform: rotate(90deg); }
+.model-menu .mm-prov > summary > span:first-child { flex: 1; }
+.model-menu .mm-prov.cur > summary { color: #00ffff !important; }
+.model-menu .mm-tag { font-size: 10px !important; color: rgba(255,255,255,0.4) !important; font-weight: 400 !important; white-space: nowrap; }
+.model-menu .mm-list { display: flex; flex-wrap: wrap; gap: 5px; padding: 2px 4px 9px 18px; }
+.model-menu .mm-model { background: rgba(255,255,255,0.04) !important; border: 1px solid rgba(255,255,255,0.14) !important; color: #e8f4f8 !important; font-size: 11.5px !important; padding: 4px 8px !important; cursor: pointer; font-family: ui-monospace, Menlo, monospace !important; font-weight: 400 !important; }
+.model-menu .mm-model:hover { border-color: rgba(0,255,255,0.5) !important; }
+.model-menu .mm-model.sel { background: rgba(0,255,255,0.16) !important; border-color: #00ffff !important; color: #00ffff !important; }
+.model-menu .mm-model.mm-other { font-family: inherit !important; color: rgba(255,255,255,0.55) !important; border-style: dashed !important; }
+.model-menu .mm-empty { font-size: 11px !important; color: rgba(255,255,255,0.45) !important; width: 100%; }
+
+/* ── Code screen ── */
+.code-panel { max-width: 560px !important; width: 96vw !important; }
+.code-body { display: block; padding: 14px 18px 18px; overflow-y: auto; max-height: calc(90vh - 60px); }
+.code-h { font-size: 11px !important; letter-spacing: 1.5px; text-transform: uppercase; color: #00ffff !important; margin-bottom: 8px; }
+.code-agents { display: flex; flex-direction: column; gap: 6px; }
+.code-agents .mm-group { font-size: 10px !important; letter-spacing: 1.5px; text-transform: uppercase; color: rgba(0,255,255,0.6) !important; margin: 10px 2px 2px; }
+.code-agent { text-align: left; background: rgba(255,255,255,0.03) !important; border: 1px solid rgba(255,255,255,0.12) !important; padding: 9px 11px !important; cursor: pointer; display: flex; flex-direction: column; gap: 3px; }
+.code-agent b { font-size: 14px !important; color: #ffffff !important; }
+.code-agent span { font-size: 11.5px !important; color: rgba(255,255,255,0.6) !important; font-weight: 400 !important; line-height: 1.4; }
+.code-agent:hover { border-color: rgba(0,255,255,0.45) !important; }
+.code-agent.sel { border-color: #00ffff !important; background: rgba(0,255,255,0.1) !important; }
+.code-col input { width: 100%; box-sizing: border-box; }
+.code-start { width: 100%; margin-top: 12px !important; padding: 10px !important; font-size: 14px !important; background: #00ffff !important; color: #000 !important; border: none !important; cursor: pointer; }
+.code-start:disabled { background: rgba(0,255,255,0.15) !important; color: rgba(255,255,255,0.45) !important; cursor: not-allowed; }
+#codeOverlay input { background: rgba(0,0,0,0.5) !important; border: 1px solid rgba(0,255,255,0.25) !important; color: #fff !important; padding: 8px 10px !important; }
+.code-note { font-size: 11px !important; color: rgba(255,255,255,0.5) !important; line-height: 1.5; margin-top: 10px; }
+
+/* ── Files tab (agent panel) ── */
+.ap-files-actions { display: flex; justify-content: space-between; align-items: center; margin: 8px 0; }
+.ap-files-actions { gap: 6px; flex-wrap: wrap; }
+.ap-files-actions button { background: #00ffff !important; color: #000 !important; border: none !important; padding: 6px 10px !important; font-size: 12px !important; cursor: pointer; }
+.ap-files-actions span { font-size: 11px !important; color: rgba(255,255,255,0.45) !important; }
+.ap-tree { border: 1px solid rgba(0,255,255,0.15); padding: 4px 0; font-family: ui-monospace, Menlo, monospace !important; font-size: 12px !important; max-height: 40vh; overflow-y: auto; }
+.ap-tree-dir { color: rgba(0,255,255,0.75) !important; padding: 3px 8px; }
+.ap-tree-file { padding: 3px 8px; cursor: pointer; color: #e8f4f8 !important; font-weight: 400 !important; }
+.ap-tree-file:hover { background: rgba(0,255,255,0.06); }
+.ap-tree-file.sel { background: rgba(0,255,255,0.14); color: #00ffff !important; }
+.ap-file-view pre { max-height: 45vh; overflow: auto; }
+
+/* Project preview: full-screen, sandboxed */
+.project-preview { position: fixed; inset: 4vh 4vw; z-index: 9000; background: #000; border: 1px solid #00ffff; display: flex; flex-direction: column; box-shadow: 0 0 40px rgba(0,255,255,0.25); }
+.project-preview.hidden { display: none; }
+.project-preview .pp-bar { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; border-bottom: 1px solid rgba(0,255,255,0.3); font-size: 12px !important; color: rgba(0,255,255,0.8) !important; }
+.project-preview .pp-bar button { margin-left: 6px; background: none !important; border: 1px solid rgba(0,255,255,0.4) !important; color: #00ffff !important; padding: 3px 10px !important; cursor: pointer; font-size: 12px !important; }
+.project-preview iframe { flex: 1; border: 0; background: #fff; width: 100%; }
+
+/* ── AI Agents window ── */
+.market-empty { font-size: 12px !important; color: rgba(255,255,255,0.5) !important; line-height: 1.5; padding: 6px 0 10px; }
+.market-pick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; padding: 8px; border: 1px solid rgba(0,255,255,0.3); }
+.market-pick span { font-size: 12px !important; color: #fff !important; margin-right: 4px; }
+.market-pick button { background: rgba(0,255,255,0.12) !important; color: #00ffff !important; border: 1px solid rgba(0,255,255,0.4) !important; padding: 4px 10px !important; font-size: 12px !important; cursor: pointer; }
+.market-pick button.ghost { background: transparent !important; color: rgba(255,255,255,0.6) !important; border: 1px solid rgba(255,255,255,0.3) !important; }
+.mg-list-kinds { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.mg-list-kinds label { display: block; border: 1px solid rgba(0,255,255,0.3); padding: 7px 9px; cursor: pointer; font-size: 12px !important; }
+.mg-list-kinds label span { display: block; font-size: 11px !important; color: rgba(255,255,255,0.55) !important; margin: 2px 0 0 20px; font-weight: 400 !important; }
+.mg-list-kinds label:has(input:checked) { border-color: #00ffff; background: rgba(0,255,255,0.08); }
+
+/* ── Code blocks in messages ── */
+.code-block { border: 1px solid rgba(0,255,255,0.2); margin: 6px 0; background: rgba(0,0,0,0.45); max-width: 100%; }
+.code-block .code-bar { display: flex; justify-content: space-between; align-items: center; padding: 3px 8px; border-bottom: 1px solid rgba(0,255,255,0.15); font-size: 10.5px !important; color: rgba(0,255,255,0.7) !important; text-transform: lowercase; }
+.code-block .code-bar button { background: none !important; border: none !important; color: rgba(255,255,255,0.7) !important; font-size: 10.5px !important; cursor: pointer; padding: 2px 6px !important; }
+.code-block .code-bar button:hover { color: #00ffff !important; }
+.code-block pre { margin: 0 !important; padding: 9px 10px !important; overflow-x: auto; white-space: pre; }
+.code-block code { font-family: ui-monospace, Menlo, Consolas, monospace !important; font-size: 12px !important; font-weight: 400 !important; }
+@media (max-width: 760px) { .code-body { grid-template-columns: 1fr; } }
+
 /* -----------------------------------------------------------
    RESPONSIVE
    ----------------------------------------------------------- */
@@ -2198,6 +2287,67 @@ body.signed-out .signed-out-hint p { font-size: 13px !important; line-height: 1.
     color: rgba(255,255,255,0.42) !important;
 }
 .agents-intro { background: transparent; border-color: rgba(255,255,255,0.09); }
+
+/* -----------------------------------------------------------
+   AGENTS WINDOW — the two choices, marketplace, model picker
+   ----------------------------------------------------------- */
+/* Native dropdown menus: the global reset makes text light grey, and the browser draws the
+   menu white, so options were invisible. Dark menus everywhere. */
+select, input, textarea { color-scheme: dark; }
+select option, select optgroup { background: #0d1118 !important; color: #e8f6ff !important; }
+select option:checked { background: #0b3a40 !important; color: #ffffff !important; }
+
+.agents-sub { font-size: 12.5px; line-height: 1.5; color: rgba(255,255,255,0.6) !important; margin: -4px 0 14px; }
+.agent-choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+@media (max-width: 600px) { .agent-choices { grid-template-columns: 1fr; } }
+.agent-choice {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 6px; text-align: left;
+    padding: 16px 15px !important; cursor: pointer;
+    background: rgba(0,255,255,0.045) !important; border: 1px solid rgba(0,255,255,0.32) !important;
+    transition: background .15s, border-color .15s;
+}
+.agent-choice:hover { background: rgba(0,255,255,0.1) !important; border-color: #00ffff !important; }
+.agent-choice-icon { display: flex; width: 40px; height: 40px; align-items: center; justify-content: center;
+    border: 1px solid rgba(0,255,255,0.45); margin-bottom: 4px; }
+.agent-choice-icon svg, .agent-choice-icon svg * { color: #00ffff !important; stroke: #00ffff; }
+.agent-choice-t { font-size: 15px !important; font-weight: 700 !important; color: #ffffff !important; }
+.agent-choice-d { font-size: 11.5px !important; line-height: 1.45; color: rgba(255,255,255,0.6) !important; }
+@media (max-width: 520px) { .agent-choices { grid-template-columns: 1fr; } }
+
+.market-tabs { display: flex; gap: 0; margin-bottom: 8px; border-bottom: 1px solid rgba(0,255,255,0.15); }
+.market-tab { background: transparent !important; border: none !important; border-bottom: 2px solid transparent !important;
+    padding: 8px 14px !important; cursor: pointer; font-size: 12.5px !important; color: rgba(255,255,255,0.55) !important; }
+.market-tab span { font-size: 10px !important; color: #00ff88 !important; margin-left: 3px; }
+.market-tab.active { color: #ffffff !important; font-weight: 700 !important; border-bottom-color: #00ffff !important; }
+.market-card { border: 1px solid rgba(0,255,255,0.15); padding: 10px 11px; margin-bottom: 6px; background: rgba(255,255,255,0.015); }
+.market-card b { color: #ffffff !important; font-weight: 700 !important; }
+.market-kind { font-size: 9.5px !important; letter-spacing: .08em; text-transform: uppercase; padding: 2px 6px; border: 1px solid; white-space: nowrap; }
+.market-kind.template { color: #00ff88 !important; border-color: rgba(0,255,136,0.4); }
+.market-kind.hosted { color: #ffb74d !important; border-color: rgba(255,183,77,0.4); }
+.market-group { font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: rgba(0,255,255,0.65) !important; margin: 10px 0 6px; }
+.market-foot { font-size: 10.5px; line-height: 1.5; color: rgba(255,255,255,0.42) !important; margin-top: 8px; }
+.market-foot b { color: rgba(255,255,255,0.7) !important; }
+#marketSection.flash { outline: 1px solid #00ffff; transition: outline-color 1.2s; }
+
+.wiz-label { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: rgba(0,255,255,0.7) !important; margin-bottom: 6px; }
+.wiz-hint { font-size: 12.5px; line-height: 1.55; padding: 11px 13px; margin-top: 10px; border: 1px solid rgba(255,255,255,0.15); }
+.wiz-hint.ok { color: #00ff88 !important; border-color: rgba(0,255,136,0.3); background: rgba(0,255,136,0.05); }
+.wiz-hint.warn { color: #ffcc80 !important; border-color: rgba(255,183,77,0.35); background: rgba(255,183,77,0.05); }
+.wiz-hint span { color: rgba(255,255,255,0.6) !important; }
+.wiz-hint:not(.ok):not(.warn) { color: rgba(255,255,255,0.7) !important; }
+/* Local model setup card (wizard + Manage) */
+.local-setup .local-os-row { display: flex; gap: 6px; margin: 10px 0 2px; }
+.local-setup .local-os { background: transparent !important; border: 1px solid rgba(255,255,255,0.2) !important; color: rgba(255,255,255,0.65) !important; padding: 3px 10px !important; font-size: 11px !important; cursor: pointer; }
+.local-setup .local-os.sel { border-color: #00ffff !important; color: #00ffff !important; background: rgba(0,255,255,0.07) !important; }
+.local-setup .local-step { margin-top: 10px; }
+.local-setup .local-step-t, .local-setup .local-step-t b { color: #ffffff !important; font-size: 12px; }
+.local-setup .local-step-n { color: rgba(255,255,255,0.55) !important; font-size: 11px; margin-top: 3px; }
+.local-setup .local-cmd { display: flex; align-items: stretch; margin-top: 4px; border: 1px solid rgba(0,255,255,0.25); background: #05080b; }
+.local-setup .local-cmd pre { flex: 1; margin: 0; padding: 7px 9px; font: 11px/1.45 ui-monospace, Menlo, Consolas, monospace; color: #cfefff !important; white-space: pre-wrap; word-break: break-all; user-select: all; }
+.local-setup .local-cmd button { flex: none; background: rgba(0,255,255,0.08) !important; border: none !important; border-left: 1px solid rgba(0,255,255,0.25) !important; color: #00ffff !important; padding: 0 12px !important; font-size: 11px !important; cursor: pointer; }
+.local-setup .local-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+.local-setup .local-foot span { font-size: 10.5px; }
+.local-recheck { padding: 5px 12px !important; font-size: 11px !important; }
 
 /* -----------------------------------------------------------
    AGENT PANEL — mobile

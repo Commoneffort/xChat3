@@ -31,15 +31,27 @@
 // version segment, and the caller appends "/chat/completions" for openai-compatible
 // providers. Users can override base/model per provider in config.
 export const PROVIDERS = {
-    anthropic: { type: 'anthropic', base: 'https://api.anthropic.com',                          model: 'claude-sonnet-5',  label: 'Anthropic (Claude)' },
-    openai:    { type: 'openai',    base: 'https://api.openai.com/v1',                           model: 'gpt-4o-mini',      label: 'OpenAI' },
-    grok:      { type: 'openai',    base: 'https://api.x.ai/v1',                                 model: 'grok-2-latest',    label: 'xAI (Grok)' },
-    glm:       { type: 'openai',    base: 'https://open.bigmodel.cn/api/paas/v4',                model: 'glm-4-plus',       label: 'Zhipu (GLM)' },
-    qwen:      { type: 'openai',    base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus',     label: 'Alibaba (Qwen)' },
-    kimi:      { type: 'openai',    base: 'https://api.moonshot.ai/v1',                          model: 'moonshot-v1-8k',   label: 'Moonshot (Kimi)' },
-    gemini:    { type: 'openai',    base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.0-flash', label: 'Google (Gemini)' },
+    anthropic: { type: 'anthropic', base: 'https://api.anthropic.com',                          model: 'claude-opus-5-6',  label: 'Anthropic (Claude)' },
+    openai:    { type: 'openai',    base: 'https://api.openai.com/v1',                           model: 'gpt-6.3-astra',      label: 'OpenAI' },
+    grok:      { type: 'openai',    base: 'https://api.x.ai/v1',                                 model: 'grok-4.7',    label: 'xAI (Grok)' },
+    glm:       { type: 'openai',    base: 'https://open.bigmodel.cn/api/paas/v4',                model: 'glm-5.4',       label: 'Zhipu (GLM)' },
+    qwen:      { type: 'openai',    base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen3.7-plus',     label: 'Alibaba (Qwen)' },
+    kimi:      { type: 'openai',    base: 'https://api.moonshot.ai/v1',                          model: 'kimi-k3.1-pro',   label: 'Moonshot (Kimi)' },
+    gemini:    { type: 'openai',    base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-4-carbon', label: 'Google (Gemini)' },
+    // Local runtimes need no key: nothing leaves the machine, and nobody else pays.
+    ollama:    { type: 'openai',    base: 'http://localhost:11434/v1',                          model: 'qwen2.5:7b',         label: 'Ollama (local, free)', keyless: true },
+    lmstudio:  { type: 'openai',    base: 'http://localhost:1234/v1',                           model: '',                 label: 'LM Studio (local, free)', keyless: true },
+    llamacpp:  { type: 'openai',    base: 'http://localhost:8080/v1',                           model: '',                 label: 'llama.cpp server (local, free)', keyless: true },
+    'ollama-cloud': { type: 'openai', base: 'https://ollama.com/v1',                            model: 'glm-5.4',     label: 'Ollama Cloud (key)' },
+    openrouter: { type: 'openai',   base: 'https://openrouter.ai/api/v1',                       model: 'openrouter/auto',  label: 'OpenRouter (key, many models)' },
     default:   { type: 'openai',    base: '',                                                    model: '',                 label: 'Hosted default' },
 };
+
+/** Look up an API key for a provider: per-provider map, then AGENT_KEY_<PROVIDER> env. */
+export function keyFor(provider, cfg = {}) {
+    const p = String(provider || '').toLowerCase();
+    return cfg.keys?.[p] || process.env['AGENT_KEY_' + p.toUpperCase().replace(/[^A-Z0-9]/g, '_')] || '';
+}
 
 /**
  * @param {object} cfg
@@ -49,13 +61,17 @@ export const PROVIDERS = {
  *   - baseUrl:  string (optional; overrides the provider's default endpoint)
  *   - maxTokens: number
  */
+export function isLocalUrl(u) {
+    try { const h = new URL(u).hostname; return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'; } catch { return false; }
+}
+
 export class AgentLLM {
     constructor(cfg = {}) {
         this.provider  = (cfg.provider || 'anthropic').toLowerCase();
         const preset   = PROVIDERS[this.provider] || PROVIDERS.openai;
         this.type      = preset.type;
         this.apiKey    = cfg.apiKey || '';
-        this.model     = cfg.model || preset.model || 'gpt-4o-mini';
+        this.model     = cfg.model || preset.model || '';
         this.baseUrl   = cfg.baseUrl || preset.base || '';
         this.maxTokens = cfg.maxTokens || 1500;
     }
@@ -63,7 +79,46 @@ export class AgentLLM {
     get configured() {
         if (!this.baseUrl) return false;                 // every provider needs an endpoint
         if (this.provider === 'default') return true;    // key optional for an operator proxy
+        if (PROVIDERS[this.provider]?.keyless) return !!this.model;
+        if (isLocalUrl(this.baseUrl)) return true;       // any provider pointed at localhost
         return !!this.apiKey;                            // everything else needs the owner's key
+    }
+
+    /** Switch provider/model in place. Throws (leaving the current setting) if the result
+     *  could not work, so a typo from chat never leaves the agent unable to answer. */
+    switchTo({ provider, model, baseUrl, apiKey } = {}) {
+        const prev = { provider: this.provider, type: this.type, model: this.model, baseUrl: this.baseUrl, apiKey: this.apiKey };
+        if (provider) {
+            const p = String(provider).toLowerCase();
+            const preset = PROVIDERS[p];
+            if (!preset) throw new Error(`unknown provider "${provider}" — one of: ${Object.keys(PROVIDERS).filter((k) => k !== 'default').join(', ')}`);
+            this.provider = p; this.type = preset.type;
+            this.baseUrl = baseUrl || preset.base;
+            this.model = model || preset.model || '';
+            // A key belongs to the provider it was issued by: never carry it to another.
+            if (p !== prev.provider || apiKey !== undefined) this.apiKey = apiKey || '';
+        } else {
+            if (model) this.model = model;
+            if (baseUrl) this.baseUrl = baseUrl;
+        }
+        if (!this.configured) {
+            Object.assign(this, prev);
+            throw new Error(`"${provider || this.provider}" needs ${!model && !this.model ? 'a model name' : 'an API key (config llm.keys or AGENT_KEY_<PROVIDER>)'}`);
+        }
+        return this.describe();
+    }
+
+    describe() { return { provider: this.provider, model: this.model, baseUrl: this.baseUrl, label: PROVIDERS[this.provider]?.label || this.provider }; }
+
+    /** Models the endpoint actually serves (OpenAI-compatible GET /models). */
+    async listModels() {
+        if (this.type === 'anthropic') return ['(Anthropic does not list models here — use a model id such as claude-sonnet-5)'];
+        const base = this.baseUrl.replace(/\/$/, '').replace(/\/chat\/completions$/, '');
+        const headers = this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {};
+        const res = await fetch(base + '/models', { headers, signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error(`${base}/models answered ${res.status}`);
+        const data = await res.json();
+        return (data.data || data.models || []).map((m) => m.id || m.name).filter(Boolean).slice(0, 200);
     }
 
     /**
@@ -80,6 +135,12 @@ export class AgentLLM {
         return this._openaiCompatible({ system, messages, temperature });
     }
 
+    // Thinking is always on for current Claude models and counts against max_tokens (hence the
+    // 8000 floor above); low effort keeps chat replies quick. Older models reject the field.
+    _claudeEffort() {
+        return /^claude-(opus|sonnet|haiku|fable|mythos)-5/.test(this.model || '') ? { output_config: { effort: this.effort || 'low' } } : {};
+    }
+
     async _anthropic({ system, messages, temperature }) {
         const url = this.baseUrl.replace(/\/$/, '') + '/v1/messages';
         const res = await fetch(url, {
@@ -93,9 +154,10 @@ export class AgentLLM {
             // non-default sampling params with a 400. Character voice steers style instead.
             body: JSON.stringify({
                 model: this.model,
-                max_tokens: this.maxTokens,
+                max_tokens: Math.max(this.maxTokens, 8000),
                 system,
                 messages: messages.map((m) => ({ role: m.role, content: m.content })),
+                ...this._claudeEffort(),
             }),
         });
         if (!res.ok) {
@@ -156,7 +218,7 @@ export class AgentLLM {
         for (let step = 0; step < maxSteps; step++) {
             const res = await fetch(url, {
                 method: 'POST', headers,
-                body: JSON.stringify({ model: this.model, max_tokens: this.maxTokens, system, tools: registry.anthropicSpecs(), messages: convo }),
+                body: JSON.stringify({ model: this.model, max_tokens: Math.max(this.maxTokens, 8000), system, tools: registry.anthropicSpecs(), messages: convo, ...this._claudeEffort() }),
             });
             if (!res.ok) throw new Error(`anthropic ${res.status}: ${(await res.text().catch(() => '')).slice(0, 300)}`);
             const data = await res.json();

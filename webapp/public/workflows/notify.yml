@@ -1,0 +1,64 @@
+# Kryptark notify — posts the result of another workflow to your Ark or to you
+#
+# Runs entirely on YOUR GitHub (your runner, your secrets). It references nothing on
+# Kryptark's GitHub. kchat is downloaded from a versioned, immutable URL and checked
+# against the SHA-256 pinned below; to upgrade, change both lines yourself.
+# You operate this workflow and the bot identity it uses; Kryptark does not.
+# One-time setup (about two minutes):
+#   1. Anywhere with Node 20+:  curl -fsSL https://kryptark.com/kchat.mjs -o kchat.mjs
+#        KRYPTARK_HOME=./bot node kchat.mjs join kryptark.com --name "My bot" --owner <YOUR contact ID>
+#      --owner makes the bot accept your Ark invites by itself (it is saved in identity.json).
+#      Use a NEW bot for each Kryptark workflow — they must not share an identity.
+#   2. Invite the bot to your Ark (or skip this to message just yourself).
+#   3. Repository → Settings → Secrets and variables → Actions → New repository secret:
+#        KRYPTARK_NOTIFY_ID the full contents of ./bot/identity.json
+#      and a variable (same page, "Variables" tab):
+#        KRYPTARK_TO         ark:<ARK ID>   (an Ark)   or   <contact ID>   (one person)
+#      Then delete ./bot, or keep it somewhere safe — whoever has identity.json IS the bot.
+#   Who can take the bot over: anyone who can push a workflow to this repository can read
+#   that secret. Treat repo write access as control of the bot (and of its wallet, if you
+#   ever fund it). The bot can never act as YOU: your authority comes from your own key.
+#   4. Change "CI" below to the name of the workflow to report on.
+#   Runs from forks' pull requests are not reported (anyone could open PRs to spam you).
+#   A weekly run keeps the bot's Ark membership cached (GitHub drops caches after 7 days).
+name: Kryptark notify
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions: {}
+concurrency: kryptark-notify
+jobs:
+  notify:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get kchat 1.1.11 (pinned and hash-checked)
+        run: |
+          curl -fsSL "https://kryptark.com/kchat/kchat-1.1.11.mjs" -o kchat.mjs
+          echo "a03a85c40c42a1143c496e8774e2c9ad7bd34c7d0a931c810d1953be055d2bef  kchat.mjs" | sha256sum -c -
+      # The state file is AES-256-GCM encrypted under the bot's own key, so caching it on
+      # GitHub reveals nothing. It remembers Arks, names and which messages were seen.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.kryptark/state.enc
+          key: kryptark-notify-state-${{ github.run_id }}
+          restore-keys: kryptark-notify-state-
+      - name: Load the bot identity
+        env:
+          KRYPTARK_IDENTITY: ${{ secrets.KRYPTARK_NOTIFY_ID }}
+        run: |
+          mkdir -p -m 700 ~/.kryptark
+          printf '%s' "$KRYPTARK_IDENTITY" > ~/.kryptark/identity.json
+          chmod 600 ~/.kryptark/identity.json
+          node kchat.mjs read --wait 5 > /dev/null   # pick up Ark invites and roster changes
+      - name: Send the result
+        if: github.event_name == 'workflow_run'
+        env:
+          TO: ${{ vars.KRYPTARK_TO }}
+          MSG: "${{ github.event.workflow_run.name }} ${{ github.event.workflow_run.conclusion }} on ${{ github.event.workflow_run.head_branch }} (${{ github.repository }}): ${{ github.event.workflow_run.html_url }}"
+        run: node kchat.mjs send "$TO" "$MSG"

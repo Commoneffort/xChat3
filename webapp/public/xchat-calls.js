@@ -332,19 +332,14 @@ function rememberPeerSignedPQ(id) {
 }
 
 async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sigV3) {
-    const carriesSdp = typeof wireText === 'string' && wireText.includes('"sdp"');
+    // Every client has signed every call signal since 2026-08-04, so an unsigned one is a
+    // forgery or a stripped signature, never an old client. The `from` field is NOT
+    // authenticated anywhere else: /api/relay forwards any payload unchecked, so accepting
+    // unsigned signals let anyone hang up your calls, ring you as one of your contacts, or
+    // answer a first call in their place (their SDP, their DTLS fingerprint).
     if (!sigV2 || typeof timestamp !== 'number') {
-        // If this peer has EVER sent a signed signal, an unsigned one is a downgrade
-        // attempt — a relay stripping the field — not an old client. Refuse it.
-        if (carriesSdp && peerHasSignedBefore(fromAddress)) {
-            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has signed call signals before, `
-                + `but this SDP arrived UNSIGNED — that is a downgrade attack. REFUSED.`);
-            showCallToast('Call refused — signature was stripped in transit (possible relay tampering)');
-            return false;
-        }
-        console.warn(`[Call] SECURITY: signal from ${String(fromAddress).slice(0, 8)} carries no payload-bound `
-            + `signature — an old client, or a relay that stripped it. Cannot rule out tampering.`);
-        return true;
+        console.error(`[Call] SECURITY: unsigned call signal claiming to be ${String(fromAddress).slice(0, 8)} — REFUSED`);
+        return false;
     }
     if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > 120) {
         console.error('[Call] SECURITY: signal timestamp outside the replay window — REFUSED');
@@ -397,8 +392,10 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
         return true;
     }
     if (res === 'no-key') {
-        console.warn(`[Call] No pinned key for ${String(fromAddress).slice(0, 8)} — cannot verify this signal.`);
-        return true;
+        // Not a contact (Ark members are contacts too), so nothing to verify the sender
+        // against — the caller ID would be whatever the sender typed. Refuse.
+        console.warn(`[Call] signal from ${String(fromAddress).slice(0, 8)}, who is not a contact — REFUSED`);
+        return false;
     }
     // 'bad' — the payload does not match what the sender signed. Someone altered it.
     console.error(`[Call] SECURITY: signal from ${String(fromAddress).slice(0, 8)} FAILED verification — `

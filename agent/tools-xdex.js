@@ -20,6 +20,7 @@
  * per-tx cap. The owner can trade any pool, uncapped, still slippage/impact-guarded.
  */
 
+import { makeRpc, makeVerifyRpc } from './agent-anchor.js';
 import { Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from '@solana/web3.js';
 import { httpRequest } from './agent-http.js';
 import { assertNoWebTaint } from './tools-browse.js';
@@ -125,16 +126,13 @@ function cpmmQuote(reserveIn, reserveOut, amountInRaw) {
 export function buildXdexTools({ apiBase, insecure = false, walletSeed, allowSigning = false, maxXntPerTx = 1, permissions = null, policy = null }) {
     const wallet = walletSeed ? Keypair.fromSeed(walletSeed.slice(0, 32)) : null;
 
+    // Reads that decide something (balances, pool reserves, transactions) and sends go to the
+    // public X1 RPC, never through the relay, which could forge them. Pool discovery is the
+    // one exception (public RPCs may refuse program scans); every pool found is re-read here.
+    const _verify = makeVerifyRpc({ apiBase, insecure });
+    const _relay = makeRpc({ apiBase, insecure });
     async function rpc(method, params = []) {
-        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
-        const res = await httpRequest(`${apiBase}/api/rpc`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-            body, insecure, timeout: 25000,
-        });
-        const data = res.json();
-        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-        return data.result;
+        return (method === 'getProgramAccounts' ? _relay : _verify)(method, params);
     }
 
     async function fetchPool(poolAddress) {

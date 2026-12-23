@@ -1,0 +1,70 @@
+# Kryptark trigger — starts a workflow in this repository when you type /run <workflow>
+#
+# Runs entirely on YOUR GitHub (your runner, your secrets). It references nothing on
+# Kryptark's GitHub. kchat is downloaded from a versioned, immutable URL and checked
+# against the SHA-256 pinned below; to upgrade, change both lines yourself.
+# You operate this workflow and the bot identity it uses; Kryptark does not.
+# One-time setup (about two minutes):
+#   1. Anywhere with Node 20+:  curl -fsSL https://kryptark.com/kchat.mjs -o kchat.mjs
+#        KRYPTARK_HOME=./bot node kchat.mjs join kryptark.com --name "My bot" --owner <YOUR contact ID>
+#      --owner makes the bot accept your Ark invites by itself (it is saved in identity.json).
+#      Use a NEW bot for each Kryptark workflow — they must not share an identity.
+#   2. Invite the bot to your Ark (or skip this to message just yourself).
+#   3. Repository → Settings → Secrets and variables → Actions → New repository secret:
+#        KRYPTARK_TRIGGER_ID the full contents of ./bot/identity.json
+#      and a variable (same page, "Variables" tab):
+#        KRYPTARK_TO         ark:<ARK ID>   (an Ark)   or   <contact ID>   (one person)
+#      Then delete ./bot, or keep it somewhere safe — whoever has identity.json IS the bot.
+#   Who can take the bot over: anyone who can push a workflow to this repository can read
+#   that secret. Treat repo write access as control of the bot (and of its wallet, if you
+#   ever fund it). The bot can never act as YOU: your authority comes from your own key.
+#   4. List the workflows that may be started (file names in .github/workflows):
+#        variable KRYPTARK_WORKFLOWS   e.g. deploy.yml,release.yml   (each needs "on: workflow_dispatch")
+#      optionally, who besides the bot's owner may use /run:
+#        variable KRYPTARK_ALLOW       comma-separated contact IDs
+#      and, optionally, branches/tags /run may start from (default: this repo's default branch):
+#        variable KRYPTARK_REFS        e.g. main,staging
+#      A workflow runs as written on the branch it starts from, with this repo's secrets,
+#      so only list branches whose code you trust as much as the default branch.
+#      Usage in chat:  /run deploy.yml          /run deploy.yml staging
+#      The bot replies with the run link. Checked every 5 minutes (GitHub's minimum);
+#      requests older than an hour are ignored rather than run late.
+name: Kryptark trigger
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  actions: write
+concurrency: kryptark-trigger
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get kchat 1.1.11 (pinned and hash-checked)
+        run: |
+          curl -fsSL "https://kryptark.com/kchat/kchat-1.1.11.mjs" -o kchat.mjs
+          echo "a03a85c40c42a1143c496e8774e2c9ad7bd34c7d0a931c810d1953be055d2bef  kchat.mjs" | sha256sum -c -
+      # The state file is AES-256-GCM encrypted under the bot's own key, so caching it on
+      # GitHub reveals nothing. It remembers Arks, names and which messages were seen.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.kryptark/state.enc
+          key: kryptark-trigger-state-${{ github.run_id }}
+          restore-keys: kryptark-trigger-state-
+      - name: Load the bot identity
+        env:
+          KRYPTARK_IDENTITY: ${{ secrets.KRYPTARK_TRIGGER_ID }}
+        run: |
+          mkdir -p -m 700 ~/.kryptark
+          printf '%s' "$KRYPTARK_IDENTITY" > ~/.kryptark/identity.json
+          chmod 600 ~/.kryptark/identity.json
+      - name: Start requested workflows
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOWS: ${{ vars.KRYPTARK_WORKFLOWS }}
+          ALLOW: ${{ vars.KRYPTARK_ALLOW }}
+          REFS: ${{ vars.KRYPTARK_REFS }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch || github.ref_name }}
+        run: node kchat.mjs dispatch --repo "$GITHUB_REPOSITORY" --workflows "$WORKFLOWS" --allow "$ALLOW" --ref "$DEFAULT_REF" --refs "$REFS"

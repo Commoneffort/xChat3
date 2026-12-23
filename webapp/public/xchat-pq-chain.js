@@ -295,6 +295,16 @@ function buildEd25519ProofIx(signPrivKey, message, web3) {
  * What it does guarantee is that once bound, only the holder of that key can ever anchor
  * the contactId's post-quantum commitment.
  */
+// X1 charges about 10 lamports per compute unit a transaction RESERVES, and an unset limit
+// reserves 200,000 per instruction: 0.002-0.004 XNT for an anchor that uses ~10-50k CU.
+// That overran every fee payer the faucet funds, so the last anchor of a sign-up failed
+// with "Insufficient funds for fee". Limits are ~1.7x the most each instruction has used
+// on mainnet; preflight simulation catches an overrun before anything is paid.
+export const CU_ANCHOR_SIGN_KEY = 30_000;   // max seen 14,685
+export const CU_ANCHOR_PQ       = 70_000;   // max seen 42,669 (incl. memo / precompile)
+export const CU_ANCHOR_IDENTITY = 90_000;   // max seen 50,435 (incl. memo)
+export const CU_STORE_CID       = 80_000;   // max seen 40,651 (incl. memo / precompile)
+
 export async function anchorSignKey({ rpcUrl, keypair, contactId, signPrivKey, web3 }) {
     const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
     const connection = new Connection(rpcUrl, 'confirmed');
@@ -326,6 +336,7 @@ export async function anchorSignKey({ rpcUrl, keypair, contactId, signPrivKey, w
     });
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_ANCHOR_SIGN_KEY }))
         .add(buildEd25519ProofIx(signPrivKey, msg, web3))
         .add(ix);
     tx.sign(keypair);
@@ -367,6 +378,7 @@ export async function anchorPqSigningKeyV2({ rpcUrl, keypair, contactId, mlDsaKe
     });
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_ANCHOR_PQ }))
         .add(buildEd25519ProofIx(signPrivKey, msg, web3))
         .add(ix);
     tx.sign(keypair);
@@ -418,7 +430,8 @@ export async function anchorPqSigningKey({ rpcUrl, keypair, contactId, mlDsaKeyH
         data: new TextEncoder().encode('Kryptark · Post-Quantum Signing Key · ML-DSA-65 (FIPS 204) commitment on X1'),
     });
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_ANCHOR_PQ })).add(ix).add(memoIx);
     tx.sign(keypair);
     const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
@@ -455,7 +468,8 @@ export async function anchorIdentityWithKeypair({ rpcUrl, keypair, walletAddress
     });
 
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_ANCHOR_IDENTITY })).add(ix).add(memoIx);
     tx.sign(keypair);
 
     const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
@@ -650,6 +664,7 @@ export async function storeMessageCidV2({ rpcUrl, keypair, archiveAuthSeed, cont
     });
     const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
     const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_STORE_CID }))
         .add(buildEd25519ProofIx(archiveAuthSeed, msg, web3))
         .add(ix);
     tx.sign(keypair);
@@ -700,7 +715,8 @@ export async function storeMessageCidWithKeypair(params) {
         programId: new PublicKey(MEMO_PROGRAM), keys: [],
         data: new TextEncoder().encode('Kryptark · Encrypted Message Archive · AES-256-GCM + HKDF-SHA256 · IPFS CID on X1'),
     });
-    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash }).add(ix).add(memoIx);
+    const tx = new Transaction({ feePayer: walletPk, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_STORE_CID })).add(ix).add(memoIx);
     tx.sign(keypair);
     const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
     await confirmByPolling(connection, sig, lastValidBlockHeight);
@@ -1631,4 +1647,60 @@ function b58decodeSimple(s) {
     const out = new Uint8Array(zeros + bytes.length);
     for (let i = 0; i < bytes.length; i++) out[zeros + bytes.length - 1 - i] = bytes[i];
     return out;
+}
+
+// ── Agent marketplace listings (publish_listing) ──────────────────────────────
+// Format and verification rules: xchat-market.js (shared with the relay and kchat).
+const IX_PUBLISH_LISTING = sha256(TE.encode('global:publish_listing')).slice(0, 8);
+export const CU_PUBLISH_LISTING = 60_000;
+export const LISTING_PUBLISH_LAMPORTS = 1_962_720 + 890_880 + 800_000;
+
+export function deriveListingPDA(contactId, web3) {
+    return web3.PublicKey.findProgramAddressSync([TE.encode('xchat-listing-v1'), contactId], new web3.PublicKey(XCHAT_PQ_V2_PROGRAM_ID))[0];
+}
+
+/** Raw listing account bytes, or null. */
+export async function readListingAccountBytes(contactId, { rpcUrl, web3 }) {
+    const conn = new web3.Connection(rpcUrl, 'confirmed');
+    const acc = await conn.getAccountInfo(deriveListingPDA(contactId, web3));
+    return acc ? new Uint8Array(acc.data) : null;
+}
+
+/**
+ * Publish (seq, sha256(doc), cid) for `contactId`, proven by `signPrivKey` — the key bound to
+ * that contactId by anchorSignKey. `proofMessage` is listingProofMessage() from xchat-market.js.
+ * Pass an empty cid and a zero hash to withdraw.
+ */
+export async function publishListingWithKeys({ rpcUrl, keypair, contactId, signPrivKey, seq, hash, cid, proofMessage, web3 }) {
+    const { Connection, PublicKey, Transaction, TransactionInstruction, SystemProgram } = web3;
+    const connection = new Connection(rpcUrl, 'confirmed');
+    const cidBytes = TE.encode(cid || '');
+    const data = new Uint8Array(8 + 32 + 8 + 32 + 4 + cidBytes.length);
+    const dv = new DataView(data.buffer);
+    data.set(IX_PUBLISH_LISTING, 0);
+    data.set(contactId, 8);
+    dv.setBigUint64(40, BigInt(seq), true);
+    data.set(hash, 48);
+    dv.setUint32(80, cidBytes.length, true);
+    data.set(cidBytes, 84);
+    const ix = new TransactionInstruction({
+        programId: new PublicKey(XCHAT_PQ_V2_PROGRAM_ID),
+        keys: [
+            { pubkey: keypair.publicKey,                  isSigner: true,  isWritable: true  },
+            { pubkey: deriveSignKeyPDA(contactId, web3),  isSigner: false, isWritable: false },
+            { pubkey: deriveListingPDA(contactId, web3),  isSigner: false, isWritable: true  },
+            { pubkey: new PublicKey(SYSVAR_INSTRUCTIONS), isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId,            isSigner: false, isWritable: false },
+        ],
+        data,
+    });
+    const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
+    const tx = new Transaction({ feePayer: keypair.publicKey, recentBlockhash: blockhash })
+        .add(web3.ComputeBudgetProgram.setComputeUnitLimit({ units: CU_PUBLISH_LISTING }))
+        .add(buildEd25519ProofIx(signPrivKey, proofMessage, web3))
+        .add(ix);
+    tx.sign(keypair);
+    const sig = await connection.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' });
+    await confirmByPolling(connection, sig, lastValidBlockHeight);
+    return sig;
 }

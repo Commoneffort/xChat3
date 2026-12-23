@@ -29,7 +29,7 @@ import {
     deriveAgentAnchorFeePayerSeed, deriveAgentIdentityFeePayerSeed, computeKeyHash,
     xchatEncapsulate, xchatDecapsulate, computeMatchTag, tagsEqual,
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
-    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash, signRequestPQ, signManifestHybrid,
+    deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash, signRequestPQ, verifyRequestPQ, signManifestHybrid,
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage,
     b58decode, b64encode, b64decode,
@@ -38,7 +38,12 @@ import {
     storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor, lookupPqSigningAnchor,
   anchorSignKey, anchorPqSigningKeyV2,
-} from './xchat-pq-chain.js?v=20261204b';
+  readListingAccountBytes, publishListingWithKeys, LISTING_PUBLISH_LAMPORTS,
+  X1_MAINNET_RPC as FIRST_WRITE_RPC,   // one-time first-come writes bypass the relay — see xchat.js FIRST_WRITE_RPC
+} from './xchat-pq-chain.js?v=20261222b';
+import { sha256 as _sha256 } from '@noble/hashes/sha256';
+import * as market from './xchat-market.js?v=20261222b';
+import { AgentBilling } from './xchat-billing.js?v=20261223a';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
@@ -55,6 +60,8 @@ function _safeMapKey(k) {
     const s = String(k);
     return _UNSAFE_MAP_KEYS.has(s) ? `_safe_${s}` : s;
 }
+/** A member of this Ark as we know it (the roster includes us; the creator counts). */
+function _isArkMember(g, cid) { return !!g && !!cid && ((g.members || []).includes(cid) || g.createdBy === cid); }
 
 // ── Character presets (compact mirror of agent/agent-soul.js) ────────────────────
 export const AGENT_CHARACTERS = {
@@ -67,15 +74,161 @@ export const AGENT_CHARACTERS = {
 };
 
 // ── LLM providers (mirror of agent/agent-llm.js PROVIDERS) ───────────────────────
+// Model lists checked against each provider's own models page on 2026-12-23. With a key, the
+// picker replaces a provider's list with what the account actually serves.
 export const AGENT_PROVIDERS = {
-    anthropic: { type: 'anthropic', base: 'https://api.anthropic.com',                              model: 'claude-sonnet-5',  label: 'Anthropic (Claude)' },
-    openai:    { type: 'openai',    base: 'https://api.openai.com/v1',                               model: 'gpt-4o-mini',      label: 'OpenAI' },
-    grok:      { type: 'openai',    base: 'https://api.x.ai/v1',                                     model: 'grok-2-latest',    label: 'xAI (Grok)' },
-    glm:       { type: 'openai',    base: 'https://open.bigmodel.cn/api/paas/v4',                    model: 'glm-4-plus',       label: 'Zhipu (GLM)' },
-    qwen:      { type: 'openai',    base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',  model: 'qwen-plus',        label: 'Alibaba (Qwen)' },
-    kimi:      { type: 'openai',    base: 'https://api.moonshot.ai/v1',                              model: 'moonshot-v1-8k',   label: 'Moonshot (Kimi)' },
-    gemini:    { type: 'openai',    base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.0-flash', label: 'Google (Gemini)' },
+    anthropic: { type: 'anthropic', base: 'https://api.anthropic.com',                              model: 'claude-opus-5-6',  label: 'Anthropic (Claude)',
+                 // Shown when the live list can't be read (no key yet, or the request fails).
+                 models: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5'] },
+    openai:    { type: 'openai',    base: 'https://api.openai.com/v1',                               model: 'gpt-6.3-astra',      label: 'OpenAI',
+                 models: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] },
+    grok:      { type: 'openai',    base: 'https://api.x.ai/v1',                                     model: 'grok-4.7',    label: 'xAI (Grok)',
+                 models: ['grok-4.7', 'grok-4.6', 'grok-4.5', 'grok-4.3', 'grok-4.20-multi-agent-0309', 'grok-4.20-0309-reasoning', 'grok-4.20-0309-non-reasoning'] },
+    glm:       { type: 'openai',    base: 'https://open.bigmodel.cn/api/paas/v4',                    model: 'glm-5.4',       label: 'Zhipu (GLM)',
+                 models: ['glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.2', 'glm-5.1', 'glm-5v-turbo', 'glm-5-turbo', 'glm-5', 'glm-4.7', 'glm-4.7-flashx', 'glm-4.6', 'glm-4.6v', 'glm-4.5', 'glm-4.5-air'] },
+    qwen:      { type: 'openai',    base: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',  model: 'qwen3.7-plus',        label: 'Alibaba (Qwen)',
+                 models: ['qwen4-max', 'qwen3.7-plus', 'qwen3.8-flash', 'deepseek-v4-pro-0813', 'deepseek-v4.1-flash-1214', 'glm-5.4', 'kimi-k3.1-pro', 'MiniMax-M2.5'] },
+    kimi:      { type: 'openai',    base: 'https://api.moonshot.ai/v1',                              model: 'kimi-k3.1-pro',   label: 'Moonshot (Kimi)',
+                 models: ['kimi-k3.1-pro', 'kimi-k3'] },
+    gemini:    { type: 'openai',    base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-4-carbon', label: 'Google (Gemini)',
+                 models: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview'] },
+    // Local runtimes: free, no key, nothing leaves the machine. A browser page can only reach
+    // them if they allow this site's origin (Ollama: OLLAMA_ORIGINS=<this origin>).
+    ollama:    { type: 'openai',    base: 'http://localhost:11434/v1',                               model: 'qwen2.5:7b',         label: 'Ollama (local, free)', keyless: true },
+    lmstudio:  { type: 'openai',    base: 'http://localhost:1234/v1',                                model: '',                 label: 'LM Studio (local, free)', keyless: true },
+    llamacpp:  { type: 'openai',    base: 'http://localhost:8080/v1',                                model: '',                 label: 'llama.cpp server (local, free)', keyless: true },
+    'ollama-cloud': { type: 'openai', base: 'https://ollama.com/v1',                                 model: 'glm-5.4',     label: 'Ollama Cloud (key)',
+                 models: ['glm-5.4', 'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'mistral-large-4', 'gemma4', 'minimax-m3.1-flash', 'glm-5.3', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash', 'inkling-2-small', 'hy4', 'ergo', 'beam', 'muse-spark-open'] },
+    openrouter: { type: 'openai',   base: 'https://openrouter.ai/api/v1',                            model: 'openrouter/auto',  label: 'OpenRouter (key, many models)' },
 };
+
+// ── Agent marketplace (browse + verify + publish templates) ─────────────────────
+// The relay's index is a convenience. Before anything is USED (a template copied, a hosted
+// agent messaged or paid) the listing is re-verified here against the chain: the document's
+// SHA-256 must equal the on-chain hash written under a possession proof, and the ML-DSA
+// signature must match the author's on-chain PQ commitment.
+function _relayRpc(apiBase) {
+    if (/^https?:\/\//.test(apiBase || '')) return apiBase + '/api/rpc';
+    return location.origin + (apiBase || '') + '/api/rpc';
+}
+// Chain reads that decide something (contact keys, PQ commitments, listings, payments, pool
+// reserves) must not be answered by the relay: a hostile relay would forge exactly the record
+// meant to check it. They go to the public X1 RPC, like first writes. A relay on this machine
+// (tests) keeps the proxy; localStorage 'xchat-chain-rpc' = <https url> | 'relay' overrides.
+function _chainRpc(apiBase) {
+    try {
+        const o = typeof localStorage !== 'undefined' ? localStorage.getItem('xchat-chain-rpc') : null;
+        if (o === 'relay') return _relayRpc(apiBase);
+        if (o && /^https:\/\//.test(o)) return o;
+    } catch (_) {}
+    let host = '';
+    try { host = new URL(_relayRpc(apiBase)).hostname; } catch (_) {}
+    return /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(.+\.)?localtest\.me)$/i.test(host) ? _relayRpc(apiBase) : FIRST_WRITE_RPC;
+}
+const _marketRpc = _chainRpc;
+async function _w3() { return (typeof window !== 'undefined' && window.solanaWeb3) || import('@solana/web3.js'); }
+
+export async function fetchMarketIndex(apiBase, { q = '', kind = '', free = false } = {}) {
+    const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(kind ? { kind } : {}), ...(free ? { free: '1' } : {}) }).toString();
+    const res = await fetch(`${apiBase || ''}/api/market${qs ? '?' + qs : ''}`);
+    if (!res.ok) throw new Error(`marketplace answered ${res.status}`);
+    return (await res.json()).listings || [];
+}
+
+export async function verifyMarketListing(apiBase, contactIdB58) {
+    const web3 = await _w3();
+    const rpcUrl = _marketRpc(apiBase);
+    const contactId = b58decode(contactIdB58);
+    const account = market.parseListingAccount(await readListingAccountBytes(contactId, { rpcUrl, web3 }));
+    if (!account) return { ok: false, reason: 'no listing on chain' };
+    if (account.withdrawn) return { ok: false, reason: 'withdrawn by its owner' };
+    let pqCommitment;
+    try {
+        const pq = await lookupPqSigningAnchor(contactId, { rpcUrl, web3 });
+        pqCommitment = pq.found && pq.version === 2 ? pq.keyHash : null;
+    } catch { pqCommitment = undefined; }
+    const sources = [
+        [`${apiBase || ''}/api/market/doc/${encodeURIComponent(contactIdB58)}`, 'GET'],
+        [`https://vault.x1.xyz/ipfs/api/v0/cat?arg=${encodeURIComponent(account.cid)}`, 'POST'],
+        [`${apiBase || ''}/ipfs/api/v0/cat?arg=${encodeURIComponent(account.cid)}`, 'POST'],
+    ];
+    let last = { ok: false, reason: 'document not found' };
+    for (const [url, method] of sources) {
+        let bytes;
+        try {
+            const r = await fetch(url, { method, signal: AbortSignal.timeout(12000) });
+            if (!r.ok) continue;
+            bytes = new Uint8Array(await r.arrayBuffer());
+        } catch { continue; }
+        last = market.verifyListing({ docBytes: bytes, account, contactIdB58, pqCommitment, sha256: _sha256, b64decode, verifyRequestPQ });
+        // A mismatching copy (stale cache, hostile host) is not the end — try the next one.
+        if (last.ok || /post-quantum|withdrawn|PQ key/.test(last.reason)) return last;
+    }
+    return last;
+}
+
+/** Models an OpenAI-compatible endpoint serves (GET /models). Throws on failure. */
+export async function listProviderModels({ provider, baseUrl, apiKey }) {
+    const prov = AGENT_PROVIDERS[provider] || AGENT_PROVIDERS.openai;
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 8000);
+    try {
+        if (prov.type === 'anthropic') {
+            if (!apiKey) return prov.models.slice();
+            const res = await fetch((baseUrl || prov.base).replace(/\/$/, '') + '/v1/models?limit=100', { signal: ctrl.signal,
+                headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' } });
+            if (!res.ok) throw new Error(explainLlmError(provider, res.status, await res.text().catch(() => ''), baseUrl));
+            const ids = ((await res.json()).data || []).map((m) => m.id).filter(Boolean);
+            return ids.length ? ids : prov.models.slice();
+        }
+        const base = (baseUrl || prov.base).replace(/\/$/, '').replace(/\/chat\/completions$/, '');
+        let res;
+        try { res = await fetch(base + '/models', { signal: ctrl.signal, headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {} }); }
+        catch (e) { throw new Error(explainLlmError(provider, 0, String(e.message || e), baseUrl)); }
+        if (!res.ok) throw new Error(explainLlmError(provider, res.status, await res.text().catch(() => ''), baseUrl));
+        const d = await res.json();
+        return (d.data || d.models || []).map((m) => m.id || m.name).filter(Boolean).slice(0, 300);
+    } finally { clearTimeout(to); }
+}
+
+/** Turn a failed model request into something a person can act on. status 0 = the browser
+ *  never got a response (blocked, not running, or refused cross-site). Never includes a key. */
+function _clientOs() {
+    if (typeof navigator === 'undefined') return 'linux';
+    const p = `${navigator.userAgentData?.platform || ''} ${navigator.platform || ''} ${navigator.userAgent || ''}`.toLowerCase();
+    return /win/.test(p) ? 'windows' : /mac/.test(p) && !/iphone|ipad/.test(p) ? 'mac' : 'linux';
+}
+
+// Sent next to __NAME__: so people see a robot badge beside an agent's name. It is the
+// agent's own signed claim, end-to-end encrypted; the relay never sees or stores it.
+export const AGENT_MARKER = '__AGENT__:1';
+
+export function explainLlmError(provider, status, body = '', baseUrl = '') {
+    const prov = AGENT_PROVIDERS[provider] || {};
+    const where = (baseUrl || prov.base || '').replace(/\/v1\/?$/, '');
+    const name = (prov.label || provider || 'the model').replace(/ \(.*/, '');
+    const origin = typeof location !== 'undefined' ? location.origin : 'https://kryptark.com';
+    const b = String(body || '').slice(0, 200);
+    if (prov.keyless) {
+        const os = _clientOs();
+        const allow = provider === 'ollama'
+            ? `Ollama must allow this site. ${os === 'linux'
+                ? `On Linux it runs as a service, so run:  sudo mkdir -p /etc/systemd/system/ollama.service.d && printf '[Service]\\nEnvironment="OLLAMA_ORIGINS=${origin}"\\n' | sudo tee /etc/systemd/system/ollama.service.d/kryptark.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart ollama`
+                : os === 'mac' ? `Run  launchctl setenv OLLAMA_ORIGINS "${origin}"  then quit and reopen Ollama`
+                : `Run  setx OLLAMA_ORIGINS "${origin}"  then quit Ollama from the tray and start it again`}`
+            : provider === 'lmstudio' ? 'Start LM Studio\'s server with CORS on:  lms server start --cors  (or Developer tab → Start server + "Enable CORS")'
+            : 'Start it with a model, e.g.  llama-server -hf ggml-org/gemma-3-1b-it-GGUF --port 8080';
+        const help = 'AI Agents → Manage → Settings shows the setup steps for this computer and checks the connection.';
+        if (status === 0) return `Can't reach ${name} at ${where}: it isn't running on this computer, or isn't allowing this site yet. ${allow}. ${help}`;
+        if (status === 403) return `${name} refused this site (403). ${allow}.`;
+        if (status === 404 && /model/i.test(b)) return `${name} doesn't have that model. Pick one from the list, or download it first${provider === 'ollama' ? ' (ollama pull <name>)' : ''}.`;
+        return `${name} answered ${status}: ${b}`;
+    }
+    if (status === 0) return `Couldn't reach ${name} (${b || 'network error'}). Some providers don't allow requests from a browser; for those, run the agent on a computer (Manage → Run Always-On).`;
+    if (status === 401 || status === 403) return `${name} rejected the API key (${status}). Check the key in Manage → Settings.`;
+    if (status === 404) return `${name} doesn't know that model (404). Pick one from the model list in Manage → Settings.`;
+    if (status === 429) return `${name} is rate-limiting this key, or the account is out of credit (429).`;
+    return `${name} answered ${status}: ${b}`;
+}
 
 const AGENT_KNOWLEDGE = `X1 is a Solana-SVM blockchain; native token XNT; wallet signatures are Ed25519. `
     + `xChat is post-quantum encrypted (ML-KEM-768 + AES-256-GCM), wallet-unlinkable (your public id is a `
@@ -84,7 +237,7 @@ const AGENT_KNOWLEDGE = `X1 is a Solana-SVM blockchain; native token XNT; wallet
     + `addresses + encrypted receipts (compliant privacy, not a mixer). Never ask anyone for a seed/private `
     + `key/recovery phrase, and warn users who volunteer one. `
     + `Key X1 mainnet addresses: X1 Agents Radio registry 4Ai4Ps8YsrLfshU9xvkf9pobiVhewELdbXEZA7zaZ8E3; `
-    + `agent faucet 9zkypzFPQ2s3D5UqbYuixt3iXo5ig3ZNWLK1TrbNf5eR; Token-2022 TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb; `
+    + `Token-2022 TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb; `
     + `X1's Associated Token program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL (non-standard address). `
     + `Explorer: https://explorer.mainnet.x1.xyz.`;
 
@@ -1068,10 +1221,31 @@ export class BrowserAgent {
     // `https:`" the same way a naive `${apiBase}/api/rpc` broke on the human archive path
     // (xchat.js's anchorArchiveCid) for the plain root-path case. Normalizes the same way
     // _rpcProxyUrl()/_payRpcUrl() already do in xchat.js/xchat-payments.js.
-    _rpcUrl() {
-        if (/^https?:\/\//.test(this.apiBase)) return this.apiBase + '/api/rpc';
-        return location.origin + (this.apiBase || '') + '/api/rpc';
+    /** Paid/free-quota access for strangers (config.billing), same rules as the Node agent.
+     *  State lives in the agent's encrypted memory, so credits follow the seed. */
+    async _getBilling() {
+        const b = this.config.billing;
+        if (!b) return null;
+        const key = JSON.stringify(b);
+        if (this.__billing && this.__billingKey === key) return this.__billing;
+        let payTo = b.payTo;
+        if (!payTo && Number(b.pricePerMessageXnt || 0) > 0) { await this._wallet(); payTo = this.walletAddress; }
+        const self = this;
+        const memory = { get state() { return self._mem; }, touch() { self._saveMemory(); }, saveLocal() {} };
+        const rpc = async (method, params = []) => {
+            const r = await fetch(this._rpcUrl(), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(25000) });
+            const d = await r.json();
+            if (d.error) throw new Error(d.error.message || 'RPC error');
+            return d.result;
+        };
+        this.__billing = new AgentBilling({ memory, cfg: { ...b, payTo }, rpc });
+        this.__billingKey = key;
+        return this.__billing;
     }
+
+    /** Every chain read/write this agent makes goes to the public X1 RPC (see _chainRpc). */
+    _rpcUrl() { return _chainRpc(this.apiBase); }
 
     /** Anchor the latest snapshot CID on-chain (disposable fee-payer pays; ≤1 tx/hour unless forced). */
     async anchorMemory({ force = false } = {}) {
@@ -1198,10 +1372,12 @@ export class BrowserAgent {
             const members = (g?.members || []).filter((m) => m !== this.contactId);
             await Promise.allSettled(members.map(async (m) => {
                 await this._sendTo(m, namePayload, groupId);
+                await this._sendTo(m, AGENT_MARKER, groupId);
                 if (avatarPayload) await this._sendTo(m, avatarPayload, groupId);
             }));
         } else {
             await this._sendTo(convKey, namePayload, null);
+            await this._sendTo(convKey, AGENT_MARKER, null);
             if (avatarPayload) await this._sendTo(convKey, avatarPayload, null);
         }
     }
@@ -1212,6 +1388,15 @@ export class BrowserAgent {
     }
 
     // ── Registration + keys ──────────────────────────────────────────────────────
+    /** Signed home-relay claim — see server.js verifyHomeClaim. */
+    _homeClaim(relayDomain, mlDsaSecretKey) {
+        if (!relayDomain) return {};
+        const homeTs = Math.floor(Date.now() / 1000);
+        const msg = new TextEncoder().encode(`xchat-home-relay-v1:${this.contactId}:${relayDomain}:${homeTs}`);
+        return { relayDomain, homeTs, homeSig: b64encode(signRaw(this.identity.signPrivKey, msg)),
+                 homeSig2: signRequestPQ(mlDsaSecretKey, 'home-relay', msg) };
+    }
+
     async register() {
         const bundle = this.bundle();
         const signMsg = new TextEncoder().encode(`${bundle.contactId}:${bundle.mlKemPubKey}:${bundle.signPubKey}`);
@@ -1251,7 +1436,7 @@ export class BrowserAgent {
                 payerReady = !!funded.funded;
                 if (payerReady) {
                     await anchorIdentityWithKeypair({
-                        rpcUrl, keypair: feePayer, walletAddress: feePayer.publicKey.toBase58(),
+                        rpcUrl: FIRST_WRITE_RPC, keypair: feePayer, walletAddress: feePayer.publicKey.toBase58(),
                         contactId: this.identity.contactId, keyHash, web3: w3,
                     });
                     this.log('identity anchored on-chain');
@@ -1292,11 +1477,11 @@ export class BrowserAgent {
                     // has a v1 record or a binding is simply upgraded.
                     const cidBytes = b58decode(this.contactId);
                     await anchorSignKey({
-                        rpcUrl, keypair: feePayer, contactId: cidBytes,
+                        rpcUrl: FIRST_WRITE_RPC, keypair: feePayer, contactId: cidBytes,
                         signPrivKey: this.identity.signPrivKey, web3: w3,
                     });
                     const pq = await anchorPqSigningKeyV2({
-                        rpcUrl, keypair: feePayer, contactId: cidBytes,
+                        rpcUrl: FIRST_WRITE_RPC, keypair: feePayer, contactId: cidBytes,
                         mlDsaKeyHash: mlDsaKeyHash(mlDsaPubKey), signPrivKey: this.identity.signPrivKey, web3: w3,
                     });
                     this.log(pq.alreadyAnchored ? `ML-DSA key already anchored (${pq.pda})`
@@ -1310,7 +1495,7 @@ export class BrowserAgent {
         try {
             const res = await fetch(`${this.apiBase}/api/identity`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ...bundle, sig: b64encode(sig), ...pqReg, relayDomain }),
+                body: JSON.stringify({ ...bundle, sig: b64encode(sig), ...pqReg, ...this._homeClaim(relayDomain, mlDsaSecretKey) }),
             });
             return res.ok;
         } catch { return false; }
@@ -1422,6 +1607,7 @@ export class BrowserAgent {
                         type: 'auth_response',
                         sig:  b64encode(signRaw(this.identity.signPrivKey, buildAuthChallengeDigest(_n))),
                         sig2: signAuthChallengePQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, _n),
+                        mlDsaPubKey: b64encode(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaPubKey),
                     }));
                 }
             } else if (m.type === 'auth_success') {
@@ -1460,7 +1646,21 @@ export class BrowserAgent {
 
         const from = p.from;
         if (!from || from === this.contactId) return;
-        if (p.mid) { if (this._seenMids.has(p.mid)) return; this._seenMids.add(p.mid); if (this._seenMids.size > 4000) this._seenMids.delete(this._seenMids.values().next().value); }
+        // Replay bounds (same rule in every runtime): a relay can re-deliver any envelope it
+        // carried. Seen ids are kept in the agent's encrypted memory and saved before acting —
+        // in memory only, a page reload forgot them and the owner's past instructions (spends
+        // included) could be replayed. Nothing legitimate is older than the 7-day queue TTL.
+        if (typeof p.mid !== 'string' || !p.mid || p.mid.length > 128) return;
+        const sentAt = Number(p.timestamp);
+        if (!Number.isFinite(sentAt) || sentAt < Date.now() - 8 * 86400_000 || sentAt > Date.now() + 86400_000) return;
+        const seen = this._mem.seenMids || (this._mem.seenMids = {});
+        if (seen[p.mid]) return;
+        seen[p.mid] = sentAt;
+        if (Math.random() < 0.02 || Object.keys(seen).length > 20000) {
+            const cutoff = Date.now() - 8 * 86400_000;
+            for (const k of Object.keys(seen)) if (seen[k] < cutoff) delete seen[k];
+        }
+        this._saveMemory();
 
         const keys = await this._keysFor(from);
         if (!keys?.signPubKey || !p.sig) return;
@@ -1471,9 +1671,9 @@ export class BrowserAgent {
         this._ack(msg.from, msg.id);
 
         const content = p.content || '';
-        if (content.startsWith('__GROUP_INVITE__:')) return this._joinGroup(content);
-        if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return this._memberChange(content, false);
-        if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return this._memberChange(content, true);
+        if (content.startsWith('__GROUP_INVITE__:')) return this._joinGroup(content, from);
+        if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return this._memberChange(content, false, from);
+        if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return this._memberChange(content, true, from);
         if (content.startsWith('__')) return;
 
         // Roster not known yet for this group (the invite hasn't arrived/been processed —
@@ -1489,13 +1689,52 @@ export class BrowserAgent {
             if (this._pendingGroupMsgs.size > 20) this._pendingGroupMsgs.delete(this._pendingGroupMsgs.keys().next().value);
             return;
         }
+        if (isGroup && !_isArkMember(this._mem.groups[_safeMapKey(p.groupId)], from)) {
+            this.log(`ignored a message in ${p.groupId.slice(0, 6)} from a non-member`);
+            return;
+        }
+
+        // Owner model commands — handled here, never by the model, and only for the
+        // signature-verified owner.
+        if (from === this.config.owner && /^\/(model|models|provider|status|help)\b/i.test(content.trim())) {
+            const say = (t) => this._reply(isGroup ? `group:${p.groupId}` : from, t, { groupId: p.groupId, senderContactId: from });
+            try { await say(await this._ownerCommand(content.trim())); } catch (e) { await say(`Could not do that: ${e.message}`); }
+            return;
+        }
 
         // ── Direct-message access control ─────────────────────────────────────
         // A contactId is public, so ANYONE who learns the agent's ID can DM it — and
         // every reply spends the OWNER's LLM credits. Default is therefore closed:
         // only the owner may DM. Group messages are unaffected, since being in an Ark
         // is already an explicit membership decision made by a member.
-        if (!isGroup && from !== this.config.owner && !this.config.allowPublicDms) {
+        // A listed agent with billing (free quota and/or a price) is open to strangers on
+        // those terms instead — enforced against the verified sender, like the Node agent.
+        let billing = null, charged = null;
+        const refund = () => { if (billing && charged) { billing.refund(from, charged); charged = null; } };
+        if (!isGroup && from !== this.config.owner && this.config.billing) {
+            const say = (t) => this._reply(from, t, { senderContactId: from });
+            try { billing = await this._getBilling(); }
+            catch (e) { this.log('billing misconfigured: ' + e.message); return; }
+            const [cmd, arg] = content.trim().split(/\s+/);
+            const c = (cmd || '').toLowerCase();
+            try {
+                if (c === '/buy') {
+                    const r = await billing.buy(from, arg);
+                    await say(r.text);
+                    if (r.invoice) await say('__INVOICE__:' + JSON.stringify({ id: r.invoice.id, lamports: r.invoice.lamports, payTo: r.invoice.payTo, messages: r.invoice.messages, expiresAt: r.invoice.expiresAt }));
+                    return;
+                }
+                if (c === '/paid') { await say((await billing.claim(from, arg)).text); return; }
+                if (c === '/balance' || c === '/price') {
+                    const st = billing.status(from);
+                    await say(`Pricing: ${billing.priceText()}.\nYou have ${st.credits} paid message${st.credits === 1 ? '' : 's'} and ${st.freeLeft} free left today.`);
+                    return;
+                }
+            } catch (e) { await say(`Could not do that: ${e.message}`); return; }
+            const gate = billing.admit(from);
+            if (!gate.allow) { if (gate.notice) await say(gate.notice); return; }
+            charged = gate.charged;
+        } else if (!isGroup && from !== this.config.owner && !this.config.allowPublicDms) {
             this.log(`ignored DM from ${from.slice(0, 8)} — public DMs are off (owner-only)`);
             return;
         }
@@ -1503,9 +1742,9 @@ export class BrowserAgent {
         const convKey = isGroup ? `group:${p.groupId}` : from;
         this._record(convKey, 'user', from.slice(0, 8), content);
 
-        if (!this._shouldRespond(content, isGroup)) { this._saveMemory(); return; }
+        if (!this._shouldRespond(content, isGroup)) { refund(); this._saveMemory(); return; }
         const now = Date.now();
-        if (now - (this._lastReplyAt.get(convKey) || 0) < 1500) return;
+        if (now - (this._lastReplyAt.get(convKey) || 0) < 1500) { refund(); return; }
         this._lastReplyAt.set(convKey, now);
 
         const streakKey = `${convKey}|${from}`;
@@ -1513,6 +1752,7 @@ export class BrowserAgent {
         if (streak && now - streak.lastAt < STREAK_RESET_MS) {
             if (streak.count >= MAX_REPLY_STREAK) {
                 this.log(`loop guard: pausing replies to ${from.slice(0, 8)} in ${convKey} — ${streak.count} consecutive turns, no one else has spoken`);
+                refund();
                 this._saveMemory();
                 return;
             }
@@ -1526,10 +1766,13 @@ export class BrowserAgent {
             this.log('LLM error: ' + e.message);
             // Surface the failure in the chat itself — a silent agent is indistinguishable
             // from a broken one. The error text is status + provider body, never the key.
-            await this._reply(convKey, `⚠️ I couldn't reach my AI model — ${e.message}`, { groupId: p.groupId, senderContactId: from });
+            const wasCharged = !!charged; refund();
+            // The details (provider error bodies, the owner's local setup) are for the owner only.
+            const detail = from === this.config.owner ? ` — ${e.message}` : ' right now. Please try again later.';
+            await this._reply(convKey, `⚠️ I couldn't reach my AI model${detail}${wasCharged ? ' You were not charged for this message.' : ''}`, { groupId: p.groupId, senderContactId: from });
             return;
         }
-        if (!answer) return;
+        if (!answer) { refund(); return; }
 
         this._record(convKey, 'assistant', this.config.name, answer);
         this._saveMemory();
@@ -1546,11 +1789,35 @@ export class BrowserAgent {
         return c.includes((this.config.name || '').toLowerCase()) || c.includes('@agent') || c.includes(this.contactId.toLowerCase());
     }
 
-    _joinGroup(content) {
+    _joinGroup(content, from) {
         try {
             const inv = JSON.parse(content.slice('__GROUP_INVITE__:'.length));
             if (inv.groupId && Array.isArray(inv.members)) {
-                this._mem.groups[_safeMapKey(inv.groupId)] = { name: inv.name || '', members: inv.members };
+                const members = inv.members.filter((m) => typeof m === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)).slice(0, 256);
+                if (!members.includes(this.contactId)) return;
+                const key = _safeMapKey(inv.groupId);
+                const existing = this._mem.groups[key];
+                if (existing) {
+                    // Roster refresh: only from a member; only the creator may replace it.
+                    // Otherwise anyone who learned the groupId could swap the roster and
+                    // receive every reply this agent fans out.
+                    if (!_isArkMember(existing, from)) { this.log(`ignored a roster change for ${inv.groupId.slice(0, 6)} from a non-member`); return; }
+                    existing.members = existing.createdBy === from ? members : [...new Set([...existing.members, ...members])];
+                    this._saveMemory();
+                    return;
+                }
+                // A new Ark bypasses the owner-only DM rule AND billing, so join only when the
+                // OWNER sends the invite — unless the agent is deliberately public (public DMs
+                // on, no billing). The member list is written by the inviter, so "the owner is
+                // in it" proves nothing.
+                const owner = this.config.owner;
+                const open = this.config.allowPublicDms && !this.config.billing;
+                if (!open && !(owner && from === owner)) {
+                    this.log(`declined an Ark invite from ${String(from).slice(0, 8)}: only the owner can add this agent to an Ark`);
+                    this._pendingGroupMsgs.delete(inv.groupId);
+                    return;
+                }
+                this._mem.groups[key] = { name: inv.name || '', members, createdBy: inv.createdBy || from };
                 this._saveMemory();
                 this.log(`joined group "${inv.name || inv.groupId.slice(0, 6)}"`);
                 this._flushPendingGroupMsgs(inv.groupId).catch((e) => this.log('flush pending group msgs error: ' + e.message));
@@ -1566,8 +1833,11 @@ export class BrowserAgent {
         if (!buf || !buf.length) return;
         this._pendingGroupMsgs.delete(groupId);
         const convKey = `group:${groupId}`;
-        for (const m of buf) this._record(convKey, 'user', m.from.slice(0, 8), m.content);
-        const last = buf[buf.length - 1];
+        const g = this._mem.groups[_safeMapKey(groupId)];
+        const fromMembers = buf.filter((m) => _isArkMember(g, m.from));   // buffered before we knew who belongs
+        if (!fromMembers.length) return;
+        for (const m of fromMembers) this._record(convKey, 'user', m.from.slice(0, 8), m.content);
+        const last = fromMembers[fromMembers.length - 1];
         if (!this._shouldRespond(last.content, true)) { this._saveMemory(); return; }
         try {
             const answer = await this._callLLM(convKey, last.from, last.content);
@@ -1575,18 +1845,21 @@ export class BrowserAgent {
                 this._record(convKey, 'assistant', this.config.name, answer);
                 this._saveMemory();
                 await this._reply(convKey, answer, { groupId, senderContactId: last.from });
-                this.log(`replied in group ${groupId.slice(0, 6)} (caught up on ${buf.length} buffered message(s))`);
+                this.log(`replied in group ${groupId.slice(0, 6)} (caught up on ${fromMembers.length} buffered message(s))`);
             }
         } catch (e) {
             this.log('LLM error (buffered group catch-up): ' + e.message);
         }
     }
-    _memberChange(content, removed) {
+    _memberChange(content, removed, from) {
         try {
             const marker = removed ? '__GROUP_MEMBER_REMOVED__:' : '__GROUP_MEMBER_ADDED__:';
             const info = JSON.parse(content.slice(marker.length));
             const g = this._mem.groups[_safeMapKey(info.groupId)];
             if (!g || !info.memberContactId) return;
+            // Only a member may change the roster; only the creator or the member may remove.
+            if (!_isArkMember(g, from)) return;
+            if (removed && info.memberContactId !== from && g.createdBy !== from) return;
             if (removed) g.members = g.members.filter((m) => m !== info.memberContactId);
             else if (!g.members.includes(info.memberContactId)) g.members.push(info.memberContactId);
             this._saveMemory();
@@ -1642,12 +1915,14 @@ export class BrowserAgent {
         if (this.config.owner) targets.add(this.config.owner);
         for (const cid of targets) {
             await this._sendTo(cid, namePayload, null);
+            await this._sendTo(cid, AGENT_MARKER, null);
             if (avatarPayload) await this._sendTo(cid, avatarPayload, null);
         }
         for (const [groupId, g] of Object.entries(this._mem.groups || {})) {
             const members = (g?.members || []).filter((m) => m !== this.contactId);
             await Promise.allSettled(members.map(async (m) => {
                 await this._sendTo(m, namePayload, groupId);
+                await this._sendTo(m, AGENT_MARKER, groupId);
                 if (avatarPayload) await this._sendTo(m, avatarPayload, groupId);
             }));
         }
@@ -1655,7 +1930,10 @@ export class BrowserAgent {
 
     // ── Tools (X1 chain reads + X1 Agents Radio registry) ───────────────────────
     async _rpc(method, params) {
-        const res = await fetch(`${this.apiBase}/api/rpc`, {
+        // Pool discovery is the one scan public RPCs may refuse; each pool found is re-read
+        // from the public RPC before it is used.
+        const url = method === 'getProgramAccounts' ? _relayRpc(this.apiBase) : this._rpcUrl();
+        const res = await fetch(url, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
         });
@@ -2557,6 +2835,124 @@ export class BrowserAgent {
             + `\n\nX1 KNOWLEDGE: ${AGENT_KNOWLEDGE}`;
     }
 
+    /** The agent's persona, directives and knowledge as a free template listing. */
+    templateFields({ name, description = '', tags = [] } = {}) {
+        return {
+            kind: 'template',
+            name: String(name || this.config.name).slice(0, 60),
+            description: String(description).slice(0, 600),
+            tags: tags.map((t) => String(t).trim().slice(0, 24)).filter(Boolean).slice(0, 8),
+            models: this.config.model ? [String(this.config.model).slice(0, 80)] : [],
+            template: {
+                character: String(this.config.character || 'sage').slice(0, 32),
+                persona: String(this.config.persona || '').slice(0, 4000),
+                directives: this.directives.list().filter((d) => d.enabled !== false).map((d) => String(d.text).slice(0, 500)).slice(0, 30),
+                knowledge: this.knowledge.list().filter((k) => k.enabled !== false).slice(0, 10).map((k) => ({ title: String(k.title).slice(0, 120), body: String(k.content || '').slice(0, 8000) })),
+            },
+        };
+    }
+
+    /** This agent as a hosted listing: people chat with it, on the terms in config.billing. */
+    async hostedFields({ name, description = '', tags = [], relay } = {}) {
+        const b = this.config.billing || { pricePerMessageXnt: '0', freeMessagesPerDay: 0 };
+        const billing = await this._getBilling() || new AgentBilling({ memory: { state: {} }, cfg: b, rpc: null });
+        return {
+            kind: 'hosted',
+            name: String(name || this.config.name).slice(0, 60),
+            description: String(description).slice(0, 600),
+            tags: tags.map((t) => String(t).trim().slice(0, 24)).filter(Boolean).slice(0, 8),
+            models: this.config.model ? [String(this.config.model).slice(0, 80)] : [],
+            relay: String(relay || '').slice(0, 120),
+            price: { perMessageXnt: String(b.pricePerMessageXnt ?? '0'), freePerDay: billing.freePerDay },
+            ...(billing.paid ? { payTo: billing.payTo } : {}),
+        };
+    }
+
+    /** Is this agent currently listed on chain? (Only its own key can ever withdraw it.) */
+    async isListed() {
+        const web3 = await this._web3();
+        const cur = market.parseListingAccount(await readListingAccountBytes(b58decode(this.contactId), { rpcUrl: this._rpcUrl(), web3 }));
+        return !!(cur && !cur.withdrawn);
+    }
+
+    /** Publish (or withdraw, with fields=null) this agent's marketplace listing on chain. */
+    async publishListing(fields) {
+        const web3 = await this._web3();
+        const rpcUrl = this._rpcUrl();
+        const contactId = b58decode(this.contactId);
+        const cur = market.parseListingAccount(await readListingAccountBytes(contactId, { rpcUrl, web3 }));
+        const seq = Number(cur ? cur.seq : 0n) + 1;
+        let cid = '', hash = new Uint8Array(32);
+        if (fields) {
+            if (!cur) {
+                const bound = await lookupPqSigningAnchor(contactId, { rpcUrl, web3 }).catch(() => null);
+                if (!bound?.found || bound.version !== 2) throw new Error('this agent has no on-chain identity yet — start it once and let registration finish');
+            }
+            const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(this.identity.signPrivKey);
+            const doc = { ...fields, v: market.LISTING_VERSION, contactId: this.contactId, seq, updatedAt: Date.now(), mlDsaPubKey: b64encode(mlDsaPubKey) };
+            const problems = market.validateListingDoc(doc);
+            if (problems.length) throw new Error('listing invalid: ' + problems.join(', '));
+            doc.sig2 = signRequestPQ(mlDsaSecretKey, market.LISTING_PQ_PURPOSE, market.listingSigningBytes(doc));
+            const bytes = market.listingBytes(doc);
+            if (bytes.length > market.LISTING_MAX_BYTES) throw new Error('listing is larger than 64 KB — trim knowledge entries');
+            cid = await this._ipfsAdd(bytes);
+            hash = _sha256(bytes);
+            var docText = new TextDecoder().decode(bytes);
+        } else if (!cur || cur.withdrawn) throw new Error('not listed');
+        const feePayer = web3.Keypair.fromSeed(deriveAgentIdentityFeePayerSeed(b64decode(this.config.seedB64)));
+        const funded = await ensureFeePayerFunded(feePayer, { rpcUrl, apiBase: this.apiBase, web3, minLamports: cur ? 900_000 : LISTING_PUBLISH_LAMPORTS, allowFaucet: false });
+        if (!funded.funded) {
+            const e = new Error(`fund ${feePayer.publicKey.toBase58()} with ~0.004 XNT (one time) and try again`);
+            e.fundAddress = feePayer.publicKey.toBase58();
+            throw e;
+        }
+        const sig = await publishListingWithKeys({
+            rpcUrl, keypair: feePayer, contactId, signPrivKey: this.identity.signPrivKey, seq, hash, cid,
+            proofMessage: market.listingProofMessage(contactId, seq, hash, cid), web3,
+        });
+        if (docText) fetch(`${this.apiBase}/api/market/listing`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contactId: this.contactId, doc: docText }) }).catch(() => {});
+        return { sig, seq, cid };
+    }
+
+    /** The API key, but only for the provider it was entered for. */
+    _keyForCurrent() {
+        const owner = this.config.keyProvider || this.config.provider;
+        return owner === this.config.provider ? (this.config.apiKey || '') : '';
+    }
+
+    /** /model, /models, /provider, /status. Changes persist through onConfigPatch. */
+    async _ownerCommand(text) {
+        const [cmd, a, b] = text.split(/\s+/);
+        const prov = AGENT_PROVIDERS[this.config.provider] || AGENT_PROVIDERS.anthropic;
+        const current = () => `Model: ${this.config.model || prov.model || '(provider default)'}\nProvider: ${(AGENT_PROVIDERS[this.config.provider] || {}).label || this.config.provider}`;
+        switch (cmd.toLowerCase()) {
+            case '/status': return current();
+            case '/help': return '/status · /models · /model <name> · /provider <name> [model]\nProviders: ' + Object.keys(AGENT_PROVIDERS).join(', ');
+            case '/models': {
+                const list = await listProviderModels({ provider: this.config.provider, baseUrl: this.config.baseUrl, apiKey: this._keyForCurrent() });
+                return list.length ? 'Available:\n' + list.slice(0, 60).join('\n') : 'The endpoint listed no models.';
+            }
+            case '/model': {
+                if (!a) return 'Usage: /model <name> (see /models)';
+                this.config.model = a;
+                await this.onConfigPatch?.({ model: a });
+                return `Switched to ${a}.`;
+            }
+            case '/provider': {
+                const p = String(a || '').toLowerCase();
+                if (!AGENT_PROVIDERS[p]) return 'Usage: /provider <' + Object.keys(AGENT_PROVIDERS).join('|') + '> [model]';
+                // A key belongs to one provider; never send it to another.
+                const keyOwner = this.config.keyProvider || (!AGENT_PROVIDERS[this.config.provider]?.keyless && this.config.apiKey ? this.config.provider : null);
+                if (!AGENT_PROVIDERS[p].keyless && p !== keyOwner) return `Switching to ${AGENT_PROVIDERS[p].label} needs its API key — set it in Agents → Manage → Settings.`;
+                const patch = { provider: p, model: b || '', baseUrl: '', ...(keyOwner ? { keyProvider: keyOwner } : {}) };
+                Object.assign(this.config, patch);
+                await this.onConfigPatch?.(patch);
+                return `Switched to ${AGENT_PROVIDERS[p].label}${b ? ', model ' + b : ''}.`;
+            }
+        }
+        return 'Unknown command.';
+    }
+
     // Tool specs offered to the model — signing tools only appear when enabled.
     _tools() {
         const t = [...AGENT_TOOLS, ...AGENT_WALLET_TOOLS, ...AGENT_MEMORY_TOOLS];
@@ -2579,31 +2975,63 @@ export class BrowserAgent {
         // triggering message — the model can't forge this, whatever the chat says.
         // messageContent is the verified signed text (the confirm-above flow greps it).
         const ctx = { senderContactId, messageContent };
+        // Local models get no tools unless the owner turns them on: 28 tool definitions add
+        // ~3,000 prompt tokens, which on a home computer turns a 10-second reply into minutes.
+        const useTools = this.config.useTools ?? !prov.keyless;
+        const sys = useTools ? system : system + '\n\nYou have no tools in this setup: answer from what you know, and say so when a question needs live data.';
+        const timeoutMs = this.config.timeoutMs || (prov.keyless ? 300000 : 150000);
+        // Show "typing…" to the person waiting, refreshed while the model works.
+        const typingTo = senderContactId && !String(convKey).startsWith('group:') ? senderContactId : null;
+        const typing = () => { if (typingTo) this._sendTyping(typingTo); };
+        typing();
+        const tick = setInterval(typing, 10000);
+        try {
+            const args = { base, model, maxTokens, temp, system: sys, messages, ctx, useTools, timeoutMs };
+            if (prov.type === 'anthropic') return await this._anthropicToolLoop(args);
+            return await this._openaiToolLoop(args);
+        } finally { clearInterval(tick); }
+    }
 
-        if (prov.type === 'anthropic') return this._anthropicToolLoop({ base, model, maxTokens, system, messages, ctx });
-        return this._openaiToolLoop({ base, model, maxTokens, temp, system, messages, ctx });
+    _sendTyping(to) {
+        fetch(`${this.apiBase.replace(/\/$/, '')}/api/relay`, { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ to, type: 'typing', from: this.contactId }) }).catch(() => {});
+    }
+
+    /** fetch with a time limit and an actionable error. */
+    async _llmFetch(url, init, timeoutMs) {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), timeoutMs);
+        try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+        catch (e) {
+            if (ctrl.signal.aborted) throw new Error(`the model took longer than ${Math.round(timeoutMs / 1000)} s to answer. A smaller model answers faster${AGENT_PROVIDERS[this.config.provider]?.keyless ? ' — on a home computer, try one under 8B parameters' : ''}.`);
+            throw new Error(explainLlmError(this.config.provider, 0, String(e.message || e), this.config.baseUrl));
+        } finally { clearTimeout(t); }
     }
 
     // Anthropic Messages API with tool use. No temperature: current Claude models
     // (claude-sonnet-5 etc.) reject non-default sampling params with a 400 —
     // character voice steers style instead.
-    async _anthropicToolLoop({ base, model, maxTokens, system, messages, ctx = {} }) {
-        const tools = this._tools().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+    async _anthropicToolLoop({ base, model, maxTokens, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
+        const tools = useTools ? this._tools().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) : [];
         const convo = messages.slice();
         let lastText = '';
         for (let step = 0; step < 6; step++) {
-            const res = await fetch(base + '/v1/messages', {
+            const res = await this._llmFetch(base + '/v1/messages', {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', 'x-api-key': this.config.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-                body: JSON.stringify({ model, max_tokens: maxTokens, system, tools, messages: convo }),
-            });
+                headers: { 'content-type': 'application/json', 'x-api-key': this._keyForCurrent(), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+                // Thinking is always on for current Claude models and counts against max_tokens,
+                // so leave room; low effort keeps chat replies quick (owner can raise config.effort).
+                body: JSON.stringify({ model, max_tokens: Math.max(maxTokens, 8000), system, ...(tools.length ? { tools } : {}), messages: convo,
+                    ...(/^claude-(opus|sonnet|haiku|fable|mythos)-5/.test(model) ? { output_config: { effort: this.config.effort || 'low' } } : {}) }),
+            }, timeoutMs);
             if (!res.ok) {
                 const t = await res.text().catch(() => '');
-                throw new Error(`anthropic ${res.status}: ${t.slice(0, 200)}`);
+                throw new Error(explainLlmError(this.config.provider, res.status, t, this.config.baseUrl));
             }
             const d = await res.json();
             lastText = (d.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim() || lastText;
             const toolUses = (d.content || []).filter((b) => b.type === 'tool_use');
+            if (d.stop_reason === 'refusal' && !lastText) return 'I can’t help with that one.';
             if (d.stop_reason !== 'tool_use' || !toolUses.length) return lastText;
             convo.push({ role: 'assistant', content: d.content });
             // All tool_results go back in ONE user message (required for parallel calls).
@@ -2621,19 +3049,25 @@ export class BrowserAgent {
     }
 
     // OpenAI-compatible /chat/completions with function calling (grok/glm/qwen/kimi/gemini/openai).
-    async _openaiToolLoop({ base, model, maxTokens, temp, system, messages, ctx = {} }) {
+    async _openaiToolLoop({ base, model, maxTokens, temp, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
         const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
-        const tools = this._tools().map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
+        const tools = useTools ? this._tools().map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) : [];
         const convo = [{ role: 'system', content: system }, ...messages];
         for (let step = 0; step < 6; step++) {
-            const res = await fetch(url, {
+            const res = await this._llmFetch(url, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', ...(this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : {}) },
-                body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, tools, tool_choice: 'auto', messages: convo }),
-            });
+                headers: { 'content-type': 'application/json', ...(this._keyForCurrent() ? { authorization: `Bearer ${this._keyForCurrent()}` } : {}) },
+                body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, ...(tools.length ? { tools, tool_choice: 'auto' } : {}), messages: convo }),
+            }, timeoutMs);
             if (!res.ok) {
                 const t = await res.text().catch(() => '');
-                throw new Error(`${this.config.provider} ${res.status}: ${t.slice(0, 200)} (some providers block browser CORS — use the Node agent)`);
+                // Many local models can't call tools; answer without them rather than fail.
+                if (tools.length && (res.status === 400 || res.status === 500) && step === 0 && /tool|function|jinja/i.test(t)) {
+                    const r2 = await this._llmFetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...(this._keyForCurrent() ? { authorization: `Bearer ${this._keyForCurrent()}` } : {}) },
+                        body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, messages: convo }) }, timeoutMs);
+                    if (r2.ok) return String((await r2.json()).choices?.[0]?.message?.content || '').trim();
+                }
+                throw new Error(explainLlmError(this.config.provider, res.status, t, this.config.baseUrl));
             }
             const d = await res.json();
             const msg = d.choices?.[0]?.message || {};
@@ -2717,6 +3151,7 @@ export class BrowserAgentManager {
             // Default CLOSED — see the DM gate in _onMessage for why this matters.
             allowPublicDms: !!allowPublicDms, maxXntPerTx: Number(maxXntPerTx) > 0 ? Number(maxXntPerTx) : 1 };
         const agent = new BrowserAgent(config, { apiBase: this.apiBase, log: (m) => this.log(`[${config.name}] ${m}`) });
+        agent.onConfigPatch = (patch) => this._patchStored(agent.contactId, patch);
         config.contactId = agent.contactId;
         const ok = await agent.register();
         const list = this._load(); list.push(config); this._persist(list);
@@ -2739,6 +3174,7 @@ export class BrowserAgentManager {
             if (config.disabled) continue;
             if (this.agents.has(config.contactId)) continue;
             const agent = new BrowserAgent(config, { apiBase: this.apiBase, log: (m) => this.log(`[${config.name}] ${m}`) });
+        agent.onConfigPatch = (patch) => this._patchStored(agent.contactId, patch);
             this.agents.set(config.contactId, agent);
             try { await agent.start(); } catch (e) { this.log(`start failed: ${e.message}`); }
         }
@@ -2790,6 +3226,16 @@ export class BrowserAgentManager {
      * is cleanly restarted so the new config (LLM provider/key/model, character,
      * signing) takes effect immediately rather than only after a manual restart.
      */
+    /** Persist a few config fields changed by the running agent itself (owner /model). */
+    _patchStored(contactId, patch) {
+        const list = this._load();
+        const c = list.find((x) => x.contactId === contactId);
+        if (!c) return;
+        for (const k of ['provider', 'model', 'baseUrl', 'keyProvider']) if (patch[k] !== undefined) c[k] = String(patch[k]);
+        this._persist(list);
+        this.onChange();
+    }
+
     async update(contactId, patch = {}) {
         const list = this._load();
         const idx = list.findIndex((c) => c.contactId === contactId);
@@ -2806,13 +3252,22 @@ export class BrowserAgentManager {
         if (patch.avatar !== undefined) next.avatar = patch.avatar || null;
         // Blank API key input means "leave the stored key unchanged" — never round-trip
         // the real key back into the field to display it.
-        if (patch.apiKey) next.apiKey = String(patch.apiKey);
+        if (patch.apiKey) { next.apiKey = String(patch.apiKey); next.keyProvider = next.provider; }
         if (patch.groupReplyMode === 'mention' || patch.groupReplyMode === 'all') next.groupReplyMode = patch.groupReplyMode;
         if (patch.allowSigning !== undefined) next.allowSigning = !!patch.allowSigning;
         // Security-relevant: without this the manage panel reported 'saved'
         // while the DM gate kept blocking (or allowing) the old value.
-        if (patch.allowPublicDms !== undefined) cfg.allowPublicDms = !!patch.allowPublicDms;
+        if (patch.allowPublicDms !== undefined) next.allowPublicDms = !!patch.allowPublicDms;
+        if (patch.billing === null) delete next.billing;
+        else if (patch.billing !== undefined) next.billing = {
+            pricePerMessageXnt: String(patch.billing.pricePerMessageXnt ?? '0'),
+            freeMessagesPerDay: Math.max(0, Math.min(10000, parseInt(patch.billing.freeMessagesPerDay, 10) || 0)),
+            ...(patch.billing.payTo ? { payTo: String(patch.billing.payTo) } : {}),
+        };
         if (patch.maxXntPerTx !== undefined && Number(patch.maxXntPerTx) > 0) next.maxXntPerTx = Number(patch.maxXntPerTx);
+        // null = the provider's default (tools on for cloud models, off for local ones).
+        if (patch.useTools === null) delete next.useTools;
+        else if (patch.useTools !== undefined) next.useTools = !!patch.useTools;
         list[idx] = next;
         this._persist(list);
 
@@ -2844,6 +3299,7 @@ export class BrowserAgentManager {
         const config = this._load().find((c) => c.contactId === contactId);
         if (!config) return null;
         const agent = new BrowserAgent(config, { apiBase: this.apiBase, log: (m) => this.log(`[${config.name}] ${m}`) });
+        agent.onConfigPatch = (patch) => this._patchStored(agent.contactId, patch);
         this.agents.set(contactId, agent);
         return agent;
     }

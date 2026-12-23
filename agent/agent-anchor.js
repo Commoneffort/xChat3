@@ -19,7 +19,13 @@
  * works against a self-signed dev relay (insecure flag) and leaks no IP upstream.
  */
 
-import { Keypair, PublicKey, Transaction, TransactionInstruction, SystemProgram } from '@solana/web3.js';
+import { Keypair, PublicKey, Transaction, TransactionInstruction, SystemProgram, ComputeBudgetProgram } from '@solana/web3.js';
+
+// X1 charges ~10 lamports per compute unit a transaction RESERVES; an unset limit reserves
+// 200,000 per instruction (0.002-0.004 XNT per anchor). Limits are ~1.7x the most each
+// instruction has used on mainnet — same values as xchat-pq-chain.js.
+const cuLimit = (units) => ComputeBudgetProgram.setComputeUnitLimit({ units });
+const CU_STORE_CID = 80_000, CU_ANCHOR_IDENTITY = 90_000, CU_ANCHOR_PQ = 70_000;
 import { sha256 } from '@noble/hashes/sha256';
 import { ed25519 } from '@noble/curves/ed25519';
 import { httpRequest } from './agent-http.js';
@@ -41,7 +47,7 @@ const ED25519_PROGRAM_PUBKEY = new PublicKey('Ed25519SigVerify111111111111111111
  * the offsets cannot point into another instruction it never inspects.
  * Byte-identical to buildEd25519ProofIx in xchat-pq-chain.js — the two runtimes must agree.
  */
-function buildEd25519ProofIx(seed, message) {
+export function buildEd25519ProofIx(seed, message) {
     const pub = ed25519.getPublicKey(seed);
     const sig = ed25519.sign(message, seed);
     const PK = 16, SIG = PK + 32, MSG = SIG + 64;
@@ -80,10 +86,10 @@ export function deriveMemoryAnchorPDA(anchorSeed, contactId) {
     return pda;
 }
 
-function makeRpc({ apiBase, insecure }) {
+export function makeRpc({ apiBase, insecure, rpcUrl = null }) {
     return async function rpc(method, params = []) {
         const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
-        const res = await httpRequest(`${apiBase}/api/rpc`, {
+        const res = await httpRequest(rpcUrl || `${apiBase}/api/rpc`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
             body, insecure, timeout: 25000,
@@ -95,10 +101,44 @@ function makeRpc({ apiBase, insecure }) {
 }
 
 /**
+ * RPC for the one-time, first-come-first-served writes (identity anchor, signing-key
+ * binding, PQ commitment). Whoever lands one of these first owns the record forever, so they
+ * must not pass through the relay's /api/rpc proxy: a hostile relay would see the contactId
+ * and the transaction before it lands, and could hold ours back and land its own. They go to
+ * the public X1 RPC instead (override: KRYPTARK_FIRST_WRITE_RPC=<url>, or =relay to use the proxy). A relay on this machine
+ * (tests, local validator) is trusted and keeps using the proxy.
+ */
+export const PUBLIC_X1_RPC = 'https://rpc.mainnet.x1.xyz';
+export function makeFirstWriteRpc({ apiBase, insecure }) {
+    const override = process.env.KRYPTARK_FIRST_WRITE_RPC;
+    if (override === 'relay') return makeRpc({ apiBase, insecure });
+    if (override) return makeRpc({ apiBase, insecure, rpcUrl: override });
+    let local = false;
+    // localtest.me always resolves to 127.0.0.1 — the documented way to reach a local test
+    // relay under a public-looking name (relays refuse private relayDomains).
+    try { local = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(.+\.)?localtest\.me)$/i.test(new URL(apiBase).hostname); } catch (_) {}
+    return local ? makeRpc({ apiBase, insecure }) : makeRpc({ apiBase, insecure: false, rpcUrl: PUBLIC_X1_RPC });
+}
+
+/**
+ * RPC for reads that DECIDE something: contact keys, PQ commitments, listings, payments,
+ * pool reserves before a swap. The relay's /api/rpc proxy is answered by the relay, so a
+ * hostile relay could forge exactly the record meant to check it. These go to the public X1
+ * RPC (override KRYPTARK_CHAIN_RPC=<url> for your own node, or =relay); a relay on this
+ * machine (tests) keeps the proxy. Same routing as first writes.
+ */
+export function makeVerifyRpc({ apiBase, insecure }) {
+    const o = process.env.KRYPTARK_CHAIN_RPC;
+    if (o === 'relay') return makeRpc({ apiBase, insecure });
+    if (o) return makeRpc({ apiBase, insecure, rpcUrl: o });
+    return makeFirstWriteRpc({ apiBase, insecure });
+}
+
+/**
  * Read the current on-chain memory anchor. Returns { cid, seq, updatedAt } or null.
  */
 export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed, contactId, archiveAuthSeed = null }) {
-    const rpc = makeRpc({ apiBase, insecure });
+    const rpc = makeVerifyRpc({ apiBase, insecure });
     const decode = (v) => {
         if (!v?.data) return null;
         const raw = Buffer.from(v.data[0], 'base64');
@@ -140,7 +180,7 @@ export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed
  * per address, enforced by the on-chain program itself; safe to call every time before
  * anchoring.
  */
-async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLamports = 20000, allowFaucet = false }) {
+export async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLamports = 20000, allowFaucet = false }) {
     // A balance we could not READ is not a balance of zero — swallowing the error here made
     // an unreachable RPC indistinguishable from an empty account, so callers reported
     // "unfunded" and asked for money that would not have helped.
@@ -187,9 +227,24 @@ async function ensureFeePayerFunded({ apiBase, insecure, feePayer, rpc, minLampo
         body, insecure, timeout: 30000,
     });
     if (!res.ok) return false;
-    try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; } catch (_) {}
-    return balance > 0;
+    // Funded means "covers what the caller needs", not "above zero". Returning true for
+    // any positive balance let an underfunded payer go on to send a transaction that
+    // failed on chain with "Insufficient funds for fee" — the agent keygen report that
+    // the identity anchored but the ML-DSA anchor did not. The balance can also lag the
+    // claim by a slot or two, so re-read briefly before giving up.
+    for (let i = 0; i < 5; i++) {
+        try { balance = (await rpc('getBalance', [feePayer.publicKey.toBase58(), { commitment: 'confirmed' }]))?.value || 0; } catch (_) {}
+        if (balance >= minLamports) return true;
+        await new Promise((r) => setTimeout(r, 1500));
+    }
+    return false;
 }
+
+/** Lamports one fresh agent identity needs for BOTH anchors: identity PDA (81 B),
+ *  signing-key binding (81 B), ML-DSA v2 commitment (82 B), the payer's own
+ *  rent-exemption, and fees. Funding this up front means one faucet claim covers
+ *  everything — the faucet allows one claim per address. */
+export const AGENT_REGISTRATION_LAMPORTS = 3 * 1_461_600 + 890_880 + 2_500_000; // ≈7.8M: fits the relay's 10M fallback
 
 /**
  * Anchor the latest memory CID on-chain, signed by a disposable fee-payer derived from
@@ -254,6 +309,7 @@ export async function anchorMemoryCid({ apiBase, insecure = false, anchorFeePaye
 
     const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
     const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash })
+        .add(cuLimit(CU_STORE_CID))
         .add(buildEd25519ProofIx(archiveAuthSeed, msg))
         .add(ix);
     tx.sign(wallet);
@@ -279,7 +335,7 @@ export function deriveIdentityPDA(contactId) {
 
 /** Read the current on-chain identity anchor. Returns { keyHash } or null if not anchored. */
 export async function lookupIdentityAnchor({ apiBase, insecure = false, contactId }) {
-    const rpc = makeRpc({ apiBase, insecure });
+    const rpc = makeVerifyRpc({ apiBase, insecure });
     const pda = deriveIdentityPDA(contactId);
     const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
     const v = info?.value;
@@ -304,10 +360,12 @@ export async function lookupIdentityAnchor({ apiBase, insecure = false, contactI
  * @returns {string} transaction signature
  */
 export async function anchorAgentIdentity({ apiBase, insecure = false, identityFeePayerSeed, contactId, keyHash }) {
-    const rpc = makeRpc({ apiBase, insecure });
+    const rpc = makeFirstWriteRpc({ apiBase, insecure });
     const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
     // Identity creation is exactly what the faucet is for.
-    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, allowFaucet: true });
+    // Ask for enough for the ML-DSA anchor that follows as well, so the single faucet
+    // claim this address is allowed covers both transactions.
+    const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, minLamports: AGENT_REGISTRATION_LAMPORTS, allowFaucet: true });
     if (!funded) throw new Error(`identity anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} from an UNLINKED source (not the agent's own trading wallet, which would link them on-chain)`);
     const pda = deriveIdentityPDA(contactId);
 
@@ -327,7 +385,7 @@ export async function anchorAgentIdentity({ apiBase, insecure = false, identityF
     });
 
     const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
-    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(ix);
+    const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(cuLimit(CU_ANCHOR_IDENTITY)).add(ix);
     tx.sign(wallet);
     const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' }]);
 
@@ -376,7 +434,7 @@ export function derivePqSigningPDAV2(contactId) {
 }
 
 export async function lookupPqSigningAnchor({ apiBase, insecure = false, contactId }) {
-    const rpc = makeRpc({ apiBase, insecure });
+    const rpc = makeVerifyRpc({ apiBase, insecure });
     const info = await rpc('getMultipleAccounts', [[
         deriveSignKeyPDA(contactId).toBase58(),
         derivePqSigningPDAV2(contactId).toBase58(),
@@ -430,7 +488,7 @@ export async function lookupPqSigningAnchor({ apiBase, insecure = false, contact
  * @returns {{ alreadyAnchored: boolean, pda: string, bindSig: string|null, sig: string|null }}
  */
 export async function anchorAgentPqSigningKeyV2({ apiBase, insecure = false, identityFeePayerSeed, contactId, signPrivKey, mlDsaKeyHash }) {
-    const rpc = makeRpc({ apiBase, insecure });
+    const rpc = makeFirstWriteRpc({ apiBase, insecure });
     const bindPda = deriveSignKeyPDA(contactId);
     const pqPda   = derivePqSigningPDAV2(contactId);
     const signPub = ed25519.getPublicKey(signPrivKey);
@@ -454,8 +512,9 @@ export async function anchorAgentPqSigningKeyV2({ apiBase, insecure = false, ide
     }
 
     const wallet = Keypair.fromSeed(identityFeePayerSeed.slice(0, 32));
-    // Up to two 81/82-byte PDAs (~1.46M each) + the payer's own rent-exemption (890,880) + fees.
-    const need = (bindAcct ? 0 : 1_461_600) + 1_461_600 + 890_880 + 50_000;
+    // Up to two 81/82-byte PDAs (~1.46M each) + the payer's own rent-exemption (890,880) +
+    // fees: up to two transactions at CU_ANCHOR_PQ (~0.7M lamports each on X1).
+    const need = (bindAcct ? 0 : 1_461_600) + 1_461_600 + 890_880 + 1_500_000;
     const funded = await ensureFeePayerFunded({ apiBase, insecure, feePayer: wallet, rpc, minLamports: need, allowFaucet: true });
     if (!funded) {
         throw new Error(`PQ anchor fee payer unfunded — fund ${wallet.publicKey.toBase58()} with ~${(need / 1e9).toFixed(4)} XNT `
@@ -464,7 +523,7 @@ export async function anchorAgentPqSigningKeyV2({ apiBase, insecure = false, ide
 
     const send = async (ixs) => {
         const { value } = await rpc('getLatestBlockhash', [{ commitment: 'finalized' }]);
-        const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash });
+        const tx = new Transaction({ feePayer: wallet.publicKey, recentBlockhash: value.blockhash }).add(cuLimit(CU_ANCHOR_PQ));
         for (const ix of ixs) tx.add(ix);
         tx.sign(wallet);
         const sig = await rpc('sendTransaction', [tx.serialize().toString('base64'), { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' }]);

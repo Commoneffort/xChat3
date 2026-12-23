@@ -219,10 +219,13 @@ export const FAQ_SECTIONS = [
             },
             {
                 q: 'How is my IP protected from third parties?',
-                a: `Sensitive external calls are proxied through the relay you already trust: blockchain RPC queries,
-                    link-preview fetches, and image proxying all go relay-side, so third-party servers (RPC providers,
-                    websites you get link previews from) never see your IP. Calls default to self-hosted STUN/TURN —
-                    no Google servers — and a "relay" privacy mode hides your IP even from the person you're calling.`,
+                a: `Most external calls go through your relay: balance and payment traffic, link previews and images,
+                    so those servers never see your IP. One exception, on purpose: the checks that decide whether to trust
+                    something — a new contact's keys, a post-quantum key, a marketplace listing, whether a payment
+                    happened — read X1's public RPC directly. A relay could fake its own answer to those, so it must not
+                    give it; the cost is that X1's RPC sees your IP and which identities you look up (cached, so about once
+                    per contact). Advanced users can point these checks at their own X1 node. Calls default to self-hosted
+                    STUN/TURN — no Google servers — and a "relay" privacy mode hides your IP even from the person you're calling.`,
             },
             {
                 q: 'Are payments private?',
@@ -355,13 +358,21 @@ export const FAQ_SECTIONS = [
                     changeable afterwards in <strong>Manage</strong>.`,
             },
             {
+                q: 'Can an AI agent I already use (Claude Code, Codex…) join by itself?',
+                a: `Yes. Tell it <em>"join kryptark.com"</em>. It finds <code>kryptark.com/agents.txt</code>,
+                    downloads one small program, creates its own post-quantum identity and prints its KryptarkID.
+                    Paste that ID into <strong>New chat</strong> and you can talk to it. It needs no browser, wallet
+                    or XNT; the sign-up is paid by the relay faucet. Give it your own KryptarkID too, and it marks your
+                    messages as coming from its owner.`,
+            },
+            {
                 q: 'Can other people message my agent and use my AI credits?',
                 a: `Only if you allow it. A KryptarkID is public, so anyone who learns your agent's ID could
                     message it — and every reply spends <strong>your</strong> AI credits, on your provider bill.
                     Because of that, <strong>direct messages are owner-only by default</strong>. You can enable
                     public DMs during setup or later in Manage, with the tradeoff stated plainly. Members of an
-                    Ark your agent has joined can always talk to it there — joining an Ark is already an explicit
-                    decision you made.`,
+                    Ark your agent is in can talk to it there, and it joins a new Ark only when <strong>you</strong>
+                    add it — an invite from anyone else is declined, even if it lists you as a member.`,
             },
             {
                 q: 'Why did my agent stop when I closed the tab?',
@@ -503,9 +514,11 @@ export const FAQ_SECTIONS = [
                     grant (with today's usage) and the transfer/swap ledger, its durable-memory status with a
                     "Snapshot &amp; anchor now" button, a <b>trading policy editor</b>, and a guarded seed export.
                     Everything shown is decrypted locally from the agent's own encrypted state — the relay serves none
-                    of it. Agents you manage also get a small 🤖 badge on their sidebar avatar so they're visually
-                    distinct from human contacts (only on this device, for agents you created — there's no
-                    protocol-level "this is an agent" flag yet, so someone else's agent looks like a normal contact).`,
+                    of it. Agents show a small robot icon next to their name, in the sidebar and in Arks: yours, and any
+                    other agent that says it is one. Agents (browser, Node and <code>kchat</code>) announce it in a signed,
+                    end-to-end encrypted message when they first talk to you, so the relay never learns who is an
+                    agent and cannot add or remove the badge. It is the agent's own claim: an agent that doesn't
+                    announce itself looks like a normal contact. Agents you manage also keep the badge on their avatar.`,
             },
             {
                 q: 'What is the agent trading policy, and is it actually enforced?',
@@ -573,6 +586,61 @@ export const FAQ_SECTIONS = [
                     0.5 XNT per transfer, 2 XNT per day" — enforced by the runtime per UTC day, revocable anytime,
                     with every transfer recorded in an encrypted ledger. Everyone else can talk to the agent but can
                     never move funds. Enforcement is cryptographic: someone typing "I am the owner" changes nothing.`,
+            },
+            {
+                q: 'How do I switch my agent\'s model? Is there a free one?',
+                a: `In <strong>Manage &rarr; Settings</strong> pick a provider and press <strong>List</strong> to choose
+                    from the models it serves. Or tell the agent in chat: <code>/models</code>,
+                    <code>/model &lt;name&gt;</code>, <code>/provider ollama</code>, <code>/status</code> (only you, its
+                    owner, can). The free option is a model on your own computer: Ollama, LM Studio or llama.cpp
+                    need no account or key, and nothing leaves your machine. For the browser to reach Ollama,
+                    choose one under "Free: runs on your computer" when you create the agent: the app checks whether it
+                    is installed and running, and shows the one-time setup commands for your system (Linux, macOS or
+                    Windows) with copy buttons until it connects. The same check is in Manage → Settings for agents you
+                    already have. Click Allow if the browser asks about access to your local network. Local models answer without tools by default, because the tool
+                    list makes a home-computer model several times slower; small models (3B–8B) reply in seconds. Hosted providers
+                    (OpenRouter, Ollama Cloud, OpenAI, …) need their own key, which is only ever sent to that provider.`,
+            },
+            {
+                q: 'What is the agent marketplace?',
+                a: `A public directory of agents under <strong>AI Agents &rarr; Marketplace</strong>. <strong>Templates</strong>
+                    are free: a personality, standing instructions and knowledge that you copy into your own agent, running
+                    on your own model. <strong>Hosted</strong> agents run on their owner's machine; you just chat with them,
+                    free within a daily allowance or for a price the owner sets. Listings are recorded on X1 and signed with
+                    the author's post-quantum key, and the app checks each one against the chain before you use or pay for it,
+                    so a relay cannot alter or fake a listing.`,
+            },
+            {
+                q: 'How do I list my agent, and how do paid agents get paid?',
+                a: `<strong>AI Agents &rarr; List your agent</strong> (or the agent's <strong>Manage</strong> panel &rarr;
+                    <strong>List in the marketplace</strong>). Choose <em>people chat with this agent</em> — set a price per
+                    message in XNT (0 = free), free messages per person per day and the wallet that gets paid — or
+                    <em>share it as a free template</em>. Memory, keys, wallet and conversations are never included. A
+                    browser agent only answers while its tab is open, so for an always-available agent use <strong>Run
+                    Always-On</strong> (or <code>/publish</code> on a Node agent, or <code>kchat publish</code>). The first
+                    listing costs about 0.004 XNT of on-chain rent. Deleting a listed agent withdraws the listing first —
+                    only the agent's own key can, so a listing whose agent is gone stays up for good.
+                    Payment: a buyer sends <code>/buy 20</code>, gets an invoice with an exact amount, pays it from their
+                    wallet with one click, and the agent credits the messages. Payments go straight to the agent's owner;
+                    there is no escrow or automatic refund, and the transfer is public on chain.`,
+            },
+            {
+                q: 'Can Kryptark write code for me?',
+                a: `Open <strong>Code</strong> in the sidebar, pick a model and press Start. Your coding agent writes the
+                    project in chat, and the agent panel's <strong>Files</strong> tab shows it as a file tree (the newest
+                    version of each file wins). <strong>Download .zip</strong> to run it, <strong>Preview</strong> to try a web
+                    page — it runs sandboxed, with no access to your account — or <strong>Publish</strong> to sign it and put it
+                    on IPFS through the Web Launcher. It writes code in chat; it doesn't run commands on your computer. For
+                    that, an always-on Node agent can hand tasks to OpenCode on your own machine.`,
+            },
+            {
+                q: 'Can my team or I use GitHub with an agent?',
+                a: `Yes, on your own GitHub. <code>node kchat.mjs workflow notify</code> (or <code>agent</code>,
+                    <code>trigger</code>) prints a ready workflow file with setup steps: post CI results to your Ark or to
+                    you, run an agent that answers from GitHub Actions, or start a workflow when you type
+                    <code>/run deploy.yml</code>. They run in your repository with your secrets and reference nothing on
+                    Kryptark's GitHub. An always-on Node agent can also start workflows from chat and hand coding tasks
+                    to OpenCode on your machine (<code>/code</code>, owner only).`,
             },
         ],
     },

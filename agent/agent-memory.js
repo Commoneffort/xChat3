@@ -242,7 +242,7 @@ export class AgentMemory {
     // The agent must know a group's members to fan its replies out to everyone.
     // Persisted (encrypted) with the rest of memory so it survives restarts and
     // moves with the agent to any host.
-    setGroup(groupId, { name, members } = {}) {
+    setGroup(groupId, { name, members, createdBy } = {}) {
         if (!groupId) return;
         if (!this.state.groups) this.state.groups = {};
         groupId = safeMapKey(groupId);
@@ -250,6 +250,7 @@ export class AgentMemory {
             && this.state.groups[groupId]) || { name: '', members: [] };
         if (name) g.name = name;
         if (Array.isArray(members)) g.members = Array.from(new Set(members));
+        if (createdBy && !g.createdBy) g.createdBy = createdBy;   // set once, never re-assigned
         this.state.groups[groupId] = g;
         this._dirty = true;
     }

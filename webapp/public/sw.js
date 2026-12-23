@@ -31,7 +31,7 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20261204j';
+const CACHE_VERSION = 'kryptark-v20261223m';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.
@@ -59,6 +59,8 @@ const PRECACHE = [
     '/xchat-pq-chain.js',
     '/xchat-archive.js',
     '/xchat-browser-agent.js',
+    '/xchat-market.js',
+    '/xchat-billing.js',
     '/xchat-calls.js',
     '/xchat-call-e2ee-worker.js',
     '/xchat-faq.js',

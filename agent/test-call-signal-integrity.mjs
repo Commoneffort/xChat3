@@ -296,6 +296,15 @@ if (process.env.BASE) {
       await (await build('bad', 'ok'))('peerE', SDP, 'sigv2', now(), 'sigv3') === false);
     t('a stale timestamp is refused',
       await (await build('ok', 'ok'))('peerF', SDP, 'sigv2', now() - 600, 'sigv3') === false);
+
+    // `from` is not authenticated by /api/relay, so an unsigned signal can claim to be anyone.
+    const HANGUP = 'XCHAT_CALL:{"type":"call-end","callId":"c1"}';
+    t('an UNSIGNED SDP from a never-seen peer is refused (caller-ID spoof / first-call MITM)',
+      await (await build('ok', 'ok'))('peerG', SDP, null, now(), null) === false);
+    t('an UNSIGNED non-SDP signal (hang-up, invite, ICE) is refused',
+      await (await build('ok', 'ok'))('peerH', HANGUP, null, now(), null) === false);
+    t('a signal from someone who is not a contact (no key to check) is refused',
+      await (await build('no-key', 'no-key'))('stranger', SDP, 'sigv2', now(), 'sigv3') === false);
 }
 
 // ── [7] the window.xchat bridge, end to end ──────────────────────────────────
