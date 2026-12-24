@@ -157,10 +157,13 @@ if (canvas && !reduceMotion) {
 }
 
 /* ---------- Main loop — transform/opacity only, GPU-friendly ---------- */
+// Phones: follow the finger much more closely. 0.07 felt right with a mouse wheel but lagged
+// visibly behind touch scrolling, so the zoom kept going after the page had stopped.
+const SMOOTHING = window.matchMedia('(max-width: 720px), (pointer: coarse)').matches ? 0.22 : 0.07;
 let rafId = null;
 function tick() {
   updateTargetProgress();
-  curProgress += (targetProgress - curProgress) * 0.07;
+  curProgress += (targetProgress - curProgress) * SMOOTHING;
 
   curTiltX += (targetTiltX - curTiltX) * 0.05;
   curTiltY += (targetTiltY - curTiltY) * 0.05;

@@ -768,7 +768,7 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 | `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
 | `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
 | `xchat-faq.js` | `?v=20261223c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261223m` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261224a` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —

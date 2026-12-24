@@ -123,6 +123,14 @@ svg{ display:block; }
 .btn-nav{ padding:10px 20px; font-size:13.5px; }
 .btn-lg{ padding:18px 34px; font-size:16px; }
 
+/* Note for AI agents: first text in the HTML, read by fetchers, text extractors and
+   screen readers, but takes no space on screen. Not display:none — many extractors and
+   accessibility trees skip that. */
+.agent-note{
+  position:absolute; width:1px; height:1px; margin:-1px; padding:0; border:0;
+  overflow:hidden; clip:rect(0 0 0 0); clip-path:inset(50%); white-space:nowrap;
+}
+
 /* ===================== HERO / SCROLL GATEWAY ===================== */
 .hero{ position:relative; }
 .hero-track{ height:320vh; position:relative; }
@@ -363,7 +371,12 @@ svg{ display:block; }
 
 /* ===================== RESPONSIVE ===================== */
 @media (max-width:720px){
-  .hero-track{ height:260vh; }
+  /* Shorter dive on phones: 260vh left ~1.6 screens of scrolling with only the zoom on
+     screen. svh = the visible height with the browser bars shown, so the pinned hero
+     doesn't jump as the address bar hides. */
+  .hero-track{ height:180vh; height:180svh; }
+  .hero-pin{ height:100svh; }
+  .identity{ padding-top:72px; }
   .gateway{ width:min(88vmin, 520px); height:min(88vmin, 520px); }
   .identity-layout{ flex-direction:column; align-items:center; gap:48px; }
   .ai-ui-mock{ flex-direction:column; }
