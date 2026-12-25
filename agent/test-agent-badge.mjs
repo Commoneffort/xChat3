@@ -58,7 +58,7 @@ console.log('\n[3] Web app: marker → badge, never a bubble');
 {
     const x = readFileSync(new URL('../webapp/public/xchat.js', import.meta.url), 'utf8');
     const i = x.indexOf("if (content.startsWith('__AGENT__:')) {");
-    t('processIncomingMessage consumes __AGENT__: and returns null', i > 0 && /setKnownAgent\(senderContactId\)[\s\S]{0,200}return null;/.test(x.slice(i, i + 300)));
+    t('processIncomingMessage consumes __AGENT__: and returns null', i > 0 && /setKnownAgent\(senderContactId\)[\s\S]{0,600}return null;/.test(x.slice(i, i + 800)));
     t('…and only after the signature check (handled beside __NAME__)', i > x.indexOf("if (content.startsWith('__NAME__:')) {"));
     t('buffered Ark messages handle it', x.includes("if (c.startsWith('__AGENT__:')) { setKnownAgent(bm.from || bm.senderContactId); continue; }"));
     t('sidebar avatar has no second (corner) robot badge', !x.includes('class="agent-badge"'));

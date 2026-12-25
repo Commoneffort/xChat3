@@ -37000,7 +37000,7 @@ within one hour, then send /paid. The odd amount is how the payment is matched t
     const found = [];
     const usedInv = /* @__PURE__ */ new Set();
     for (const sig of candidates.slice(0, MAX_TX_FETCH)) {
-      const tx = await this.rpc("getTransaction", [sig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]).catch(() => null);
+      const tx = await this.rpc("getTransaction", [sig, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 1 }]).catch(() => null);
       if (!tx || tx.meta?.err) continue;
       if (!tx.blockTime) continue;
       const t = tx.blockTime * 1e3;
@@ -37233,7 +37233,7 @@ async function dispatchWorkflow(gh, workflow, ref, { token = process.env.GITHUB_
 
 // agent/kchat.mjs
 var import_web33 = __toESM(require_index_cjs(), 1);
-var VERSION = "1.1.11";
+var VERSION = "1.1.12";
 var DEFAULT_RELAY = "kryptark.com";
 var MAX_TEXT = 16e3;
 var RUN_MAX_AGE_MS = 60 * 60 * 1e3;

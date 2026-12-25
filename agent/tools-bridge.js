@@ -88,7 +88,7 @@ export function buildBridgeTools({ apiBase, insecure = false }) {
                 for (const s of sigs || []) {
                     if (out.length >= n) break;
                     if (s.err) continue;
-                    const tx = await rpc('getTransaction', [s.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);
+                    const tx = await rpc('getTransaction', [s.signature, { encoding: 'json', maxSupportedTransactionVersion: 1 }]);
                     const summary = tx && summarizeBridgeTx(tx, s.signature);
                     if (summary) out.push(summary);
                 }
@@ -100,7 +100,7 @@ export function buildBridgeTools({ apiBase, insecure = false }) {
             description: 'Verify a specific X1↔Solana bridge transaction by signature: whether it succeeded, direction, token and amount moved. Use when someone asks "did my bridge transfer go through?".',
             parameters: { type: 'object', properties: { signature: { type: 'string' } }, required: ['signature'] },
             handler: async ({ signature }) => {
-                const tx = await rpc('getTransaction', [signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);
+                const tx = await rpc('getTransaction', [signature, { encoding: 'json', maxSupportedTransactionVersion: 1 }]);
                 if (!tx) return { signature, found: false };
                 const summary = summarizeBridgeTx(tx, signature);
                 return summary || { signature, found: true, isBridgeTx: false, note: 'transaction exists but does not touch the bridge program' };

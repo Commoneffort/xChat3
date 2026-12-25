@@ -1836,6 +1836,8 @@ a.msg-link:hover { opacity: 0.8; }
 }
 .ap-item.disabled { opacity: 0.5; }
 .ap-item-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.ap-mini { margin-left: auto; padding: 3px 10px; font-size: 11px; background: transparent; border: 1px solid rgba(0,255,255,.35); color: #00ffff; cursor: pointer; }
+.ap-mini:hover { background: rgba(0,255,255,.08); }
 .ap-item-title {
     flex: 1; min-width: 0; font-weight: 700; font-size: 13.5px; color: #fff !important;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

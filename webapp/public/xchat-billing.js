@@ -202,7 +202,7 @@ export class AgentBilling {
         }
         const found = []; const usedInv = new Set();
         for (const sig of candidates.slice(0, MAX_TX_FETCH)) {
-            const tx = await this.rpc('getTransaction', [sig, { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: 0 }]).catch(() => null);
+            const tx = await this.rpc('getTransaction', [sig, { encoding: 'jsonParsed', commitment: 'confirmed', maxSupportedTransactionVersion: 1 }]).catch(() => null);
             if (!tx || tx.meta?.err) continue;
             // No block time means we can't tell when it was paid — an old transfer could then
             // match a new invoice once its signature has left usedSigs. Skip it.

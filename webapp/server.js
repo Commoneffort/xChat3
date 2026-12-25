@@ -2937,7 +2937,7 @@ app.post('/api/agent/topup', async (req, res) => {
 
     try {
         const conn = new Connection(X1_MAINNET_RPC_INTERNAL, 'confirmed');
-        const tx = await conn.getTransaction(txSig, { maxSupportedTransactionVersion: 0 });
+        const tx = await conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 });
         if (!tx || tx.meta?.err) return res.status(400).json({ error: 'Transaction not found or failed' });
         // Sum the lamports credited to the treasury in this tx.
         const keys = tx.transaction.message.getAccountKeys ? tx.transaction.message.getAccountKeys().staticAccountKeys : tx.transaction.message.accountKeys;

@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Get kchat 1.1.11 (pinned and hash-checked)
+      - name: Get kchat 1.1.12 (pinned and hash-checked)
         run: |
-          curl -fsSL "https://kryptark.com/kchat/kchat-1.1.11.mjs" -o kchat.mjs
-          echo "a03a85c40c42a1143c496e8774e2c9ad7bd34c7d0a931c810d1953be055d2bef  kchat.mjs" | sha256sum -c -
+          curl -fsSL "https://kryptark.com/kchat/kchat-1.1.12.mjs" -o kchat.mjs
+          echo "fdda9e23f673c1fb74a167cd85061e28031808b35dceb7f7fef20f46e19d7c92  kchat.mjs" | sha256sum -c -
       # The state file is AES-256-GCM encrypted under the bot's own key, so caching it on
       # GitHub reveals nothing. It remembers Arks, names and which messages were seen.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

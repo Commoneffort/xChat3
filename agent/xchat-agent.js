@@ -66,6 +66,7 @@ import { publishListing, withdrawListing } from './agent-market.js';
 import { makeRpc, makeVerifyRpc } from './agent-anchor.js';
 import { buildDevTools, runOpenCode, canTriggerWorkflows, dispatchWorkflow } from './tools-dev.js';
 import { connectMcpServers } from './tools-mcp.js';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule } from '../webapp/public/xchat-agent-capsule.js';
 
 // ── CLI / config ────────────────────────────────────────────────────────────────
 const args    = process.argv.slice(2);
@@ -94,6 +95,8 @@ const cfg = {
     // so otherwise anyone who learns it can burn the owner's LLM credits at will. Group
     // messages are never gated by this — group membership is already an explicit decision.
     allowPublicDms: !!fileCfg.allowPublicDms || hasFlag('--allow-public-dms'),
+    // Send each person their own memory capsule (see xchat-agent-capsule.js). On by default.
+    memoryCapsules: fileCfg.memoryCapsules !== false,
     llm: {
         provider:  getArg('--provider') || fileCfg.llm?.provider || process.env.AGENT_LLM_PROVIDER || 'anthropic',
         apiKey:    fileCfg.llm?.apiKey || process.env.AGENT_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || '',
@@ -478,6 +481,88 @@ function rememberMid(mid, ts) {
 const lastReplyAt = new Map(); // convKey -> ts (per-conversation cooldown, anti-loop)
 const REPLY_COOLDOWN_MS = 1500;
 
+// ── Memory the user holds (capsules) ─────────────────────────────────────────────
+// After answering someone other than the owner, the agent sends them its memory of that
+// conversation (MAC'd so it can only be handed back, not forged). When it later meets them
+// with no memory — a new host, a wiped disk — it asks for it back before answering.
+const capsuleKey = deriveCapsuleKey(id.signPrivKey);
+const CAPSULE_MIN_INTERVAL_MS = 60_000;
+const CAPSULE_WAIT_MS = 6000;
+const capsuleSentAt = new Map();              // contactId -> ts
+const capsuleAsked  = new Set();              // asked once per process lifetime
+const capsuleWaits  = new Map();              // contactId -> resolve(text|null)
+// Only clients that said so (payload.caps === 'mem1') get capsules: an older web app has no
+// handler for them and would show the raw JSON as a message.
+const capsuleCapable = new Set();
+
+function wantsCapsules(contactId) { return cfg.memoryCapsules && !!contactId && contactId !== cfg.owner && capsuleCapable.has(contactId); }
+
+async function maybeSendCapsule(contactId, { force = false } = {}) {
+    if (!wantsCapsules(contactId) || !capsuleKey) return;
+    if (!force && Date.now() - (capsuleSentAt.get(contactId) || 0) < CAPSULE_MIN_INTERVAL_MS) return;
+    const c = memory.state.conversations?.[contactId];
+    if (!c || (!c.turns?.length && !c.summary)) return;
+    c.capsuleSeq = (c.capsuleSeq || 0) + 1;
+    capsuleSentAt.set(contactId, Date.now());
+    const text = makeCapsule(capsuleKey, {
+        agent: id.contactIdB58, user: contactId, seq: c.capsuleSeq,
+        summary: c.summary, facts: c.longTerm, turns: c.turns,
+    });
+    await sendTo(contactId, text, {}).catch((e) => { if (cfg.verbose) console.warn('[Capsule] send failed', e.message); });
+}
+
+/** First message from someone we have no memory of: ask for their capsule, wait briefly. */
+const CAPSULE_PENDING_MS = 24 * 3600_000;
+const capsulePending = new Map();             // contactId -> askedAt: we asked and got nothing yet
+
+/** First message from someone we have no memory of: ask for their capsule, wait briefly. */
+async function restoreCapsuleIfMissing(contactId) {
+    if (!wantsCapsules(contactId) || !capsuleKey || capsuleAsked.has(contactId)) return;
+    if (memory.state.conversations?.[contactId]) return;
+    capsuleAsked.add(contactId);
+    if (capsuleAsked.size > 5000) capsuleAsked.delete(capsuleAsked.values().next().value);
+    capsulePending.set(contactId, Date.now());
+    if (capsulePending.size > 5000) capsulePending.delete(capsulePending.keys().next().value);
+    const reply = new Promise((resolve) => {
+        capsuleWaits.set(contactId, resolve);
+        setTimeout(() => resolve(null), CAPSULE_WAIT_MS);
+    });
+    await sendTo(contactId, CAPSULE_REQUEST, {}).catch(() => {});
+    const text = await reply;
+    capsuleWaits.delete(contactId);
+    if (text) acceptCapsule(contactId, text);
+}
+
+/**
+ * A capsule arrived from someone we asked. It may come late — after the wait ran out, or
+ * after a second message was already answered without it — so it is MERGED, never dropped:
+ * dropping it would let the next capsule we send (counter restarted) replace the user's
+ * richer copy, losing the memory at exactly the moment it was needed.
+ */
+function acceptCapsule(contactId, text) {
+    const askedAt = capsulePending.get(contactId);
+    if (!askedAt || Date.now() - askedAt > CAPSULE_PENDING_MS) return;   // unrequested: ignored
+    const cap = openCapsule(capsuleKey, text, { agent: id.contactIdB58, user: contactId });
+    if (!cap) return;   // "none", forged, or for someone else
+    capsulePending.delete(contactId);
+    const name = memory.getProfile(contactId)?.name || contactId.slice(0, 8);
+    const had = memory.state.conversations?.[contactId];
+    const current = had ? had.turns : [];
+    const conv = memory._conv(contactId);
+    if (!conv.summary) memory.setSummary(contactId, cap.summary);
+    memory.addLongTerm(contactId, cap.facts);
+    // Imported turns are never owner turns, whatever the capsule says. They predate this
+    // session's turns, so they go first.
+    conv.turns = [
+        ...cap.turns.map((t) => ({ role: t.role, name: t.role === 'assistant' ? cfg.name : name, content: t.content, ts: t.ts, isOwner: false })),
+        ...current,
+    ].slice(-memory.maxTurns);
+    conv.capsuleSeq = Math.max(conv.capsuleSeq || 0, cap.seq);
+    memory.touch();
+    memory.saveLocal();
+    console.log(`[Capsule] Restored memory of ${contactId.slice(0, 8)}… from their capsule (${cap.turns.length} turns${current.length ? `, merged with ${current.length} new` : ''})`);
+}
+
 // Agent-to-agent loop guard: nothing stops two auto-replying agents (e.g. both added to
 // the same group, or two users' agents ending up in a 1:1) from replying to each other
 // forever — the cooldown above only rate-limits how FAST that happens, not whether it
@@ -754,6 +839,12 @@ async function handlePqMessage(msg) {
     if (content.startsWith('__GROUP_INVITE__:')) return handleGroupInvite(content, senderContactId);
     if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return handleMemberChange(content, false, senderContactId);
     if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return handleMemberChange(content, true, senderContactId);
+    if (!isGroup && content.startsWith(CAPSULE_PREFIX)) {
+        // Only ever an answer to our own request; an unrequested capsule is ignored.
+        const waiter = capsuleWaits.get(senderContactId);
+        if (waiter) waiter(content); else acceptCapsule(senderContactId, content);
+        return;
+    }
     if (content.startsWith('__')) return; // reactions/edits/payments/call events — ignore for now
 
     // ── Direct-message access control ────────────────────────────────────────────
@@ -803,6 +894,12 @@ async function handlePqMessage(msg) {
         try { await ownerRunCommand(content.trim().split(/\s+/).slice(1), say, payload.timestamp); } catch (e) { await say(`Could not do that: ${e.message}`); }
         return;
     }
+
+    if (!isGroup && payload.caps === 'mem1') {
+        capsuleCapable.add(senderContactId);
+        if (capsuleCapable.size > 5000) capsuleCapable.delete(capsuleCapable.values().next().value);
+    }
+    if (!isGroup) await restoreCapsuleIfMissing(senderContactId);
 
     const convKey     = isGroup ? `group:${payload.groupId}` : senderContactId;
     const senderName  = senderKeys.x1nsName || (memory.getProfile(senderContactId)?.name) || senderContactId.slice(0, 8);
@@ -855,6 +952,7 @@ async function handlePqMessage(msg) {
     lastReplyAt.set(convKey, now);
 
     const r = await respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId: payload.groupId, content });
+    if (r?.sent && !isGroup) maybeSendCapsule(senderContactId, { force: !!r.consolidated }).catch(() => {});
     if (!r?.sent) await refund(r?.error ? 'My AI model is unavailable right now, so I could not answer. Try again later.' : 'I could not answer that message.');
 }
 
@@ -920,6 +1018,7 @@ async function respondInConversation({ convKey, senderContactId, senderName, isG
     replyStreak.set(streakKey, { count: (replyStreak.get(streakKey)?.count || 0) + 1, lastAt: Date.now() });
 
     // Consolidate long-term memory when the ring overflows (rolling summary + durable facts).
+    let consolidated = false;
     // The answer is already delivered, so a model failure here must not undo that.
     if (memory.needsSummary(convKey)) {
         try {
@@ -931,10 +1030,11 @@ async function respondInConversation({ convKey, senderContactId, senderName, isG
             memory.setSummary(convKey, summary);
             memory.addLongTerm(convKey, facts);
             memory.trim(convKey);
+            consolidated = true;
         } catch (e) { console.warn('[Memory] consolidation skipped:', e.message); }
     }
     memory.saveLocal();
-    return { sent: true };
+    return { sent: true, consolidated };
 }
 
 // ── Group membership control handlers ────────────────────────────────────────────

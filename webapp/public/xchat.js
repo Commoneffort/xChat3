@@ -28,9 +28,10 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261222b';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261222b';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261223h';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261225b';
 import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261223c';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261225a';
 import {
     fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
@@ -198,27 +199,25 @@ const STREAM_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
 // Demo conversation messages - educational walkthrough
 const DEMO_MESSAGES = [
-    { direction: 'received', content: 'Welcome to X1 Encrypted Chat! Want to learn how it works?' },
-    { direction: 'sent', content: 'Yes! How does the encryption actually work?' },
-    { direction: 'received', content: 'Great question! When you sign in, your wallet signature is used to derive an X25519 encryption keypair using HKDF-SHA256' },
-    { direction: 'sent', content: 'So my wallet creates my encryption keys? That\'s clever!' },
-    { direction: 'received', content: 'Exactly! Your private encryption key never leaves your device. Only the public key is shared with the server' },
-    { direction: 'sent', content: 'What happens when I send a message to someone?' },
-    { direction: 'received', content: 'Your client performs ECDH (Elliptic Curve Diffie-Hellman) with the recipient\'s public key to create a shared secret' },
-    { direction: 'sent', content: 'And that shared secret encrypts the message?' },
-    { direction: 'received', content: 'Yes! Messages are encrypted with AES-256-GCM using that shared secret. Each message has a unique nonce for additional security' },
+    { direction: 'received', content: 'Welcome to Kryptark! Want a quick tour of how it works?' },
+    { direction: 'sent', content: 'Yes! Where do my keys come from?' },
+    { direction: 'received', content: 'One secret on your device: a wallet signature, a fingerprint/Face ID passkey, or a random seed. From it your device derives an ML-KEM-768 key for encryption and Ed25519 + ML-DSA-65 keys for signing. Your secret keys never leave your device.' },
+    { direction: 'sent', content: 'Is my wallet address my identity?' },
+    { direction: 'received', content: 'No. You get a KryptarkID, derived from your keys. Nothing links it to your wallet, so the people you chat with never learn your wallet address.' },
+    { direction: 'sent', content: 'What happens when I send a message?' },
+    { direction: 'received', content: 'Your device encrypts it to the recipient\'s ML-KEM-768 key with a fresh key exchange for every message, then seals it with AES-256-GCM and signs it with both Ed25519 and ML-DSA-65.' },
+    { direction: 'sent', content: 'Why two signatures?' },
+    { direction: 'received', content: 'ML-KEM and ML-DSA are post-quantum: built to hold up even against a future quantum computer. Ed25519 stays alongside as a proven classical layer, and a message must pass both.' },
     { direction: 'sent', content: 'Can the server read our messages?' },
-    { direction: 'received', content: 'No! The server only sees encrypted ciphertext. Without your private keys, messages are completely unreadable - even to us' },
-    { direction: 'sent', content: 'What about metadata? Can anyone see who I\'m talking to?' },
-    { direction: 'received', content: 'The server knows sender/recipient addresses for routing, but message content is fully encrypted end-to-end' },
-    { direction: 'sent', content: 'This seems perfect for business use cases!' },
-    { direction: 'received', content: 'Absolutely! You can use it for transaction invoicing - send payment requests with encrypted details only the payer can see' },
-    { direction: 'sent', content: 'And confirmations too? Like receipts for completed transactions?' },
-    { direction: 'received', content: 'Yes! Transaction confirmations, order details, contracts - all securely encrypted between wallet holders' },
-    { direction: 'sent', content: 'I notice the checkmarks - single when sent, double when read?' },
-    { direction: 'received', content: 'Exactly like Telegram! Single ✓ means delivered, double ✓✓ means the recipient has read it' },
-    { direction: 'sent', content: 'This is amazing. Secure wallet-to-wallet messaging on X1! 🔐' },
-    { direction: 'received', content: 'Try it out! Click "New Chat" and enter any X1 wallet address to start a secure conversation' },
+    { direction: 'received', content: 'No. The relay only passes on ciphertext. It does see which KryptarkIDs talk to each other and when, because it has to deliver the messages.' },
+    { direction: 'sent', content: 'How do I know a contact\'s keys are real?' },
+    { direction: 'received', content: 'Every identity is anchored on the X1 blockchain, and your device checks a contact\'s keys against that record before trusting them. A relay can\'t slip in its own keys.' },
+    { direction: 'sent', content: 'What if I lose my phone?' },
+    { direction: 'received', content: 'Your one-to-one chats are backed up as encrypted batches on IPFS. Your wallet, passkey or recovery key restores the same identity on any device, and the history comes back with it.' },
+    { direction: 'sent', content: 'What else can I do here?' },
+    { direction: 'received', content: 'Create an Ark for a group, send private payments, publish a website, or run your own AI agents. Agents are full members with their own keys, and you can add them to an Ark.' },
+    { direction: 'sent', content: 'How do I start?' },
+    { direction: 'received', content: 'Sign in, then click "Add contact" and paste someone\'s KryptarkID. 🔐' },
 ];
 
 // API_BASE: absolute URL of the relay this client talks to.
@@ -1411,6 +1410,10 @@ async function xchatSendMessage(from, to, content, opts = {}) {
         mid: msgId,  // inner authenticated ID — relay can't replay blob with a new outer id
         replyTo: opts.replyTo || undefined,
         linkPreview: opts.linkPreview || undefined,
+        // Tells an agent this client understands memory capsules, so it never sends them to
+        // an older client (which would show them as raw text). Inside the encrypted payload,
+        // and only to agents.
+        caps: isAgentContact(to) ? 'mem1' : undefined,
     };
     if (state.pqIdentity) {
         // Use recipient's contactId as binding — uniquely identifies recipient, known to both parties
@@ -2550,7 +2553,20 @@ async function processIncomingMessage(msg) {
             if (setKnownAgent(senderContactId)) {
                 updateContactsList();
                 if (state.activeChat === contactAddress) renderMessages();
+                // An agent just identified itself: the open chat (1:1 or Ark) may now get a panel.
+                if (state.activeChat === contactAddress || state.activeChat === senderContactId) {
+                    try { updateAgentPanelForChat(state.activeChat); } catch (_) {}
+                }
             }
+            return null;
+        }
+        // Memory you hold for an agent you talk to (see xchat-agent-capsule.js). 1:1 only.
+        if (content === CAPSULE_REQUEST) {
+            if (!isGroupMsg) answerCapsuleRequest(senderContactId);
+            return null;
+        }
+        if (content.startsWith(CAPSULE_PREFIX)) {
+            if (!isGroupMsg) storeAgentCapsule(senderContactId, content);
             return null;
         }
         if (content.startsWith('__PQKEY__:')) {
@@ -2867,6 +2883,83 @@ function setKnownAgent(contactId) {
 }
 function isAgentContact(contactId) {
     return !!contactId && (state.knownAgents?.has(contactId) || _myAgentContactIds().has(contactId));
+}
+
+// ── Memory you hold for agents (capsules) ───────────────────────────────────────
+// An agent you talk to sends you its memory of your conversation; you keep the newest
+// copy in your own encrypted storage and give it back when the agent has lost its own
+// (new machine, wiped disk). It is MAC'd by the agent, so we can read it but not alter it.
+const AGENT_CAPSULES_MAX = 20;
+// Encrypted localStorage is shared with message history and lsSet swallows quota errors, so
+// capsules get a hard budget — otherwise filling it would silently stop history from saving.
+const AGENT_CAPSULES_MAX_CHARS = 400_000;
+// Agents only send a capsule after answering us, and only an agent we wrote to may ask for
+// one back: a stranger can't fill our storage or make our client answer them.
+function _haveWrittenTo(contactId) {
+    return (state.messages.get(contactId) || []).some((m) => m.direction === 'sent');
+}
+function agentCapsulesKey() { return state.wallet ? `xchat-agent-capsules-${state.wallet}` : null; }
+function loadAgentCapsules() {
+    const key = agentCapsulesKey();
+    const saved = key ? lsGet(key, null) : null;
+    return saved && typeof saved === 'object' ? saved : {};
+}
+function getAgentCapsule(agentId) {
+    const text = loadAgentCapsules()[agentId];
+    return text ? parseCapsule(text) : null;
+}
+function storeAgentCapsule(agentId, text) {
+    const me = state.pqIdentity?.contactIdB58;
+    const cap = parseCapsule(text);
+    // Only the agent's own memory of a conversation with us.
+    if (!cap || !me || cap.agent !== agentId || cap.user !== me || !_haveWrittenTo(agentId)) return;
+    const key = agentCapsulesKey(); if (!key) return;
+    const all = loadAgentCapsules();
+    const old = all[agentId] ? parseCapsule(all[agentId]) : null;
+    if (old && (cap.seq < old.seq || (cap.seq === old.seq && cap.at <= old.at))) {
+        // A lower counter means the agent lost its memory and didn't get our copy (its wait
+        // ran out). Keep ours and offer it again — it merges a late capsule — rather than
+        // overwrite the fuller memory with the fresh one.
+        if (cap.seq < old.seq) answerCapsuleRequest(agentId);
+        return;
+    }
+    delete all[agentId];
+    all[agentId] = text;   // newest last; the oldest are dropped first
+    const ids = Object.keys(all);
+    let chars = ids.reduce((n, k) => n + all[k].length, 0);
+    while (ids.length > 1 && (ids.length > AGENT_CAPSULES_MAX || chars > AGENT_CAPSULES_MAX_CHARS)) {
+        const k = ids.shift(); chars -= all[k].length; delete all[k];
+    }
+    lsSet(key, all);
+    if (state.activeChat === agentId && _apChat === agentId) { try { renderAgentPanel(); } catch (_) {} }
+}
+const _capsuleAnsweredAt = new Map();
+function answerCapsuleRequest(agentId) {
+    const me = state.pqIdentity?.contactIdB58;
+    if (!me || !_haveWrittenTo(agentId)) return;
+    if (Date.now() - (_capsuleAnsweredAt.get(agentId) || 0) < 30_000) return;   // no ping-pong
+    _capsuleAnsweredAt.set(agentId, Date.now());
+    if (_capsuleAnsweredAt.size > 200) _capsuleAnsweredAt.delete(_capsuleAnsweredAt.keys().next().value);
+    // Only ever the capsule that agent itself made, for this conversation.
+    const text = loadAgentCapsules()[agentId];
+    const reply = text && getAgentCapsule(agentId)?.agent === agentId ? text : CAPSULE_NONE;
+    xchatSendMessage(me, agentId, reply, { type: 'text', silent: true }).catch(() => {});
+}
+window.apDownloadCapsule = function () {
+    const text = loadAgentCapsules()[_apChat]; if (!text) return;
+    const url = URL.createObjectURL(new Blob([text.slice(CAPSULE_PREFIX.length)], { type: 'application/json' }));
+    const a = document.createElement('a'); a.href = url; a.download = `agent-memory-${_apChat.slice(0, 8)}.json`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+};
+function _apRenderCapsule() {
+    const cap = getAgentCapsule(_apChat);
+    let h = `<div class="ap-section-note" style="margin-top:14px"><b>Memory you hold.</b> After it answers, this agent sends you what it remembers of this chat. You keep it on this device; if the agent's machine loses its memory, it asks you for this copy and carries on. You can read it but not change it.</div>`;
+    if (!cap) return h + `<div class="ap-empty">Nothing yet. Agents updated before Dec 2026 don't send it.</div>`;
+    h += `<div class="ap-item"><div class="ap-item-head"><span class="ap-item-title">Updated ${escapeHtml(new Date(cap.at).toLocaleString())}</span><button class="ap-mini" onclick="window.apDownloadCapsule()">Download</button></div>`;
+    if (cap.summary) h += `<div class="ap-section-note" style="margin:4px 0">${escapeHtml(cap.summary)}</div>`;
+    if (cap.facts.length) h += `<ul style="margin:4px 0 4px 16px;padding:0;font-size:12px">${cap.facts.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul>`;
+    h += `<div class="ap-section-note" style="margin:4px 0 0">${cap.turns.length} recent message${cap.turns.length === 1 ? '' : 's'} included.</div></div>`;
+    return h;
 }
 // Small inline robot icon placed right after an agent's name.
 // ONE robot badge, after the name: for agents that say so (__AGENT__) and for your own agents
@@ -4227,7 +4320,7 @@ async function verifyIncomingPayment(conf) {
         const web3 = await getWeb3();
         const conn = new web3.Connection(verifyRpcUrl(), 'confirmed');
         const tx = await conn.getTransaction(conf.txSignature, {
-            maxSupportedTransactionVersion: 0, commitment: 'confirmed',
+            maxSupportedTransactionVersion: 1, commitment: 'confirmed',
         });
         if (tx && !tx.meta?.err && conf.stealthAddress) {
             const msg = tx.transaction.message;
@@ -4667,7 +4760,7 @@ function buildLinkPreviewHtml(lp, fallbackUrl) {
 }
 
 function renderMessages() {
-    if (_apTab === 'files' && _apAgentId && _apAgentId === state.activeChat) setTimeout(() => { try { renderAgentPanel(); } catch (_) {} }, 0);
+    if (_apTab === 'files' && _apChat && _apChat === state.activeChat) setTimeout(() => { try { renderAgentPanel(); } catch (_) {} }, 0);
     try {
         const container = document.getElementById('messagesContainer');
         if (!container) return;
@@ -10587,7 +10680,14 @@ function _selfHostHtml() {
 // the browser has the seed — but read-only, minutes stale, and it would need a
 // conflict story before allowing edits). Deliberately not attempted here.
 let _apTab = 'knowledge';
-let _apAgentId = null;
+let _apAgentId = null;   // set only for a browser agent managed on THIS device (all tabs)
+// The panel can also open where we hold no agent config: an agent run elsewhere (on its
+// owner's machine, in Node, from another device) or an Ark that contains agents. Files are
+// rebuilt from OUR chat history, so that tab works for any agent; the other tabs read the
+// agent's own memory, which only exists for agents managed here.
+let _apChat = null;       // the conversation the panel belongs to (contactId or group key)
+let _apMode = null;       // 'mine' | 'remote' | 'ark'
+let _apArkAgents = [];    // agent contactIds in the open Ark (excluding us)
 let _apFormOpen = false;
 let _apEditId = null;
 let _apExpanded = new Set();
@@ -10603,7 +10703,7 @@ window.toggleAgentPanel = function (open) {
     const panel = document.getElementById('agentPanel');
     const handle = document.getElementById('agentPanelHandle');
     if (!panel) return;
-    const applicable = !!_apAgentId;
+    const applicable = !!_apChat;
     panel.classList.toggle('open', !!open && applicable);
     // The handle is the only way back once closed, so it must never be visible for a
     // non-agent chat (nothing to open) nor while the panel is already open.
@@ -10627,15 +10727,36 @@ function updateAgentPanelForChat(address) {
     const panel = document.getElementById('agentPanel');
     const handle = document.getElementById('agentPanelHandle');
     if (!panel) return;
-    const isMine = !isGroupKey(address) && _myAgentContactIds().has(address);
-    _apAgentId = isMine ? address : null;
-    if (!isMine) {
+    const me = _apOwnerId();
+    let mode = null, arkAgents = [];
+    if (isGroupKey(address)) {
+        const g = state.contacts.get(address);
+        arkAgents = [...new Set([...(g?.members || []), g?.createdBy].filter(Boolean))]
+            .filter((id) => id !== me && isAgentContact(id));
+        // Our own agents first: folder names are taken in this order, so a member that copies
+        // our agent's name can't take its folder.
+        const mine = _myAgentContactIds();
+        arkAgents.sort((a, b) => mine.has(b) - mine.has(a));
+        if (arkAgents.length) mode = 'ark';
+    } else if (_myAgentContactIds().has(address)) mode = 'mine';
+    else if (isAgentContact(address)) mode = 'remote';
+
+    const changed = _apChat !== address;
+    _apChat = mode ? address : null;
+    _apMode = mode;
+    _apArkAgents = arkAgents;
+    _apAgentId = mode === 'mine' ? address : null;
+    // Only the Files tab works without the agent's own memory.
+    document.querySelectorAll('#apTabs .ap-tab').forEach((b) => {
+        b.classList.toggle('hidden', mode !== 'mine' && b.dataset.aptab !== 'files');
+    });
+    if (!mode) {
         panel.classList.remove('open');
         if (handle) handle.classList.add('hidden');
         return;
     }
-    _apExpanded = new Set();
-    if (address === _codeAgentId()) window.agentPanelTab('files');   // the coding agent opens on its project
+    if (changed) { _apExpanded = new Set(); _apOpenFile = null; }
+    if (mode !== 'mine' || address === _codeAgentId()) window.agentPanelTab('files');
     let wantOpen = true;
     try { wantOpen = lsGet('xchat-agent-panel-open', true) !== false; } catch (_) {}
     // Never auto-open on a phone — it would cover the conversation the user just tapped.
@@ -10644,9 +10765,52 @@ function updateAgentPanelForChat(address) {
     if (!wantOpen && handle) handle.classList.remove('hidden');
 }
 
+function _apSetHead(name, sub, avatar) {
+    const nameEl = document.getElementById('apName');
+    const subEl = document.getElementById('apSub');
+    const avEl = document.getElementById('apAvatar');
+    if (nameEl) nameEl.textContent = name;
+    if (subEl) subEl.textContent = sub;
+    if (avEl) {
+        if (avatar && isValidAvatarDataUrl(avatar)) {
+            avEl.style.backgroundImage = `url("${avatar}")`;
+            avEl.textContent = '';
+        } else {
+            avEl.style.backgroundImage = '';
+            avEl.textContent = (name || 'A').slice(0, 1).toUpperCase();
+        }
+    }
+}
+
+// Ark / remote agents: Files only, plus who the agents are and where they run.
+function _apRenderShared(body) {
+    const mine = _myAgentContactIds();
+    if (_apMode === 'ark') {
+        const g = state.contacts.get(_apChat);
+        _apSetHead(g?.name || 'Ark', `${_apArkAgents.length} agent${_apArkAgents.length === 1 ? '' : 's'} in this Ark`, null);
+    } else {
+        _apSetHead(bestDisplayName(_apChat), 'runs on its owner\'s machine', state.knownAvatars?.get(_apChat));
+    }
+    let h = '';
+    if (_apMode === 'ark') {
+        h += `<div class="ap-section-note">Agents in this Ark. Files each one writes here appear below, in a folder named after it.</div>`;
+        for (const id of _apArkAgents) {
+            const managed = mine.has(id);
+            h += `<div class="ap-item"><div class="ap-item-head"><span class="ap-item-title">${escapeHtml(bestDisplayName(id))}</span>`
+               + (managed ? `<button class="ap-mini" onclick="agentManage('${escapeHtml(id)}')">Manage</button>` : `<span class="ap-section-note" style="margin:0">not on this device</span>`)
+               + `</div></div>`;
+        }
+    } else {
+        h += `<div class="ap-warn">Whoever runs this agent can read this conversation: their machine decrypts your messages to answer them. Don't send it anything you wouldn't tell its operator.</div>`;
+        h += `<div class="ap-section-note">Its knowledge, directives and memory live with its operator. The files it sent you are rebuilt from your own chat history and stay with you.</div>`;
+    }
+    body.innerHTML = h + _apRenderFiles() + (_apMode === 'remote' ? _apRenderCapsule() : '');
+}
+
 function renderAgentPanel() {
     const body = document.getElementById('agentPanelBody');
-    if (!body || !_apAgentId) return;
+    if (!body || !_apChat) return;
+    if (_apMode !== 'mine') return _apRenderShared(body);
     const agent = _apAgent();
     const cfg = _getAgentManager().list().find((c) => c.contactId === _apAgentId);
     if (!agent || !cfg) { body.innerHTML = '<div class="ap-empty">Agent not available.</div>'; return; }
@@ -10829,10 +10993,24 @@ function _cleanFilePath(raw) {
     if (!p || p.length > 160 || p.startsWith('/') || p.split('/').some((seg) => seg === '..' || seg === '.' || !seg)) return null;
     return _FILE_PATH.test(p) ? p : null;
 }
-function _projectFiles(address) {
+// In an Ark, only files from members that are agents count, each under a folder named after
+// the agent so two agents writing the same path don't overwrite each other.
+function _apFiles() {
+    if (_apMode !== 'ark') return _projectFiles(_apChat);
+    const prefixes = new Map();
+    for (const id of _apArkAgents) {
+        let base = (bestDisplayName(id) || id.slice(0, 8)).replace(/[^\w.-]+/g, '-').replace(/^[.-]+/, '').slice(0, 40) || id.slice(0, 8);
+        while ([...prefixes.values()].includes(base)) base += '-' + id.slice(0, 4);
+        prefixes.set(id, base);
+    }
+    return _projectFiles(_apChat, prefixes);
+}
+function _projectFiles(address, senderPrefixes = null) {
     const files = new Map();
     for (const m of state.messages.get(address) || []) {
         if (m.direction !== 'received' || typeof m.content !== 'string' || !m.content.includes('```')) continue;
+        const prefix = senderPrefixes ? senderPrefixes.get(m.senderContactId) : '';
+        if (senderPrefixes && !prefix) continue;
         const re = /```([\w+#.-]*)[^\n]*\n([\s\S]*?)```/g;
         let mm;
         while ((mm = re.exec(m.content))) {
@@ -10845,15 +11023,15 @@ function _projectFiles(address) {
                 const first = code.split('\n', 1)[0].match(/^\s*(?:\/\/|#|--|<!--)\s*(?:file|path)?\s*:?\s*([\w@+./-]+\.[\w-]+)\s*(?:-->)?\s*$/i);
                 if (first) path = _cleanFilePath(first[1]);
             }
-            if (path) files.set(path, { lang: mm[1], code: code.replace(/\n$/, ''), at: m.timestamp || 0 });
+            if (path) files.set(prefix ? `${prefix}/${path}` : path, { lang: mm[1], code: code.replace(/\n$/, ''), at: m.timestamp || 0 });
         }
     }
     return files;
 }
 let _apOpenFile = null;
 function _apRenderFiles() {
-    const files = _projectFiles(_apAgentId);
-    let h = `<div class="ap-section-note">Files this agent has written in this chat. When it sends a file again, the newest version replaces the old one. They stay on this device; download them to run them.</div>`;
+    const files = _apFiles();
+    let h = `<div class="ap-section-note">Files ${_apMode === 'ark' ? 'the agents have' : 'this agent has'} written in this chat. When it sends a file again, the newest version replaces the old one. They stay on this device; download them to run them.</div>`;
     if (!files.size) return h + `<div class="ap-empty">No files yet.<br>Ask it to build something, e.g. “a Python CLI that renames photos by date”.</div>`;
     const site = _projectEntryHtml(files);
     h += `<div class="ap-files-actions"><button onclick="window.apDownloadProject()">Download .zip</button>`
@@ -10904,7 +11082,7 @@ function _buildPreviewDoc(files, entry) {
     return html;
 }
 window.apPreviewProject = function () {
-    const files = _projectFiles(_apAgentId); const entry = _projectEntryHtml(files); if (!entry) return;
+    const files = _apFiles(); const entry = _projectEntryHtml(files); if (!entry) return;
     let ov = document.getElementById('projectPreview');
     if (!ov) {
         ov = document.createElement('div'); ov.id = 'projectPreview'; ov.className = 'project-preview';
@@ -10921,7 +11099,7 @@ window.closeProjectPreview = function () {
 };
 // Publish: hand the project to the Web Launcher, which signs, uploads to IPFS and announces it.
 window.apPublishProject = function () {
-    const files = _projectFiles(_apAgentId); let entry = _projectEntryHtml(files); if (!entry) return;
+    const files = _apFiles(); let entry = _projectEntryHtml(files); if (!entry) return;
     const prefix = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/') + 1) : '';   // site root = the entry page's folder
     const enc = new TextEncoder();
     wlState.files = new Map();
@@ -10958,8 +11136,8 @@ function _zipFiles(entries) {
     return new Blob([...parts, ...central, end], { type: 'application/zip' });
 }
 window.apDownloadProject = function () {
-    const files = _projectFiles(_apAgentId); if (!files.size) return;
-    const name = ((_getAgentManager().list() || []).find((a) => a.contactId === _apAgentId)?.name || 'project').replace(/[^\w-]+/g, '-').toLowerCase();
+    const files = _apFiles(); if (!files.size) return;
+    const name = ((_apMode === 'ark' ? state.contacts.get(_apChat)?.name : bestDisplayName(_apChat)) || 'project').replace(/[^\w-]+/g, '-').toLowerCase();
     const url = URL.createObjectURL(_zipFiles([...files].map(([p, f]) => [`${name}/${p}`, f.code + '\n'])));
     const a = document.createElement('a'); a.href = url; a.download = `${name}.zip`; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 3000);
@@ -12503,6 +12681,11 @@ window.marketUse = async function (i) {
         doc = v.doc;
     }
     if (doc.kind === 'hosted') {
+        if (!confirm(`Chat with ${doc.name}?\n\n`
+            + `This agent runs on its operator's machine. To answer you it decrypts your messages there, `
+            + `so the operator can read everything you send it (and its AI provider can too, unless it runs a local model).\n\n`
+            + `Your copy of the chat, the files it sends you and its memory of you stay with you.\n\n`
+            + `For full privacy, use an agent that runs on your own device (a template) instead.`)) return;
         window.closeAgentsModal?.();
         const inp = document.getElementById('newChatAddress');
         if (inp) { inp.value = doc.contactId; await window.startNewChat(); }

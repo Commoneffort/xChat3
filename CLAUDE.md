@@ -756,19 +756,20 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261223m` | `index.html`, `xchat.html` |
-| `styles-additions.css` | `?v=20261223f` | `index.html` |
+| `xchat.js` | `?v=20261225c` | `index.html`, `xchat.html` |
+| `styles-additions.css` | `?v=20261225a` | `index.html` |
 | `xchat-calls.js` | `?v=20261223a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
 | `xchat-pq-chain.js` | `?v=20261222b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
 | `xchat-archive.js` | `?v=20261222b` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20261223a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261223h` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261225b` | import inside `xchat.js` |
+| `xchat-agent-capsule.js` | `?v=20261225a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
 | `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
 | `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
 | `xchat-faq.js` | `?v=20261223c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261224a` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261225d` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -3453,6 +3454,55 @@ reproduce before fixing, re-run the attack against the old code. Fixed:
   which binary answers by BEHAVIOUR, not by reading the file in a directory you just re-copied.
   `git show HEAD:<untracked file> > file` truncates it.
 
+### Version 1 transactions (Tachyon v4.2.x, 2026-12-25)
+X1 enables Solana's v1 transaction format (starts 0x81, signatures at the end, no lookup
+tables, up to 4,096 bytes, compute limits/priority fee in `transactionConfig`). Every
+`getTransaction` in this repo asks for `maxSupportedTransactionVersion: 1` — with 0, a v1
+payment to an agent's `payTo` was silently skipped by billing and a v1 stealth payment read as
+unconfirmed. X1's RPC (core 4.1.3) and the local validator already accept 1. The browser's
+`vendor/solana-web3.iife.min.js` is web3.js **1.99.0** (the 1.98 copy rejected `version: 1`);
+server/agents/kchat use node_modules 1.99.0 (`package.json` `^1.99.0`). kchat 1.1.12.
+Nothing here reads ComputeBudget instructions, decodes raw chain transactions, or calls
+`getBlock`/`blockSubscribe`, and every transaction we build stays legacy.
+
+### Memory the user holds — agent capsules (2026-12-25)
+A hired agent's memory of a person used to exist only on its operator's machine. Now, after
+answering anyone but the owner (1:1 only), both agent runtimes send that person a capsule
+(`__AGENT_MEMORY__:`, `webapp/public/xchat-agent-capsule.js`): rolling summary, durable facts,
+last ≤20 turns, ≤60 KB, as an ordinary E2E message, at most once a minute per person (Node: also
+right after consolidation). The web app keeps the newest one per agent
+(`xchat-agent-capsules-<wallet>`, encrypted localStorage, 30 agents) and shows it in the right
+panel (remote agents), downloadable. When an agent meets someone it has no memory of, it sends
+`__AGENT_MEMORY_REQUEST__:1` and waits ≤6 s (once per person per process); the client answers
+with the capsule or `__AGENT_MEMORY__:none`.
+- **MAC'd by the agent** (HMAC-SHA256, key = HKDF(signPrivKey, 'xchat-agent-capsule-v1'), same
+  in both runtimes): the user can read it but not forge or edit memories. The agent imports only
+  its own capsule for that same person, never marks imported turns as owner turns, and ignores
+  unrequested capsules. The client hands a capsule only to the agent that made it.
+- **Does not hide anything from the operator**: the agent decrypts and uses the memory to answer.
+  Hosted listings now show a confirm warning before chatting ("the operator can read everything
+  you send it"), and the remote-agent panel repeats it. Only a TEE with attestation checked by the
+  client would change this; zero-knowledge proofs don't (the prover sees its inputs).
+- **Only for clients that say so**: the web app adds `caps: 'mem1'` to its encrypted payloads
+  to agents; agents send requests/capsules only to senders that did. An older web app has no
+  catch-all for unknown `__…__:` markers and would show the raw JSON as a bubble — and a
+  catch-all can't be added, since payment/invoice/call-event markers are rendered as cards.
+  kchat sends no flag, so it gets none.
+- **Client storage is bounded and opt-in**: capsules are kept only from agents you have written
+  to (≤20, ≤400k chars total, oldest dropped) — `lsSet` swallows quota errors, so unbounded
+  capsules from strangers would silently stop message history from saving. Requests are only
+  answered for agents you wrote to.
+- **Late capsules merge, never drop**: an agent keeps its request open 24 h and merges a capsule
+  that arrives after its 6 s wait (or after it already answered without memory). The client
+  never replaces a capsule with one whose counter is lower; it offers its copy back instead.
+  Without both, a timed-out restore let the agent's fresh capsule (counter restarted at 1)
+  overwrite the user's full one — losing the memory exactly when it was needed.
+- Operators: users can now read what the agent noted about them. Off with
+  `"memoryCapsules": false` (Node config / browser agent config).
+- Ark chats: the right panel now also opens for Arks containing agents (Files from every agent,
+  one folder each) and for agents managed elsewhere (Files + capsule) — `updateAgentPanelForChat`.
+- Tests: `agent/test-memory-capsules.mjs` (47).
+
 ### X1 fees are per RESERVED compute unit — set a CU limit (2026-12-22)
 X1 charges ~10 lamports per compute unit a transaction reserves; with no
 `setComputeUnitLimit` that is 200,000 per instruction → 0.002 XNT for one anchor, 0.004 with a
@@ -3653,6 +3703,7 @@ Offline (no network, no relay) — **41 files** (validator-backed ones skip loud
 
 | Suite | Checks | Covers |
 |---|---|---|
+| `test-memory-capsules.mjs` | 47 | agent memory capsules: format, forgery refused, Node/browser/web-app wiring |
 | `test-ark-membership.mjs` | 30 | Ark roster/messages accepted only from members, in all four runtimes; agents join new Arks only on the owner's invite |
 | `test-agent-badge.mjs` | 21 | `__AGENT__` marker in all runtimes, badge rendering, OS-specific local-model errors |
 | `test-kchat.mjs` | 71 | agent CLI: bundle current, CU limits on anchors, funding check, offline refusals, encrypted state, discovery pages |

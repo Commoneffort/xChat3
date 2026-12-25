@@ -51,7 +51,7 @@ import { dispatchWorkflow } from './tools-dev.js';
 import { Keypair, PublicKey, Transaction, SystemProgram, ComputeBudgetProgram } from '@solana/web3.js';
 import { httpRequest } from './agent-http.js';
 
-const VERSION = '1.1.11';
+const VERSION = '1.1.12';
 const DEFAULT_RELAY = 'kryptark.com';
 const MAX_TEXT = 16000;
 const RUN_MAX_AGE_MS = 60 * 60 * 1000;

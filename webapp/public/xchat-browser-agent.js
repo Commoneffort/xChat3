@@ -44,6 +44,7 @@ import {
 import { sha256 as _sha256 } from '@noble/hashes/sha256';
 import * as market from './xchat-market.js?v=20261222b';
 import { AgentBilling } from './xchat-billing.js?v=20261223a';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule } from './xchat-agent-capsule.js?v=20261225a';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
@@ -1075,6 +1076,11 @@ export class BrowserAgent {
         this.log     = log || (() => {});
         this.identity = deriveIdentity(b64decode(config.seedB64)); // full PQ identity
         this.memKey   = deriveStorageKey(this.identity.signPrivKey);
+        this.capsuleKey = deriveCapsuleKey(this.identity.signPrivKey);   // see xchat-agent-capsule.js
+        this._capsuleSentAt = new Map();
+        this._capsuleAsked = new Set();
+        this._capsuleWaits = new Map();
+        this._capsuleCapable = new Set();   // clients that said they understand capsules (payload.caps)
         this.contactId = this.identity.contactIdB58;
         this.ws = null;
         this.running = false;
@@ -1674,6 +1680,11 @@ export class BrowserAgent {
         if (content.startsWith('__GROUP_INVITE__:')) return this._joinGroup(content, from);
         if (content.startsWith('__GROUP_MEMBER_ADDED__:'))   return this._memberChange(content, false, from);
         if (content.startsWith('__GROUP_MEMBER_REMOVED__:')) return this._memberChange(content, true, from);
+        if (!isGroup && content.startsWith(CAPSULE_PREFIX)) {
+            const waiter = this._capsuleWaits.get(from);   // only ever an answer to our own request
+            if (waiter) waiter(content); else this._acceptCapsule(from, content);
+            return;
+        }
         if (content.startsWith('__')) return;
 
         // Roster not known yet for this group (the invite hasn't arrived/been processed —
@@ -1739,6 +1750,11 @@ export class BrowserAgent {
             return;
         }
 
+        if (!isGroup && p.caps === 'mem1') {
+            this._capsuleCapable.add(from);
+            if (this._capsuleCapable.size > 5000) this._capsuleCapable.delete(this._capsuleCapable.values().next().value);
+        }
+        if (!isGroup) await this._restoreCapsuleIfMissing(from);
         const convKey = isGroup ? `group:${p.groupId}` : from;
         this._record(convKey, 'user', from.slice(0, 8), content);
 
@@ -1779,6 +1795,57 @@ export class BrowserAgent {
         await this._reply(convKey, answer, { groupId: p.groupId, senderContactId: from });
         this._replyStreak.set(streakKey, { count: (this._replyStreak.get(streakKey)?.count || 0) + 1, lastAt: Date.now() });
         this.log(`replied in ${isGroup ? 'group' : from.slice(0, 8)}`);
+        if (!isGroup) this._maybeSendCapsule(from).catch(() => {});
+    }
+
+    // ── Memory the user holds (capsules) — same rules as the Node agent ─────────────
+    _wantsCapsules(cid) { return this.config.memoryCapsules !== false && !!cid && cid !== this.config.owner && this._capsuleCapable.has(cid); }
+
+    async _maybeSendCapsule(cid) {
+        if (!this._wantsCapsules(cid)) return;
+        if (Date.now() - (this._capsuleSentAt.get(cid) || 0) < 60_000) return;
+        const c = this._mem.conversations[_safeMapKey(cid)];
+        if (!c || (!c.turns?.length && !c.summary)) return;
+        c.capsuleSeq = (c.capsuleSeq || 0) + 1;
+        this._capsuleSentAt.set(cid, Date.now());
+        this._saveMemory();
+        await this._sendTo(cid, makeCapsule(this.capsuleKey, {
+            agent: this.contactId, user: cid, seq: c.capsuleSeq,
+            summary: c.summary, facts: c.longTerm || [], turns: c.turns,
+        }), null);
+    }
+
+    async _restoreCapsuleIfMissing(cid) {
+        if (!this._wantsCapsules(cid) || this._capsuleAsked.has(cid)) return;
+        if (Object.prototype.hasOwnProperty.call(this._mem.conversations, _safeMapKey(cid))) return;
+        this._capsuleAsked.add(cid);
+        (this._capsulePending ||= new Map()).set(cid, Date.now());
+        const reply = new Promise((resolve) => {
+            this._capsuleWaits.set(cid, resolve);
+            setTimeout(() => resolve(null), 6000);
+        });
+        await this._sendTo(cid, CAPSULE_REQUEST, null).catch(() => {});
+        const text = await reply;
+        this._capsuleWaits.delete(cid);
+        if (text) this._acceptCapsule(cid, text);
+    }
+
+    // Same rule as the Node agent: a late capsule is merged, never dropped.
+    _acceptCapsule(cid, text) {
+        const askedAt = this._capsulePending?.get(cid);
+        if (!askedAt || Date.now() - askedAt > 24 * 3600_000) return;
+        const cap = openCapsule(this.capsuleKey, text, { agent: this.contactId, user: cid });
+        if (!cap) return;
+        this._capsulePending.delete(cid);
+        const k = _safeMapKey(cid);
+        const current = Object.prototype.hasOwnProperty.call(this._mem.conversations, k) ? this._mem.conversations[k].turns : [];
+        const c = this._conv(cid);
+        if (!c.summary) c.summary = cap.summary;
+        if (cap.facts.length) c.longTerm = [...new Set([...(c.longTerm || []), ...cap.facts])].slice(-50);
+        c.turns = [...cap.turns.map((t) => ({ role: t.role, name: t.role === 'assistant' ? this.config.name : cid.slice(0, 8), content: t.content })), ...current].slice(-30);
+        c.capsuleSeq = Math.max(c.capsuleSeq || 0, cap.seq);
+        this._saveMemory();
+        this.log(`restored memory of ${cid.slice(0, 8)} from their capsule (${cap.turns.length} turns)`);
     }
 
     _shouldRespond(content, isGroup) {
@@ -2374,7 +2441,7 @@ export class BrowserAgent {
                 });
             }
             case 'x1_get_transaction': {
-                const r = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);
+                const r = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 1 }]);
                 if (!r) return _trimJson({ signature: input.signature, found: false });
                 return _trimJson({
                     signature: input.signature, found: true, slot: r.slot, blockTime: r.blockTime || null,
@@ -2469,14 +2536,14 @@ export class BrowserAgent {
                 for (const s of sigs || []) {
                     if (out.length >= n) break;
                     if (s.err) continue;
-                    const tx = await this._rpc('getTransaction', [s.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);
+                    const tx = await this._rpc('getTransaction', [s.signature, { encoding: 'json', maxSupportedTransactionVersion: 1 }]);
                     const summary = tx && this._summarizeBridgeTx(tx, s.signature);
                     if (summary) out.push(summary);
                 }
                 return _trimJson(out);
             }
             case 'x1_bridge_status': {
-                const tx = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 0 }]);
+                const tx = await this._rpc('getTransaction', [input.signature, { encoding: 'json', maxSupportedTransactionVersion: 1 }]);
                 if (!tx) return _trimJson({ signature: input.signature, found: false });
                 return _trimJson(this._summarizeBridgeTx(tx, input.signature)
                     || { signature: input.signature, found: true, isBridgeTx: false, note: 'transaction exists but does not touch the bridge program' });
