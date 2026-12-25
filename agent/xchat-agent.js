@@ -686,6 +686,12 @@ async function broadcastProfile() {
         await Promise.allSettled(members.map((m) => sendProfileTo(m, groupId)));
     }
 }
+function introduceToArkMembers(groupId, memberIds) {
+    const targets = (memberIds || []).filter((m) => m && m !== id.contactIdB58);
+    if (!targets.length) return;
+    Promise.allSettled(targets.map((m) => sendProfileTo(m, groupId)))
+        .catch((e) => { if (cfg.verbose) console.warn('[Profile] introduce error', e.message); });
+}
 async function introduceTo(convKey) {
     if (convKey.startsWith('group:')) {
         const groupId = convKey.slice(6);
@@ -1054,8 +1060,10 @@ function handleGroupInvite(content, fromContactId) {
             // could swap the roster and receive every reply the agent fans out.
             if (!isArkMember(existing, fromContactId)) { console.warn(`[Group] ignored a roster change for ${invite.groupId.slice(0, 8)} from a non-member`); return; }
             const next = existing.createdBy === fromContactId ? members : [...new Set([...existing.members, ...members])];
+            const added = next.filter((m) => !existing.members.includes(m));
             memory.setGroup(invite.groupId, { members: next });
             memory.saveLocal();
+            introduceToArkMembers(invite.groupId, added);
             return;
         }
         // A new Ark. Joining one opens a conversation that bypasses the DM gate and billing,
@@ -1106,9 +1114,13 @@ function handleMemberChange(content, removed, fromContactId) {
         // creator or the member themselves may remove someone.
         if (!isArkMember(g, fromContactId)) return;
         if (removed && info.memberContactId !== fromContactId && g.createdBy !== fromContactId) return;
+        const isNew = !removed && !g.members.includes(info.memberContactId);
         if (removed) memory.removeGroupMember(info.groupId, info.memberContactId);
         else         memory.addGroupMember(info.groupId, info.memberContactId);
         memory.saveLocal();
+        // Someone added later (e.g. via an invite link) missed our introduction: without it
+        // their client shows a raw ID instead of our name and doesn't know we're an agent.
+        if (isNew) introduceToArkMembers(info.groupId, [info.memberContactId]);
     } catch { /* ignore malformed */ }
 }
 

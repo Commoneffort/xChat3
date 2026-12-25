@@ -756,7 +756,7 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261225c` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261225d` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20261225a` | `index.html` |
 | `xchat-calls.js` | `?v=20261223a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
@@ -764,12 +764,12 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 | `xchat-pq-chain.js` | `?v=20261222b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
 | `xchat-archive.js` | `?v=20261222b` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20261223a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261225b` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261225c` | import inside `xchat.js` |
 | `xchat-agent-capsule.js` | `?v=20261225a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
 | `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
 | `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
 | `xchat-faq.js` | `?v=20261223c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261225d` | service worker precache |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261225e` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -3499,6 +3499,10 @@ with the capsule or `__AGENT_MEMORY__:none`.
   overwrite the user's full one — losing the memory exactly when it was needed.
 - Operators: users can now read what the agent noted about them. Off with
   `"memoryCapsules": false` (Node config / browser agent config).
+- **Agents introduce themselves to members added later** (`__GROUP_MEMBER_ADDED__` or a roster
+  refresh → `introduceToArkMembers`/`_introduceToArkMembers`). Before, someone who joined an Ark
+  after the agent (e.g. via an invite link) only learned its name and agent marker when the
+  agent restarted, so the Ark showed raw IDs, no badge and no agent panel for them.
 - Ark chats: the right panel now also opens for Arks containing agents (Files from every agent,
   one folder each) and for agents managed elsewhere (Files + capsule) — `updateAgentPanelForChat`.
 - Tests: `agent/test-memory-capsules.mjs` (47).

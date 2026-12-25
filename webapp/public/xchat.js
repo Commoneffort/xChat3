@@ -28,7 +28,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261222b';
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261222b';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261225b';
+import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261225c';
 import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
 import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261223c';
 import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261225a';

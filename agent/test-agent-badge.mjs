@@ -82,5 +82,18 @@ console.log('\n[4] Local-model error text matches the OS');
     t('LM Studio: CORS flag', explainLlmError('lmstudio', 0).includes('lms server start --cors'));
 }
 
+console.log('\n[5] Members added to an Ark later get the introduction too');
+{
+    const node = readFileSync(new URL('./xchat-agent.js', import.meta.url), 'utf8');
+    const br = readFileSync(new URL('../webapp/public/xchat-browser-agent.js', import.meta.url), 'utf8');
+    const body = (src, sig) => { const i = src.indexOf(sig); let d = 0; for (let k = src.indexOf('{', i); k < src.length; k++) { if (src[k] === '{') d++; else if (src[k] === '}' && !--d) return src.slice(i, k + 1); } return ''; };
+    t('Node: __GROUP_MEMBER_ADDED__ introduces us to the new member', /if \(isNew\) introduceToArkMembers\(info\.groupId, \[info\.memberContactId\]\)/.test(body(node, 'function handleMemberChange(')));
+    t('Node: a roster refresh introduces us to whoever it added', /introduceToArkMembers\(invite\.groupId, added\)/.test(body(node, 'function handleGroupInvite(')));
+    t('Node: the introduction includes the agent marker', /__AGENT__:1/.test(body(node, 'async function sendProfileTo(')));
+    t('browser: member added → introduced', /this\._introduceToArkMembers\(info\.groupId, \[info\.memberContactId\]\)/.test(body(br, '    _memberChange(content')));
+    t('browser: roster refresh → introduced', /this\._introduceToArkMembers\(inv\.groupId, added\)/.test(body(br, '    _joinGroup(content, from)')));
+    t('browser: the introduction includes the agent marker', /AGENT_MARKER/.test(body(br, '    _profileMessages()')));
+}
+
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exit(fail ? 1 : 0);

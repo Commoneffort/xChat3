@@ -1367,6 +1367,19 @@ export class BrowserAgent {
 
     /** Send name(+picture) to a single new conversation partner (a contactId, or a
      *  `group:<id>` key whose roster is already known by the time _conv is reached). */
+    _introduceToArkMembers(groupId, memberIds) {
+        const targets = (memberIds || []).filter((m) => m && m !== this.contactId);
+        if (!targets.length) return;
+        const profile = this._profileMessages();
+        Promise.allSettled(targets.map(async (m) => { for (const c of profile) await this._sendTo(m, c, groupId); })).catch(() => {});
+    }
+
+    _profileMessages() {
+        const avatar = this.config.avatar;
+        const hasAvatar = avatar && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(avatar) && avatar.length <= 60000;
+        return ['__NAME__:' + String(this.config.name || 'Agent').slice(0, 60), AGENT_MARKER, ...(hasAvatar ? ['__AVATAR__:' + avatar] : [])];
+    }
+
     async _introduceTo(convKey) {
         const namePayload = '__NAME__:' + String(this.config.name || 'Agent').slice(0, 60);
         const avatar = this.config.avatar;
@@ -1869,8 +1882,11 @@ export class BrowserAgent {
                     // Otherwise anyone who learned the groupId could swap the roster and
                     // receive every reply this agent fans out.
                     if (!_isArkMember(existing, from)) { this.log(`ignored a roster change for ${inv.groupId.slice(0, 6)} from a non-member`); return; }
-                    existing.members = existing.createdBy === from ? members : [...new Set([...existing.members, ...members])];
+                    const next = existing.createdBy === from ? members : [...new Set([...existing.members, ...members])];
+                    const added = next.filter((m) => !existing.members.includes(m));
+                    existing.members = next;
                     this._saveMemory();
+                    this._introduceToArkMembers(inv.groupId, added);
                     return;
                 }
                 // A new Ark bypasses the owner-only DM rule AND billing, so join only when the
@@ -1928,7 +1944,11 @@ export class BrowserAgent {
             if (!_isArkMember(g, from)) return;
             if (removed && info.memberContactId !== from && g.createdBy !== from) return;
             if (removed) g.members = g.members.filter((m) => m !== info.memberContactId);
-            else if (!g.members.includes(info.memberContactId)) g.members.push(info.memberContactId);
+            else if (!g.members.includes(info.memberContactId)) {
+                g.members.push(info.memberContactId);
+                // Added later (e.g. via an invite link): they missed our introduction.
+                this._introduceToArkMembers(info.groupId, [info.memberContactId]);
+            }
             this._saveMemory();
         } catch {}
     }
