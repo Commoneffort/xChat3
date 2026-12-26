@@ -149,7 +149,7 @@ export const FAQ_SECTIONS = [
                     conversation partner) can ever decrypt them. On logout an on-chain pointer to the latest batch is
                     anchored on X1 (fractions of a cent). New device → read pointer → follow chain → decrypt locally.
                     No plaintext ever touches IPFS or the chain. Uploads go to vault.x1.xyz; if that is unreachable,
-                    to the relay's own IPFS node, which keeps them for 30 days (a cache, not long-term storage).`,
+                    to the relay's own IPFS node, which keeps them for 30 days (a cache, not long-term storage). Published websites are different: the relay where you linked the name keeps the current version for as long as it is published.`,
             },
         ],
     },
@@ -341,7 +341,7 @@ export const FAQ_SECTIONS = [
                 q: 'What does a name give me?',
                 a: `<b>For you:</b> people can start a chat with <code>alice.x1</code> instead of a long ID, and your
                     name travels across all federated relays (relays gossip verified name claims). <b>For a website:</b>
-                    publish through the Web Launcher and your site resolves at <code>/&lt;name&gt;.x1</code> on any
+                    link the name, publish through the Web Launcher and your site resolves at <code>/&lt;name&gt;.x1</code> on any
                     relay — a human-readable, on-chain-owned, verifiable link where both the name and the content are
                     yours cryptographically, not rented.`,
             },
@@ -628,7 +628,7 @@ export const FAQ_SECTIONS = [
                 q: 'Can Kryptark write code for me?',
                 a: `Open <strong>Code</strong> in the sidebar, pick a model and press Start. Your coding agent writes the
                     project in chat, and the agent panel's <strong>Files</strong> tab shows it as a file tree (the newest
-                    version of each file wins). <strong>Download .zip</strong> to run it, <strong>Preview</strong> to try a web
+                    version of each file wins). Separate web projects in the same chat each get their own buttons. <strong>Download .zip</strong> to run it, <strong>Preview</strong> to try a web
                     page — it runs sandboxed, with no access to your account — or <strong>Publish</strong> to sign it and put it
                     on IPFS through the Web Launcher. It writes code in chat; it doesn't run commands on your computer. For
                     that, an always-on Node agent can hand tasks to OpenCode on your own machine.`,

@@ -70,7 +70,7 @@ fs.unlinkSync(new URL('../.tmp-test.zip', import.meta.url));
 ok(listing === 'p/a.txt,p/b/c.py' && content === 'print(1)\n', 'the .zip passes an independent reader (CRC + directory) with the right files');
 
 console.log('\n[6] preview + publish');
-const P = new Function(lift('function _resolveRel(') + lift('function _buildPreviewDoc(') + lift('function _projectEntryHtml(') + '; return { _resolveRel, _buildPreviewDoc, _projectEntryHtml };')();
+const P = new Function(lift('function _resolveRel(') + lift('function _buildPreviewDoc(') + lift('function _projectEntryHtml(') + lift('function _splitProjects(') + '; return { _splitProjects, _resolveRel, _buildPreviewDoc, _projectEntryHtml };')();
 const pf = new Map([
     ['site/index.html', { code: '<link rel="stylesheet" href="css/app.css"><script src="./js/app.js"></script><script src="https://cdn.x/y.js"></script><link rel="icon" href="x.ico">' }],
     ['site/css/app.css', { code: 'body{color:red}</style><script>alert(1)</script>' }],
@@ -85,5 +85,16 @@ const pvFn = lift('window.apPreviewProject = function');
 ok(/sandbox="allow-scripts allow-forms allow-modals"/.test(pvFn) && !pvFn.includes('allow-same-origin') && !pvFn.includes('allow-top-navigation') && !pvFn.includes('allow-popups'), 'preview iframe: scripts only, opaque origin, no top navigation or popups');
 const pub = lift('window.apPublishProject = function');
 ok(pub.includes('wlState.files.set(') && pub.includes('openWebLauncherPanel'), 'Publish hands the files to the Web Launcher (signing + IPFS + announce unchanged)');
+
+console.log('\n[7] several projects in one chat');
+const split = (o) => P._splitProjects(new Map(Object.entries(o).map(([p, code]) => [p, { code }]))).map((p) => `${p.dir}|${p.entry}|${[...p.files.keys()].sort()}`).join(' ; ');
+const eq = (o, want, msg) => { const got = split(o); ok(got === want, got === want ? msg : `${msg}: got ${got}`); };
+eq({ 'index.html': '<h1>quiz</h1>', 'quiz.py': '', 'guess/index.html': '<h1>guess</h1>' }, '|index.html|index.html,quiz.py ; guess|guess/index.html|guess/index.html', 'a second game in its own folder is its own project');
+eq({ 'index.html': '', 'make_zip.py': 'open("guess/index.html")', 'guess/index.html': '<script src="js/a.js">', 'guess/js/a.js': '' }, '|index.html|index.html,make_zip.py ; guess|guess/index.html|guess/index.html,guess/js/a.js', 'a script naming the folder does not merge them; the game keeps its subfolders');
+eq({ 'index.html': '<a href="about/">', 'about/index.html': '' }, '|index.html|about/index.html,index.html', 'a page the site links to stays with the site');
+eq({ 'index.html': '', 'app.css': '', 'about/index.html': '<link href="../app.css">' }, '|index.html|about/index.html,app.css,index.html', 'a page using the site\'s CSS stays with the site');
+eq({ 'app.py': '', 'templates/index.html': '' }, '|templates/index.html|app.py,templates/index.html', 'the only HTML folder is not split from its backend');
+eq({ 'a/index.html': '', 'b/index.html': '<a href="../a/index.html">', 'README.md': '' }, '|null|README.md ; a|a/index.html|a/index.html ; b|b/index.html|b/index.html', 'two sibling games split; leftovers stay downloadable');
+eq({ 'Coder/index.html': '', 'Coder/guess/index.html': '' }, '|Coder/index.html|Coder/index.html ; Coder/guess|Coder/guess/index.html|Coder/guess/index.html', 'works under an Ark agent\'s folder');
 
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

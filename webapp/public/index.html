@@ -3206,7 +3206,7 @@
             <!-- Step 0: must own name first -->
             <div style="background:rgba(0,255,255,0.06);border:1px solid rgba(0,255,255,0.2);border-radius:6px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.5;color:rgba(255,255,255,0.75);">
                 <strong style="color:#00ffff;">Step 1:</strong> Get your <strong>X1 ID</strong> name at <a href="https://id.x1.xyz" target="_blank" rel="noopener noreferrer" style="color:#00ffff;text-decoration:underline;">id.x1.xyz</a> using a dedicated wallet.<br>
-                <strong style="color:#00ffff;">Step 2:</strong> Come back here and enter the name to link it to your Kryptark identity.
+                <strong style="color:#00ffff;">Step 2:</strong> Come back here and enter the name to link it to your Kryptark identity. The wallet holding the name signs the link; it can be a different wallet from the one you sign in with.
             </div>
 
             <!-- Privacy disclosure -->
@@ -3244,7 +3244,7 @@
             </div>
 
             <div class="modal-actions" style="margin-top:16px;">
-                <button class="cancel-btn" onclick="closeX1nsModal()">Cancel</button>
+                <button class="cancel-btn" onclick="closeX1nsModal(true)">Cancel</button>
                 <button class="confirm-btn" id="x1nsClaimConfirmBtn" onclick="doX1nsClaim()" disabled style="opacity:0.4;cursor:not-allowed;">
                     Link Name
                 </button>
@@ -3410,7 +3410,7 @@
 
                 <!-- Domain -->
                 <div>
-                    <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:5px;">Domain (optional — your X1 ID name, e.g. alice.x1)</div>
+                    <div style="font-size:11px;color:rgba(255,255,255,0.5);margin-bottom:5px;">Domain (optional — your X1 ID name, e.g. alice.x1). No name yet? <a href="https://id.x1.xyz" target="_blank" rel="noopener noreferrer" style="color:#00ffff !important;text-decoration:underline;">Get one at id.x1.xyz</a></div>
                     <input type="text" id="wlDomainInput" placeholder="yourname.x1" autocomplete="off" spellcheck="false"
                         style="width:100%;font-family:monospace;font-size:13px;padding:8px 10px;background:rgba(0,255,255,0.04);border:1px solid rgba(0,255,255,0.2);border-radius:4px;color:#fff;outline:none;">
                 </div>
@@ -3660,7 +3660,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20261225d"></script>
+    <script type="module" src="xchat.js?v=20261226c"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

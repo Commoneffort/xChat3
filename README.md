@@ -578,7 +578,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `RELAY_PQ_ANCHOR_PAYER` | No | address derived from the relay key | Keypair JSON that pays the one-time on-chain record of the relay's ML-DSA key (~0.003 XNT). Never the faucet payer |
 | `RELAY_PQ_ANCHOR` | No | true | `false` stops the relay recording its ML-DSA key on chain |
 | `TRUSTED_PROXY_IPS` | No | loopback | Proxies whose `X-Real-IP` / `X-Forwarded-For` the relay believes |
-| `IPFS_PIN_TTL_DAYS` | No | 30 | How long content pinned for clients is kept before it is released |
+| `IPFS_PIN_TTL_DAYS` | No | 30 | How long content pinned for clients is kept before it is released. The live version of a site whose name was linked on this relay is kept while it stays published |
 | `IPFS_DAILY_BYTES_PER_IP` / `IPFS_MAX_PIN_BYTES` / `IPFS_REPO_MAX_BYTES` | No | see `relay.env.example` | Storage limits for uploads and pins on the relay's IPFS node |
 | `LOG_USER_IDS` | No | false | Logs never contain user identifiers. `true` restores short prefixes for local debugging only; never enable it on a public relay |
 | `FAUCET_CLAIMS_PER_DAY` | No | 3 | Max faucet claims per IP per day. New signups AND every on-chain archive/agent-identity anchor draw from this — heavy legitimate testing from one IP can exhaust the default quickly |

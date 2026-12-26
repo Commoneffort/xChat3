@@ -756,7 +756,7 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261225d` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261226c` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20261225a` | `index.html` |
 | `xchat-calls.js` | `?v=20261223a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
@@ -768,8 +768,8 @@ Current versions (verified against the files, 2026-12-23, audit pass):
 | `xchat-agent-capsule.js` | `?v=20261225a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
 | `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
 | `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
-| `xchat-faq.js` | `?v=20261223c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261225e` | service worker precache |
+| `xchat-faq.js` | `?v=20261226c` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261226d` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -3385,6 +3385,10 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
   charset. "Download project" builds a store-only .zip in the browser (`_zipFiles`, CRC-32).
   Nothing is stored separately: the files live in the encrypted chat history. The coding agent's
   chat opens on this tab.
+- **Several projects in one chat** (`_splitProjects`): a folder with its own HTML page gets its own Download/Preview/Publish,
+  unless the surrounding site's web files mention it or it loads non-HTML files from outside itself. Any opened
+  HTML file also has a Preview button. `CODE_PROJECT_RULE` tells the coding agent to give each new project a folder;
+  `codeStart` adds it to older Coder personas.
 - **Preview** (`apPreviewProject`): the entry HTML page with local CSS/JS inlined
   (`_buildPreviewDoc`) in an iframe `srcdoc` with `sandbox="allow-scripts allow-forms allow-modals"`.
   NEVER add `allow-same-origin`: the page is model output and would then run as this app (keys in
@@ -3613,6 +3617,8 @@ IPs next to `/ws?contactId=…` and `/api/identity/contact/<id>`.
 - **Reverse proxy**: the Kryptark vhosts run with `access_log off` and `error_log … crit`
   (an error-level nginx line includes client IP + request URL). Operator script, outside
   this repo; it also scrubbed the existing logs and installed log rotation (7 days).
+- **Exception: published sites** (`keptSiteCids`/`pinKeptSites`): the live CID of every site whose name was linked on
+  this relay (not peer-synced) has its lease renewed hourly, and is pinned if missing (≤64 MB). Old versions expire.
 - **Relay pins are 30-day leases** (`IPFS_PIN_TTL_DAYS`): `/api/pin` and `/api/ipfs-add`
   pin under a lease recorded as CID → expiry only (`data/relay-pins.json`); an hourly sweep
   unpins expired ones and runs `repo/gc`. A CID that was ALREADY pinned (the node is shared
@@ -3734,7 +3740,7 @@ Offline (no network, no relay) — **41 files** (validator-backed ones skip loud
 | `test-call-signal-integrity.mjs` | 52 | call-setup tampering, downgrade pinning, unsigned/non-contact refusal |
 | `test-chain-rpc.mjs` | 18 | security reads go to the public X1 RPC, not the relay (fake relay + chain servers) |
 | `test-browser-billing.mjs` | 24 | browser agents billed like Node (shared module), gate order, refunds, hosted listing |
-| `test-model-menu.mjs` | 46 | model catalog, key isolation, Code screen, code blocks, project files + zip |
+| `test-model-menu.mjs` | 53 | model catalog, key isolation, Code screen, code blocks, project files + zip |
 | `test-first-write-order.mjs` | 14 | anchor before announce; one-time chain writes bypass the relay |
 | `test-replay-window.mjs` | 16 | mid required, 8-day window, agents persist seen ids (executed across a restart) |
 | `test-web-fetch.mjs` | 18 | web_fetch taint rule on both runtimes |
@@ -3864,7 +3870,10 @@ must first be claimed via `/api/identity/claim-name` (proves on-chain X1NS owner
 browser extension** is `https://<relay>/<name>.x1` (short-path resolver → `/x1dns/:domain`), which
 injects `<base href>`, verifies each file's SHA-256 against the signed manifest, and sandboxes the
 served page. Verified end-to-end (name → 200 with injected base + gateway banner). Publishing under a
-name requires claim-name first — that's the step users miss when only the CID URL works. Contacts now
+name requires claim-name first; since 2026-12-26 `wlPublish` checks that before uploading, opens the X1 ID window if
+needed and continues after linking (`_wlLinkingName`), turns a bare `quiz` into `quiz.x1`, and shows a refused
+announce as a failure instead of "Published". The claim is signed by the wallet HOLDING the name
+(`_signWithNameHolder`), which may differ from the sign-in wallet. Contacts now
 also surface a claimed `x1nsName` when added by raw contactId (`lookupContactKey` captures it).
 
 ## Security

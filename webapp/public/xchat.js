@@ -30,7 +30,7 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
 import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261222b';
 import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261225c';
 import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261223c';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261226c';
 import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261225a';
 import {
     fetchAndDecrypt,
@@ -3080,12 +3080,40 @@ async function checkX1nsAvailability(name) {
     } catch (_) { return null; }
 }
 
+// Sign with the wallet that HOLDS the name, which need not be the wallet this account signs in
+// with (Face ID and no-wallet accounts have no extension wallet at all). Throws a message that
+// is shown to the user as is.
+async function _signWithNameHolder(name, message) {
+    let owner = null;
+    try {
+        const r = await fetch(`${API_BASE}/api/x1ns/resolve/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(10000) });
+        if (r.ok) { const d = await r.json(); owner = d.owner || d.address || null; }
+    } catch (_) { /* the relay checks ownership again when the claim is submitted */ }
+    const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+    const signWith = async (provider) => {
+        let r;
+        try { r = await provider.signMessage(message, 'utf8'); } catch (_) { throw new Error('Wallet signature cancelled'); }
+        const sig = r?.signature || r;
+        return sig instanceof Uint8Array ? sig : new Uint8Array(sig);
+    };
+    if (state.walletProvider && (!owner || owner === state.wallet)) return { wallet: state.wallet, sig: await signWith(state.walletProvider) };
+    if (!state.walletProvider && owner && owner === state.wallet) {   // name sent to this account's own built-in wallet
+        const raw = localStorage.getItem(SOFT_SEED_KEY), seed = raw ? b58decode(raw) : null;
+        if (seed?.length === 32) return { wallet: owner, sig: await signRaw(seed, message) };
+    }
+    const provider = window.x1Wallet || window.x1 || window.x1_wallet || window.backpack || window.phantom?.solana || window.solana;
+    const held = owner ? `${name} is held by wallet ${short(owner)}.` : '';
+    if (!provider) throw new Error(`${held} Open Kryptark in the browser where that wallet's extension is installed, then link it again.`.trim());
+    let wallet;
+    try { wallet = (await provider.connect()).publicKey.toString(); } catch (_) { throw new Error('Wallet connection cancelled'); }
+    if (owner && wallet !== owner) throw new Error(`${held} Your extension is on ${short(wallet)}: switch it to the wallet holding the name and try again.`);
+    return { wallet, sig: await signWith(provider) };
+}
+
 // Full name claim flow: signs with both xchat key and Solana wallet, submits to relay.
 // Relay verifies X1NS ownership via X1NS API then stores name → contactId.
 async function submitX1nsClaim(name) {
-    if (!state.pqIdentity || !state.wallet || !state.walletProvider) {
-        showToast('Connect your wallet first', 'error'); return;
-    }
+    if (!state.pqIdentity) { showToast('Sign in first', 'error'); return; }
     const normName  = name.toLowerCase().trim();
     const contactId = state.pqIdentity.contactIdB58;
     const timestamp = Math.floor(Date.now() / 1000);
@@ -3095,25 +3123,21 @@ async function submitX1nsClaim(name) {
     const xchatSigBytes = await signRaw(state.pqIdentity.signPrivKey, claimMsg);
     const xchatSig2 = signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'claim-name', claimMsg);
 
-    // Sign with Solana wallet (proves X1NS domain ownership — wallet controls domain)
-    let walletSigBytes;
-    try {
-        const result = await state.walletProvider.signMessage(claimMsg);
-        walletSigBytes = result?.signature || result; // Phantom returns { signature }, others return bytes
-        if (!(walletSigBytes instanceof Uint8Array)) walletSigBytes = new Uint8Array(walletSigBytes);
-    } catch (e) {
-        showToast('Wallet signature cancelled', 'warning'); return;
-    }
-
-    // walletPubkey: 32 raw bytes of wallet Ed25519 public key (base58 → bytes → base64)
-    const walletPubBytes = b58decode(state.wallet);
-    if (!walletPubBytes || walletPubBytes.length !== 32) {
-        showToast('Could not decode wallet public key', 'error'); return;
-    }
-
     const btn = document.getElementById('x1nsClaimConfirmBtn');
     const statusEl = document.getElementById('x1nsNameStatus');
     if (btn) btn.disabled = true;
+    if (statusEl) { statusEl.textContent = 'Approve the signature in the wallet that holds the name…'; statusEl.style.color = ''; }
+    let walletPubBytes, walletSigBytes;
+    try {
+        const signed = await _signWithNameHolder(normName, claimMsg);
+        walletSigBytes = signed.sig;
+        walletPubBytes = b58decode(signed.wallet);
+        if (walletPubBytes?.length !== 32) throw new Error('Could not decode wallet public key');
+    } catch (e) {
+        if (statusEl) { statusEl.textContent = e.message; statusEl.style.color = '#ff6666'; }
+        if (btn) btn.disabled = false;
+        return;
+    }
     if (statusEl) statusEl.textContent = 'Verifying ownership on id.x1.xyz…';
 
     try {
@@ -3142,6 +3166,12 @@ async function submitX1nsClaim(name) {
         closeX1nsModal();
         showToast(`Name ${normName} linked to your Kryptark identity`, 'success');
         updateContactsList();
+        if (_wlLinkingName === normName) {   // came from Publish: carry on where it stopped
+            _wlLinkingName = null;
+            window.openWebLauncherPanel();
+            document.getElementById('wlDomainInput').value = normName;
+            window.wlPublish();
+        }
     } catch (e) {
         if (statusEl) { statusEl.textContent = 'Network error — try again'; statusEl.style.color = '#ff6666'; }
         if (btn) { btn.disabled = false; btn.style.opacity = '1'; btn.style.cursor = 'pointer'; }
@@ -3163,7 +3193,8 @@ window.openX1nsModal = function() {
     if (inputSection) { inputSection.style.opacity = '0.35'; inputSection.style.pointerEvents = 'none'; }
 };
 
-window.closeX1nsModal = function() {
+window.closeX1nsModal = function(cancelled) {
+    if (cancelled) _wlLinkingName = null;
     document.getElementById('x1nsModal').classList.add('hidden');
 };
 
@@ -7023,6 +7054,15 @@ const wlState = {
     publishing: false,
 };
 
+// Set while Publish waits for its name to be linked in the X1 ID window.
+let _wlLinkingName = null;
+
+// "quiz" → "quiz.x1". Anything with a dot (x1, xnt, xen or a normal DNS domain) is kept.
+function _wlDomain(raw) {
+    const d = String(raw || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    return !d ? null : /^[a-z0-9][a-z0-9-]*$/.test(d) ? `${d}.x1` : d;
+}
+
 window.openWebLauncherPanel = function() {
     if (!state.wallet || !state.pqIdentity) { showToast('Connect wallet first', 'error'); return; }
     const domainInput = document.getElementById('wlDomainInput');
@@ -7263,6 +7303,25 @@ window.wlPublish = async function() {
         return;
     }
     if (wlState.publishing) return;
+    const domainEl = document.getElementById('wlDomainInput');
+    const domain   = _wlDomain(domainEl?.value);
+    if (domain && domainEl) domainEl.value = domain;
+    // Relays only attach a site to an X1 ID name that is linked to the publisher's identity.
+    // Check before uploading: this used to end in a "Published" screen with a dead link.
+    if (domain && isX1nsName(domain)) {
+        wlState.publishing = true;
+        let linked;
+        try { linked = await resolveX1nsNameToContactId(domain); } finally { wlState.publishing = false; }
+        if (linked?.contactId !== state.pqIdentity.contactIdB58) {
+            window.closeWebLauncherPanel();
+            window.openX1nsModal();
+            _wlLinkingName = domain;
+            document.getElementById('x1nsNameInput').value = domain;
+            window.onX1nsNameInput();
+            showToast(`Link ${domain} to your account first. Your site publishes right after.`, 'info', 9000);
+            return;
+        }
+    }
     wlState.publishing = true;
 
     const publishBtn = document.getElementById('wlPublishBtn');
@@ -7271,7 +7330,6 @@ window.wlPublish = async function() {
     if (logEl) { logEl.innerHTML = ''; logEl.style.display = 'block'; }
     document.getElementById('wlResult').innerHTML = '';
 
-    const domain      = document.getElementById('wlDomainInput')?.value.trim().toLowerCase() || null;
     const sigPubkeyB64 = b64encode(state.pqIdentity.signPubKey);
 
     try {
@@ -7360,6 +7418,7 @@ window.wlPublish = async function() {
             announceSig = b64encode(await signRaw(state.pqIdentity.signPrivKey, announceMsg));
             announceSig2 = signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, 'site-announce', announceMsg);
         }
+        let announced = false, announceError = 'the relay could not be reached';
         try {
             const annRes = await fetch(`${API_BASE}/api/relay/site-announce`, {
                 method: 'POST',
@@ -7367,13 +7426,16 @@ window.wlPublish = async function() {
                 body: JSON.stringify({ domain, cid, manifestHash: mHashHex, sigPubkey: sigPubkeyB64, announceSig, announceSig2, timestamp: annTimestamp }),
                 signal: AbortSignal.timeout(10000),
             });
-            _wlLog(annRes.ok ? '  Relay announced — gossip replication started' : `  Relay: ${annRes.status} (site still published)`,
+            announced = annRes.ok;
+            if (!annRes.ok) announceError = (await annRes.json().catch(() => ({}))).error || `relay answered ${annRes.status}`;
+            _wlLog(annRes.ok ? '  Relay announced — gossip replication started' : `  Relay refused: ${announceError}`,
                    annRes.ok ? '#00ffcc' : '#ffaa44');
         } catch { _wlLog('  Relay unreachable — site still published on IPFS', '#ffaa44'); }
 
         // 5. Render result
-        _wlRenderResult(cid, domain, sigPubkeyB64);
-        savePublishedSite(domain, cid);
+        const nameFailed = domain && !announced ? announceError : null;
+        _wlRenderResult(cid, domain, sigPubkeyB64, nameFailed);
+        savePublishedSite(nameFailed ? null : domain, cid);
         wlRenderPublishedSites();
         _wlLog('\nDone.', '#00ffff');
 
@@ -7387,7 +7449,7 @@ window.wlPublish = async function() {
     }
 };
 
-function _wlRenderResult(cid, domain, sigPubkeyB64) {
+function _wlRenderResult(cid, domain, sigPubkeyB64, nameFailed = null) {
     const el = document.getElementById('wlResult');
     if (!el) return;
     const dnsDomain  = escapeHtml(domain || 'yourname.x1');
@@ -7400,7 +7462,8 @@ function _wlRenderResult(cid, domain, sigPubkeyB64) {
     const siteUrl    = domain ? `${API_BASE}/${encodeURIComponent(domain)}` : previewUrl;
     const safeSiteUrl = escapeHtml(siteUrl);
 
-    const websiteSection = domain ? `
+    const websiteSection = nameFailed ? `
+            <div style="margin-top:10px;font-size:12px;color:#ffaa44;">${dnsDomain} was not updated: ${escapeHtml(nameFailed)}. The files are on IPFS and open at the CDN preview link below. Press Publish to try the name again.</div>` : domain ? `
             <div class="wl-result-label" style="margin-top:10px;">Website</div>
             <div style="font-size:13px;word-break:break-all;">
                 <a href="${safeSiteUrl}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(siteUrl)}</a>
@@ -7408,7 +7471,7 @@ function _wlRenderResult(cid, domain, sigPubkeyB64) {
 
     el.innerHTML = `
         <div class="wl-result-box">
-            <div class="wl-result-title">✓ Published</div>
+            <div class="wl-result-title">${nameFailed ? 'Uploaded, but the name was not updated' : '✓ Published'}</div>
             ${websiteSection}
 
             <div class="wl-result-label" style="margin-top:10px;">Directory CID</div>
@@ -11033,29 +11096,66 @@ function _apRenderFiles() {
     const files = _apFiles();
     let h = `<div class="ap-section-note">Files ${_apMode === 'ark' ? 'the agents have' : 'this agent has'} written in this chat. When it sends a file again, the newest version replaces the old one. They stay on this device; download them to run them.</div>`;
     if (!files.size) return h + `<div class="ap-empty">No files yet.<br>Ask it to build something, e.g. “a Python CLI that renames photos by date”.</div>`;
-    const site = _projectEntryHtml(files);
-    h += `<div class="ap-files-actions"><button onclick="window.apDownloadProject()">Download .zip</button>`
-       + (site ? `<button onclick="window.apPreviewProject()">Preview</button><button onclick="window.apPublishProject()">Publish</button>` : '')
-       + `<span>${files.size} file${files.size === 1 ? '' : 's'}</span></div>`;
-    if (!site) h += `<div class="ap-section-note" style="margin-top:0;">Preview and Publish appear when the project has an HTML page (e.g. <code>index.html</code>).</div>`;
-    else h += `<div class="ap-section-note" style="margin-top:0;">Preview runs the page sandboxed, cut off from your account. Scripts loaded from other sites (CDNs) only work once it's published.</div>`;
-    // tree: folders first, then files, alphabetical
+    const projects = _splitProjects(files), many = projects.length > 1;
+    if (projects.some((p) => p.entry)) h += `<div class="ap-section-note" style="margin-top:0;">Preview runs the page sandboxed, cut off from your account. Scripts loaded from other sites (CDNs) only work once it's published.</div>`;
+    else h += `<div class="ap-section-note" style="margin-top:0;">Preview and Publish appear when the project has an HTML page (e.g. <code>index.html</code>).</div>`;
+    for (const p of projects) {
+        const dir = `data-dir="${escapeHtml(p.dir)}"`, n = p.files.size;
+        if (many) h += `<div class="agents-section-head" style="margin-top:14px">${escapeHtml(p.dir || (p.entry ? 'Main project' : 'Other files'))}</div>`;
+        h += `<div class="ap-files-actions"><button ${dir} onclick="window.apDownloadProject(this.dataset.dir)">Download .zip</button>`
+           + (p.entry ? `<button data-page="${escapeHtml(p.entry)}" onclick="window.apPreviewProject(this.dataset.page)">Preview</button><button ${dir} onclick="window.apPublishProject(this.dataset.dir)">Publish</button>` : '')
+           + `<span>${n} file${n === 1 ? '' : 's'}</span></div>`
+           + _apTreeHtml([...p.files.keys()], p.dir);
+    }
+    if (many) h += `<div class="ap-files-actions" style="margin-top:14px"><button onclick="window.apDownloadProject()">Download everything</button><span>${files.size} files</span></div>`;
+    const f = _apOpenFile && files.get(_apOpenFile);
+    if (f) h += `<div class="code-block ap-file-view"><div class="code-bar"><span>${escapeHtml(_apOpenFile)}</span><span>${/\.html?$/i.test(_apOpenFile) ? `<button type="button" data-page="${escapeHtml(_apOpenFile)}" onclick="window.apPreviewProject(this.dataset.page)">Preview</button>` : ''}<button type="button" onclick="window.copyCodeBlock(this)">Copy</button></span></div><pre><code>${escapeHtml(f.code)}</code></pre></div>`;
+    return h;
+}
+// Tree of one project: folders first, then files, alphabetical. `dir` is left off the labels.
+function _apTreeHtml(paths, dir) {
     const root = {};
-    for (const p of [...files.keys()].sort()) { let n = root; const parts = p.split('/'); parts.slice(0, -1).forEach((d) => { n = n[d + '/'] = n[d + '/'] || {}; }); n[parts.at(-1)] = p; }
+    for (const p of paths.sort()) { let n = root; const parts = (dir ? p.slice(dir.length + 1) : p).split('/'); parts.slice(0, -1).forEach((d) => { n = n[d + '/'] = n[d + '/'] || {}; }); n[parts.at(-1)] = p; }
     const walk = (node, depth) => Object.keys(node).sort((a, b) => (b.endsWith('/') - a.endsWith('/')) || a.localeCompare(b)).map((k) => {
         const pad = `style="padding-left:${8 + depth * 14}px"`;
         if (k.endsWith('/')) return `<div class="ap-tree-dir" ${pad}>▾ ${escapeHtml(k)}</div>` + walk(node[k], depth + 1);
         const p = node[k];
         return `<div class="ap-tree-file${p === _apOpenFile ? ' sel' : ''}" ${pad} data-path="${escapeHtml(p)}" onclick="window.apOpenFile(this.dataset.path)">${escapeHtml(k)}</div>`;
     }).join('');
-    h += `<div class="ap-tree">${walk(root, 0)}</div>`;
-    const f = _apOpenFile && files.get(_apOpenFile);
-    if (f) h += `<div class="code-block ap-file-view"><div class="code-bar"><span>${escapeHtml(_apOpenFile)}</span><span><button type="button" onclick="window.copyCodeBlock(this)">Copy</button></span></div><pre><code>${escapeHtml(f.code)}</code></pre></div>`;
-    return h;
+    return `<div class="ap-tree">${walk(root, 0)}</div>`;
 }
+// The page a project opens on: the shallowest index.html, else the shallowest HTML page.
 function _projectEntryHtml(files) {
-    if (files.has('index.html')) return 'index.html';
-    return [...files.keys()].find((p) => /(^|\/)index\.html$/.test(p)) || [...files.keys()].find((p) => p.endsWith('.html')) || null;
+    const pages = [...files.keys()].filter((p) => p.endsWith('.html')).sort((a, b) => a.split('/').length - b.split('/').length);
+    return pages.find((p) => /(^|\/)index\.html$/.test(p)) || pages[0] || null;
+}
+// One chat can hold several projects ("now make another game" → guess/index.html next to the
+// first index.html). A folder with its own HTML page is a separate project, unless it is really
+// part of the site around it: that site's web files mention the folder, or its pages load
+// files (CSS, JS, …) from outside it. A folder holding the only HTML in the chat is not split
+// off, so app.py + templates/index.html stays together.
+function _splitProjects(files) {
+    const paths = [...files.keys()], web = /\.(?:html?|css|m?js)$/i;
+    const inside = (p, d) => p.startsWith(d + '/');
+    const pages = paths.filter((p) => p.endsWith('.html'));
+    const dirs = [...new Set(pages.filter((p) => p.includes('/')).map((p) => p.slice(0, p.lastIndexOf('/'))))]
+        .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+    const own = [];
+    const ownerOf = (p) => own.filter((d) => inside(p, d)).sort((a, b) => b.length - a.length)[0] || '';
+    for (const d of dirs) {
+        if (pages.every((p) => inside(p, d))) continue;
+        const owner = ownerOf(d + '/x');
+        const leaf = d.slice(d.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const mention = new RegExp(`(?:^|["'\`(/=\\s])${leaf}/`);
+        const linked = paths.some((p) => web.test(p) && !inside(p, d) && ownerOf(p) === owner && !dirs.some((e) => inside(p, e) && !inside(d, e)) && mention.test(files.get(p).code));
+        const borrows = paths.some((p) => web.test(p) && inside(p, d) && [...files.get(p).code.matchAll(/["'`(](\.\.\/[^"'`)\s?#]+)/g)]
+            .some((m) => { const t = _resolveRel(p, m[1]); return t && files.has(t) && !inside(t, d) && !t.endsWith('.html'); }));
+        if (!linked && !borrows) own.push(d);
+    }
+    return ['', ...own].map((dir) => {
+        const mine = new Map([...files].filter(([p]) => ownerOf(p) === dir));
+        return { dir, files: mine, entry: _projectEntryHtml(mine) };
+    }).filter((p) => p.files.size);
 }
 // Live preview. The page is written by a model, so it never runs as this app: a sandboxed
 // srcdoc iframe WITHOUT allow-same-origin gets an opaque origin — no access to this app's
@@ -11081,8 +11181,10 @@ function _buildPreviewDoc(files, entry) {
     });
     return html;
 }
-window.apPreviewProject = function () {
-    const files = _apFiles(); const entry = _projectEntryHtml(files); if (!entry) return;
+let _apPreviewPage = null;
+window.apPreviewProject = function (page) {
+    const files = _apFiles(), entry = page || _apPreviewPage; if (!files.has(entry)) return;
+    _apPreviewPage = entry;   // Reload re-runs the same page
     let ov = document.getElementById('projectPreview');
     if (!ov) {
         ov = document.createElement('div'); ov.id = 'projectPreview'; ov.className = 'project-preview';
@@ -11098,8 +11200,8 @@ window.closeProjectPreview = function () {
     ov.classList.add('hidden'); const f = document.getElementById('ppFrame'); if (f) f.srcdoc = '';
 };
 // Publish: hand the project to the Web Launcher, which signs, uploads to IPFS and announces it.
-window.apPublishProject = function () {
-    const files = _apFiles(); let entry = _projectEntryHtml(files); if (!entry) return;
+window.apPublishProject = function (dir) {
+    const { files, entry } = _splitProjects(_apFiles()).find((p) => p.dir === dir) || {}; if (!entry) return;
     const prefix = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/') + 1) : '';   // site root = the entry page's folder
     const enc = new TextEncoder();
     wlState.files = new Map();
@@ -11135,10 +11237,13 @@ function _zipFiles(entries) {
     const end = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(entries.length), ...u16(entries.length), ...u32(csize), ...u32(off), ...u16(0)]);
     return new Blob([...parts, ...central, end], { type: 'application/zip' });
 }
-window.apDownloadProject = function () {
-    const files = _apFiles(); if (!files.size) return;
-    const name = ((_apMode === 'ark' ? state.contacts.get(_apChat)?.name : bestDisplayName(_apChat)) || 'project').replace(/[^\w-]+/g, '-').toLowerCase();
-    const url = URL.createObjectURL(_zipFiles([...files].map(([p, f]) => [`${name}/${p}`, f.code + '\n'])));
+// One project by its folder ('' = the main one), or every file when called with no argument.
+window.apDownloadProject = function (dir) {
+    const all = _apFiles();
+    const files = dir === undefined ? all : _splitProjects(all).find((p) => p.dir === dir)?.files; if (!files?.size) return;
+    const strip = dir ? dir.length + 1 : 0;
+    const name = ((dir ? dir.slice(dir.lastIndexOf('/') + 1) : _apMode === 'ark' ? state.contacts.get(_apChat)?.name : bestDisplayName(_apChat)) || 'project').replace(/[^\w-]+/g, '-').toLowerCase();
+    const url = URL.createObjectURL(_zipFiles([...files].map(([p, f]) => [`${name}/${p.slice(strip)}`, f.code + '\n'])));
     const a = document.createElement('a'); a.href = url; a.download = `${name}.zip`; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 3000);
 };
@@ -12471,6 +12576,8 @@ function _priceText(l) {
 // One general coding agent: debugging, reviews, X1/Solana, frontend and shell are all part of
 // the same job, and splitting them only made people choose before they could start.
 // The file-path convention below is what the Files panel reads to build the project tree.
+const CODE_PROJECT_RULE = 'When the user asks for a new, separate project (another game, another app), put all its files in a new folder of its own, for example `snake/index.html`, and keep it self-contained. '
+    + 'The user has Download .zip, Preview and Publish buttons for each project in the Files panel beside this chat: point them there when they want a zip or to run a page, and never write a packaging script for it. ';
 const CODE_AGENT = { starter: true, kind: 'template', name: 'Coder', tags: ['code'], models: [],
     description: 'Builds, debugs and reviews code in any language, and keeps the files it writes as a project.',
     template: { character: 'professional', knowledge: [],
@@ -12479,6 +12586,7 @@ const CODE_AGENT = { starter: true, kind: 'template', name: 'Coder', tags: ['cod
             + 'FILES: every file you write goes in its own fenced code block with a language tag, and the line directly above the block is the file path in backticks, for example `src/main.py`. '
             + 'Always write the COMPLETE file, never a partial one: the user\'s project keeps the latest version of each path, so a partial file would replace the full one. '
             + 'Use the same path again when you change a file. Use relative paths only. '
+            + CODE_PROJECT_RULE
             + 'After the files, say briefly how to run it and what to check. When debugging, state the cause before the fix. When reviewing, list problems most serious first. '
             + 'On X1: RPC https://rpc.mainnet.x1.xyz, fees are charged per reserved compute unit (always set a compute-unit limit), and the associated token program is ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL.',
         directives: ['Never leave placeholders like "rest of the code here": write the whole file.',
@@ -12579,6 +12687,9 @@ window.codeStart = async function () {
             if (cur.provider !== provider) patch.provider = provider;
             if (cur.model !== model) patch.model = model;
             if (apiKey) patch.apiKey = apiKey;
+            // Agents created before CODE_PROJECT_RULE: add it, leaving any edits to the persona alone.
+            const at = 'Use relative paths only. ';
+            if (cur.persona?.includes(at) && !cur.persona.includes(CODE_PROJECT_RULE)) patch.persona = cur.persona.replace(at, () => at + CODE_PROJECT_RULE);
             if (Object.keys(patch).length) await mgr.update(id, patch);
         } else {
             const taken = new Set((mgr.list() || []).map((a) => a.name));

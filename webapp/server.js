@@ -5344,9 +5344,9 @@ async function resolveDomainViaDns(domain) {
     if (/\.(x1|xnt|xen)$/i.test(domain)) {
         const site = siteMap.get(domain.toLowerCase());
         if (site) {
-            const result = { cid: site.cid, pubkey: site.sigPubkey, mlDsaPubKey: site.mlDsaPubKey || null, expiresAt: Date.now() + 5 * 60 * 1000 };
-            dnsCache.set(domain, result);
-            return result;
+            // Not cached: siteMap is already in memory, and a cached entry kept serving the
+            // previous version for 5 minutes after a republish.
+            return { cid: site.cid, pubkey: site.sigPubkey, mlDsaPubKey: site.mlDsaPubKey || null };
         }
         throw new Error(`No published site found for ${domain} — publish it first using the Web Launcher`);
     }
@@ -5473,6 +5473,18 @@ function verifyManifestSig(manifest, sigPubkeyB64, mlDsaPubKeyB64 = null) {
     return { verified: true, pq: !!mlDsaPubKeyB64 };
 }
 
+// One file of a published site: this relay's own IPFS node first, then the shared gateway, so a
+// site stored here stays up while vault.x1.xyz is down. Callers check the hash either way.
+async function fetchSiteFile(cid, filepath) {
+    const MAX = 50 * 1024 * 1024;
+    const local = await localIpfsCat(`${cid}/${filepath}`, MAX);
+    if (local) return local;
+    const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
+    const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000, maxBytes: MAX });
+    if (statusCode !== 200) throw new Error(`IPFS returned ${statusCode}`);
+    return body;
+}
+
 // ── /x1dns/:domain — serve index.html via DNS → IPFS → Ed25519 pipeline ────
 
 app.get('/x1dns/:domain', async (req, res) => {
@@ -5524,10 +5536,7 @@ app.get('/x1dns/:domain', async (req, res) => {
     // Fetch index.html and verify its SHA-256 hash
     let indexBytes;
     try {
-        const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/index.html')}`;
-        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000, maxBytes: 50 * 1024 * 1024 });
-        if (statusCode !== 200) throw new Error(`IPFS returned ${statusCode}`);
-        indexBytes = body;
+        indexBytes = await fetchSiteFile(cid, 'index.html');
     } catch (e) {
         return res.status(502).send(`
             <html><body style="background:#000;color:#fff;font-family:monospace;padding:40px">
@@ -5683,10 +5692,7 @@ app.get('/x1dns/:domain/*', async (req, res) => {
     // Fetch file from IPFS
     let fileData;
     try {
-        const url = `${IPFS_GATEWAY_CDN}/ipfs/api/v0/cat?arg=${encodeURIComponent(cid + '/' + filepath)}`;
-        const { body, statusCode } = await proxyFetch(url, { method: 'POST', timeout: 20000, maxBytes: 50 * 1024 * 1024 });
-        if (statusCode !== 200) return res.status(502).send('IPFS fetch failed');
-        fileData = body;
+        fileData = await fetchSiteFile(cid, filepath);
     } catch (e) {
         return res.status(502).send('IPFS fetch failed');
     }
@@ -5848,8 +5854,43 @@ async function leasePin(cid) {
     if (statusCode !== 200) return;
     pinLeases.set(cid, Date.now() + IPFS_PIN_TTL_MS); savePinLeases();
 }
+// Published sites are the exception to the expiry: the live version of every site whose name
+// was linked on THIS relay is kept for as long as it is published. (Names synced from peers are
+// their home relay's job.) A replaced version drops out of this set and its lease runs out.
+function keptSiteCids() {
+    const cids = new Set();
+    for (const [domain, site] of siteMap) {
+        const claim = namesMap.get(domain);
+        if (claim && !claim.peerSource) cids.add(site.cid);
+    }
+    return cids;
+}
+/** Pin kept sites this node doesn't hold yet (e.g. uploaded to vault.x1.xyz). Same size limits as /api/pin. */
+async function pinKeptSites() {
+    for (const cid of keptSiteCids()) {
+        if (pinLeases.has(cid)) continue;
+        try {
+            if (await ipfsIsPinned(cid)) continue;
+            if (await ipfsRepoFull()) return;
+            const { statusCode, body } = await ipfsDaemonPost(
+                `${IPFS_API_URL}/api/v0/files/stat?arg=${encodeURIComponent('/ipfs/' + cid)}&size=true`, { timeout: 20000 });
+            if (statusCode !== 200) continue;
+            const size = Number(JSON.parse(body.toString()).CumulativeSize);
+            if (Number.isFinite(size) && size <= IPFS_MAX_PIN_BYTES) await leasePin(cid);
+        } catch { /* unreachable right now — retry next sweep */ }
+    }
+}
+let _pinSweepRunning = false;
+async function sweepPins() {
+    if (!IPFS_API_URL || _pinSweepRunning) return;
+    _pinSweepRunning = true;
+    try { await expirePinLeases(); await pinKeptSites(); } finally { _pinSweepRunning = false; }
+}
 async function expirePinLeases() {
     if (!IPFS_API_URL) return;
+    for (const cid of keptSiteCids()) {
+        if (pinLeases.has(cid)) { pinLeases.set(cid, Date.now() + IPFS_PIN_TTL_MS); savePinLeases(); }
+    }
     const now = Date.now(); let removed = 0;
     for (const [cid, exp] of pinLeases) {
         if (exp > now) continue;
@@ -5866,8 +5907,8 @@ async function expirePinLeases() {
     _repoSizeCache.at = 0;
     console.log(`[IPFS] ${removed} expired relay pin(s) removed and garbage-collected`);
 }
-setTimeout(() => expirePinLeases().catch(() => {}), 60_000).unref();
-setInterval(() => expirePinLeases().catch(() => {}), 60 * 60_000).unref();
+setTimeout(() => sweepPins().catch(() => {}), 60_000).unref();
+setInterval(() => sweepPins().catch(() => {}), 60 * 60_000).unref();
 
 let _repoSizeCache = { at: 0, bytes: 0 };
 async function ipfsRepoFull() {

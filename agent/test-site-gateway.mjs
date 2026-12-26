@@ -136,5 +136,34 @@ console.log('\n[5] /api/content — the relay CDN serves third-party content too
     t('the CID format is validated before any path join', /Invalid CID format/.test(cdn));
 }
 
+console.log('\n[keep] published sites outlive the 30-day pin leases');
+{
+    const a = src.indexOf('const pinLeases = new Map()'), b = src.indexOf('setTimeout(() => sweepPins()');
+    const DAY = 86_400_000, calls = [], pinned = new Set(['live', 'old', 'file', 'peer']);
+    const sizes = { vault: 5000, huge: 1e12 };
+    const siteMap = new Map([['quiz.x1', { cid: 'live' }], ['new.x1', { cid: 'vault' }], ['big.x1', { cid: 'huge' }], ['far.x1', { cid: 'peer' }]]);
+    const namesMap = new Map([['quiz.x1', {}], ['new.x1', {}], ['big.x1', {}], ['far.x1', { peerSource: 'other' }]]);
+    const post = async (url) => {
+        const cid = decodeURIComponent(url.match(/arg=([^&]+)/)?.[1] || '').replace('/ipfs/', '');
+        const op = url.match(/v0\/([a-z/]+)/)[1]; calls.push(`${op} ${cid}`);
+        if (op === 'pin/rm') pinned.delete(cid);
+        if (op === 'pin/add') pinned.add(cid);
+        if (op === 'pin/ls' && !pinned.has(cid)) return { statusCode: 500, body: Buffer.from('not pinned') };
+        return { statusCode: 200, body: Buffer.from(JSON.stringify({ CumulativeSize: sizes[cid], RepoSize: 1 })) };
+    };
+    const M = new Function('siteMap', 'namesMap', 'ipfsDaemonPost', 'IPFS_API_URL', 'IPFS_PIN_TTL_MS', 'IPFS_MAX_PIN_BYTES', 'ipfsRepoFull', '_repoSizeCache', 'atomicWrite', 'PIN_LEASES_FILE', 'readFileSync', 'console',
+        src.slice(a, b) + '; return { pinLeases, sweepPins };')(siteMap, namesMap, post, 'http://x', 30 * DAY, 64 * 1024 * 1024, async () => false, {}, async () => {}, '', () => '{}', { log() {} });
+    for (const c of ['live', 'old', 'file', 'peer']) M.pinLeases.set(c, Date.now() - 1);
+    await M.sweepPins();
+    t('an expired lease on a live named site is renewed, not removed', pinned.has('live') && M.pinLeases.get('live') > Date.now() + 29 * DAY);
+    t('a replaced version and ordinary files still expire', !pinned.has('old') && !pinned.has('file') && !M.pinLeases.has('old'));
+    t('a site this node lacks (uploaded to vault) gets pinned', pinned.has('vault') && M.pinLeases.has('vault'));
+    t('an oversized site is not pinned', !pinned.has('huge'));
+    t('a name synced from another relay is not kept here', !pinned.has('peer'));
+    siteMap.set('quiz.x1', { cid: 'vault' }); M.pinLeases.set('live', Date.now() - 1);
+    await M.sweepPins();
+    t('after a republish the old version expires', !pinned.has('live') && pinned.has('vault'));
+}
+
 console.log(`\n${pass}/${pass + fail} checks passed`);
 process.exit(fail ? 1 : 0);
