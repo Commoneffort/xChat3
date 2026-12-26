@@ -961,8 +961,9 @@ function loadOrCreateRelayIdentity() {
             const priv = Buffer.from(d.privateKey, 'base64');
             const pub  = Buffer.from(d.publicKey,  'base64');
             if (priv.length !== 32 || pub.length !== 32) throw new Error('Bad key lengths in relay-identity.json');
-            console.log(`[Relay] Identity loaded. Domain: ${d.domain || '(none)'} Pubkey: ${d.publicKey}`);
-            return { privateKey: priv, publicKey: pub, domain: d.domain || RELAY_DOMAIN };
+            // d.domain is only what the relay was called on its first run; the configured name is used.
+            console.log(`[Relay] Identity loaded. Domain: ${RELAY_DOMAIN || '(none)'} Pubkey: ${d.publicKey}`);
+            return { privateKey: priv, publicKey: pub };
         }
     } catch (e) {
         console.warn('[Relay] Could not load relay identity:', e.message);
@@ -985,7 +986,7 @@ function loadOrCreateRelayIdentity() {
     console.log(`[Relay] Generated new relay identity.`);
     console.log(`[Relay] Domain  : ${RELAY_DOMAIN || '(not set — export RELAY_DOMAIN=relay.yourdomain.x1)'}`);
     console.log(`[Relay] Pubkey  : ${record.publicKey}`);
-    return { privateKey: privRaw, publicKey: pubRaw, domain: RELAY_DOMAIN };
+    return { privateKey: privRaw, publicKey: pubRaw };
 }
 
 const relayIdentity = loadOrCreateRelayIdentity();
@@ -6012,7 +6013,7 @@ app.get('/api/relay/info', (req, res) => {
 
     const totalRequests = cacheHits + cacheMisses;
     res.json({
-        domain:                 relayIdentity.domain || null,
+        domain:                 RELAY_DOMAIN || null,
         publicKey:              relayIdentity.publicKey.toString('base64'),
         mlDsaPubKey:            relayPq.pubB64,
         mlDsaBind:              relayPqBindingSigs(),

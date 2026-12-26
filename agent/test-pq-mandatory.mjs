@@ -13,6 +13,8 @@ cpSync(join(ROOT, 'package.json'), join(dir, 'package.json')); symlinkSync(join(
 const mk = () => { const i = deriveAgentIdentity(new Uint8Array(crypto.randomBytes(32))), d = deriveMlDsaKeypair(i.signPrivKey); return { ...i, sk: d.mlDsaSecretKey, pub: b64encode(d.mlDsaPubKey) }; };
 const A = mk(), other = mk();
 writeFileSync(join(dir, 'data/identities.json'), JSON.stringify({ [A.contactIdB58]: { mlKemPubKey: A.mlKemPubKeyB64, signPubKey: A.signPubKeyB64, relayDomain: null } }));
+const rk = crypto.generateKeyPairSync('ed25519'), relayPub = rk.publicKey.export({ type: 'spki', format: 'der' }).slice(12).toString('base64');   // a relay first started under another name
+writeFileSync(join(dir, 'data/relay-identity.json'), JSON.stringify({ privateKey: rk.privateKey.export({ type: 'pkcs8', format: 'der' }).slice(16).toString('base64'), publicKey: relayPub, domain: '192.0.2.1:9443' }));
 let down = false;   // stand-in X1 node: nothing committed, or unreachable
 const node = http.createServer(async (q, s) => { let b = ''; for await (const c of q) b += c; if (down) { s.statusCode = 500; return s.end('{}'); } const j = JSON.parse(b), one = (r) => ({ jsonrpc: '2.0', id: r.id, result: { context: { slot: 1 }, value: r.method === 'getMultipleAccounts' ? r.params[0].map(() => null) : null } }); s.setHeader('content-type', 'application/json'); s.end(JSON.stringify(Array.isArray(j) ? j.map(one) : one(j))); }).listen(14785, '127.0.0.1');
 let log = ''; const p = spawn(process.execPath, ['webapp/server.js'], { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PORT: String(PORT), HTTPS_PORT: String(PORT + 1), TLS_CERT: dir + '/n', TLS_KEY: dir + '/n', RELAY_DOMAIN: 'x.invalid', REQUIRE_ONCHAIN_REGISTRATION: 'false', KNOWN_RELAYS: '', BOOTSTRAP_RELAYS: '', IPFS_API_URL: '', RPC_UPSTREAM: 'http://127.0.0.1:14785', API_RATE_LIMIT_PER_MIN: '5000' } });
@@ -24,6 +26,7 @@ const post = async (path, body) => (await fetch(BASE + path, { method: 'POST', h
 const hint = (sig2) => { const cid = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi', m = enc(`archive-hint:${A.contactIdB58}:${other.contactIdB58}:${cid}:1`); return post('/api/archive-hint', { from: A.contactIdB58, contactId: other.contactIdB58, cid, seq: 1, sig: b64encode(signRaw(A.signPrivKey, m)), ...(sig2 ? { sig2: signRequestPQ(A.sk, 'archive-hint', m) } : {}) }); };
 try {
     for (let i = 0; i < 100; i++) { try { if ((await fetch(BASE + '/api/relay/info')).ok) break; } catch {} await new Promise((r) => setTimeout(r, 150)); }
+    { const i = await (await fetch(BASE + '/api/relay/info')).json(); t('the relay gives its configured name, not the one from its first run, and keeps its key', i.domain === 'x.invalid' && i.publicKey === relayPub, i.domain); }
     t('Ed25519 alone cannot sign in', await login(() => ({})) === 'refused');
     t('…nor with a post-quantum signature but no key', await login((n) => ({ sig2: signAuthChallengePQ(A.sk, n) })) === 'refused');
     t('…nor with a key it cannot prove', await login((n) => ({ mlDsaPubKey: A.pub, sig2: signAuthChallengePQ(other.sk, n) })) === 'refused');

@@ -3806,7 +3806,7 @@ Offline (no network, no relay) — **52 files** (validator-backed ones skip loud
 |---|---|---|
 | `test-x1-vault.mjs` | 32 | X1 Vault: price, interrupt/resume, refund, hostile node (needs `VAULT_VALIDATOR`: local validator cloning that program and its accounts) |
 | `test-forever-site.mjs` | 21 | relay side of Keep on X1 (needs `VAULT_VALIDATOR`) |
-| `test-pq-mandatory.mjs` | 9 | accounts stored without an ML-DSA key: classical-only sign-in and requests refused, the owner's current app gets in |
+| `test-pq-mandatory.mjs` | 10 | accounts stored without an ML-DSA key: classical-only sign-in and requests refused, the owner's current app gets in |
 | `test-push.mjs` | 32 | notifications: signed subscribe, endpoint allow-list, quiet messages, empty payload |
 | `test-sdk.mjs` | 22 | SDK: bundle current, real relay + program, replay, hostile relay (live part needs `PQ_VALIDATOR`) |
 | `test-release.mjs` | 25 | release list current, verdicts, on-chain record (live part needs `PQ_VALIDATOR`) |
