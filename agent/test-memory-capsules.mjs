@@ -69,7 +69,7 @@ section('[5] Browser agent wiring');
 const br = readFileSync(new URL('../webapp/public/xchat-browser-agent.js', import.meta.url), 'utf8');
 const om = fnBody(br, 'async _onMessage(msg)');
 t('capsule replies consumed before the "__" drop', om.indexOf('CAPSULE_PREFIX') > 0 && om.indexOf('CAPSULE_PREFIX') < om.indexOf("if (content.startsWith('__')) return;"));
-t('restore after the DM gate, before recording', om.indexOf('_restoreCapsuleIfMissing') > om.indexOf('!this.config.allowPublicDms') && om.indexOf('_restoreCapsuleIfMissing') < om.indexOf("this._record(convKey, 'user'"));
+t('restore after the DM gate, before recording', om.indexOf('_restoreCapsuleIfMissing') > om.indexOf('!this.config.allowPublicDms') && om.indexOf('_restoreCapsuleIfMissing') < om.indexOf('this._answer(args)') && br.indexOf('async _answer(') < br.indexOf("this._record(convKey, 'user'"));
 t('same capsule key derivation as Node', /deriveCapsuleKey\(this\.identity\.signPrivKey\)/.test(br) && /deriveCapsuleKey\(id\.signPrivKey\)/.test(node));
 t('never for the owner', /cid !== this\.config\.owner/.test(br));
 t('only for clients that said they understand capsules', /this\._capsuleCapable\.has\(cid\)/.test(br) && /p\.caps === 'mem1'/.test(om));

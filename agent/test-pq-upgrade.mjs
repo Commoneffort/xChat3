@@ -232,7 +232,7 @@ ok('site-announce requires announceSig2 from a PQ owner',
    /siteOwnerPqKey && !verifyMlDsa\(siteOwnerPqKey, `\$\{MLDSA_REQ_DOMAIN_PREFIX\}site-announce/.test(server));
 ok('the owner\'s PQ key is stored with the site and survives a restart',
    /siteMap\.set\(normKey, \{[^}]*mlDsaPubKey: siteOwnerPqKey/.test(server)
-   && /mlDsaPubKey: entry\.mlDsaPubKey \|\| null \}\);/.test(server));
+   && /mlDsaPubKey: entry\.mlDsaPubKey \|\| null,/.test(server));
 ok('both gateway routes pass the owner\'s PQ key to verifyManifestSig',
    (server.match(/verifyManifestSig\(manifest, pubkey, siteMlDsaPubKey \|\| null\)/g) || []).length === 2);
 ok('gossip forwards announceSig2 untouched', /announceSig2:\s+announceSig2 \|\| null/.test(server));

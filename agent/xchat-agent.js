@@ -38,6 +38,7 @@ import {
     deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ,
     mlDsaKeyHash,
     b58decode, b64encode, b64decode,
+    decryptFromStorage, deriveStorageKey,
 } from '../webapp/public/xchat-pq-crypto.js';
 
 import { deriveAgentIdentity, loadOrCreateSeed, registerAgentIdentity } from './agent-identity.js';
@@ -66,7 +67,7 @@ import { publishListing, withdrawListing } from './agent-market.js';
 import { makeRpc, makeVerifyRpc } from './agent-anchor.js';
 import { buildDevTools, runOpenCode, canTriggerWorkflows, dispatchWorkflow } from './tools-dev.js';
 import { connectMcpServers } from './tools-mcp.js';
-import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule } from '../webapp/public/xchat-agent-capsule.js';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule, RESTORE_GIVE_UP_MS } from '../webapp/public/xchat-agent-capsule.js';
 
 // ── CLI / config ────────────────────────────────────────────────────────────────
 const args    = process.argv.slice(2);
@@ -237,20 +238,49 @@ const memory = new AgentMemory(id, {
     ipfsFetch,
 });
 let restored = memory.load();
-if (restored) {
-    console.log('[Memory] Restored from encrypted local cache.');
-} else if (cfg.memory.anchorOnChain) {
-    // New host, no local cache → recover via the on-chain anchor: chain → CID → IPFS →
-    // decrypt with our seed. This is what makes memory survive the loss of the original
-    // machine with nothing but the seed file.
+if (restored) console.log('[Memory] Restored from encrypted local cache.');
+
+/**
+ * Compare our memory with the on-chain backup and take the backup if it is newer: a new host
+ * with only the seed, or a host the agent has come back to. While a backup exists that we
+ * could not load, `unrestoredSince` is set and maybeAnchorMemory() leaves its pointer alone.
+ * Without that, an agent that booted during an outage started empty and later pointed the
+ * chain at the empty memory, losing the real one.
+ */
+let lastAnchoredCid = null, lastSyncTry = 0;
+async function syncMemoryFromChain({ hadLocal }) {
+    lastSyncTry = Date.now();
+    const since = memory.state.unrestoredSince;
+    const settle = () => { delete memory.state.unrestoredSince; return true; };
+    let anchor;
     try {
-        const anchor = await lookupMemoryAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, anchorSeed: id.anchorSeed, archiveAuthSeed: id.archiveAuthSeed, contactId: id.contactId });
-        if (anchor?.cid) {
-            restored = await memory.restoreFromIPFS(anchor.cid);
-            if (restored) console.log(`[Memory] Restored from on-chain anchor (seq ${anchor.seq}, CID ${anchor.cid.slice(0, 12)}…).`);
-        }
-    } catch (e) { console.warn('[Memory] on-chain anchor lookup failed:', e.message); }
+        anchor = await lookupMemoryAnchor({ apiBase: API_BASE, insecure: cfg.insecureTLS, anchorSeed: id.anchorSeed, archiveAuthSeed: id.archiveAuthSeed, contactId: id.contactId });
+    } catch (e) {
+        console.warn('[Memory] could not read the on-chain backup pointer:', e.message);
+        if (!hadLocal) memory.state.unrestoredSince = since || Date.now();
+        return false;
+    }
+    if (!anchor?.cid) return settle();
+    if (anchor.cid === memory.latestCid()) { lastAnchoredCid = anchor.cid; return settle(); }
+    if (hadLocal && anchor.seq <= memory.state.seq) return settle();
+    if (await memory.restoreFromIPFS(anchor, { append: !hadLocal })) {
+        lastAnchoredCid = anchor.cid; restored = true;
+        console.log(`[Memory] Restored from on-chain anchor (seq ${anchor.seq}, CID ${anchor.cid.slice(0, 12)}…).`);
+        return settle();
+    }
+    // A snapshot from the browser version of this agent is ours but in another format. Keep our
+    // own memory and continue its numbering, or every anchor would be refused as out of date.
+    const fromBrowser = memory.lastBlob && decryptFromStorage(deriveStorageKey(id.signPrivKey), Buffer.from(memory.lastBlob).toString('utf8').trim());
+    if (fromBrowser || (since && Date.now() - since > RESTORE_GIVE_UP_MS)) {
+        console.warn(fromBrowser ? '[Memory] The on-chain backup was made by the browser version of this agent, whose format this one cannot read. Starting from local memory.'
+            : '[Memory] The on-chain backup has been unreachable for 3 days. Continuing without it.');
+        memory.state.seq = Math.max(memory.state.seq, anchor.seq);
+        return settle();
+    }
+    memory.state.unrestoredSince = since || Date.now();
+    return false;
 }
+if (cfg.memory.anchorOnChain) await syncMemoryFromChain({ hadLocal: restored && !memory.state.unrestoredSince });
 if (!restored) console.log('[Memory] Fresh memory.');
 
 // Model chosen by the owner from chat (/model, /provider) survives restarts: it lives in
@@ -967,7 +997,9 @@ async function handlePqMessage(msg) {
 async function respondInConversation({ convKey, senderContactId, senderName, isGroup, groupId, content }) {
     // Agent-to-agent loop guard (see replyStreak declaration above).
     const streakKey = `${convKey}|${senderContactId}`;
-    const streak = replyStreak.get(streakKey);
+    // The owner is a person, not another agent: counting them silenced the agent after four
+    // quick replies.
+    const streak = cfg.owner && senderContactId === cfg.owner ? null : replyStreak.get(streakKey);
     if (streak && Date.now() - streak.lastAt < STREAK_RESET_MS) {
         if (streak.count >= MAX_REPLY_STREAK) {
             if (cfg.verbose) console.warn(`[Loop guard] pausing replies to ${senderContactId.slice(0, 8)} in ${convKey} — ${streak.count} consecutive turns, no one else has spoken`);
@@ -1187,10 +1219,10 @@ function connect() {
 }
 
 // ── On-chain anchor of the latest memory CID (agent wallet pays; rate-limited) ───
-let lastAnchoredCid = null;
 let lastAnchorAt = 0;
 let anchorUnfundedWarned = false;
 let anchorFailures = 0;
+let unrestoredWarned = false;
 async function maybeAnchorMemory({ force = false } = {}) {
     // Anchoring is MANDATORY. Memory is an agent's most valuable asset and the
     // on-chain CID pointer is what makes it findable again — IPFS holds the
@@ -1199,6 +1231,16 @@ async function maybeAnchorMemory({ force = false } = {}) {
     // normal deployment should take, and failures are now retried rather than
     // warned about once and then silently abandoned for the rest of the process.
     if (!cfg.memory.anchorOnChain) return;
+    if (memory.state.unrestoredSince) {
+        if (!force && Date.now() - lastSyncTry < 10 * 60 * 1000) return;
+        if (!await syncMemoryFromChain({ hadLocal: false })) {
+            if (!unrestoredWarned && cfg.owner) {
+                unrestoredWarned = true;
+                sendTo(cfg.owner, 'My memory backup exists but I cannot load it right now, so I am working without my earlier memory, including any trading policy you set. I keep retrying and will not overwrite the backup for 3 days.').catch(() => {});
+            }
+            return;
+        }
+    }
     const cid = memory.latestCid();
     if (!cid || cid === lastAnchoredCid) return;
     if (!force && Date.now() - lastAnchorAt < cfg.memory.anchorMinIntervalMs) return;
@@ -1207,7 +1249,7 @@ async function maybeAnchorMemory({ force = false } = {}) {
             apiBase: API_BASE, insecure: cfg.insecureTLS,
             anchorFeePayerSeed: id.anchorFeePayerSeed, anchorSeed: id.anchorSeed,
             archiveAuthSeed: id.archiveAuthSeed, contactId: id.contactId,
-            cid, seq: memory.state.seq,
+            cid, seq: memory.latestSeq(),
         });
         lastAnchoredCid = cid;
         lastAnchorAt = Date.now();
@@ -1216,7 +1258,7 @@ async function maybeAnchorMemory({ force = false } = {}) {
             anchorFailures = 0;
             anchorUnfundedWarned = false;
         }
-        console.log(`[Memory] anchored CID on-chain (seq ${memory.state.seq}): ${sig.slice(0, 20)}…`);
+        console.log(`[Memory] anchored CID on-chain (seq ${memory.latestSeq()}): ${sig.slice(0, 20)}…`);
     } catch (e) {
         // Most common cause: the anchor fee-payer has no XNT (the public faucet claim
         // failed, or ran dry) — anchor is best-effort, IPFS + local cache remain the

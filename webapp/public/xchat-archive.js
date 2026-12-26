@@ -4,8 +4,12 @@
  * Architecture:
  *   - Each conversation is periodically encrypted and uploaded to IPFS as a batch.
  *   - Each batch embeds a `prev_cid` pointer → linked list of all history on IPFS.
- *   - The latest CID is anchored on-chain via store_message_cid (xchat_pq_v2).
- *   - Both parties derive the same convKey independently — no key sharing needed.
+ *   - The newest CID is filed with the relay and, if the user turns that on, anchored on-chain
+ *     (store_message_cid_v2, xchat_pq_v2). Both are filed under an opaque id only we can derive,
+ *     so neither the relay's file nor the chain says who the conversation is with.
+ *   - A pointer is only a claim (the chain's is signed with Ed25519, so not post-quantum): it
+ *     counts when its batch decrypts with our key and carries the seq the pointer states.
+ *   - Each party keeps its own archive under its own key; the other party cannot read it.
  *   - The relay and IPFS node see only ciphertext.
  *
  * Encryption (v2 — post-quantum):
@@ -17,7 +21,8 @@
  * Lifecycle:
  *   initArchive()        — called at login; starts 10-min periodic timer
  *   archiveAllPending()  — called on logout + by timer; archives all conversations with new messages
- *   tryRestoreFromIPFS() — called if localStorage is empty for a conversation
+ *   tryRestoreFromIPFS() — called when a chat is opened and needsRestore() says so
+ *   forgetArchive()      — called when the user deletes a conversation
  *   stopArchive()        — called on disconnect; clears timer
  */
 
@@ -26,10 +31,9 @@ import { encryptBatch, decryptBatch, b58decode, b58encode, b64encode } from './x
 // This keeps signPrivKey inside xchat.js and prevents it from leaking via window.state.
 // On-chain anchoring goes through window.xchat.anchorArchiveCid() (xchat.js), which signs
 // with a disposable, faucet-funded fee-payer derived from signPrivKey — never the real
-// wallet — so the anchor transaction's signer can't be correlated back to it even though
-// pdaSeed itself must appear in the transaction's instruction data. See
+// wallet — so the anchor transaction's signer can't be correlated back to it. See
 // deriveArchiveFeePayerSeed's doc comment in xchat-pq-crypto.js for the full rationale.
-import { lookupMessageArchive } from './xchat-pq-chain.js?v=20261222b';
+import { lookupMessageArchive } from './xchat-pq-chain.js?v=20261227a';
 
 const IPFS_ADD_URL  = 'https://vault.x1.xyz/ipfs/api/v0/add?pin=true';
 const ARCHIVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
@@ -78,16 +82,11 @@ function warnFeePayerUnfunded() {
     try {
         if (addr && localStorage.getItem(_archiveFundingDismissKey(addr)) === '1') return;
     } catch (_) {}
-    // SECURITY/PRIVACY (round-3 audit): the old copy just said "send a small amount of
-    // XNT to <addr>", which most people will naturally do FROM THEIR OWN WALLET — and
-    // that single transfer recreates exactly the link this disposable fee-payer exists
-    // to break. The anchor transaction carries the private pdaSeed in its instruction
-    // data, so once RealWallet → FeePayer is on-chain, anyone can walk RealWallet →
-    // FeePayer → pdaSeed → every conversation that identity ever anchors. Say so plainly
-    // instead of quietly steering people into it; archiving still works (IPFS + relay
-    // hint) if they'd rather not fund it at all.
+    // Most people would fund this from their own wallet, which ties that wallet to the archive
+    // for good. Anchors no longer name the contact (opaque ids), but ones written before
+    // 2026-12-27 do, so for those accounts the link still reaches their contacts.
     const privacyNote = 'Use an unlinked source (exchange withdrawal, or a wallet not tied to this identity). '
-        + 'Sending from your own main wallet links that wallet to this identity on-chain.';
+        + 'Sending from your own main wallet publicly links that wallet to your chat backups.';
     if (addr && B58_ADDR_RE.test(addr) && window.showToastHtml) {
         window.showToastHtml(
             `<div>On-chain archive backup needs funding — send a small amount of XNT to:</div>` +
@@ -133,126 +132,55 @@ export function stopArchive() {
 }
 
 /**
- * At login, anchor any locally-stored CIDs that are ahead of the on-chain anchor.
- * This catches the "battery died / force-quit" case where IPFS uploads happened
- * but the on-chain anchor was never written.
- *
- * Called once after identity is ready, while the user is already signing (wallet active).
+ * At login: finish what a force-quit interrupted. Anchors batches that were uploaded but never
+ * anchored (only if on-chain backup is on), retries deletions that could not be recorded, and
+ * moves hints stored under a contact's ID to the opaque one.
  */
 export async function anchorPendingCids() {
-    const state = window.state;
-    if (!state?.pqIdentity || !state?.wallet) return;
-    const web3 = window.solanaWeb3;
-    if (!web3) return;
-
-    let archState = loadArchiveState();
-    let contactIds = Object.keys(archState);
-
-    // Fallback: localStorage was wiped (cookie clear / new device) without a prior
-    // clean logout, so there's nothing local to anchor from. Ask the relay for the
-    // last hint posted after each periodic archive upload — this can't recover
-    // anything the relay never saw, but it closes the gap between the last clean
-    // logout anchor and the last periodic archive on a fresh device.
-    if (contactIds.length === 0 && state.contacts?.size) {
-        archState = await fetchArchiveHintsFromRelay([...state.contacts.keys()]);
-        contactIds = Object.keys(archState);
-    }
-    if (contactIds.length === 0) return;
-
-    let anchored = 0;
-    for (const contactId of contactIds) {
-        const local = archState[contactId];
-        if (!local?.lastCid || !local?.seq) continue;
-
+    if (!window.state?.pqIdentity || !window.state?.wallet) return;
+    for (const contactId of Object.keys(loadArchiveState())) {
         try {
-            // Check what's currently on-chain (via the relay's RPC privacy proxy — never
-            // a direct call to a third-party RPC, which would expose the user's IP to it)
-            const onChain = await lookupMessageArchive(
-                state.pqIdentity.pdaSeed,
-                b58decode(contactId),
-                `${window.API_BASE || ''}/api/rpc`,
-                web3,
-                // Prefer the authenticated v2 record; v1 is writable by anyone who read a
-                // past anchor tx, so it is only a legacy fallback.
-                window.xchat?.getArchiveAuthPub?.() || null
-            );
-
-            // Only anchor if local seq is ahead of on-chain
-            if (onChain && onChain.seq >= local.seq) continue;
-
-            const result = await window.xchat.anchorArchiveCid({
-                pdaSeed:   state.pqIdentity.pdaSeed,
-                contactId: b58decode(contactId),
-                cid:       local.lastCid,
-                seq:       local.seq,
-            });
-            if (!result?.sig) {
-                // Off by choice is not a failure — no warning, no funding prompt.
-                if (result?.disabled) continue;
-                if (result?.unfunded) {
-                    console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)} — fee payer unfunded`);
-                    warnFeePayerUnfunded();
-                } else {
-                    console.warn(`[Archive] Could not anchor pending CID for ${contactId.slice(0, 8)}:`, result?.error || 'unknown error');
-                    warnArchiveAnchorFailed(result?.error);
-                }
-                continue;
-            }
-            console.log(`[Archive] Anchored pending CID on login: seq=${local.seq} for ${contactId.slice(0, 8)}`);
-            anchored++;
-        } catch (e) {
-            console.warn(`[Archive] Login anchor failed for ${contactId.slice(0, 8)}:`, e.message);
-        }
+            const conv = loadArchiveState()[contactId];
+            if (conv?.tomb) { await _writeTombstone(contactId); continue; }
+            if (!conv?.lastCid || !conv.seq) continue;
+            if (!conv.hinted) await postArchiveHint(contactId, conv.lastCid, conv.seq);
+            await _withLock(contactId, () => _anchorHead(contactId));
+        } catch (e) { console.warn(`[Archive] Login check failed for ${contactId.slice(0, 8)}:`, e.message); }
     }
-    if (anchored > 0) console.log(`[Archive] Anchored ${anchored} pending CID(s) on login`);
 }
 
-// Query the relay-backed archive hint for each given contactId (best-effort, parallel).
-// Returns a partial archive-state-shaped object: { [contactId]: { seq, lastCid } }.
-async function fetchArchiveHintsFromRelay(contactIds) {
-    const from = window.state?.pqIdentity?.contactIdB58;
-    if (!from) return {};
-    const result = {};
-    await Promise.allSettled(contactIds.map(async (contactId) => {
-        try {
-            // Signed read — the relay must not answer this for anyone but the identity
-            // that posted the hint (see the endpoint's own comment: an unauthenticated
-            // read was a social-graph oracle, since contactIds are public).
-            const ts  = Math.floor(Date.now() / 1000);
-            const readMsg = new TextEncoder().encode(`archive-hint-read:${from}:${contactId}:${ts}`);
-            const sig = b64encode(await window.xchat.signNonce(readMsg));
-            const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${encodeURIComponent(from)}/${encodeURIComponent(contactId)}`
-                + `?ts=${ts}&sig=${encodeURIComponent(sig)}`,
-                // ML-DSA companion in a header — too large for a query string.
-                { headers: { 'X-Xchat-Sig2': window.xchat.signRequestPQ('archive-hint-read', readMsg) } });
-            if (!res.ok) return;
-            const hint = await res.json();
-            if (hint?.cid && typeof hint.seq === 'number') {
-                result[contactId] = { seq: hint.seq, lastCid: hint.cid };
-            }
-        } catch (_) {}
-    }));
-    if (Object.keys(result).length > 0)
-        console.log(`[Archive] Recovered ${Object.keys(result).length} archive hint(s) from relay`);
-    return result;
+/** Put this conversation's newest batch on chain, unless it is there already. */
+async function _anchorHead(contactId) {
+    const conv = loadArchiveState()[contactId];
+    if (!conv?.lastCid || conv.anchoredSeq === conv.seq) return;
+    if (!window.isOnChainArchiveEnabled?.() || !window.solanaWeb3) return;
+    const key = archiveStateKey(), id = window.xchat.getArchiveConvId(contactId);
+    const onChain = await lookupMessageArchive(null, id, window.xchat.chainRpcUrl(), window.solanaWeb3, window.xchat.getArchiveAuthPub());
+    if (!onChain || onChain.seq < conv.seq) {
+        const r = await window.xchat.anchorArchiveCid({ contactId: id, cid: conv.lastCid, seq: conv.seq });
+        if (!r?.sig) {
+            if (r?.disabled) return;
+            console.warn(`[Archive] Could not anchor seq=${conv.seq} on-chain:`, r?.unfunded ? 'fee payer unfunded' : r?.error || 'unknown error');
+            if (r?.unfunded) warnFeePayerUnfunded(); else warnArchiveAnchorFailed(r?.error);
+            return;
+        }
+        console.log(`[Archive] Anchored on-chain: seq=${conv.seq}`);
+    }
+    _patchConv(key, contactId, { anchoredSeq: conv.seq });
 }
 
 /**
  * Archive all conversations that have messages since the last archive.
- * Skips silently if wallet or identity not ready, or if no pending messages.
- *
- * @param {boolean} anchorOnChain - if true, anchor each batch on-chain (logout path only)
+ * @param {boolean} anchorOnChain - also anchor each newest batch on-chain (logout path only)
  */
 export async function archiveAllPending(anchorOnChain = false) {
     const state = window.state;
     if (!state?.pqIdentity || !state?.wallet) return;
 
-    const contacts = [...state.contacts.keys()];
     let archived = 0;
-    for (const contactId of contacts) {
+    for (const contactId of [...state.contacts.keys()]) {
         try {
-            const did = await archiveConversation(contactId, { silent: true, anchorOnChain });
-            if (did) archived++;
+            if (await archiveConversation(contactId, { silent: true, anchorOnChain })) archived++;
         } catch (e) {
             // Suppress periodic noise for contacts with incomplete keys (old format).
             // Still warn on logout path (anchorOnChain=true) since that's user-initiated.
@@ -261,242 +189,309 @@ export async function archiveAllPending(anchorOnChain = false) {
             }
         }
     }
-    if (archived > 0) console.log(`[Archive] Archived ${archived} conversation(s)${anchorOnChain ? ' + anchored on-chain' : ' (IPFS only)'}`);
+    if (archived > 0) console.log(`[Archive] Archived ${archived} conversation(s)`);
 }
 
 /**
  * Archive a single conversation to IPFS and optionally anchor the CID on-chain.
- *
- * @param {string}  contactId   - the other party's contactIdB58
- * @param {object}  opts
- * @param {boolean} opts.silent       - if true, skip when nothing to archive (no warning)
- * @param {boolean} opts.anchorOnChain - if true, anchor on-chain (triggers wallet popup); default false
- * @returns {boolean} true if archive was created, false if skipped
+ * One at a time per conversation, across tabs: two overlapping runs wrote the same seq twice.
+ * @returns {boolean} true if a batch was created, false if skipped
  */
 export async function archiveConversation(contactId, opts = {}) {
     const state = window.state;
     if (!state?.pqIdentity || !state?.wallet) throw new Error('Not connected');
-
     const contact = state.contacts.get(contactId);
     if (!contact?.signPubKey) {
         if (!opts.silent) console.warn('[Archive] No signPubKey for', contactId.slice(0, 8));
         return false;
     }
+    const convKey = window.xchat.getConvKey(_b64DecodeKey(contact.signPubKey));
+    if (!convKey) throw new Error('Identity not ready for archive');
+    if (loadArchiveState()[contactId]?.tomb) await _writeTombstone(contactId); // deleted, then added again
+    return _withLock(contactId, async () => {
+        const did = await _archiveNew(contactId, convKey);
+        // Also when nothing was new: the periodic run may have uploaded it all already.
+        if (opts.anchorOnChain) await _anchorHead(contactId);
+        return did;
+    });
+}
 
+async function _archiveNew(contactId, convKey) {
+    const state = window.state, key = archiveStateKey(), me = window.xchat.getMyContactId();
+    if (!state.messages.get(contactId)?.length) return false;
+    let conv = loadArchiveState()[contactId];
+    // First backup from this device: continue the existing chain. Starting again at 1 would
+    // cut off everything backed up before.
+    if (!_isSettled(conv)) conv = await _resolveForWrite(key, contactId, convKey);
+
+    // Read after the await above: messages may have arrived or been deleted meanwhile.
     const messages = state.messages.get(contactId) || [];
-    const archState = loadArchiveState();
-    const conv = archState[contactId] || { seq: 0, lastCid: null, lastArchivedIdx: -1 };
-
-    // Collect only messages since the last archived index
-    const newMsgs = messages.slice(conv.lastArchivedIdx + 1);
+    const start = _archiveStart(conv, messages);
+    const newMsgs = messages.slice(start).filter((m) => !m.streaming && !m.is_streaming_placeholder);
     if (newMsgs.length === 0) return false;
 
-    // Derive the shared conversation key (both parties compute the same key)
-    const theirSignPubKey = typeof contact.signPubKey === 'string'
-        ? b58decode(contact.signPubKey)
-        : contact.signPubKey;
-    // signPubKey stored as base64 in contact
-    const theirKeyBytes = theirSignPubKey.length === 32
-        ? theirSignPubKey
-        : _b64DecodeKey(contact.signPubKey);
-
-    const convKey = window.xchat.getConvKey(theirKeyBytes);
-    if (!convKey) throw new Error('Identity not ready for archive');
-
     const seq = conv.seq + 1;
-    const batchObj = {
+    const cid = await _uploadBatch(convKey, {
         v:           1,
-        from:        state.pqIdentity.contactIdB58,
+        from:        me,
         contact:     contactId,
         seq,
         prev_cid:    conv.lastCid || null,
         archived_at: Date.now(),
         msgs:        newMsgs.map(m => ({
             id:      m.id,
-            ts:      m.time,
+            ts:      m.timestamp,
             content: m.content,
             type:    m.type || 'text',
-            sent:    m.isSent,
+            sent:    m.direction === 'sent',
+            ...(m.session ? { session: m.session } : {}),
             ...(m.replyTo ? { replyTo: m.replyTo } : {}),
         })),
-    };
+    });
+    // Signed out, or switched account, during the upload: this state belongs to the old account.
+    if (window.xchat.getMyContactId() !== me) return false;
 
-    // Encrypt and upload to IPFS
-    const encrypted = encryptBatch(convKey, batchObj);
-    const cid = await uploadToIPFS(encrypted);
-    console.log(`[Archive] Uploaded batch seq=${seq} for ${contactId.slice(0, 8)} → ${cid}`);
-    pinToRelay(cid);
-
-    // Anchor on-chain only when explicitly requested (e.g. clean logout) — periodic/
-    // threshold archives stay IPFS-only regardless, purely to bound how often an anchor tx
-    // fires, not for privacy reasons (the fee payer is the disposable, unlinked one below,
-    // not the real wallet — no wallet popup either way).
-    if (opts.anchorOnChain) {
-        const web3 = window.solanaWeb3;
-        if (!web3) {
-            console.warn('[Archive] web3 not available — skipping on-chain anchor');
-        } else {
-            const result = await window.xchat.anchorArchiveCid({
-                pdaSeed:   state.pqIdentity.pdaSeed,
-                contactId: b58decode(contactId),
-                cid, seq,
-            });
-            if (result?.sig) {
-                console.log(`[Archive] Anchored on-chain: seq=${seq} cid=${cid}`);
-            } else if (result?.disabled) {
-                // Off by choice — silent. IPFS + the relay hint still cover recovery.
-            } else if (result?.unfunded) {
-                console.warn(`[Archive] Could not anchor seq=${seq} on-chain — fee payer unfunded — stays IPFS-only for now`);
-                warnFeePayerUnfunded();
-            } else {
-                console.warn(`[Archive] Could not anchor seq=${seq} on-chain:`, result?.error || 'unknown error', '— stays IPFS-only for now');
-                warnArchiveAnchorFailed(result?.error);
-            }
-        }
-    } else {
-        console.log(`[Archive] IPFS-only batch seq=${seq} (on-chain anchor deferred to logout)`);
-    }
-
-    // Persist archive state
-    archState[contactId] = {
-        seq,
-        lastCid:          cid,
-        lastArchivedIdx:  conv.lastArchivedIdx + newMsgs.length,
-    };
-    saveArchiveState(archState);
-    postArchiveHint(contactId, cid, seq);
+    // Messages (or the whole conversation) may have been deleted during the upload.
+    const now = loadArchiveState()[contactId];
+    if (now?.tomb) return false;
+    const lastId = newMsgs[newMsgs.length - 1].id || null;
+    const live = state.messages.get(contactId) || [];
+    const at = lastId ? live.findIndex((m) => m.id === lastId) : -1;
+    const kept = at >= 0 ? null : live.filter((m) => messages.indexOf(m) >= 0 && messages.indexOf(m) < start + newMsgs.length);
+    _patchConv(key, contactId, {
+        ...conv, ...(now || {}), unsettledSince: undefined,
+        seq, lastCid: cid,
+        lastId: kept ? kept[kept.length - 1]?.id || null : lastId,
+        lastArchivedIdx: kept ? kept.length - 1 : at,
+        hinted: false,
+    });
+    await postArchiveHint(contactId, cid, seq);
     return true;
 }
 
-// Best-effort: tell the relay the latest CID for this conversation so a fresh
-// device (or a cookie clear) can recover it via fetchArchiveHintsFromRelay() even
-// if this batch is never anchored on-chain via a clean logout. Fire-and-forget —
-// failure here must never block archiving.
-// contactId here is the CONVERSATION PARTNER's contactId (the map key/lookup target), not
-// the poster's own — the signature must be over BOTH identities and verified against the
-// POSTER's own key (from), never the partner's, or every legitimate post 401s (two different
-// people never share a signing key). See fetchArchiveHintsFromRelay's matching (from,
-// contactId) GET path below.
-async function postArchiveHint(contactId, cid, seq) {
-    try {
-        const from = window.state?.pqIdentity?.contactIdB58;
-        if (!from) return;
-        const msg = new TextEncoder().encode(`archive-hint:${from}:${contactId}:${cid}:${seq}`);
-        const sig = b64encode(await window.xchat.signNonce(msg));
-        await fetch(`${window.API_BASE || ''}/api/archive-hint`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ from, contactId, cid, seq, sig,
-                                   sig2: window.xchat.signRequestPQ('archive-hint', msg) }),
-        });
-    } catch (_) {}
+async function _uploadBatch(convKey, batch) {
+    const cid = await uploadToIPFS(encryptBatch(convKey, batch));
+    console.log(`[Archive] Uploaded batch seq=${batch.seq} for ${batch.contact.slice(0, 8)} → ${cid}`);
+    pinToRelay(cid);
+    return cid;
 }
 
 /**
- * Restore conversation history from IPFS by following the CID chain from the on-chain anchor.
- * Only called when localStorage has no messages for this conversation.
- *
- * @param {string} contactId - other party's contactIdB58
+ * Tell the relay which batch is newest, so a new device can find it without the chain. Never
+ * blocks archiving. Filed under the conversation's OPAQUE id: under the contact's ID, the
+ * relay's hint file was a list of who talks to whom. `replaces` drops the entry an older
+ * client stored that way.
+ */
+async function postArchiveHint(contactId, cid, seq) {
+    try {
+        const from = window.xchat.getMyContactId(), key = archiveStateKey();
+        if (!from) return;
+        const id = b58encode(window.xchat.getArchiveConvId(contactId));
+        const msg = new TextEncoder().encode(`archive-hint:${from}:${id}:${cid}:${seq}`);
+        const res = await fetch(`${window.API_BASE || ''}/api/archive-hint`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from, contactId: id, cid, seq, replaces: contactId,
+                                   sig: b64encode(await window.xchat.signNonce(msg)),
+                                   sig2: window.xchat.signRequestPQ('archive-hint', msg) }),
+            signal: AbortSignal.timeout(15000),
+        });
+        if (res.ok && (await res.json()).replaced && loadArchiveState()[contactId]?.seq === seq
+            && window.xchat.getMyContactId() === from) _patchConv(key, contactId, { hinted: true });
+    } catch (_) {}
+}
+
+/** The relay's hint for one id, or null if it has none. Throws if the relay can't say. */
+async function _fetchHint(id) {
+    const from = window.xchat.getMyContactId();
+    const ts  = Math.floor(Date.now() / 1000);
+    const readMsg = new TextEncoder().encode(`archive-hint-read:${from}:${id}:${ts}`);
+    const sig = b64encode(await window.xchat.signNonce(readMsg));
+    const res = await fetch(`${window.API_BASE || ''}/api/archive-hint/${from}/${id}?ts=${ts}&sig=${encodeURIComponent(sig)}`,
+        // ML-DSA companion in a header — too large for a query string.
+        { headers: { 'X-Xchat-Sig2': window.xchat.signRequestPQ('archive-hint-read', readMsg) }, signal: AbortSignal.timeout(15000) });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`hint ${res.status}`);
+    const h = await res.json();
+    return h?.cid && Number.isSafeInteger(h.seq) && h.seq > 0 ? { cid: h.cid, seq: h.seq } : null;
+}
+
+// Real counters stay tiny. Without a bound, one forged pointer with a huge seq would use up the
+// number space, and seq may only ever grow.
+const MAX_SEQ = 1_000_000;
+
+/**
+ * Find the newest backup of a conversation. Pointers come from the relay (untrusted) and the
+ * chain (written with Ed25519, so not post-quantum) and are only claims: one counts when the
+ * batch it names decrypts with our key, is ours, is for this contact, and carries the seq the
+ * pointer claims. That exposes a pointer moved to garbage or rolled back to an old batch,
+ * whoever moved it.
+ */
+async function _resolveHead(contactId, convKey) {
+    const id = window.xchat.getArchiveConvId(contactId), web3 = window.solanaWeb3;
+    const chain = (cid, seed) => web3
+        ? lookupMessageArchive(seed, cid, window.xchat.chainRpcUrl(), web3, window.xchat.getArchiveAuthPub())
+        : Promise.reject(new Error('web3 not loaded'));
+    const found = await Promise.allSettled([
+        chain(id, null), chain(b58decode(contactId), window.state.pqIdentity.pdaSeed), // second: written before opaque ids
+        _fetchHint(b58encode(id)), _fetchHint(contactId),
+    ]);
+    let unsure = found.some((r) => r.status === 'rejected');
+    const heads = [], seen = new Set(), mine = loadArchiveState()[contactId];
+    for (const h of [...found.map((r) => r.status === 'fulfilled' && r.value), { cid: mine?.lastCid, seq: mine?.seq }]) {
+        if (h?.cid && h.seq > 0 && !seen.has(`${h.cid}:${h.seq}`)) { seen.add(`${h.cid}:${h.seq}`); heads.push(h); }
+    }
+    heads.sort((a, b) => b.seq - a.seq);
+    for (const h of heads) {
+        let blob;
+        try { blob = await fetchFromIPFS(h.cid); } catch (_) { unsure = true; continue; }
+        try {
+            const batch = _openBatch(convKey, blob, contactId);
+            if (batch.seq !== h.seq) throw new Error(`pointer says seq ${h.seq}, batch is seq ${batch.seq}`);
+            return { cid: h.cid, seq: h.seq, batch, heads, unsure };
+        } catch (e) {
+            console.warn(`[Archive] Ignoring a backup pointer for ${contactId.slice(0, 8)} that fails its check:`, e.message);
+        }
+    }
+    return { cid: null, seq: 0, batch: null, heads, unsure };
+}
+
+function _openBatch(convKey, blob, contactId) {
+    const batch = decryptBatch(convKey, blob);
+    if (batch.v !== 1) throw new Error(`unknown batch version ${batch.v}`);
+    if (batch.contact !== contactId) throw new Error('batch belongs to another conversation');
+    if (batch.from !== window.xchat.getMyContactId()) throw new Error('batch from someone else');
+    return batch;
+}
+
+const RESOLVE_GIVE_UP_MS = 3 * 24 * 3600 * 1000;
+
+async function _resolveForWrite(key, contactId, convKey) {
+    const r = await _resolveHead(contactId, convKey);
+    const cur = loadArchiveState()[contactId];
+    if (_isSettled(cur)) return cur;
+    if (r.unsure) {
+        // Something could not be read, so an older backup may exist that we can't see. Try again
+        // at the next run, but not forever: a pointer to a lost file would stop all backups.
+        const since = cur?.unsettledSince || Date.now();
+        if (Date.now() - since < RESOLVE_GIVE_UP_MS) {
+            _patchConv(key, contactId, { seq: 0, lastCid: null, lastArchivedIdx: -1, unsettledSince: since });
+            throw new Error('could not check for an earlier backup, will retry');
+        }
+    }
+    const usable = r.heads.filter((h) => h.seq <= MAX_SEQ);
+    return {
+        seq: Math.max(r.seq, 0, ...usable.map((h) => h.seq)),
+        lastCid: r.cid || usable[0]?.cid || null,
+        lastArchivedIdx: -1,
+        lastId: r.batch?.msgs?.[r.batch.msgs.length - 1]?.id || null,
+        unrestored: r.heads.length > 0,   // opening the chat still loads the older messages
+    };
+}
+
+const _restoreTried = new Set();
+
+/** Should opening this chat look for a backup? At most once per conversation and session. */
+export function needsRestore(contactId, hasMessages) {
+    const conv = loadArchiveState()[contactId];
+    if (_restoreTried.has(`${archiveStateKey()}:${contactId}`) || conv?.tomb) return false;
+    if (!_isSettled(conv) || conv.unrestored) return true;
+    // `pruned`: it is empty because the user deleted what was in it.
+    return !hasMessages && !conv.pruned && !!conv.lastCid;
+}
+
+/**
+ * Load a conversation's history by walking its batches from the newest one back.
  * @returns {Array} restored messages, oldest first, or [] if nothing found
  */
 export async function tryRestoreFromIPFS(contactId) {
     const state = window.state;
     if (!state?.pqIdentity || !state?.wallet) return [];
-
     const contact = state.contacts.get(contactId);
     if (!contact?.signPubKey) return [];
-
-    const web3 = window.solanaWeb3;
-    if (!web3) return [];
-
-    // Look up the on-chain anchor
-    let anchor;
-    try {
-        anchor = await lookupMessageArchive(
-            state.pqIdentity.pdaSeed,
-            b58decode(contactId),
-            'https://rpc.mainnet.x1.xyz',
-            web3,
-            window.xchat?.getArchiveAuthPub?.() || null
-        );
-    } catch (e) {
-        console.warn('[Archive] Chain lookup failed:', e.message);
-        return [];
-    }
-    if (!anchor) return [];
-
-    const theirKeyBytes = _b64DecodeKey(contact.signPubKey);
-    const convKey = window.xchat.getConvKey(theirKeyBytes);
+    const convKey = window.xchat.getConvKey(_b64DecodeKey(contact.signPubKey));
     if (!convKey) return [];
+    _restoreTried.add(`${archiveStateKey()}:${contactId}`);
+    return _withLock(contactId, () => _restore(contactId, convKey));
+}
 
-    // Follow the CID chain from latest → oldest
-    const batches = [];
-    let cid = anchor.cid;
-    let safetyLimit = 500; // max 500 batches (~5000 msgs/batch = 500k msgs max)
-
-    while (cid && safetyLimit-- > 0) {
+async function _restore(contactId, convKey) {
+    const key = archiveStateKey(), me = window.xchat.getMyContactId();
+    const head = await _resolveHead(contactId, convKey);
+    const batches = head.batch ? [head.batch] : [];
+    let cid = head.batch?.prev_cid || null, complete = true;
+    for (let left = 500; cid && left > 0; left--) {
         try {
-            const encrypted = await fetchFromIPFS(cid);
-            const batch = decryptBatch(convKey, encrypted);
-
-            // ── Batch integrity checks (MED-7) ──────────────────────────────
-            if (batch.v !== 1) {
-                console.warn('[Archive] Unknown batch version', batch.v, '— stopping restore');
-                break;
-            }
-            if (batch.contact !== contactId) {
-                console.warn('[Archive] Batch contact mismatch — chain may be forged, stopping');
-                break;
-            }
-            // from must be one of the two conversation parties
-            const myId = window.xchat.getMyContactId();
-            if (batch.from !== contactId && batch.from !== myId) {
-                console.warn('[Archive] Batch from unknown party — stopping restore');
-                break;
-            }
-            // seq must be strictly decreasing as we walk backward (batches prepended)
-            if (batches.length > 0 && batch.seq >= batches[0].seq) {
-                console.warn('[Archive] Batch seq out of order — chain may be forked, stopping');
-                break;
-            }
-            // ── End integrity checks ──────────────────────────────────────────
-
-            batches.unshift(batch); // prepend so oldest is first
+            const batch = _openBatch(convKey, await fetchFromIPFS(cid), contactId);
+            if (batch.seq >= batches[0].seq) throw new Error('batches out of order');
+            batches.unshift(batch);
             cid = batch.prev_cid || null;
         } catch (e) {
-            console.warn(`[Archive] Failed to fetch/decrypt batch ${cid}:`, e.message);
+            console.warn(`[Archive] Older history is missing from batch ${cid}:`, e.message);
+            complete = false;
             break;
         }
     }
+    if (window.xchat.getMyContactId() !== me) return [];
+    const cur = loadArchiveState()[contactId];
+    if (cur?.tomb) return [];   // deleted while we were loading
 
-    if (batches.length === 0) return [];
+    const msgs = batches.flatMap((b) => (b.msgs || []).map((m) => ({
+        id:        m.id,
+        timestamp: m.ts,
+        content:   m.content,
+        type:      m.type || 'text',
+        direction: m.sent ? 'sent' : 'received',
+        ...(m.session ? { session: m.session } : {}),
+        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+    })));
 
-    // Flatten all batches → message array
-    const msgs = [];
-    for (const batch of batches) {
-        for (const m of (batch.msgs || [])) {
-            msgs.push({
-                id:        m.id,
-                timestamp: m.ts,
-                content:   m.content,
-                type:      m.type || 'text',
-                direction: m.sent ? 'sent' : 'received',
-                ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-            });
-        }
+    const unrestored = !complete || head.unsure || (!head.batch && head.heads.length > 0) || undefined;
+    if (_isSettled(cur) && cur.seq >= head.seq) _patchConv(key, contactId, { unrestored });
+    else if (head.batch) {
+        // With `unsure`, a newer backup may exist: stay unsettled so the next one checks again.
+        _patchConv(key, contactId, { seq: head.seq, lastCid: head.cid, lastArchivedIdx: msgs.length - 1,
+            lastId: msgs[msgs.length - 1]?.id || null, unrestored, hinted: false,
+            unsettledSince: head.unsure ? (cur?.unsettledSince || Date.now()) : undefined });
+    } else if (!head.unsure && !head.heads.length) {
+        _patchConv(key, contactId, { seq: 0, lastCid: null, lastArchivedIdx: -1, lastId: null, unsettledSince: undefined });
     }
-
-    // Update archive state so we don't re-archive what we just loaded
-    const archState = loadArchiveState();
-    archState[contactId] = {
-        seq:             anchor.seq,
-        lastCid:         anchor.cid,
-        lastArchivedIdx: msgs.length - 1,
-    };
-    saveArchiveState(archState);
-
-    console.log(`[Archive] Restored ${msgs.length} messages for ${contactId.slice(0, 8)} from IPFS`);
+    if (msgs.length) console.log(`[Archive] Restored ${msgs.length} messages for ${contactId.slice(0, 8)} from IPFS`);
     return msgs;
+}
+
+/**
+ * The user deleted this conversation. IPFS files can't be recalled, so an empty batch becomes the
+ * newest one, linked to nothing: otherwise adding the contact again, or signing in on another
+ * device, brought the deleted messages back. Call BEFORE removing the contact.
+ */
+export function forgetArchive(contactId) {
+    const signPubKey = window.state?.contacts?.get(contactId)?.signPubKey;
+    if (!signPubKey || !window.state.pqIdentity) return;
+    const tomb = typeof signPubKey === 'string' ? signPubKey : b64encode(signPubKey);
+    const conv = loadArchiveState()[contactId];
+    _patchConv(archiveStateKey(), contactId, { seq: 0, lastCid: null, ...conv, lastArchivedIdx: -1, lastId: null, tomb,
+        ...(_isSettled(conv) ? {} : { unsettledSince: conv?.unsettledSince || Date.now() }) });
+    _writeTombstone(contactId).catch((e) => console.warn('[Archive] Deletion not recorded yet, will retry at next login:', e.message));
+}
+
+async function _writeTombstone(contactId) {
+    await _withLock(contactId, async () => {
+        const key = archiveStateKey(), me = window.xchat.getMyContactId();
+        let conv = loadArchiveState()[contactId];
+        if (!conv?.tomb) return;
+        const convKey = window.xchat.getConvKey(_b64DecodeKey(conv.tomb));
+        if (!convKey) return;
+        if (!_isSettled(conv)) conv = { ...conv, ...await _resolveForWrite(key, contactId, convKey) };
+        const done = { lastArchivedIdx: -1, lastId: null, tomb: undefined, unsettledSince: undefined, unrestored: undefined, pruned: true };
+        if (!conv.seq) { _patchConv(key, contactId, { seq: 0, lastCid: null, ...done }); return; } // never backed up
+        const seq = conv.seq + 1;
+        const cid = await _uploadBatch(convKey, { v: 1, from: me, contact: contactId, seq, prev_cid: null, archived_at: Date.now(), msgs: [] });
+        if (window.xchat.getMyContactId() !== me) return;
+        _patchConv(key, contactId, { seq, lastCid: cid, hinted: false, ...done });
+        await postArchiveHint(contactId, cid, seq);
+        await _anchorHead(contactId);
+    });
 }
 
 // ── IPFS helpers ──────────────────────────────────────────────────────────────
@@ -527,7 +522,7 @@ function pinToRelay(cid) {
 // batch through the relay's own IPFS node instead, hiding the user's IP from vault. Ciphertext
 // only — no host ever sees plaintext either way.
 async function _archiveAddViaRelay(form) {
-    const res = await fetch(`${window.API_BASE || ''}/api/ipfs-add?pin=true`, { method: 'POST', body: form });
+    const res = await fetch(`${window.API_BASE || ''}/api/ipfs-add?pin=true`, { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
     if (!res.ok) throw new Error(`relay add ${res.status}`);
     const last = (await res.text()).trim().split('\n').filter(Boolean).pop();
     const json = JSON.parse(last);
@@ -581,7 +576,45 @@ async function fetchFromIPFS(cid) {
 }
 
 // ── Archive state (encrypted localStorage) ────────────────────────────────────
-// { [contactId]: { seq, lastCid, lastArchivedIdx } }
+// { [contactId]: { seq, lastCid, lastArchivedIdx, lastId, anchoredSeq, hinted,
+//   unsettledSince?, unrestored?, pruned?, tomb? } }
+
+// Where the next batch starts. The message id is the reliable marker: local history is
+// trimmed and sessions can be deleted, and a bare index then points past messages that were
+// never backed up. States written before lastId existed fall back to the index.
+function _archiveStart(conv, messages) {
+    const at = conv.lastId ? messages.findIndex((m) => m.id === conv.lastId) : -1;
+    return at >= 0 ? at + 1 : Math.min(conv.lastArchivedIdx + 1, messages.length);
+}
+
+/** Call BEFORE removing messages from a conversation, so what stays is still backed up. */
+export function archiveBeforeRemoval(contactId, messages, isRemoved) {
+    const conv = loadArchiveState()[contactId]; if (!conv) return;
+    const kept = messages.slice(0, _archiveStart(conv, messages)).filter((m) => !isRemoved(m));
+    _patchConv(archiveStateKey(), contactId, { lastArchivedIdx: kept.length - 1, lastId: kept[kept.length - 1]?.id || null, pruned: true });
+}
+
+/** Do we know where this conversation's backup chain ends? */
+function _isSettled(conv) { return !!conv && !conv.unsettledSince; }
+
+/** Change one conversation's entry, read fresh: uploads take seconds, and saving a copy loaded
+ *  before one overwrote what other conversations (or tabs) had recorded meanwhile. */
+function _patchConv(key, contactId, patch) {
+    if (!window.lsGet || !window.lsSet || key !== archiveStateKey()) return;
+    const all = window.lsGet(key, {});
+    all[contactId] = { ...all[contactId], ...patch };
+    for (const k of Object.keys(all[contactId])) if (all[contactId][k] === undefined) delete all[contactId][k];
+    window.lsSet(key, all);
+}
+
+const _tails = new Map();
+async function _withLock(contactId, fn) {
+    const name = `xchat-archive:${window.state?.wallet}:${contactId}`;
+    if (navigator.locks?.request) return navigator.locks.request(name, fn);
+    const run = (_tails.get(name) || Promise.resolve()).catch(() => {}).then(fn);
+    _tails.set(name, run);
+    try { return await run; } finally { if (_tails.get(name) === run) _tails.delete(name); }
+}
 
 function archiveStateKey() {
     return `xchat-archive-${window.state?.wallet}`;
@@ -590,11 +623,6 @@ function archiveStateKey() {
 function loadArchiveState() {
     if (!window.lsGet) return {};
     return window.lsGet(archiveStateKey(), {});
-}
-
-function saveArchiveState(s) {
-    if (!window.lsSet) return;
-    window.lsSet(archiveStateKey(), s);
 }
 
 // ── Key decoding helper ───────────────────────────────────────────────────────

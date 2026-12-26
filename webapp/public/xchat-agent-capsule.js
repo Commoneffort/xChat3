@@ -103,3 +103,34 @@ export function openCapsule(key, text, { agent, user }) {
     let d = 0; for (let i = 0; i < want.length; i++) d |= want.charCodeAt(i) ^ o.mac.charCodeAt(i);
     return d ? null : b;
 }
+
+// ── Recovered backup + what happened since ────────────────────────────────────
+
+/** How long an agent holds back from replacing an on-chain backup pointer it could not load. */
+export const RESTORE_GIVE_UP_MS = 3 * 24 * 3600 * 1000;
+
+/**
+ * Join a recovered memory with the one the agent has been using. The recovered one wins (it has
+ * the owner's policy, grants and credits); the current one fills gaps. `append`: the current
+ * memory started empty while the backup was unreachable, so its turns and credits are new and
+ * are added; otherwise it is an older copy of the same memory and would only repeat things.
+ */
+export function mergeMemory(recovered, current, { append = false } = {}) {
+    const out = { ...current, ...recovered };
+    for (const [k, mine] of Object.entries(current)) {
+        const theirs = recovered[k];
+        if (mine && theirs && typeof mine === 'object' && typeof theirs === 'object' && !Array.isArray(mine) && !Array.isArray(theirs)
+            && ['conversations', 'groups', 'profiles', 'seenMids', 'billing'].includes(k)) out[k] = { ...mine, ...theirs };
+    }
+    for (const [k, c] of Object.entries(append ? current.conversations || {} : {})) {
+        const r = recovered.conversations?.[k];
+        if (r) out.conversations[k] = { ...r, turns: [...(r.turns || []), ...(c.turns || [])] };
+    }
+    if (current.billing && recovered.billing) {
+        const a = recovered.billing, b = current.billing;
+        for (const f of ['free', 'invoices', 'usedSigs', 'notices']) out.billing[f] = { ...(b[f] || {}), ...(a[f] || {}) };
+        out.billing.credits = { ...(a.credits || {}) };
+        if (append) for (const [id, n] of Object.entries(b.credits || {})) out.billing.credits[id] = (out.billing.credits[id] || 0) + n;
+    }
+    return out;
+}

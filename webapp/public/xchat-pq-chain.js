@@ -741,25 +741,22 @@ export async function lookupMessageArchive(pdaSeedBytes, contactIdBytes, rpcUrl,
     // Reads need only the PUBLIC half, so the archive's private key never has to leave
     // xchat.js — same reason deriveConvKey is not imported into xchat-archive.js.
     if (archiveAuthPub) {
-        try {
-            const authPub = archiveAuthPub;
-            const v2 = await rpcCall(rpcUrl, 'getAccountInfo', [
-                deriveMessageArchivePDAV2(authPub, contactIdBytes, web3).toBase58(),
-                { encoding: 'base64', commitment: 'confirmed' },
-            ]);
-            const v2info = v2?.result?.value;
-            if (v2info?.data) {
-                const raw = base64ToBytes(v2info.data[0]);
-                if (raw.length >= 91) {
-                    return {
-                        cid: b58encodeSimple(raw.slice(40, 74)),
-                        seq: Number(new DataView(raw.buffer, raw.byteOffset).getBigUint64(74, true)),
-                        version: 2,
-                    };
-                }
-            }
-        } catch (_) { /* fall through to the legacy record */ }
+        // A failed read must throw, not fall through: v1 can be rewritten by others, so
+        // answering with it because v2 was unreachable would serve a stale or planted pointer.
+        const v2 = await rpcCall(rpcUrl, 'getAccountInfo', [
+            deriveMessageArchivePDAV2(archiveAuthPub, contactIdBytes, web3).toBase58(),
+            { encoding: 'base64', commitment: 'confirmed' },
+        ]);
+        const raw = parseAccountData(v2);
+        if (raw?.length >= 91) {
+            return {
+                cid: b58encodeSimple(raw.slice(40, 74)),
+                seq: Number(new DataView(raw.buffer, raw.byteOffset).getBigUint64(74, true)),
+                version: 2,
+            };
+        }
     }
+    if (!pdaSeedBytes) return null; // caller wants the authenticated record only
 
     const pdaAddress = deriveMessageArchivePDA(pdaSeedBytes, contactIdBytes, web3);
 
@@ -1539,7 +1536,11 @@ async function rpcCall(url, method, params) {
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
-    return res.json();
+    // A busy or failing RPC must not read as "no such account": callers would take a registered
+    // contact for an unregistered one, or an existing backup for none.
+    const out = await res.json().catch(() => null);
+    if (!out || out.error || !('result' in out)) throw new Error(`RPC ${method}: ${out?.error?.message || `HTTP ${res.status}`}`);
+    return out;
 }
 
 // Extract and decode the data field from a getAccountInfo RPC response.

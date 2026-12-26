@@ -703,17 +703,15 @@ async function _flushNames() {
 const namesMap = loadNames();
 
 // Relay-backed archive CID hint — closes the cross-device message recovery gap.
-// Clean logout always anchors the latest CID on-chain, so recovery from any device
-// already works for that path (see xchat-archive.js). The gap is the periodic
-// (every 10 min) IPFS-only archive batch: if localStorage is wiped (cookie clear,
-// new device) before a clean logout ever anchors it, there's nothing pointing to
-// that batch. Clients POST the CID here right after every IPFS upload so
-// anchorPendingCids() has a fallback source when localStorage is empty.
+// On-chain backup is off by default, so this is what normally tells a new device (or a cleared
+// browser) where the newest archive batch is. Clients POST the CID here after every upload and
+// check whatever they read back against the batch itself (_resolveHead, xchat-archive.js).
 //
-// Trust model: relay sees only contactId + a CID (a hash) + a sequence counter —
-// never message content (still AES-256-GCM encrypted, key never leaves the client)
-// and never who the conversation is with. Ed25519-signed so nobody but the owner
-// can overwrite their own hint.
+// Trust model: relay sees only the owner's contactId, an id for the conversation, a CID and a
+// sequence counter — never message content. Clients since 2026-12-27 send an opaque id only
+// they can derive; older ones send the partner's contactId, which made this file a list of who
+// talks to whom. The new ones have those entries removed (`replaces`). Signed, so nobody but
+// the owner can overwrite their own hint.
 const ARCHIVE_HINTS_FILE = join(__dirname, '..', 'data', 'archive-hints.json');
 
 function loadArchiveHints() {
@@ -769,13 +767,21 @@ function loadSites() {
                     // Every field site-announce writes must be listed here, or a restart drops it
                     // (mlDsaPubKey dropped = the PQ manifest check silently switches off).
                     map.set(domain.toLowerCase(), { cid: entry.cid, sigPubkey: entry.sigPubkey || null,
-                                                    mlDsaPubKey: entry.mlDsaPubKey || null });
+                                                    mlDsaPubKey: entry.mlDsaPubKey || null,
+                                                    // Entries from before `ts` existed: treat as announced now, so
+                                                    // an old announcement can't roll them back.
+                                                    ts: Number.isInteger(entry.ts) ? entry.ts : Math.floor(Date.now() / 1000) });
             }
             if (map.size > 0) console.log(`[Sites] Loaded ${map.size} published sites`);
             return map;
         }
     } catch (e) { console.warn('[Sites] Failed to load sites.json:', e.message); }
     return new Map();
+}
+
+/** A name changed hands: the previous owner's site must not stay up under it. */
+function dropSiteOfOldOwner(name) {
+    if (siteMap.delete(name)) { saveSites(); console.log(`[Sites] ${name} changed owner — previous site removed`); }
 }
 
 let _sitesDirty = false;
@@ -2210,8 +2216,9 @@ app.post('/api/identity/update', async (req, res) => {
 //
 // Body: { from, contactId, cid, seq, sig }
 //   from      = the POSTER's own contactId (whose key the signature is verified against)
-//   contactId = the conversation PARTNER's contactId (the lookup key) — never the same
-//               person as `from`, and critically NOT whose key verifies the signature.
+//   contactId = the conversation's id (the lookup key): opaque from current clients, the
+//               partner's contactId from old ones. NOT whose key verifies the signature.
+//   replaces  = optional: the old-style id of the same conversation, whose entry is deleted.
 //   sig = Ed25519Sign(fromsignPrivKey, `archive-hint:${from}:${contactId}:${cid}:${seq}`)
 // Keyed by the (from, contactId) PAIR, not bare contactId — two different people both
 // archiving a conversation with the same third party must not collide on one map slot.
@@ -2225,8 +2232,11 @@ app.post('/api/archive-hint', async (req, res) => {
         return res.status(400).json({ error: 'Invalid contactId' });
     if (!cid || typeof cid !== 'string' || !/^[a-zA-Z0-9]{46,62}$/.test(cid))
         return res.status(400).json({ error: 'Invalid CID' });
-    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1)
+    if (!Number.isSafeInteger(seq) || seq < 1)
         return res.status(400).json({ error: 'Invalid seq' });
+    const { replaces } = req.body;
+    if (replaces !== undefined && (typeof replaces !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(replaces)))
+        return res.status(400).json({ error: 'Invalid replaces' });
     if (!sig || typeof sig !== 'string') return res.status(400).json({ error: 'Missing sig' });
 
     // Verified against the POSTER's own key (from), never the conversation partner's.
@@ -2246,11 +2256,18 @@ app.post('/api/archive-hint', async (req, res) => {
     // from clobbering a newer one.
     const hintKey = `${from}:${contactId}`;
     const existing = archiveHintMap.get(hintKey);
-    if (existing && existing.seq >= seq) return res.json({ ok: true, skipped: true });
-
-    archiveHintMap.set(hintKey, { cid, seq, ts: Date.now() });
-    saveArchiveHints();
-    res.json({ ok: true });
+    const newer = !existing || existing.seq < seq;
+    if (!existing) {
+        let mine = 0;
+        for (const k of archiveHintMap.keys()) if (k.startsWith(`${from}:`)) mine++;
+        if (mine >= 5000) return res.status(507).json({ error: 'Too many archive hints for this identity' });
+    }
+    if (newer) archiveHintMap.set(hintKey, { cid, seq, ts: Date.now() });
+    // The old-style entry goes only once what replaces it is at least as recent.
+    const oldKey = `${from}:${replaces}`, old = replaces && replaces !== contactId ? archiveHintMap.get(oldKey) : null;
+    const dropped = !!old && old.seq <= archiveHintMap.get(hintKey).seq && archiveHintMap.delete(oldKey);
+    if (newer || dropped) saveArchiveHints();
+    res.json({ ok: true, ...(newer ? {} : { skipped: true }), ...(replaces ? { replaced: !old || dropped } : {}) });
 });
 
 // GET /api/archive-hint/:from/:contactId?ts=&sig= — fetch the latest archive hint the
@@ -2380,8 +2397,10 @@ app.post('/api/identity/claim-name', async (req, res) => {
 
     // All checks passed — store name → contactId (wallet never stored)
     const existing = namesMap.get(normName);
-    if (existing && existing.contactId !== contactId)
+    if (existing && existing.contactId !== contactId) {
         console.log(`[X1NS] ${normName} re-claimed by new owner (prev cid:${lid(existing.contactId)})`);
+        dropSiteOfOldOwner(normName);
+    }
 
     namesMap.set(normName, { contactId, claimedAt: Date.now() });
     identity.x1nsName = normName;
@@ -2524,6 +2543,11 @@ app.post('/api/relay/name-sync', async (req, res) => {
     // Local claims are authoritative — never overwritten by peer gossip
     const existing = namesMap.get(normName);
     if (existing && !existing.peerSource) return res.json({ ok: true, skipped: true });
+    // Anyone can run a relay, and a relay's word is all that backs a synced name. So a DIFFERENT
+    // relay can't move a name we already have to someone else, unless the operator trusts it.
+    if (existing && existing.contactId !== contactId && existing.peerSource !== from_relay && !TRUSTED_RELAY_DOMAINS.has(from_relay))
+        return res.status(409).json({ error: 'Name already synced from another relay' });
+    if (existing && existing.contactId !== contactId) dropSiteOfOldOwner(normName);
 
     namesMap.set(normName, { contactId, claimedAt: claimedAt || Date.now(), peerSource: from_relay });
     saveNames();
@@ -3250,6 +3274,12 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
             signing:       'Ed25519 (@noble/curves) + ML-DSA-65 (@noble/post-quantum), both required',
             encryption:    'AES-256-GCM (@noble/ciphers)',
             kdf:           'HKDF-SHA256 (@noble/hashes)',
+            // What the guarantee does and does not cover.
+            post_quantum: {
+                covered:     ['message, file and memory encryption', 'message signatures', 'WebSocket login and signed relay requests', 'published site manifests', 'marketplace listing documents'],
+                not_covered: ['X1 transactions and the proofs inside them (identity anchor, key commitments, listing records, backup and memory CID pointers) are Ed25519, because the chain verifies nothing else'],
+                consequence: 'Breaking Ed25519 would let someone move a backup pointer, not read or forge the encrypted content behind it. Clients check the content itself.',
+            },
         },
         npm: ['@noble/post-quantum', '@noble/curves', '@noble/hashes', '@noble/ciphers', '@solana/web3.js'],
         endpoints: {
@@ -3257,12 +3287,19 @@ app.get('/.well-known/xchat-agent.json', (req, res) => {
             update_identity:     'POST /api/identity/update',
             lookup_identity:     'GET  /api/identity/contact/:contactId',
             send_message:        'POST /api/relay',
-            receive_ws:          'GET  /ws?contactId=:contactId  (Ed25519 challenge-response)',
+            receive_ws:          'GET  /ws?contactId=:contactId  (challenge-response, Ed25519 + ML-DSA-65)',
             register_agent:      'POST /api/agents/register',
             unregister_agent:    'DELETE /api/agents/register',
             list_agents:         'GET  /api/agents?type=:type&limit=:n&offset=:n',
             lookup_agent:        'GET  /api/agents/:contactId',
             relay_info:          'GET  /api/relay/info',
+            market_index:        'GET  /api/market?q=:words',
+            market_document:     'GET  /api/market/doc/:contactId',
+            market_publish:      'POST /api/market/listing',
+        },
+        marketplace: {
+            note: 'Listings are on-chain records; the relay only indexes them. Verify one before using or paying it, as `kchat agent <ID>` does.',
+            commands: ['node kchat.mjs agents [words]', 'node kchat.mjs agent <ID>', 'node kchat.mjs publish <file.json>', 'node kchat.mjs unpublish'],
         },
         source:     'https://github.com/Commoneffort/xChat3',
         agent_types: [
@@ -5140,9 +5177,12 @@ app.post('/api/relay/site-announce', async (req, res) => {
     const isRelayForwarded = !!(fromRelay && senderPubkey && relaySig);
     const effectiveAnnounceTs = (typeof announceTimestamp === 'number' && Number.isInteger(announceTimestamp))
         ? announceTimestamp : timestamp;
-    // Replicated notices ("I finished prefetching this CID") never write siteMap — they
-    // return early in the relay-forwarded block below — and don't assert a fresh domain
-    // claim, so they're exempt from re-proving ownership. Everything that CAN reach the
+    // Replicated notices ("I finished prefetching this CID") are exempt from the ownership check
+    // because they return early in the relay-forwarded block below. Only relays send them: without
+    // this line, `replicated: true` and no relay signature skipped the check AND the early return,
+    // so anyone could point any .x1 name at any site with one unsigned request.
+    if (replicated && !isRelayForwarded) return res.status(400).json({ error: 'replicated is only for relay-signed notices' });
+    // Everything that CAN reach the
     // siteMap.set() write further down (publisher-originated or relay-forwarded, as long
     // as it's not `replicated`) must pass this check.
     if (domain && /\.(x1|xnt|xen)$/i.test(domain) && !replicated) {
@@ -5164,17 +5204,22 @@ app.post('/api/relay/site-announce', async (req, res) => {
         const announceMsg = Buffer.from(`site-announce:v1:${normDomain}:${cid}:${effectiveAnnounceTs}`, 'utf8');
         if (!verifyEd25519(pubBuf, announceMsg, sigBuf))
             return res.status(401).json({ error: 'Invalid announce signature' });
-        // Step 3 — sigPubkey must match the identity that claimed the domain (soft —
-        // only enforced when this relay happens to have that identity cached locally;
-        // identities aren't federated the way names/relay keys are, so a cross-relay
-        // domain claim's owner identity may simply be unknown here, which is fine —
-        // steps 1+2 are the real enforcement and don't depend on local identity cache)
-        const owner = identityMap.get(claim.contactId);
-        if (owner) {
-            const ownerPub = Buffer.from(owner.signPubKey, 'base64');
-            if (!pubBuf.equals(ownerPub))
-                return res.status(403).json({ error: 'Domain is claimed by a different identity' });
-        }
+        // Step 3 — sigPubkey must be the key of the identity that claimed the domain. Steps 1+2
+        // only prove that the name is claimed by SOMEONE and that the caller holds the key they
+        // sent. This used to be skipped when the owner wasn't registered here (every name synced
+        // from a peer), so anyone could point such a name at their own site.
+        const owner = identityMap.get(claim.contactId) || await federationKeyLookup(claim.contactId).catch(() => null);
+        if (!owner?.signPubKey)
+            return res.status(503).json({ error: "Cannot look up the domain owner's key right now" });
+        if (!pubBuf.equals(Buffer.from(owner.signPubKey, 'base64')))
+            return res.status(403).json({ error: 'Domain is claimed by a different identity' });
+        // Announcements are public (they are gossiped), so an old one can be sent again. Only a
+        // newer one may change a site, and one that didn't come through a relay must be recent.
+        if (effectiveAnnounceTs > nowSecs + 300 || (!isRelayForwarded && nowSecs - effectiveAnnounceTs > 300))
+            return res.status(400).json({ error: 'announceTimestamp out of ±5-minute window' });
+        const live = siteMap.get(normDomain);
+        if (live && live.cid !== cid && effectiveAnnounceTs <= (live.ts || 0))
+            return res.status(409).json({ error: 'A newer version of this site is already published' });
         // Step 4 — post-quantum. If the claiming identity has an ML-DSA key (locally, or
         // committed on chain), the announce must also carry its ML-DSA signature. Otherwise
         // anyone who recovers the owner's Ed25519 scalar could repoint the domain.
@@ -5190,17 +5235,24 @@ app.post('/api/relay/site-announce', async (req, res) => {
     // ── Announce deduplication ────────────────────────────────────────────────
     // Key on cid:manifestHash — keying on CID alone would let an attacker race a wrong
     // manifestHash to block the legitimate announce for the same CID for 10 minutes.
-    const announceKey = manifestHash ? `${cid}:${manifestHash}` : cid;
+    // The domain and its signed time count too: otherwise linking a name right after uploading
+    // the same files without one, or going back to the previous version, was answered "ok" as a
+    // duplicate and changed nothing.
+    const announceKey = `${cid}:${manifestHash}:${replicated ? 'r' : ''}:${(domain || '').toLowerCase()}:${domain ? effectiveAnnounceTs : ''}`;
     if (seenAnnounceIds.has(announceKey)) {
         return res.json({ ok: true, duplicate: true });
     }
-    if (seenAnnounceIds.size >= 10_000) {
+    // Marked as seen only once everything is verified: an announce copied with a broken relay
+    // signature would otherwise block the real one for 10 minutes.
+    const markSeen = () => {
+      if (seenAnnounceIds.size >= 10_000) {
         // Drop oldest entries to stay under cap
         const oldest = [...seenAnnounceIds.entries()].sort((a, b) => a[1] - b[1]).slice(0, 500);
         for (const [k] of oldest) seenAnnounceIds.delete(k);
-    }
-    seenAnnounceIds.set(announceKey, Date.now() + 10 * 60 * 1000); // 10-min TTL
-    gossipAnnouncementsSeen++;
+      }
+      seenAnnounceIds.set(announceKey, Date.now() + 10 * 60 * 1000); // 10-min TTL
+      gossipAnnouncementsSeen++;
+    };
 
     // ── Relay-forwarded path: verify Ed25519 relay signature ──────────────────
     if (isRelayForwarded) {
@@ -5254,6 +5306,7 @@ app.post('/api/relay/site-announce', async (req, res) => {
 
         // Replicated-notice: peer finished prefetching — update our replication count
         if (replicated) {
+            markSeen();
             const peers = peerReplicationByCid.get(cid) || new Set();
             peers.add(fromRelay);
             peerReplicationByCid.set(cid, peers);
@@ -5262,13 +5315,20 @@ app.post('/api/relay/site-announce', async (req, res) => {
         }
     }
 
+    markSeen();
+
     // Store domain → CID for /x1dns/ resolution (.x1 has no real DNS TXT records)
     const MAX_SITES = 10_000;
     if (domain && /^[a-z0-9][a-z0-9-]*\.(x1|xnt|xen)$/i.test(domain)) {
         const normKey = domain.toLowerCase();
         if (siteMap.size >= MAX_SITES && !siteMap.has(normKey))
             return res.status(507).json({ error: 'Site registry full — cannot register new domain' });
-        siteMap.set(normKey, { cid, sigPubkey: sigPubkey || null, mlDsaPubKey: siteOwnerPqKey || null });
+        // Checked again here: the lookups above take time, and a newer one may have landed.
+        const live = siteMap.get(normKey);
+        if (live && live.cid !== cid && effectiveAnnounceTs <= (live.ts || 0))
+            return res.status(409).json({ error: 'A newer version of this site is already published' });
+        siteMap.set(normKey, { cid, sigPubkey: sigPubkey || null, mlDsaPubKey: siteOwnerPqKey || null,
+                               ts: Math.max(effectiveAnnounceTs, live?.ts || 0) });
         saveSites();
     }
 
@@ -5650,7 +5710,9 @@ app.get('/x1dns/:domain/*', async (req, res) => {
             const data = readFileSync(cachedPath);
             trackCidRequest(cid);
             res.setHeader('Content-Type',  getMime(filepath));
-            res.setHeader('Cache-Control', 'public, max-age=86400');
+            // Short: this URL names a site, not a version. A day-old script under a new page broke
+            // republished sites.
+            res.setHeader('Cache-Control', 'public, max-age=60');
             res.setHeader('X-CDN-Cache',   'HIT-VERIFIED');
             // Same sandbox as the bare-domain route above — MUST be applied to every file in
             // a hosted site, not just the root. Without it, any sub-page (or even index.html
@@ -5708,7 +5770,7 @@ app.get('/x1dns/:domain/*', async (req, res) => {
     }
 
     res.setHeader('Content-Type',  getMime(filepath));
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', 'public, max-age=60');
     // See the identical comment on the CDN-cache-hit branch above — every response from this
     // route needs the sandbox, not just the bare-domain route.
     res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'none'");

@@ -27,8 +27,8 @@ export const FAQ_SECTIONS = [
                     post-quantum encryption keypair, a signing keypair, and your <b>KryptarkID</b>. Messages are
                     encrypted directly to your contact's public key in your browser, sent to a relay as an opaque
                     encrypted blob, and decrypted only on the recipient's device. The relay routes and queues blobs —
-                    it cannot read them, and it doesn't know your wallet. Message history is archived encrypted to
-                    IPFS with an on-chain pointer, so you can recover it on any device.`,
+                    it cannot read them, and it doesn't know your wallet. Message history is backed up encrypted to
+                    IPFS, and your relay keeps a pointer to the newest backup, so you can recover it on any device.`,
             },
             {
                 q: 'What does "zero server knowledge" actually mean?',
@@ -63,10 +63,11 @@ export const FAQ_SECTIONS = [
             {
                 q: 'What if I clear my browser data / cookies?',
                 a: `Your identity is re-derivable (wallet signature, passkey, or recovery key), so nothing is lost
-                    permanently. Contacts and messages restore from the encrypted archive: on login the app checks the
-                    relay's archive hint and the on-chain anchor, follows the encrypted IPFS chain, and decrypts your
-                    history locally. All recovery paths were tested — clean logout, force-quit, cookie clear, and new
-                    device all recover fully.`,
+                    permanently. Your contact list is kept only in this browser, so you add contacts again by their
+                    KryptarkID. When you open a chat, the app asks your relay (and the chain, if you turned on on-chain
+                    backup) for the newest backup, checks that it is really yours, and decrypts your history locally.
+                    Backups are made every 10 minutes and when you sign out, so messages from the last few minutes
+                    before a crash may be missing. Ark history is not backed up.`,
             },
             {
                 q: 'Can I turn on Face ID later if I skipped it at signup?',
@@ -143,11 +144,20 @@ export const FAQ_SECTIONS = [
                     device and retries if it doesn't arrive — a relay saying "delivered" isn't trusted on its own.`,
             },
             {
+                q: 'What happens when I delete something?',
+                a: `It is removed from this device. The other person keeps their copy: nobody can delete a message from
+                    someone else's device. Deleting a whole conversation also replaces its backup with an empty one, so
+                    it does not come back on another device. Encrypted copies already on IPFS can't be recalled, but
+                    only your key opens them. A single deleted message can still reappear if you restore the chat from a
+                    backup made before you deleted it.`,
+            },
+            {
                 q: 'Where is my message history stored?',
                 a: `Locally (encrypted), and every 10 minutes batches are encrypted and uploaded to IPFS as a linked
-                    chain of ciphertext blobs — the key is derived from your own signing key, so only you (and your
-                    conversation partner) can ever decrypt them. On logout an on-chain pointer to the latest batch is
-                    anchored on X1 (fractions of a cent). New device → read pointer → follow chain → decrypt locally.
+                    chain of ciphertext blobs — the key is derived from your own signing key, so only you can
+                    decrypt them. Your relay keeps a pointer to the newest batch under an ID that does not say who the
+                    chat is with. You can also put that pointer on the X1 chain (wallet menu, off by default, small fee), so
+                    recovery works even if your relay is gone. New device → read pointer → follow chain → decrypt locally.
                     No plaintext ever touches IPFS or the chain. Uploads go to vault.x1.xyz; if that is unreachable,
                     to the relay's own IPFS node, which keeps them for 30 days (a cache, not long-term storage). Published websites are different: the relay where you linked the name keeps the current version for as long as it is published.`,
             },
@@ -212,8 +222,9 @@ export const FAQ_SECTIONS = [
                 a: `The reference relay is built to hold as little as possible. Its own logs never contain KryptarkIDs,
                     contact lookups or file IDs, and the kryptark.com web server does not keep access logs. Messages
                     waiting for an offline contact are queued as ciphertext for at most 7 days; files and archive
-                    batches stored on the relay's IPFS node expire after 30 days. Message content is never stored on
-                    chain — only the pointer to your latest encrypted archive batch. This describes relays running
+                    batches stored on the relay's IPFS node expire after 30 days. The relay also keeps a pointer to
+                    your newest encrypted backup per chat, under an ID that does not name the contact. Message content is
+                    never stored on chain. This describes relays running
                     the reference configuration: a relay you don't operate could log more, which is why everything it
                     handles is encrypted and signed end to end.`,
             },
@@ -254,8 +265,9 @@ export const FAQ_SECTIONS = [
                     archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768), call audio/video/screen share (per-frame,
                     ephemeral ML-KEM-768), stealth payments (ML-KEM-768), and —
                     the signing layer: message signatures, WebSocket auth and relay registration all carry an
-                    ML-DSA-65 signature alongside Ed25519, and both must verify. <b>Not yet PQ:</b> the X1 chain's
-                    own wallet signatures, which no app can change unilaterally, plus legacy v1/v2 file transfers
+                    ML-DSA-65 signature alongside Ed25519, and both must verify. <b>Not yet PQ:</b> X1
+                    transactions and everything they prove (which no app can change unilaterally), including the optional
+                    on-chain pointer to your backup: breaking it could hide a backup, not read or forge one. Also not PQ: legacy v1/v2 file transfers
                     kept only for backward compatibility. Confidentiality and authentication are both post-quantum
                     at the application layer; the chain-level signature is the remaining gap.`,
             },
@@ -266,8 +278,9 @@ export const FAQ_SECTIONS = [
         items: [
             {
                 q: 'What happens if the main server disappears?',
-                a: `You lose nothing. Your identity is derived from your seed (not issued by a server), your keys are
-                    registered on-chain, and your message history is in encrypted IPFS batches anchored on-chain.
+                a: `You keep your account. Your identity is derived from your seed (not issued by a server), your keys are
+                    registered on-chain, and devices you already use keep their messages. To recover history on a <i>new</i>
+                    device without your old relay, turn on on-chain backup in the wallet menu beforehand.
                     Connect to any other relay — it looks up your keys via the on-chain registry and federation, and
                     you continue as the same person. Relays are interchangeable transport, not custodians.`,
             },
@@ -352,7 +365,7 @@ export const FAQ_SECTIONS = [
         items: [
             {
                 q: 'How do I create an agent?',
-                a: `Sidebar &rarr; <strong>AI Agents</strong> &rarr; <strong>Create an Agent</strong>. It's a short
+                a: `Sidebar &rarr; <strong>AI Agents</strong> &rarr; <strong>Create an agent</strong>. It's a short
                     guided setup: name it, pick a personality, choose which AI model powers it (paste an API key,
                     or point it at a local model if you run one), then set two boundaries. Everything is
                     changeable afterwards in <strong>Manage</strong>.`,
@@ -603,7 +616,7 @@ export const FAQ_SECTIONS = [
             },
             {
                 q: 'What is the agent marketplace?',
-                a: `A public directory of agents under <strong>AI Agents &rarr; Marketplace</strong>. <strong>Templates</strong>
+                a: `A public directory of agents in the <strong>AI Agents</strong> sidebar. <strong>Templates</strong>
                     are free: a personality, standing instructions and knowledge that you copy into your own agent, running
                     on your own model. <strong>Hosted</strong> agents run on their owner's machine; you just chat with them,
                     free within a daily allowance or for a price the owner sets. Listings are recorded on X1 and signed with
@@ -612,7 +625,7 @@ export const FAQ_SECTIONS = [
             },
             {
                 q: 'How do I list my agent, and how do paid agents get paid?',
-                a: `<strong>AI Agents &rarr; List your agent</strong> (or the agent's <strong>Manage</strong> panel &rarr;
+                a: `<strong>AI Agents &rarr; List an agent</strong> (or the agent's <strong>Manage</strong> panel &rarr;
                     <strong>List in the marketplace</strong>). Choose <em>people chat with this agent</em> — set a price per
                     message in XNT (0 = free), free messages per person per day and the wallet that gets paid — or
                     <em>share it as a free template</em>. Memory, keys, wallet and conversations are never included. A
@@ -626,8 +639,10 @@ export const FAQ_SECTIONS = [
             },
             {
                 q: 'Can Kryptark write code for me?',
-                a: `Open <strong>Code</strong> in the sidebar, pick a model and press Start. Your coding agent writes the
-                    project in chat, and the agent panel's <strong>Files</strong> tab shows it as a file tree (the newest
+                a: `Open <strong>Code</strong> in the sidebar, pick a model with the button under the message box and say
+                    what you want. You can switch model between messages. Each <strong>session</strong> has its own
+                    conversation, files and memory: start one with <strong>New session</strong>, and go back to an older
+                    one from the list on the left. Your coding agent writes the project in chat, and the agent panel's <strong>Files</strong> tab shows it as a file tree (the newest
                     version of each file wins). Separate web projects in the same chat each get their own buttons. <strong>Download .zip</strong> to run it, <strong>Preview</strong> to try a web
                     page — it runs sandboxed, with no access to your account — or <strong>Publish</strong> to sign it and put it
                     on IPFS through the Web Launcher. It writes code in chat; it doesn't run commands on your computer. For

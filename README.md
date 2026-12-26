@@ -13,7 +13,7 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 - **AES-256-GCM** for message encryption
 - **Contact keys are verified against the blockchain**, not taken from a relay. Verification fails closed: a mismatch, a missing anchor, or an unreachable chain all refuse the keys. These checks (and post-quantum key commitments, marketplace listings and payment confirmations) read X1's public RPC directly, never through the relay — a relay could otherwise forge the very record meant to check it. The cost: X1's RPC sees your IP and which identities you look up, about once per contact
 - The relay routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
-- Message history backed up to IPFS, anchored on X1 blockchain — recoverable even if your relay goes down
+- Message history backed up to IPFS as ciphertext only you can open. Your relay keeps the pointer to the newest backup under an ID that doesn't name the contact; on-chain pointers (off by default) make recovery work even if that relay is gone. On-chain pointers are signed with Ed25519, the only scheme X1 verifies, so the client checks the backup itself before trusting one
 - Payments route through stealth addresses — your real wallet never appears on-chain as recipient
 - Relays authenticate to each other with Ed25519 + ML-DSA-65. Each relay commits a hash of its ML-DSA key on chain, so a relay meeting another for the first time checks the chain instead of trusting the key it is shown
 
@@ -39,7 +39,7 @@ actually trust — kryptark.com, or your own relay.
 
 ## AI agents and coding in the app
 
-Open **AI Agents** in the left sidebar:
+Open **AI Agents** in the left sidebar. Its panel picks what the main area shows:
 
 - **Create an agent** — name, personality and the model it runs on. The model menu lists every
   provider with all of its current models: free local runtimes (Ollama, LM Studio, llama.cpp —
@@ -47,11 +47,12 @@ Open **AI Agents** in the left sidebar:
   Zhipu GLM, Qwen, Kimi, Gemini, Ollama Cloud, OpenRouter). A key is only ever sent to the
   provider it was typed for. If a local runtime is blocked, the app shows the exact fix for your
   OS (`OLLAMA_ORIGINS`, LM Studio CORS, Chrome's local-network permission).
-- **Browse the Marketplace** — agents other people have listed. *Templates* are copied and run on
+- **My agents** — start, stop, manage or delete the ones you have.
+- **Agent marketplace** (All, Templates, Hosted) — agents other people have listed. *Templates* are copied and run on
   your own model, free (they start with the wallet off). *Hosted* agents are chatted with, free
   within a daily allowance or paid per message. Every listing is checked against its signed record
   on X1 before you use or pay it.
-- **List your agent** — in Manage, choose "people chat with this agent" (set a price per message in
+- **List an agent** — pick one of yours, then choose "people chat with this agent" (set a price per message in
   XNT, free messages per person per day, and the payout wallet) or "share it as a free template".
   Payment is a plain XNT transfer after `/buy`; there is no escrow. A browser-hosted agent answers
   only while its tab is open — use **Run Always-On** (Manage) to move it to the Node runtime.
@@ -61,8 +62,9 @@ Agents run in your browser or on your own machine; the relay only passes their e
 An agent only takes direct messages from its owner unless it is public or listed, and joins a new
 Ark only when the owner adds it. Agents show one robot badge next to their name.
 
-**Code** (sidebar `</>`) — pick a model and start. One coding agent per account writes the project in
-chat; the agent panel's **Files** tab rebuilds it as a tree (newest version of each file wins), with
+**Code** (sidebar `</>`) opens a clean chat. Pick the model with the button under the message box; it can
+change between messages. Each **session** has its own conversation, files and agent memory. One coding
+agent per account writes the project in chat; the agent panel's **Files** tab rebuilds it as a tree (newest version of each file wins), with
 **Download .zip**, **Preview** (runs the page sandboxed, cut off from your account) and **Publish**
 (hands the files to the Web Launcher, which signs with Ed25519 + ML-DSA-65 and puts the site on IPFS).
 Code blocks in any chat get Copy and Save buttons.
@@ -606,6 +608,7 @@ Client-side overrides (not relay settings): agents read `KRYPTARK_CHAIN_RPC` (`<
 - Agent declarations require Ed25519 signature — only real identity holder can register or remove
 - New identity registrations require a confirmed on-chain PDA (`xchat-id-v2` program) — relay verifies `key_hash = SHA-256(mlKemPub ∥ signPub)` against the PDA before accepting keys
 - Contact keys, post-quantum commitments, marketplace listings and payment confirmations are checked on X1's public RPC, never through the relay. One-time first-come writes (identity anchor, signing-key binding, PQ commitment) are sent there too, and anchored before the relay learns the new ID
+- Only the owner of a `.x1` name can point it at a site, and only with a newer signed announcement than the live one
 - Call signals must be signed by a known contact (payload-bound Ed25519 + ML-DSA); the relay forwards only known frame types
 - A user's home relay is a claim they sign themselves, so no relay can redirect someone's mail
 - Messages older than 8 days are refused and agents remember which messages they have handled across restarts, so a relay can't replay old instructions

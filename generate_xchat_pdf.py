@@ -494,8 +494,8 @@ def build_story(styles, doc_w):
           'a one-time stealth address, breaking the on-chain link between the two parties.', S['body']),
         P('2.5  Message History Held Hostage by Servers', S['h2']),
         P('When a server goes down, your message history disappears. Kryptark\'s IPFS archive ensures '
-          'encrypted conversation history is stored in a content-addressed network, anchored '
-          'on-chain so it is always discoverable by the parties involved.', S['body']),
+          'encrypted conversation history is stored in a content-addressed network, with '
+          'a pointer only its owner can follow, kept by the relay and optionally on-chain.', S['body']),
         P('2.6  Single-Operator Infrastructure is Censorship-Prone', S['h2']),
         P('Any messaging system with a single relay operator can be shut down, censored, or '
           'compelled by legal process to block users. Kryptark\'s federated relay network (xCFP) '
@@ -580,7 +580,7 @@ def build_story(styles, doc_w):
         '<b>Client-Sovereign Keys:</b> All private keys are derived in the browser. The server never receives a key.',
         '<b>Sovereign Identity:</b> Your contactId is HKDF-derived from your signing key and never reveals your wallet. Every on-chain anchor is paid by a disposable, separately funded address, never by your wallet (Section 5).',
         '<b>Per-Message Key Freshness:</b> Every message uses a fresh ML-KEM encapsulation against the recipient\'s static public key, giving ciphertext unlinkability -- not forward secrecy (Section 4.2).',
-        '<b>Permanent Archive:</b> Conversation history encrypted on IPFS, CID anchored on-chain forever.',
+        '<b>Permanent Archive:</b> Conversation history encrypted on IPFS, with an optional on-chain pointer.',
         '<b>Federation:</b> Multiple independent relay operators, none can censor the network.',
         '<b>No hard extension requirement:</b> a browser-generated soft wallet gets a new user to the same identity, on the same chain, with the same guarantees.',
         '<b>Hybrid Post-Quantum Signatures:</b> Every application-layer signature is Ed25519 plus ML-DSA-65; both must verify, and a peer known to have a post-quantum key cannot be downgraded to Ed25519 alone.',
@@ -973,7 +973,8 @@ def build_story(styles, doc_w):
     story.append(banner('9', 'IPFS Message Archive: Permanent Encrypted History', S, doc_w))
     story += [SP(8), P(
         'Kryptark stores conversation history in a cryptographically linked list of AES-256-GCM '
-        'encrypted batches on IPFS. The latest CID is anchored on the X1 blockchain. '
+        'encrypted batches on IPFS. The home relay keeps a '
+        'signed pointer to the newest batch, and the user can also anchor it on X1. '
         'The current archive encryption (v2) derives each party\'s key purely from their own '
         'identity key — no Diffie-Hellman or KEM exchange is involved, which removes an entire '
         'class of cross-party key-agreement bugs and is simpler to reason about under a quantum '
@@ -996,8 +997,8 @@ def build_story(styles, doc_w):
         ['Trigger',                  'IPFS Upload','On-Chain Anchor','Notes'],
         ['Every 10 minutes',         'YES',        'NO',             'No wallet popup: silent background'],
         ['After 50 new messages',    'YES',        'NO',             'BATCH_MSG_THRESHOLD guard'],
-        ['On clean logout',          'YES',        'YES',            'One anchor per conversation with new messages; paid by a disposable address, no wallet popup'],
-        ['On login (catch-up)',       'NO',        'YES if needed',  'Anchors anything uploaded but not yet anchored (force-quit); falls back to the relay archive hint when local storage is empty'],
+        ['On clean logout',          'YES',        'If enabled',     'Off by default. One anchor per conversation with new messages; paid by a disposable address, no wallet popup'],
+        ['On login (catch-up)',       'NO',        'If enabled',     'Anchors anything uploaded but not yet anchored (force-quit)'],
     ]
     story.append(make_tbl(arch_data2, [doc_w*0.30, doc_w*0.14, doc_w*0.18, doc_w*0.38],
         [('TEXTCOLOR',(1,1),(1,1),GREEN),
@@ -1005,9 +1006,14 @@ def build_story(styles, doc_w):
          ('TEXTCOLOR',(2,3),(2,4),GREEN)]))
     story += [SP(6),
         P('After every upload the client also leaves a signed archive hint with its home relay '
-          '(contactId, CID, sequence number). The relay learns a content hash it cannot decrypt; in '
-          'return, a device whose local storage was cleared can still find the newest batch before '
-          'the next on-chain anchor exists.', S['body']),
+          '(conversation ID, CID, sequence number). The conversation ID is derived from the user\'s '
+          'signing key, on the relay and on chain alike, so neither shows whom the conversation is '
+          'with. A new device uses the hint to find the newest batch.', S['body']),
+        P('A pointer is treated as a claim. On-chain pointers are authorised with Ed25519, the only '
+          'scheme X1 verifies, so they are not post-quantum. The client therefore accepts one only '
+          'if the batch it names decrypts under its own key, belongs to that conversation, and '
+          'carries the sequence number the pointer states. An attacker able to forge Ed25519 could '
+          'hide a backup, but could not read it, alter it, or pass off an older one as current.', S['body']),
         InfoBox('KEY PROPERTY', 'IPFS sees only ciphertext. No keys, no plaintext, no identity of uploader.', doc_w, GREEN),
         PageBreak()]
 
@@ -1259,7 +1265,7 @@ def build_story(styles, doc_w):
         ['data/queue.json',           'YES',       '7 days, bounded', 'pq_message blobs only. Count and byte budgets.'],
         ['data/relay-identity.json',  'YES',       'Permanent',       'Relay Ed25519 key + ML-DSA-65 seed. Gitignored.'],
         ['data/relay-pins.json',      'YES',       '30-day leases',   'CID -> expiry only. Expired pins removed hourly.'],
-        ['Archive hints',             'YES',       'Latest per conv.', 'contactId -> newest archive CID + seq. Signed.'],
+        ['Archive hints',             'YES',       'Latest per conv.', 'Opaque conversation ID -> newest archive CID + seq. Signed.'],
         ['data/relay-peers.json',     'YES',       'Persistent',      'Gossip peer list from /api/relay/peers.'],
         ['data/agents.json',          'YES',       'Persistent',      'Agent declarations. Cap: 10000.'],
         ['data/cache/',               'YES',       '7 days',          'IPFS CDN cache. Cap: 10 GB.'],
@@ -1889,9 +1895,8 @@ def build_story(styles, doc_w):
          'The remaining problem is that someone has to pay for each anchor. Kryptark derives a '
          'separate disposable address for each kind of anchor and funds it through the onboarding '
          'path rather than from the user\'s wallet, so no transaction anywhere connects the two. '
-         'Archive anchors must carry their private PDA seed in the instruction data, so they can '
-         'be grouped with one another -- but not with the wallet, and not with the public '
-         'contactId.'),
+         'Archive anchors share a key and a payer, so they can be grouped with one another -- but '
+         'not with the wallet, the public contactId, or the people the conversations are with.'),
         ('Per-Message Key Freshness with a Post-Quantum KEM',
          'ML-KEM ciphertext is 1088 bytes per message versus 64 bytes for ECDH-P256 -- a 17x '
          'overhead, accepted for genuine per-message ciphertext unlinkability: no shared secret '
@@ -1915,11 +1920,10 @@ def build_story(styles, doc_w):
          'transactions with no connection between them.'),
         ('IPFS Archive: Force-Quit CID Orphaning',
          'Uploading to IPFS is cheap and silent; anchoring a pointer on chain is a transaction. '
-         'Periodic archives are therefore IPFS-only, and anchoring happens at logout and as a '
-         'catch-up at the next login. A browser crash or force-quit leaves batches uploaded but '
-         'not yet anchored; at login the client compares its local sequence numbers with the '
-         'chain and anchors whatever is missing. If local storage itself was cleared, the signed '
-         'archive hint kept by the relay (Section 9) supplies the newest pointer instead.'),
+         'Periodic archives are therefore IPFS-only, and each leaves a signed hint with the home '
+         'relay (Section 9), which is how a new device normally finds the newest batch. For users '
+         'who enable on-chain backup, anchoring happens at logout and as a catch-up at the next '
+         'login, so a crash or force-quit leaves nothing unanchored for long.'),
         ('Bootstrapping a Wallet That Cannot Yet Pay',
          'A brand-new identity holds nothing, yet its first act -- anchoring itself on chain -- '
          'costs a fee. The onboarding path pays for exactly that step and nothing else: the '
@@ -2130,10 +2134,10 @@ def build_story(styles, doc_w):
          'special transaction type. It works with standard SystemProgram.transfer. Unlinkability '
          'is achieved entirely off-chain through ML-KEM key derivation.'),
         ('Permanent Encrypted History Without a Server',
-         'The IPFS linked-list archive with on-chain CID anchoring solves the "server holds your '
+         'The IPFS linked-list archive, with a pointer that can also be put on-chain, solves the "server holds your '
          'history hostage" problem. Your conversation history is encrypted with a key only you '
-         'hold, stored on a content-addressed network, and anchored on-chain for verifiable '
-         'discoverability. Uploads fall back from the primary gateway to the relay\'s own node, '
+         'hold, stored on a content-addressed network, and findable '
+         'through the relay or, if enabled, the chain alone. Uploads fall back from the primary gateway to the relay\'s own node, '
          'so no single storage provider is required (Section 11).'),
         ('xCFP Federation: Decentralised Relay Network',
          'The xCFP protocol brings SMTP-style federation to post-quantum encrypted messaging. '

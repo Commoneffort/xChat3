@@ -28,9 +28,12 @@ for (const fn of ['window.codeProviderChange = function', 'window.agentWizardPro
     ok(lift(fn).includes('_keyFollowsProvider('), `${fn.split(' ')[0]} applies it`);
 
 console.log('\n[3] UI wiring');
-for (const id of ['navCode', 'codeOverlay', 'codeModelMenu', 'wizModelMenu', 'codeProvider']) ok(html.includes(`id="${id}"`), `#${id} present`);
-ok(!src.includes('CODE_TEMPLATES') && /SIGNED_OUT_ALLOWED[\s\S]{0,400}openCodeWorkspace/.test(src) && !/SIGNED_OUT_ALLOWED[\s\S]{0,400}\|codeStart/.test(src), 'browsing the Code screen is open, starting an agent needs sign-in');
-ok(lift('window.codeStart = async function').includes('allowSigning: false'), 'coding agents start with the wallet off');
+for (const id of ['navCode', 'codeBar', 'codePop', 'codeSessions', 'codeModelMenu', 'wizModelMenu', 'codeProvider', 'agentsView', 'agentsPanel']) ok(html.includes(`id="${id}"`), `#${id} present`);
+for (const id of ['codeOverlay', 'agentsModal']) ok(!html.includes(`id="${id}"`), `the ${id} window is gone`);
+const allowed = new Function(src.slice(src.indexOf('const SIGNED_OUT_ALLOWED ='), src.indexOf(';', src.indexOf('const SIGNED_OUT_ALLOWED ='))) + '; return SIGNED_OUT_ALLOWED;')();
+for (const fn of ['openCodeWorkspace()', 'codeTogglePicker()', 'openAgentsView()', "marketSetKind('hosted')"]) ok(allowed.test('window.' + fn), `signed out: ${fn} is open`);
+for (const fn of ['agentsMine()', 'agentWizardOpen()', 'marketListYours()', "marketUse('x')", 'codeAgentSettings()', "codeDeleteSession('x')"]) ok(!allowed.test('window.' + fn), `signed out: ${fn} asks for sign-in`);
+ok(lift('async function _codePrepareSend(').includes('allowSigning: false, allowPublicDms: false'), 'the coding agent starts with the wallet off and owner-only');
 
 console.log('\n[4] code blocks');
 const esc = lift('function escapeHtml(');
@@ -42,7 +45,7 @@ ok(out.includes('copyCodeBlock') && out.includes('data-lang="py"'), 'Copy/Save b
 ok(!md('a \u0000CB3\u0000 b').includes('undefined'), 'a forged placeholder renders nothing');
 ok(lift('window.saveCodeBlock = function').includes("'application/octet-stream'"), 'Save downloads bytes, never renders them');
 console.log('\n[5] project files from agent replies');
-const env = 'const state = { messages: new Map() };\n' + src.match(/const _FILE_PATH = [^\n]+/)[0] + '\n' + lift('function _cleanFilePath(') + lift('function _projectFiles(')
+const env = 'const state = { messages: new Map() }; const _shownMessages = (a) => state.messages.get(a) || [];\n' + src.match(/const _FILE_PATH = [^\n]+/)[0] + '\n' + lift('function _cleanFilePath(') + lift('function _projectFiles(')
     + "\nconst _CRC_TABLE = " + src.match(/const _CRC_TABLE = ([^\n]+)/)[1] + '\n' + lift('function _crc32(') + lift('function _zipFiles(') + '; return { state, _projectFiles, _cleanFilePath, _zipFiles, _crc32 };';
 const F = new Function(env)();
 const B = '```';

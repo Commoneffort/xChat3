@@ -1,20 +1,15 @@
 /**
  * test-archive-anchor-default.mjs — on-chain archive backup must be OFF unless chosen.
  *
- * An archive anchor publishes the conversation PARTNER's contactId in plain instruction
- * data. With a disposable, unlinkable fee payer that reveals only "some unknown key
- * archives with contactId Y". But that payer is no longer faucet-funded — the faucet is
- * reserved for identity creation — so leaving anchoring ON by default means prompting
- * every user for money, and the obvious way to comply is a transfer from their own wallet.
- * That single transfer writes
- *
- *     yourWallet -> feePayer -> every partner you ever archive with
- *
+ * The payer is not faucet-funded (the faucet is reserved for identity creation), so anchoring
+ * by default means prompting every user for money, and the obvious way to comply is a transfer
+ * from their own wallet, which ties that wallet to the archive (and, for anchors written before
+ * 2026-12-27, to every contact in it)
  * permanently, on a public ledger. A warning telling people not to take the easiest
  * available path is a weak defence; not creating the incentive is a strong one.
  *
  * Nothing is lost by defaulting off: archives still go to IPFS and cross-device recovery
- * already works via the relay-backed CID hint. So the DEFAULT is the security property,
+ * works via the relay-backed CID hint (test-archive-recovery.mjs). So the DEFAULT is the security property,
  * and this locks it in.
  *
  * No network, no browser.
@@ -77,12 +72,11 @@ console.log('\n[2] the anchor path is actually gated');
 
 console.log('\n[3] disabled is silent — no warning, no funding prompt');
 {
-    t('the login catch-up path skips quietly', /if \(result\?\.disabled\) continue;/.test(arch));
-    t('the logout path skips quietly', /result\?\.disabled/.test(arch)
-      && (arch.match(/result\?\.disabled/g) || []).length === 2);
-    // The funding prompt must be reachable only through the unfunded branch.
-    const idx = arch.indexOf('result?.disabled');
-    t('the disabled check precedes the unfunded branch', idx < arch.indexOf('result?.unfunded'));
+    const fn = cut(arch, '_anchorHead');
+    const gate = fn.indexOf('isOnChainArchiveEnabled');
+    t('the one place that anchors checks the setting first', gate > -1 && gate < fn.indexOf('lookupMessageArchive(') && gate < fn.indexOf('anchorArchiveCid('));
+    t('nothing else in the archive anchors', arch.split('.anchorArchiveCid({').length === 2);
+    t('the disabled check precedes the unfunded branch', fn.indexOf('r?.disabled') > -1 && fn.indexOf('r?.disabled') < fn.indexOf('warnFeePayerUnfunded'));
 }
 
 console.log('\n[4] the user can turn it on, and is told the cost of doing it wrong');
@@ -92,7 +86,7 @@ console.log('\n[4] the user can turn it on, and is told the cost of doing it wro
     t('enabling warns against funding from your own wallet',
       /Fund it from an unlinked source/.test(app));
     t('  ...and says what that link would expose',
-      /permanent link between that wallet and everyone you archive with/.test(app));
+      /permanently links that wallet to your chat backups/.test(app));
     t('the retry item only shows when the feature is on',
       /isOnChainArchiveEnabled\(\) && feePayerNeedsFunding\(\)/.test(app));
 }

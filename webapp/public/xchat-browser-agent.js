@@ -31,7 +31,7 @@ import {
     encryptPayload, decryptPayload, signContent, verifyContent, signRaw,
     deriveMlDsaKeypair, signContentPQ, verifyContentHybrid, signAuthChallengePQ, signRegistrationPQ, mlDsaKeyHash, signRequestPQ, verifyRequestPQ, signManifestHybrid,
     buildAuthChallengeDigest,
-    encryptForStorage, decryptFromStorage,
+    encryptForStorage, decryptFromStorage, decryptBatch,
     b58decode, b64encode, b64decode,
 } from './xchat-pq-crypto.js?v=20261203b';
 import {
@@ -40,11 +40,12 @@ import {
   anchorSignKey, anchorPqSigningKeyV2,
   readListingAccountBytes, publishListingWithKeys, LISTING_PUBLISH_LAMPORTS,
   X1_MAINNET_RPC as FIRST_WRITE_RPC,   // one-time first-come writes bypass the relay — see xchat.js FIRST_WRITE_RPC
-} from './xchat-pq-chain.js?v=20261222b';
+} from './xchat-pq-chain.js?v=20261227a';
 import { sha256 as _sha256 } from '@noble/hashes/sha256';
+import { hkdf as _hkdf } from '@noble/hashes/hkdf';
 import * as market from './xchat-market.js?v=20261222b';
 import { AgentBilling } from './xchat-billing.js?v=20261223a';
-import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule } from './xchat-agent-capsule.js?v=20261225a';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule, mergeMemory, RESTORE_GIVE_UP_MS } from './xchat-agent-capsule.js?v=20261227a';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
 // objects keyed by externally-supplied strings — notably `groupId`, which is lifted
@@ -61,6 +62,16 @@ function _safeMapKey(k) {
     const s = String(k);
     return _UNSAFE_MAP_KEYS.has(s) ? `_safe_${s}` : s;
 }
+/** An agent config's key for one provider, or '' — never another provider's key. */
+export function providerKey(config, provider) {
+    if (!config) return '';
+    if (config.keys && Object.prototype.hasOwnProperty.call(config.keys, provider)) return config.keys[provider];
+    return (config.keyProvider || config.provider) === provider ? (config.apiKey || '') : '';
+}
+// Separate coding sessions with the same person are remembered under `<contactId>#<session>`.
+const _convPeer = (k) => (String(k).startsWith('group:') ? String(k) : String(k).split('#')[0]);
+const SESSION_ID = /^[a-z0-9]{4,20}$/;
+const SESSION_MEMORY_CHARS = 1_000_000;
 /** A member of this Ark as we know it (the roster includes us; the creator counts). */
 function _isArkMember(g, cid) { return !!g && !!cid && ((g.members || []).includes(cid) || g.createdBy === cid); }
 
@@ -129,8 +140,8 @@ function _chainRpc(apiBase) {
 const _marketRpc = _chainRpc;
 async function _w3() { return (typeof window !== 'undefined' && window.solanaWeb3) || import('@solana/web3.js'); }
 
-export async function fetchMarketIndex(apiBase, { q = '', kind = '', free = false } = {}) {
-    const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(kind ? { kind } : {}), ...(free ? { free: '1' } : {}) }).toString();
+export async function fetchMarketIndex(apiBase, { q = '', kind = '', free = false, limit = 0 } = {}) {
+    const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(kind ? { kind } : {}), ...(free ? { free: '1' } : {}), ...(limit ? { limit: String(limit) } : {}) }).toString();
     const res = await fetch(`${apiBase || ''}/api/market${qs ? '?' + qs : ''}`);
     if (!res.ok) throw new Error(`marketplace answered ${res.status}`);
     return (await res.json()).listings || [];
@@ -1087,6 +1098,7 @@ export class BrowserAgent {
         this._seenMids = new Set();
         this._contactKeys = new Map();
         this._lastReplyAt = new Map();
+        this._sessionTail = new Map(); // coding session -> its last queued answer
         this._replyStreak = new Map(); // agent-to-agent loop guard, see _onMessage
         // Messages for a group whose roster we don't know yet (the __GROUP_INVITE__ control
         // message hasn't arrived/been processed) — buffered instead of silently no-op'ing a
@@ -1196,10 +1208,10 @@ export class BrowserAgent {
             `https://vault.x1.xyz/ipfs/${cid}`, `https://ipfs.io/ipfs/${cid}`];
         for (const url of gateways) {
             try {
-                const res = await fetch(url);
+                const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
                 if (res.ok) {
-                    const text = await res.text();
-                    if (text.length < 10 * 1024 * 1024) return text;
+                    const bytes = new Uint8Array(await res.arrayBuffer());
+                    if (bytes.length < 10 * 1024 * 1024) return bytes;
                 }
             } catch {}
         }
@@ -1255,6 +1267,7 @@ export class BrowserAgent {
 
     /** Anchor the latest snapshot CID on-chain (disposable fee-payer pays; ≤1 tx/hour unless forced). */
     async anchorMemory({ force = false } = {}) {
+        if (this._meta.unrestoredSince && !await this._tryRestoreMemory()) throw new Error('an earlier memory backup exists but could not be loaded yet. It is not being overwritten, and I keep retrying (for up to 3 days).');
         const meta = this._meta;
         if (!meta.latestCid || meta.latestCid === meta.lastAnchoredCid) return null;
         if (!force && Date.now() - (meta.lastAnchorAt || 0) < 3600000) return null;
@@ -1283,32 +1296,59 @@ export class BrowserAgent {
         return sig;
     }
 
-    /** New device, empty localStorage → chain anchor → IPFS → decrypt with our seed. */
-    async _tryRestoreMemory() {
+    /**
+     * Take the on-chain backup if it is newer than what we have (new device, cleared browser, or
+     * a browser the agent has come back to). While a backup exists that could not be loaded,
+     * `unrestoredSince` is set and anchorMemory() leaves its pointer alone: an agent that
+     * started empty during an outage must not point the chain at the empty memory.
+     * Returns false while that is unresolved.
+     */
+    async _tryRestoreMemory({ hadLocal = false } = {}) {
+        const since = this._meta.unrestoredSince;
+        const settle = () => { delete this._meta.unrestoredSince; return true; };
+        const later = (why) => {
+            this.log('memory restore: ' + why);
+            if (!hadLocal || since) { this._meta.unrestoredSince = since || Date.now(); this._saveMemory(); }
+            return false;
+        };
+        let anchor;
         try {
-            const w3 = await this._web3();
-            const anchor = await lookupMessageArchive(
+            anchor = await lookupMessageArchive(
                 deriveAgentAnchorSeed(b64decode(this.config.seedB64)), this.identity.contactId,
-                this._rpcUrl(), w3,
+                this._rpcUrl(), await this._web3(),
                 // Prefer the authenticated v2 record; v1 remains only for memory anchored
                 // before v2 existed. Reads need the PUBLIC half only.
                 ed25519.getPublicKey(deriveAgentArchiveAuthSeed(b64decode(this.config.seedB64))));
-            if (!anchor?.cid) return false;
-            const ciphertext = await this._ipfsGet(anchor.cid);
-            const j = decryptFromStorage(this.memKey, ciphertext.trim());
-            if (!j) return false;
-            const snap = JSON.parse(j);
-            if (snap.v !== 'xchat-browser-agent-mem-v1' || !snap.mem) return false;
-            this._mem = { ...snap.mem, __meta: { seq: snap.seq, prevCid: snap.prev_cid || null, latestCid: anchor.cid, lastAnchoredCid: anchor.cid, lastAnchorAt: Date.now() } };
-            this.permissions = new BrowserAgentPermissions(this);
-            this.policy = new BrowserAgentPolicy(this);
-            this.knowledge = new BrowserAgentKnowledge(this);
-            this.directives = new BrowserAgentDirectives(this);
-            this._saveMemory();
-            this._memDirty = false;
-            this.log(`memory restored from on-chain anchor (seq ${snap.seq})`);
-            return true;
-        } catch (e) { this.log('memory restore skipped: ' + e.message); return false; }
+        } catch (e) { return later('could not read the on-chain backup pointer: ' + e.message); }
+        if (!anchor?.cid || anchor.cid === this._meta.latestCid || (hadLocal && anchor.seq <= this._meta.seq)) return settle();
+
+        let snap = null, ours = false;
+        try {
+            const bytes = await this._ipfsGet(anchor.cid);
+            const j = decryptFromStorage(this.memKey, new TextDecoder().decode(bytes).trim());
+            if (j) snap = JSON.parse(j);
+            else {
+                // Made by the Node version of this agent (same seed, another format)?
+                const nodeKey = _hkdf(_sha256, b64decode(this.config.seedB64), new Uint8Array(0), new TextEncoder().encode('xchat-agent-memory-v1'), 32);
+                try { ours = !!decryptBatch(nodeKey, bytes); } catch (_) {}
+            }
+        } catch (e) { if (!since || Date.now() - since < RESTORE_GIVE_UP_MS) return later(e.message); }
+        if (snap?.v !== 'xchat-browser-agent-mem-v1' || !snap.mem) {
+            if (!ours && (!since || Date.now() - since < RESTORE_GIVE_UP_MS)) return later('the backup could not be read');
+            this.log(ours ? 'the on-chain backup is from the Node version of this agent, in a format this one cannot read' : 'the on-chain backup stayed unreachable for 3 days, continuing without it');
+            this._meta.seq = Math.max(this._meta.seq, anchor.seq); // or every anchor would be refused as out of date
+            return settle();
+        }
+        const { __meta: _old, ...now } = this._mem;
+        this._mem = { ...mergeMemory(snap.mem, now, { append: !hadLocal }),
+            __meta: { seq: Math.max(snap.seq, anchor.seq), prevCid: snap.prev_cid || null, latestCid: anchor.cid, lastAnchoredCid: anchor.cid, lastAnchorAt: Date.now() } };
+        this.permissions = new BrowserAgentPermissions(this);
+        this.policy = new BrowserAgentPolicy(this);
+        this.knowledge = new BrowserAgentKnowledge(this);
+        this.directives = new BrowserAgentDirectives(this);
+        this._saveMemory();
+        this.log(`memory restored from on-chain anchor (seq ${snap.seq})`);
+        return true;
     }
 
     async _memMaintain({ force = false } = {}) {
@@ -1356,12 +1396,14 @@ export class BrowserAgent {
     _conv(k) {
         k = _safeMapKey(k);
         const isNew = !Object.prototype.hasOwnProperty.call(this._mem.conversations, k);
+        // A new coding session with someone we already know needs no introduction.
+        const known = isNew && k.includes('#') && Object.keys(this._mem.conversations).some((x) => _convPeer(x) === _convPeer(k));
         if (isNew) this._mem.conversations[k] = { turns: [], summary: '' };
         const c = this._mem.conversations[k];
         // A conversation partner met after this session's one-shot sendProfileUpdate()
         // (fired on connect) wouldn't otherwise ever learn the agent's name/picture —
         // introduce ourselves the moment we start hearing from/about them.
-        if (isNew) this._introduceTo(k).catch(() => {});
+        if (isNew && !known) this._introduceTo(_convPeer(k)).catch(() => {});
         return c;
     }
 
@@ -1404,6 +1446,24 @@ export class BrowserAgent {
         const c = this._conv(k);
         c.turns.push({ role, name, content });
         if (c.turns.length > 30) c.turns = c.turns.slice(-30);
+        if (String(k).includes('#')) { c.at = Date.now(); this._trimSessions(k); }
+    }
+    /** Sessions hold whole source files and share one localStorage entry with the rest of the
+     *  agent's memory. Past the budget, the least recently used sessions are forgotten first
+     *  (the chat itself stays in the owner's own history). */
+    _trimSessions(keep) {
+        const size = (c) => c.turns.reduce((n, t) => n + String(t.content).length, 0);
+        const all = Object.entries(this._mem.conversations).filter(([x]) => x.includes('#')).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+        let total = 0;
+        for (const [x, c] of all) {
+            total += size(c);
+            if (total > SESSION_MEMORY_CHARS && x !== keep) delete this._mem.conversations[x];
+        }
+    }
+    /** Owner deleted a session in the Code screen. */
+    forgetSession(ownerId, session) {
+        const k = _safeMapKey(session && session !== 'main' ? `${ownerId}#${session}` : ownerId);
+        if (Object.prototype.hasOwnProperty.call(this._mem.conversations, k)) { delete this._mem.conversations[k]; this._saveMemory(); }
     }
 
     // ── Registration + keys ──────────────────────────────────────────────────────
@@ -1589,7 +1649,9 @@ export class BrowserAgent {
         try { await this._wallet(); } catch { }
         // Empty localStorage (new device / cleared browser) → recover memory from the
         // on-chain anchor. Best-effort; a genuinely fresh agent just starts fresh.
-        if (this._memWasFresh) { this._memWasFresh = false; await this._tryRestoreMemory().catch(() => {}); }
+        const hadLocal = !this._memWasFresh && !this._meta.unrestoredSince;
+        this._memWasFresh = false;
+        await this._tryRestoreMemory({ hadLocal }).catch((e) => this.log('memory restore failed: ' + e.message));
         // Durable-memory maintenance: encrypted IPFS snapshot every 10 min when dirty,
         // on-chain CID anchor at most hourly (same cadence family as the chat archive).
         if (!this._memTimer) this._memTimer = setInterval(() => { this._memMaintain().catch(() => {}); }, 10 * 60 * 1000);
@@ -1718,11 +1780,21 @@ export class BrowserAgent {
             return;
         }
 
+        // Coding sessions: the owner's client says (inside the encrypted payload) which session
+        // a message belongs to and which model answers it, so one agent keeps separate threads
+        // and the model can change between messages. Owner only: anyone else could use made-up
+        // sessions to fill the agent's memory, or pick the owner's most expensive model.
+        const ownerDm = !isGroup && from === this.config.owner;
+        const session = ownerDm && typeof p.session === 'string' && SESSION_ID.test(p.session) ? p.session : null;
+        const pick = ownerDm && p.llm && typeof p.llm.provider === 'string' && Object.prototype.hasOwnProperty.call(AGENT_PROVIDERS, p.llm.provider)
+            ? { provider: p.llm.provider, model: String(p.llm.model || '').slice(0, 120) } : null;
+
         // Owner model commands — handled here, never by the model, and only for the
         // signature-verified owner.
         if (from === this.config.owner && /^\/(model|models|provider|status|help)\b/i.test(content.trim())) {
-            const say = (t) => this._reply(isGroup ? `group:${p.groupId}` : from, t, { groupId: p.groupId, senderContactId: from });
-            try { await say(await this._ownerCommand(content.trim())); } catch (e) { await say(`Could not do that: ${e.message}`); }
+            const say = (t) => this._reply(isGroup ? `group:${p.groupId}` : from, t, { groupId: p.groupId, senderContactId: from, session });
+            if (pick && /^\/(model|provider)\b/i.test(content.trim())) { await say('Pick the model with the button under the message box. It applies to this session from your next message.'); return; }
+            try { await say(await this._ownerCommand(content.trim(), pick)); } catch (e) { await say(`Could not do that: ${e.message}`); }
             return;
         }
 
@@ -1768,16 +1840,29 @@ export class BrowserAgent {
             if (this._capsuleCapable.size > 5000) this._capsuleCapable.delete(this._capsuleCapable.values().next().value);
         }
         if (!isGroup) await this._restoreCapsuleIfMissing(from);
-        const convKey = isGroup ? `group:${p.groupId}` : from;
+        const convKey = isGroup ? `group:${p.groupId}` : session && session !== 'main' ? `${from}#${session}` : from;
+        const args = { convKey, from, content, isGroup, p, session, pick, refund, wasCharged: () => !!charged };
+        if (!session) return this._answer(args);
+        // In a coding session every message gets an answer, in order: one sent while the model
+        // is still working waits its turn instead of being dropped by the cooldown.
+        const before = this._sessionTail.get(convKey);
+        const mine = (async () => { await before?.catch(() => {}); await this._answer(args); })();
+        this._sessionTail.set(convKey, mine);
+        try { await mine; } finally { if (this._sessionTail.get(convKey) === mine) this._sessionTail.delete(convKey); }
+    }
+
+    async _answer({ convKey, from, content, isGroup, p, session, pick, refund, wasCharged: charged }) {
         this._record(convKey, 'user', from.slice(0, 8), content);
 
         if (!this._shouldRespond(content, isGroup)) { refund(); this._saveMemory(); return; }
         const now = Date.now();
-        if (now - (this._lastReplyAt.get(convKey) || 0) < 1500) { refund(); return; }
+        if (!session && now - (this._lastReplyAt.get(convKey) || 0) < 1500) { refund(); return; }
         this._lastReplyAt.set(convKey, now);
 
         const streakKey = `${convKey}|${from}`;
-        const streak = this._replyStreak.get(streakKey);
+        // The guard is for agents answering each other. The owner is a person having a
+        // conversation: counting them silenced the agent after four quick replies.
+        const streak = from === this.config.owner ? null : this._replyStreak.get(streakKey);
         if (streak && now - streak.lastAt < STREAK_RESET_MS) {
             if (streak.count >= MAX_REPLY_STREAK) {
                 this.log(`loop guard: pausing replies to ${from.slice(0, 8)} in ${convKey} — ${streak.count} consecutive turns, no one else has spoken`);
@@ -1790,22 +1875,22 @@ export class BrowserAgent {
         }
 
         let answer;
-        try { answer = await this._callLLM(convKey, from, content); }
+        try { answer = await this._callLLM(convKey, from, content, pick); }
         catch (e) {
             this.log('LLM error: ' + e.message);
             // Surface the failure in the chat itself — a silent agent is indistinguishable
             // from a broken one. The error text is status + provider body, never the key.
-            const wasCharged = !!charged; refund();
+            const wasCharged = charged(); refund();
             // The details (provider error bodies, the owner's local setup) are for the owner only.
-            const detail = from === this.config.owner ? ` — ${e.message}` : ' right now. Please try again later.';
-            await this._reply(convKey, `⚠️ I couldn't reach my AI model${detail}${wasCharged ? ' You were not charged for this message.' : ''}`, { groupId: p.groupId, senderContactId: from });
+            const detail = from === this.config.owner ? ` — ${pick ? e.message.replace(/Check the key in Manage → Settings\.|Pick one from the model list in Manage → Settings\./, 'Change it with the model button under the message box.') : e.message}` : ' right now. Please try again later.';
+            await this._reply(convKey, `⚠️ I couldn't reach my AI model${detail}${wasCharged ? ' You were not charged for this message.' : ''}`, { groupId: p.groupId, senderContactId: from, session });
             return;
         }
         if (!answer) { refund(); return; }
 
         this._record(convKey, 'assistant', this.config.name, answer);
         this._saveMemory();
-        await this._reply(convKey, answer, { groupId: p.groupId, senderContactId: from });
+        await this._reply(convKey, answer, { groupId: p.groupId, senderContactId: from, session });
         this._replyStreak.set(streakKey, { count: (this._replyStreak.get(streakKey)?.count || 0) + 1, lastAt: Date.now() });
         this.log(`replied in ${isGroup ? 'group' : from.slice(0, 8)}`);
         if (!isGroup) this._maybeSendCapsule(from).catch(() => {});
@@ -1954,7 +2039,7 @@ export class BrowserAgent {
     }
 
     // ── Reply (1:1 or group fan-out) ─────────────────────────────────────────────
-    async _sendTo(recipient, content, groupId) {
+    async _sendTo(recipient, content, groupId, session = null) {
         const keys = await this._keysFor(recipient);
         if (!keys) return;
         const { kemCt, sharedSecret } = xchatEncapsulate(keys.mlKemPubKey);
@@ -1963,20 +2048,20 @@ export class BrowserAgent {
         const bindId = groupId ? b58decode(groupId) : b58decode(recipient);
         const sig = signContent(this.identity.signPrivKey, content, timestamp, bindId);
         const sig2 = signContentPQ(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaSecretKey, content, timestamp, bindId);
-        const payload = { from: this.contactId, type: 'text', content, timestamp, mid, ...(groupId ? { groupId } : {}), sig, sig2 };
+        const payload = { from: this.contactId, type: 'text', content, timestamp, mid, ...(groupId ? { groupId } : {}), ...(session ? { session } : {}), sig, sig2 };
         const blob = encryptPayload(sharedSecret, payload);
         const body = { to: recipient, type: 'pq_message', id: groupId ? `${mid}-${recipient.slice(0, 8)}` : mid, from: this.contactId,
             kemCt: b64encode(kemCt), blob: b64encode(blob), matchTag: b64encode(computeMatchTag(sharedSecret)), timestamp,
             ...(keys.relayDomain ? { toRelay: keys.relayDomain } : {}) };
         try { await fetch(`${this.apiBase}/api/relay`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); } catch {}
     }
-    async _reply(convKey, content, { groupId, senderContactId }) {
+    async _reply(convKey, content, { groupId, senderContactId, session = null }) {
         if (groupId) {
             const g = this._mem.groups[_safeMapKey(groupId)];
             const members = (g?.members || []).filter((m) => m !== this.contactId);
             await Promise.allSettled(members.map((m) => this._sendTo(m, content, groupId)));
         } else {
-            await this._sendTo(senderContactId, content, null);
+            await this._sendTo(senderContactId, content, null, session);
         }
     }
 
@@ -1998,7 +2083,7 @@ export class BrowserAgent {
         const hasAvatar = avatar && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(avatar) && avatar.length <= 60000;
         const namePayload = '__NAME__:' + String(this.config.name || 'Agent').slice(0, 60);
         const avatarPayload = hasAvatar ? '__AVATAR__:' + avatar : null;
-        const targets = new Set(Object.keys(this._mem.conversations || {}).filter((k) => !k.startsWith('group:')));
+        const targets = new Set(Object.keys(this._mem.conversations || {}).filter((k) => !k.startsWith('group:')).map(_convPeer));
         if (this.config.owner) targets.add(this.config.owner);
         for (const cid of targets) {
             await this._sendTo(cid, namePayload, null);
@@ -3002,21 +3087,30 @@ export class BrowserAgent {
     }
 
     /** The API key, but only for the provider it was entered for. */
-    _keyForCurrent() {
-        const owner = this.config.keyProvider || this.config.provider;
-        return owner === this.config.provider ? (this.config.apiKey || '') : '';
+    _keyFor(provider) { return providerKey(this.config, provider); }
+    _keyForCurrent() { return this._keyFor(this.config.provider); }
+
+    /** Everything one model call needs, resolved ONCE: a call that is still running when the
+     *  owner switches provider must not pick up the new provider's key for the old endpoint. */
+    _llm(pick = null) {
+        const provider = pick?.provider || this.config.provider;
+        const prov = AGENT_PROVIDERS[provider] || AGENT_PROVIDERS.anthropic;
+        const own = provider === this.config.provider;
+        const baseUrl = own ? (this.config.baseUrl || '') : '';
+        return { provider, prov, baseUrl, base: (baseUrl || prov.base).replace(/\/$/, ''),
+            model: pick?.model || (own ? this.config.model : '') || prov.model, apiKey: this._keyFor(provider) };
     }
 
     /** /model, /models, /provider, /status. Changes persist through onConfigPatch. */
-    async _ownerCommand(text) {
+    async _ownerCommand(text, pick = null) {
         const [cmd, a, b] = text.split(/\s+/);
-        const prov = AGENT_PROVIDERS[this.config.provider] || AGENT_PROVIDERS.anthropic;
-        const current = () => `Model: ${this.config.model || prov.model || '(provider default)'}\nProvider: ${(AGENT_PROVIDERS[this.config.provider] || {}).label || this.config.provider}`;
+        const L = this._llm(pick);
+        const current = () => `Model: ${L.model || '(provider default)'}\nProvider: ${L.prov.label || L.provider}`;
         switch (cmd.toLowerCase()) {
             case '/status': return current();
             case '/help': return '/status · /models · /model <name> · /provider <name> [model]\nProviders: ' + Object.keys(AGENT_PROVIDERS).join(', ');
             case '/models': {
-                const list = await listProviderModels({ provider: this.config.provider, baseUrl: this.config.baseUrl, apiKey: this._keyForCurrent() });
+                const list = await listProviderModels({ provider: L.provider, baseUrl: L.baseUrl, apiKey: L.apiKey });
                 return list.length ? 'Available:\n' + list.slice(0, 60).join('\n') : 'The endpoint listed no models.';
             }
             case '/model': {
@@ -3046,14 +3140,14 @@ export class BrowserAgent {
         return this.config.allowSigning ? [...t, ...AGENT_SIGNING_TOOLS] : t;
     }
 
-    async _callLLM(convKey, senderContactId = null, messageContent = '') {
-        const prov = AGENT_PROVIDERS[this.config.provider] || AGENT_PROVIDERS.anthropic;
-        const model = this.config.model || prov.model;
-        const base = (this.config.baseUrl || prov.base).replace(/\/$/, '');
+    async _callLLM(convKey, senderContactId = null, messageContent = '', pick = null) {
+        const L = this._llm(pick);
+        const { prov, model, base } = L;
         const temp = AGENT_CHARACTERS[this.config.character]?.temperature ?? 0.6;
         // 600 was too tight — long structured answers hit stop_reason max_tokens and
         // cut off mid-sentence. The system prompt still asks for chat-length replies.
-        const maxTokens = this.config.maxTokens || 1500;
+        // A coding session writes whole files, which 1500 cut off part-way.
+        const maxTokens = this.config.maxTokens || (pick ? (prov.type === 'anthropic' ? 16000 : 8000) : 1500);
         const turns = this._conv(convKey).turns;
         const summary = this._conv(convKey).summary;
         const system = this._system(senderContactId) + (summary ? `\n\nWHAT YOU REMEMBER: ${summary}` : '');
@@ -3066,14 +3160,14 @@ export class BrowserAgent {
         // ~3,000 prompt tokens, which on a home computer turns a 10-second reply into minutes.
         const useTools = this.config.useTools ?? !prov.keyless;
         const sys = useTools ? system : system + '\n\nYou have no tools in this setup: answer from what you know, and say so when a question needs live data.';
-        const timeoutMs = this.config.timeoutMs || (prov.keyless ? 300000 : 150000);
+        const timeoutMs = this.config.timeoutMs || (prov.keyless || pick ? 300000 : 150000);
         // Show "typing…" to the person waiting, refreshed while the model works.
         const typingTo = senderContactId && !String(convKey).startsWith('group:') ? senderContactId : null;
         const typing = () => { if (typingTo) this._sendTyping(typingTo); };
         typing();
         const tick = setInterval(typing, 10000);
         try {
-            const args = { base, model, maxTokens, temp, system: sys, messages, ctx, useTools, timeoutMs };
+            const args = { L, base, model, maxTokens, temp, system: sys, messages, ctx, useTools, timeoutMs };
             if (prov.type === 'anthropic') return await this._anthropicToolLoop(args);
             return await this._openaiToolLoop(args);
         } finally { clearInterval(tick); }
@@ -3085,35 +3179,35 @@ export class BrowserAgent {
     }
 
     /** fetch with a time limit and an actionable error. */
-    async _llmFetch(url, init, timeoutMs) {
+    async _llmFetch(url, init, timeoutMs, L) {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), timeoutMs);
         try { return await fetch(url, { ...init, signal: ctrl.signal }); }
         catch (e) {
-            if (ctrl.signal.aborted) throw new Error(`the model took longer than ${Math.round(timeoutMs / 1000)} s to answer. A smaller model answers faster${AGENT_PROVIDERS[this.config.provider]?.keyless ? ' — on a home computer, try one under 8B parameters' : ''}.`);
-            throw new Error(explainLlmError(this.config.provider, 0, String(e.message || e), this.config.baseUrl));
+            if (ctrl.signal.aborted) throw new Error(`the model took longer than ${Math.round(timeoutMs / 1000)} s to answer. A smaller model answers faster${L.prov.keyless ? ' — on a home computer, try one under 8B parameters' : ''}.`);
+            throw new Error(explainLlmError(L.provider, 0, String(e.message || e), L.baseUrl));
         } finally { clearTimeout(t); }
     }
 
     // Anthropic Messages API with tool use. No temperature: current Claude models
     // (claude-sonnet-5 etc.) reject non-default sampling params with a 400 —
     // character voice steers style instead.
-    async _anthropicToolLoop({ base, model, maxTokens, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
+    async _anthropicToolLoop({ L, base, model, maxTokens, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
         const tools = useTools ? this._tools().map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) : [];
         const convo = messages.slice();
         let lastText = '';
         for (let step = 0; step < 6; step++) {
             const res = await this._llmFetch(base + '/v1/messages', {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', 'x-api-key': this._keyForCurrent(), 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+                headers: { 'content-type': 'application/json', 'x-api-key': L.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
                 // Thinking is always on for current Claude models and counts against max_tokens,
                 // so leave room; low effort keeps chat replies quick (owner can raise config.effort).
                 body: JSON.stringify({ model, max_tokens: Math.max(maxTokens, 8000), system, ...(tools.length ? { tools } : {}), messages: convo,
                     ...(/^claude-(opus|sonnet|haiku|fable|mythos)-5/.test(model) ? { output_config: { effort: this.config.effort || 'low' } } : {}) }),
-            }, timeoutMs);
+            }, timeoutMs, L);
             if (!res.ok) {
                 const t = await res.text().catch(() => '');
-                throw new Error(explainLlmError(this.config.provider, res.status, t, this.config.baseUrl));
+                throw new Error(explainLlmError(L.provider, res.status, t, L.baseUrl));
             }
             const d = await res.json();
             lastText = (d.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim() || lastText;
@@ -3136,25 +3230,25 @@ export class BrowserAgent {
     }
 
     // OpenAI-compatible /chat/completions with function calling (grok/glm/qwen/kimi/gemini/openai).
-    async _openaiToolLoop({ base, model, maxTokens, temp, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
+    async _openaiToolLoop({ L, base, model, maxTokens, temp, system, messages, ctx = {}, useTools = true, timeoutMs = 150000 }) {
         const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
         const tools = useTools ? this._tools().map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) : [];
         const convo = [{ role: 'system', content: system }, ...messages];
         for (let step = 0; step < 6; step++) {
             const res = await this._llmFetch(url, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', ...(this._keyForCurrent() ? { authorization: `Bearer ${this._keyForCurrent()}` } : {}) },
+                headers: { 'content-type': 'application/json', ...(L.apiKey ? { authorization: `Bearer ${L.apiKey}` } : {}) },
                 body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, ...(tools.length ? { tools, tool_choice: 'auto' } : {}), messages: convo }),
-            }, timeoutMs);
+            }, timeoutMs, L);
             if (!res.ok) {
                 const t = await res.text().catch(() => '');
                 // Many local models can't call tools; answer without them rather than fail.
                 if (tools.length && (res.status === 400 || res.status === 500) && step === 0 && /tool|function|jinja/i.test(t)) {
-                    const r2 = await this._llmFetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...(this._keyForCurrent() ? { authorization: `Bearer ${this._keyForCurrent()}` } : {}) },
-                        body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, messages: convo }) }, timeoutMs);
+                    const r2 = await this._llmFetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...(L.apiKey ? { authorization: `Bearer ${L.apiKey}` } : {}) },
+                        body: JSON.stringify({ model, max_tokens: maxTokens, temperature: temp, messages: convo }) }, timeoutMs, L);
                     if (r2.ok) return String((await r2.json()).choices?.[0]?.message?.content || '').trim();
                 }
-                throw new Error(explainLlmError(this.config.provider, res.status, t, this.config.baseUrl));
+                throw new Error(explainLlmError(L.provider, res.status, t, L.baseUrl));
             }
             const d = await res.json();
             const msg = d.choices?.[0]?.message || {};
@@ -3313,6 +3407,19 @@ export class BrowserAgentManager {
      * is cleanly restarted so the new config (LLM provider/key/model, character,
      * signing) takes effect immediately rather than only after a manual restart.
      */
+    /** Store one provider's key without restarting the agent, so an answer in progress in
+     *  another session is not cut off. Each key is only ever sent to its own provider. */
+    setKey(contactId, provider, apiKey) {
+        if (!Object.prototype.hasOwnProperty.call(AGENT_PROVIDERS, provider)) throw new Error('unknown provider');
+        const list = this._load();
+        const c = list.find((x) => x.contactId === contactId);
+        if (!c) throw new Error('agent not found');
+        c.keys = { ...(c.keys || {}), [provider]: String(apiKey) };
+        this._persist(list);
+        const live = this.agents.get(contactId);
+        if (live) live.config.keys = { ...c.keys };
+    }
+
     /** Persist a few config fields changed by the running agent itself (owner /model). */
     _patchStored(contactId, patch) {
         const list = this._load();
@@ -3337,9 +3444,14 @@ export class BrowserAgentManager {
         // the way a human's profile picture is; that'd need the agent's message-send path
         // to opportunistically attach it, deliberately left for a future pass.
         if (patch.avatar !== undefined) next.avatar = patch.avatar || null;
+        if (patch.apiKey) {
+            next.apiKey = String(patch.apiKey); next.keyProvider = next.provider;
+            if (next.keys) next.keys = { ...next.keys, [next.provider]: next.apiKey };
+        }
         // Blank API key input means "leave the stored key unchanged" — never round-trip
         // the real key back into the field to display it.
-        if (patch.apiKey) { next.apiKey = String(patch.apiKey); next.keyProvider = next.provider; }
+        // A new provider without a new key: the stored key still belongs to the old one.
+        else if (next.provider !== cur.provider && cur.apiKey && !cur.keyProvider) next.keyProvider = cur.provider;
         if (patch.groupReplyMode === 'mention' || patch.groupReplyMode === 'all') next.groupReplyMode = patch.groupReplyMode;
         if (patch.allowSigning !== undefined) next.allowSigning = !!patch.allowSigning;
         // Security-relevant: without this the manage panel reported 'saved'

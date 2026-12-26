@@ -20,18 +20,20 @@ import {
     IDENTITY_MSG, KEM_VARIANT,
     callKemKeygen, deriveCallMediaKeys, CALL_KEX_PUB_LEN, CALL_KEX_CT_LEN,
 } from './xchat-pq-crypto.js?v=20261203b';
+import { hkdf }   from '@noble/hashes/hkdf';
+import { sha256 as sha256Hash } from '@noble/hashes/sha256';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          lookupRelayByDomain, resolveX1Name, lookupHomeRelayInfo,
          registerIdentityV3, X1_MAINNET_RPC as X1_MAINNET_RPC_DIRECT,
          buildUserFaucetTx, anchorIdentityWithKeypair,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
-         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261222b';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261222b';
-import { BrowserAgentManager, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261225c';
+         lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261227a';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, archiveBeforeRemoval, forgetArchive, needsRestore, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261227b';
+import { BrowserAgentManager, providerKey, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261227b';
 import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261226c';
-import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261225a';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261227b';
+import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261227a';
 import {
     fetchAndDecrypt,
     encryptAndUploadV3, fetchAndDecryptV3, fetchAndDecryptV3WithKey,
@@ -1414,6 +1416,8 @@ async function xchatSendMessage(from, to, content, opts = {}) {
         // an older client (which would show them as raw text). Inside the encrypted payload,
         // and only to agents.
         caps: isAgentContact(to) ? 'mem1' : undefined,
+        // Code: which session this belongs to and which model answers it.
+        session: opts.session, llm: opts.llm,
     };
     if (state.pqIdentity) {
         // Use recipient's contactId as binding — uniquely identifies recipient, known to both parties
@@ -2651,11 +2655,21 @@ async function processIncomingMessage(msg) {
             return null;
         }
 
+        // Which coding session this answers. The always-on (Node) runtime doesn't tag its
+        // replies: they belong to whatever we last asked.
+        let session;
+        if (!isGroupMsg && _isCodeChat(contactAddress)) {
+            const tag = typeof payload.session === 'string' && /^[a-z0-9]{4,20}$/.test(payload.session) ? payload.session
+                : (state.messages.get(contactAddress) || []).findLast((m) => m.direction === 'sent')?.session;
+            if (tag && tag !== 'main') session = tag;
+        }
+
         return {
             id: msg.id,
             from: msg.from,
             to: state.wallet,
             content,
+            session,
             replyTo: payload.replyTo || null,
             linkPreview: payload.linkPreview || null,
             // See the group-buffer branch above: use the SIGNED inner timestamp for display,
@@ -3382,7 +3396,8 @@ function connectRelay() {
                         renderMessages();
                         if (document.hasFocus()) sendReadReceipts(decrypted.contactAddress);
                     }
-                    showNewMessageToast();
+                    // No toast for a coding session's answer that is on screen already.
+                    if (!(state.activeChat === decrypted.contactAddress && _isCodeChat(state.activeChat) && _sessionOf(decrypted) === _codeSid && !_agentsViewOpen())) showNewMessageToast();
                 }
             } else if (data.type === 'call_signal') {
                 if (data.from && data.signal?.text) {
@@ -3716,7 +3731,7 @@ function runMessageSearch(query) {
     if (!q) { resultsEl.innerHTML = ''; return; }
     const words = q.split(/\s+/).filter(Boolean);
 
-    const msgs = state.messages.get(state.activeChat) || [];
+    const msgs = _shownMessages(state.activeChat);
     const hits = [];
     for (const m of msgs) {
         const text = getSearchableText(m);
@@ -4062,6 +4077,7 @@ function renderMarkdown(text) {
 }
 
 const MSG_STORAGE_MAX        = 200; // messages per conversation kept in localStorage
+const CODE_STORAGE_CHARS     = 1_500_000; // all coding sessions together
 
 // All storage keys are scoped to state.wallet to prevent data leakage between accounts.
 function contactStorageKey(address) {
@@ -4295,8 +4311,15 @@ window.declineGroupId = function(groupId) {
 
 function persistMessages(address) {
     const msgs = state.messages.get(address) || [];
-    const storable = msgs.filter(m => !m.is_streaming_placeholder && !m.streaming)
-                         .slice(-MSG_STORAGE_MAX);
+    let storable = msgs.filter(m => !m.is_streaming_placeholder && !m.streaming);
+    if (_isCodeChat(address)) {
+        // The limit is per session, or a busy one would push the others out. The size budget
+        // keeps whole source files from filling the browser's storage, where a failed write
+        // would silently stop saving any history.
+        const n = {}; let chars = 0;
+        storable = storable.reverse().filter(m => (n[_sessionOf(m)] = (n[_sessionOf(m)] || 0) + 1) <= MSG_STORAGE_MAX
+            && (chars += (m.content || '').length) <= CODE_STORAGE_CHARS).reverse();
+    } else storable = storable.slice(-MSG_STORAGE_MAX);
     lsSet(msgStorageKey(address), storable);
 }
 
@@ -4484,6 +4507,7 @@ function addMessageToChat(address, message) {
     }
     const msgs = state.messages.get(address);
     msgs.push(message);
+    if (_isCodeChat(address)) _codeOnMessage(message);
     if (!message.is_streaming_placeholder && !message.streaming) {
         persistMessages(address);
         // Trigger mid-session archive if batch threshold reached
@@ -4797,7 +4821,7 @@ function renderMessages() {
         if (!container) return;
 
         if (!state.activeChat) {
-            container.innerHTML = '';
+            container.innerHTML = _codeOn ? _codeEmptyHtml() : '';
             return;
         }
 
@@ -4808,7 +4832,7 @@ function renderMessages() {
         const isAtBottom = distFromBottom < 80;
         const savedScrollTop = (isSelecting || !isAtBottom) ? container.scrollTop : null;
 
-        const messages = (state.messages.get(state.activeChat) || [])
+        const messages = _shownMessages(state.activeChat)
             .slice()
             .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
 
@@ -4836,6 +4860,9 @@ function renderMessages() {
             }
         }
 
+        const codeChat = _isCodeChat(state.activeChat);
+        if (codeChat) _renderCodeSessions();
+        if (messages.length === 0 && codeChat) { container.innerHTML = _codeEmptyHtml(); return; }
         if (messages.length === 0) {
             container.innerHTML = `
                 <div style="flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted);">
@@ -5040,6 +5067,7 @@ function renderMessages() {
             `;
         }
 
+        if (codeChat && _codeIsBusy(_codeSid)) html += '<div class="code-working" role="status">Working<span class="typing-dots"><span>.</span><span>.</span><span>.</span></span></div>';
         container.innerHTML = html;
 
         // Fetch link previews for messages that don't have one attached
@@ -5141,8 +5169,6 @@ window.showMsgCtxMenu = function(event, msgId, direction) {
 
     // Edit: only sent plain-text messages
     document.getElementById('ctxEdit').style.display = (direction === 'sent' && hasText) ? 'flex' : 'none';
-    // Delete for both: only sent messages
-    document.getElementById('ctxDeleteBoth').style.display = direction === 'sent' ? 'flex' : 'none';
     // Copy: only when there's text
     document.getElementById('ctxCopy').style.display = hasText ? 'flex' : 'none';
 
@@ -5489,26 +5515,23 @@ window.clearSelection = function() {
 
 window.deleteSelectedMessages = async function() {
     if (state.selectedMessages.size === 0) return;
-    for (const msgId of [...state.selectedMessages]) {
-        // Delete from local state
-        for (const [addr, msgs] of state.messages) {
-            const idx = msgs.findIndex(m => m.id === msgId);
-            if (idx !== -1) { msgs.splice(idx, 1); break; }
-        }
-        // Relay-only: no server storage. Notify peer of deletion via relay.
-        const msg = findMsgById(msgId);
-        if (msg?.direction === 'sent' && state.activeChat) {
-            fetch(`${API_BASE}/api/relay`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ to: state.activeChat, type: 'message_deleted', id: msgId }),
-            }).catch(() => {});
-        }
-    }
+    _deleteMessages(state.selectedMessages);
     state.selectedMessages.clear();
     renderMessages();
-    showToast('Messages deleted', 'success');
+    showToast('Messages deleted from this device', 'success');
 };
+
+/** Remove messages from this device, including the stored copy: without the save, a deleted
+ *  message was back after a reload. */
+function _deleteMessages(ids) {
+    const gone = (m) => ids.has(m.id);
+    for (const [addr, msgs] of state.messages) {
+        if (!msgs.some(gone)) continue;
+        archiveBeforeRemoval(addr, msgs, gone);
+        state.messages.set(addr, msgs.filter((m) => !gone(m)));
+        persistMessages(addr);
+    }
+}
 
 // ── Forward ───────────────────────────────────────────────────────────────────
 
@@ -5810,29 +5833,8 @@ window.starredRemove = function(msgId) {
 // ── Delete for me ─────────────────────────────────────────────────────────────
 
 window.ctxDoDeleteForMe = function() {
-    const msgId = state.ctxMsgId;
-    for (const [, msgs] of state.messages) {
-        const idx = msgs.findIndex(m => m.id === msgId);
-        if (idx !== -1) { msgs.splice(idx, 1); renderMessages(); break; }
-    }
-}
-
-// ── Delete for both ───────────────────────────────────────────────────────────
-
-window.ctxDoDeleteForBoth = async function() {
-    const msgId = state.ctxMsgId;
-    // Remove locally and notify peer
-    for (const [, msgs] of state.messages) {
-        const idx = msgs.findIndex(m => m.id === msgId);
-        if (idx !== -1) { msgs.splice(idx, 1); renderMessages(); break; }
-    }
-    if (state.activeChat) {
-        fetch(`${API_BASE}/api/relay`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ to: state.activeChat, type: 'message_deleted', id: msgId }),
-        }).catch(() => {});
-    }
+    _deleteMessages(new Set([state.ctxMsgId]));
+    renderMessages();
 }
 
 // ============================================================================
@@ -5842,6 +5844,7 @@ window.ctxDoDeleteForBoth = async function() {
 const typingTimers = new Map(); // address -> timeout ID
 
 function showTypingIndicator(fromAddress) {
+    if (_isCodeChat(fromAddress)) for (const sid of _codeBusy.keys()) _codeSetBusy(sid, 0);
     // Clear existing timer for this sender
     if (typingTimers.has(fromAddress)) {
         clearTimeout(typingTimers.get(fromAddress));
@@ -5893,21 +5896,14 @@ function hideTypingIndicator(fromAddress) {
 window.selectChat = function(address) {
     try {
         state.activeChat = address;
+        window.closeAgentsView();
+        _codeOnSelect(address);
 
         // Right-hand agent panel: only for agents you manage on this device.
         try { updateAgentPanelForChat(address); } catch (e) { console.warn('[AgentPanel]', e); }
 
         // On mobile: collapse contacts panel so the chat view is visible
-        if (window.innerWidth <= 768) {
-            const panel = document.getElementById('contactsPanel');
-            const sidebar = document.getElementById('sidebar');
-            const navContacts = document.getElementById('navContacts');
-            if (panel && !panel.classList.contains('collapsed')) {
-                panel.classList.add('collapsed');
-                if (sidebar) sidebar.classList.remove('contacts-open');
-                if (navContacts) navContacts.classList.remove('active');
-            }
-        }
+        if (window.innerWidth <= 768) window.openLeftPanel?.(null);
 
         // Clear unread and mark messages as read
         const contact = state.contacts.get(address);
@@ -5971,13 +5967,17 @@ window.selectChat = function(address) {
         renderMessages();
 
         if (!isGroup) {
-            // If no messages in localStorage, try to restore from IPFS archive
+            // New device or empty history: load the encrypted backup
             // (group archives are not implemented yet — see PLAN.md "Group Chats" Step 5)
-            const existingMsgs = state.messages.get(address);
-            if (!existingMsgs || existingMsgs.length === 0) {
+            if (needsRestore(address, !!state.messages.get(address)?.length)) {
+                const me = state.pqIdentity?.contactIdB58;
                 tryRestoreFromIPFS(address).then(restored => {
-                    if (restored.length > 0) {
-                        state.messages.set(address, restored);
+                    if (restored.length > 0 && state.pqIdentity?.contactIdB58 === me && state.contacts.has(address)) {
+                        // Keep what is already here: a new device often gets a new message before
+                        // the history has loaded.
+                        const old = new Set(restored.map(m => m.id).filter(Boolean));
+                        state.messages.set(address, [...restored, ...(state.messages.get(address) || []).filter(m => !old.has(m.id))]);
+                        persistMessages(address);
                         if (state.activeChat === address) renderMessages();
                         console.log(`[selectChat] Restored ${restored.length} messages from IPFS for ${address.slice(0, 8)}`);
                     }
@@ -6003,6 +6003,7 @@ window.selectChat = function(address) {
         // Payments are wallet-to-wallet — hide for group chats
         const payBtn = document.getElementById('payBtn');
         if (payBtn) payBtn.style.display = isGroup ? 'none' : 'flex';
+        _codeSyncBar();
     } catch (e) {
         console.error('[selectChat] Error:', e);
     }
@@ -6010,6 +6011,8 @@ window.selectChat = function(address) {
 
 window.selectDemo = async function() {
     state.activeChat = DEMO_ADDRESS;
+    window.closeAgentsView();
+    _codeLeave();
     // Hide pay button in demo mode
     const payBtnDemo = document.getElementById('payBtn');
     if (payBtnDemo) payBtnDemo.style.display = 'none';
@@ -6234,6 +6237,7 @@ window.closeDeleteConvModal = function() {
 
 function _removeContact(address) {
     if (!address) return;
+    if (!isGroupKey(address)) forgetArchive(address);
     // Remove from in-memory state
     state.messages.delete(address);
     state.contacts.delete(address);
@@ -6257,20 +6261,6 @@ window.deleteForMe = function() {
     window.closeDeleteConvModal();
     _removeContact(address);
     showToast('Contact and conversation removed', 'success');
-};
-
-window.deleteForBoth = function() {
-    const address = state.activeChat;
-    window.closeDeleteConvModal();
-    if (address) {
-        fetch(`${API_BASE}/api/relay`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ to: address, type: 'conversation_cleared', from: state.pqIdentity?.contactIdB58 || state.wallet }),
-        }).catch(() => {});
-    }
-    _removeContact(address);
-    showToast('Contact and conversation removed for both', 'success');
 };
 
 window.deleteConversation = async function() {
@@ -8138,7 +8128,11 @@ window.sendMessage = async function() {
     const hasFile = fileState.selectedFile !== null;
 
     if (!content && !hasFile) return;
-    if (!state.activeChat) return;
+    if (_codeOn && !(await _codePrepareSend())) return;
+    // The chat can be switched while this is sending: stay with the one it was written in.
+    const chat = state.activeChat;
+    if (!chat) return;
+    const codeSid = _isCodeChat(chat) ? _codeSid : null;
 
     // Edit mode — update the original message and send an __EDIT__ notification
     if (state.editingMsg && content && !hasFile) {
@@ -8160,7 +8154,7 @@ window.sendMessage = async function() {
         return;
     }
 
-    const contact = state.contacts.get(state.activeChat);
+    const contact = state.contacts.get(chat);
     if (!contact) {
         showToast('Contact not found', 'error');
         return;
@@ -8221,12 +8215,16 @@ window.sendMessage = async function() {
         const sendOpts = {
             replyTo: state.replyTo ? { id: state.replyTo.id, content: state.replyTo.content } : undefined,
             linkPreview: state.linkPreview || undefined,
+            ...(codeSid ? { session: codeSid, llm: { ..._codePick } } : {}),
         };
-        const messageId = isGroupKey(state.activeChat)
-            ? await xchatSendGroupMessage(state.activeChat, wireContent, sendOpts)
-            : await xchatSendMessage(state.wallet, state.activeChat, wireContent, sendOpts);
+        const asks = codeSid && !wireContent.startsWith('__');
+        if (asks) _codeSetBusy(codeSid, 1);
+        const messageId = isGroupKey(chat)
+            ? await xchatSendGroupMessage(chat, wireContent, sendOpts)
+            : await xchatSendMessage(state.wallet, chat, wireContent, sendOpts);
 
         if (!messageId) {
+            if (asks) _codeSetBusy(codeSid, -1);
             showToast('Failed to send', 'error');
             return;
         }
@@ -8234,8 +8232,9 @@ window.sendMessage = async function() {
         const message = {
             id: messageId,
             from: state.wallet,
-            to: state.activeChat,
+            to: chat,
             content: localContent,
+            session: codeSid && codeSid !== 'main' ? codeSid : undefined,
             timestamp: Date.now(),
             direction: 'sent',
             file: fileData,
@@ -8246,7 +8245,7 @@ window.sendMessage = async function() {
 
         const isSpecial = wireContent.startsWith('__REACTION__:') || wireContent.startsWith('__EDIT__:');
         if (!isSpecial) {
-            addMessageToChat(state.activeChat, message);
+            addMessageToChat(chat, message);
             contact.lastMessage = { ...message, content: content || (fileData ? `📎 ${fileData.name || fileData.originalName || 'file'}` : '') };
         }
 
@@ -8659,7 +8658,7 @@ window.passkeyDirectSignUpOrIn = async function() {
 const SIGNED_OUT_ALLOWED = new RegExp([
     String.raw`^\s*(window\.)?(openFaqPanel|renderFaq|openSelfHostPanel|copySelfHostCmd|toggleContactsPanel`,
     String.raw`|selectDemo|openSignIn|toggleMoreConnectOptions|toggleWalletPassphrase|toggleWalletPassphraseVisible`,
-    String.raw`|installApp|copyCodeBlock|saveCodeBlock|openCodeWorkspace|codeProviderChange|_modelMenuPick|_modelSelChanged)\b`,
+    String.raw`|installApp|copyCodeBlock|saveCodeBlock|openCodeWorkspace|codeNewSession|codeToggleSessions|codeTogglePicker|codeClosePicker|_modelMenuPick|openAgentsView|marketSetKind|marketLoad)\b`,
     String.raw`|^\s*if\s*\(event\.target===this\)`,      // backdrop click closes a panel
     String.raw`|^\s*(window\.)?close[A-Z]\w*\(`,         // any close*()
     String.raw`|^\s*hide\w*\(`,
@@ -8668,7 +8667,9 @@ const SIGN_IN_REASONS = [
     [/openNewChatModal|startNewChat/,                 'add a contact'],
     [/NewGroup|GroupInvites|GroupMember|Group\w*Modal/, 'create or join an Ark'],
     [/openVaultPanel/,                                'use your vault'],
-    [/codeStart/,                                     'start a coding agent'],
+    [/agentsMine/,                                    'see your agents'],
+    [/marketListYours/,                               'list an agent'],
+    [/marketUse/,                                     'use this agent'],
     [/openWebLauncherPanel|wlPublish/,                'publish a website'],
     [/openStarredPanel/,                              'see your starred messages'],
     [/Agent|agentWizard/,                             'create an AI agent'],
@@ -8944,8 +8945,8 @@ window.setOnChainArchiveAnchor = function (enabled) {
             `<div>On-chain archive backup enabled.</div>`
             + `<div style="margin-top:6px;font-size:0.85em;opacity:0.9">It needs a small XNT balance at`
             + ` <code style="user-select:all;word-break:break-all">${escapeHtml(addr || '')}</code>.`
-            + ` <b>Fund it from an unlinked source</b> — a transfer from your own wallet publishes`
-            + ` a permanent link between that wallet and everyone you archive with.</div>`,
+            + ` <b>Fund it from an unlinked source</b> — a transfer from your own wallet publicly and`
+            + ` permanently links that wallet to your chat backups.</div>`,
             'info', 20000);
     } else {
         showToast('On-chain archive backup off — messages still back up to IPFS', 'info', 5000);
@@ -9515,6 +9516,7 @@ window.disconnectWallet = async function() {
     state.contacts.clear();
     state.messages.clear();
     state.activeChat = null;
+    _codeReset();
     state.seenMessageIds.clear();
     // seenMessageIds are wallet-scoped in encrypted localStorage — no cleanup needed on logout
     state.historyLoaded = false;
@@ -9897,6 +9899,12 @@ window.xchat = Object.freeze({
         try { return ed25519.getPublicKey(deriveArchiveAuthSeed(state.pqIdentity.signPrivKey)); }
         catch { return null; }
     },
+    /** Opaque id a conversation's backup is filed under, on the relay and on chain. Only this
+     *  identity can derive it, so neither place shows who the conversation is with. */
+    getArchiveConvId(contactIdB58) {
+        return hkdf(sha256Hash, state.pqIdentity.signPrivKey, b58decode(contactIdB58), new TextEncoder().encode('xchat-archive-conv-id-v1'), 32);
+    },
+    chainRpcUrl: () => verifyRpcUrl(),
     // Derive conversation archive key for a contact without exposing signPrivKey.
     // Uses deriveConvKeyV2 (HKDF-SHA256 only — post-quantum safe).
     getConvKey(theirSignPubKeyB64OrBytes) {
@@ -9989,17 +9997,16 @@ window.xchat = Object.freeze({
     // expired blockhash, etc.). Both used to collapse into a single null return, which made
     // every anchor failure show the SAME "needs funding" toast even when funding wasn't the
     // actual problem — misleading for a user who already funded the address correctly.
-    async anchorArchiveCid({ pdaSeed, contactId, cid, seq }) {
+    // `contactId` is the opaque getArchiveConvId(), never the partner's own ID.
+    async anchorArchiveCid({ contactId, cid, seq }) {
         if (!state.pqIdentity?.signPrivKey) return { sig: null, unfunded: false, error: 'not connected' };
         // OFF BY DEFAULT, and the default is the security decision.
         //
-        // An archive anchor publishes the PARTNER's contactId in plain instruction data.
-        // With a disposable, unlinkable payer that reveals only "some unknown key archives
-        // with contactId Y". But this payer is no longer faucet-funded (the faucet is
-        // reserved for identity creation), so leaving it on by default meant prompting
-        // every user for money — and the obvious way to comply is a transfer from their own
-        // wallet, which writes yourWallet -> feePayer -> every partner you ever archive
-        // with, permanently, on a public ledger. A warning telling people not to take the
+        // This payer is not faucet-funded (the faucet is reserved for identity creation), so
+        // leaving it on by default meant prompting every user for money — and the obvious way
+        // to comply is a transfer from their own wallet, which publicly ties that wallet to
+        // the archive. (Anchors written before 2026-12-27 also name the partner's contactId;
+        // since then they carry an opaque id.) A warning telling people not to take the
         // easiest available path is a weak defence; not creating the incentive is a strong
         // one.
         //
@@ -10162,7 +10169,7 @@ function _getAgentManager() {
             // The creating user is the agent's owner: absolute wallet authority,
             // verified per-message by Ed25519 signature (never by chat text).
             getOwnerContactId: () => state.pqIdentity?.contactIdB58 || '',
-            onChange: () => { if (!document.getElementById('agentsModal')?.classList.contains('hidden')) renderAgentsList(); },
+            onChange: () => { if (_agentsViewOpen()) renderAgentsList(); },
             log: (m) => console.log('[Agent]', m),
         });
     }
@@ -10820,6 +10827,12 @@ function updateAgentPanelForChat(address) {
     }
     if (changed) { _apExpanded = new Set(); _apOpenFile = null; }
     if (mode !== 'mine' || address === _codeAgentId()) window.agentPanelTab('files');
+    // A clean coding session has nothing to show there yet.
+    if (_isCodeChat(address) && !_projectFiles(address).size) {
+        panel.classList.remove('open');
+        handle?.classList.remove('hidden');
+        return;
+    }
     let wantOpen = true;
     try { wantOpen = lsGet('xchat-agent-panel-open', true) !== false; } catch (_) {}
     // Never auto-open on a phone — it would cover the conversation the user just tapped.
@@ -11070,7 +11083,7 @@ function _apFiles() {
 }
 function _projectFiles(address, senderPrefixes = null) {
     const files = new Map();
-    for (const m of state.messages.get(address) || []) {
+    for (const m of _shownMessages(address)) {
         if (m.direction !== 'received' || typeof m.content !== 'string' || !m.content.includes('```')) continue;
         const prefix = senderPrefixes ? senderPrefixes.get(m.senderContactId) : '';
         if (senderPrefixes && !prefix) continue;
@@ -11340,43 +11353,6 @@ window.initBrowserAgents = function () {
     try { _getAgentManager().startAll(); } catch (e) { console.warn('[Agent] startAll failed', e); }
 };
 
-function _populateAgentSelects() {
-    const charSel = document.getElementById('agentCharacterInput');
-    const provSel = document.getElementById('agentProviderInput');
-    if (charSel && !charSel.dataset.filled) {
-        charSel.innerHTML = Object.entries(AGENT_CHARACTERS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
-        charSel.value = 'sage';
-        charSel.dataset.filled = '1';
-    }
-    if (provSel && !provSel.dataset.filled) {
-        provSel.innerHTML = Object.entries(AGENT_PROVIDERS).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
-        provSel.value = 'anthropic';
-        provSel.dataset.filled = '1';
-    }
-}
-
-window.onAgentProviderChange = function () {
-    const p = document.getElementById('agentProviderInput')?.value;
-    const hint = document.getElementById('agentProviderHint');
-    if (!hint) return;
-    const browserFriendly = { anthropic: 'Works in-browser.', openai: 'Works in-browser.', gemini: 'Works in-browser.' };
-    hint.textContent = (browserFriendly[p] || 'May be blocked by browser CORS — if it errors, use the local Node agent or a custom endpoint.')
-        + ' Your key is stored encrypted on this device only, and is sent only to the provider you choose.';
-};
-
-// Local-model harness detection — same candidate ports agent/setup-wizard.mjs probes
-// for the Node agent, done here too so browser-agent creation gets the same "point it
-// at your own machine, zero third-party plaintext exposure" convenience. Browsers treat
-// http://localhost as a secure-context exception to mixed content, so this fetch works
-// from the https:// page; it just silently finds nothing on the (common) machines that
-// aren't running a local model — that's expected, not an error.
-const LOCAL_LLM_CANDIDATES = [
-    { name: 'Ollama', url: 'http://localhost:11434/v1/models', baseUrl: 'http://localhost:11434/v1' },
-    { name: 'LM Studio', url: 'http://localhost:1234/v1/models', baseUrl: 'http://localhost:1234/v1' },
-    { name: 'llama.cpp server', url: 'http://localhost:8080/v1/models', baseUrl: 'http://localhost:8080/v1' },
-];
-let _localLlmDetected = null;
-
 // ── Local model setup: is it installed, running, and allowing this site? ─────────
 // A model on the person's own computer is the free, private choice, but three different
 // things stop the browser reaching it and they need different fixes:
@@ -11547,77 +11523,14 @@ function stopLocalSetup(prefix) {
     if (s?.timer) clearInterval(s.timer);
     delete _localSetup[prefix];
 }
-async function _detectLocalLlm() {
-    const found = [];
-    await Promise.all(LOCAL_LLM_CANDIDATES.map(async (c) => {
-        try {
-            const ctrl = new AbortController();
-            const to = setTimeout(() => ctrl.abort(), 700);
-            const res = await fetch(c.url, { signal: ctrl.signal });
-            clearTimeout(to);
-            if (!res.ok) return;
-            let model = '';
-            try { const d = await res.json(); model = d?.data?.[0]?.id || d?.models?.[0]?.name || ''; } catch {}
-            found.push({ ...c, model });
-        } catch { /* nothing listening there — the common case */ }
-    }));
-    return found;
-}
-function _runLocalLlmDetection() {
-    const el = document.getElementById('agentLocalLlmHint');
-    if (!el) return;
-    el.style.display = 'none';
-    _localLlmDetected = null;
-    _detectLocalLlm().then((found) => {
-        if (!found[0]) return;
-        _localLlmDetected = found[0];
-        el.style.display = 'block';
-        el.innerHTML = `Detected local model: <b>${escapeHtml(_localLlmDetected.name)}</b>`
-            + `${_localLlmDetected.model ? ` (${escapeHtml(_localLlmDetected.model)})` : ''} on this machine — `
-            + `<a href="#" onclick="window.useDetectedLocalLlm();return false;" style="color:#00ff88;text-decoration:underline;">use it (no API key needed)</a>`;
-    });
-}
-window.useDetectedLocalLlm = function () {
-    if (!_localLlmDetected) return;
-    const provSel = document.getElementById('agentProviderInput');
-    const baseInput = document.getElementById('agentBaseUrlInput');
-    const keyInput = document.getElementById('agentApiKeyInput');
-    if (provSel) provSel.value = 'openai'; // OpenAI-compatible shape; baseUrl below overrides the actual host
-    if (baseInput) baseInput.value = _localLlmDetected.baseUrl;
-    if (keyInput && !keyInput.value) keyInput.value = 'local';
-    window.onAgentProviderChange();
-    showToast(`Using ${_localLlmDetected.name} — runs entirely on your machine`, 'success');
-};
-
-window.openAgentsModal = function () {
-    if (!state.pqIdentity) { showToast('Connect first to manage agents', 'warning'); return; }
-    _populateAgentSelects();
-    window.onAgentProviderChange();
-    renderAgentsList();
-    const m = document.getElementById('agentsModal');
-    if (m) m.classList.remove('hidden');
-    window.marketLoad?.();
-    // The guided wizard markup lives in index.html. xchat.html (the legacy variant)
-    // doesn't have it, and agentCreatePanel is hidden by default to make room for the
-    // wizard — so without this fallback that page would show NEITHER, silently losing
-    // agent creation and the public-DM toggle entirely.
-    const hasWizard = !!document.getElementById('agentWizard');
-    document.getElementById('agentWizardStart')?.classList.toggle('hidden', !hasWizard);
-    document.getElementById('agentCreatePanel')?.classList.toggle('hidden', hasWizard);
-    _runLocalLlmDetection();
-};
-window.closeAgentsModal = function () {
-    document.getElementById('agentsModal')?.classList.add('hidden');
-};
-
 function renderAgentsList() {
     const el = document.getElementById('agentsList');
     if (!el) return;
     const mgr = _getAgentManager();
     const list = mgr.list();
     const countEl = document.getElementById('agentsCount');
-    if (countEl) countEl.textContent = list.length ? `${list.length} agent${list.length === 1 ? '' : 's'}` : '';
-    if (!list.length) { el.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No agents yet. Create one below.</div>'; return; }
+    if (countEl) countEl.textContent = list.length || '';
+    if (!list.length) { el.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);padding:8px 0;">No agents yet. <button type="button" class="confirm-btn" onclick="window.agentWizardOpen()">Create an agent</button></div>'; return; }
     el.innerHTML = list.map((a) => {
         const running = mgr.isRunning(a.contactId);
         const short = a.contactId.slice(0, 8) + '…' + a.contactId.slice(-6);
@@ -11677,6 +11590,8 @@ window.agentDelete = async function (contactId) {
             return;
         }
     } else if (!confirm('Delete this agent? Its identity and memory on this device are removed.')) return;
+    // Its chat stays readable as an ordinary contact; Code starts a new agent next time.
+    if (contactId === _codeAgentId()) { try { localStorage.removeItem(_codeAgentKey()); } catch (_) {} }
     mgr.remove(contactId);
     renderAgentsList();
     if (listed) showToast('Listing withdrawn and agent deleted', 'success');
@@ -11693,41 +11608,6 @@ window.agentToggleAutoStart = async function (contactId, enable) {
     }
     renderAgentManage();
     renderAgentsList();
-};
-
-window.submitCreateAgent = async function () {
-    const name = document.getElementById('agentNameInput')?.value.trim();
-    const character = document.getElementById('agentCharacterInput')?.value || 'sage';
-    const provider = document.getElementById('agentProviderInput')?.value || 'anthropic';
-    const apiKey = document.getElementById('agentApiKeyInput')?.value.trim();
-    const baseUrl = document.getElementById('agentBaseUrlInput')?.value.trim();
-    const allowSigning = !!document.getElementById('agentAllowSigningInput')?.checked;
-    // Default CLOSED: only the owner may DM the agent unless explicitly opened up.
-    const allowPublicDms = !!document.getElementById('agentAllowPublicDmsInput')?.checked;
-    const maxXntPerTx = parseFloat(document.getElementById('agentMaxXntInput')?.value) || 1;
-    if (!name) { showToast('Give your agent a name', 'warning'); return; }
-    if (!apiKey && !baseUrl) { showToast('Add an API key (or a custom endpoint URL)', 'warning'); return; }
-    const btn = document.getElementById('agentCreateBtn');
-    if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
-    try {
-        const { config, registered, bundle } = await _getAgentManager().create({ name, character, provider, apiKey, baseUrl, allowSigning, allowPublicDms, maxXntPerTx });
-        // Add the agent to the user's own contacts so it can be DM'd / added to a group.
-        try { await getOrCreateContact(config.contactId); } catch {}
-        showToast(registered ? `Agent "${name}" is live ✓` : `Agent "${name}" created (relay registration unconfirmed)`, registered ? 'success' : 'warning');
-        if (allowSigning) {
-            const addr = _getAgentManager().get(config.contactId)?.walletAddress;
-            if (addr) showToast(`Fund your agent's wallet to trade: ${addr.slice(0, 8)}… (ask it "what's your wallet?" for the full address)`, 'info');
-        }
-        // Reset form
-        ['agentNameInput', 'agentApiKeyInput', 'agentBaseUrlInput'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
-        renderAgentsList();
-        if (typeof updateContactsList === 'function') updateContactsList();
-        console.log('[Agent] created', bundle.contactId);
-    } catch (e) {
-        showToast('Create failed: ' + e.message, 'error');
-    } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'Create Agent'; }
-    }
 };
 
 // ── Agent management panel ────────────────────────────────────────────────────
@@ -11796,6 +11676,7 @@ function renderAgentManage() {
             <select id="agentMgProvider" style="display:none;" onchange="window.agentMgListModels('${escapeHtml(_agentManageId)}', true)">${provOpts}</select>
         </div>
         <label style="font-size:10px;color:rgba(255,255,255,0.4);">Model — open a provider to see all its models</label>
+        ${_agentManageId === _codeAgentId() ? '<div style="font-size:11px;color:rgba(255,255,255,0.6);line-height:1.5;margin-bottom:6px;">In Code, each session uses the model picked under the message box. The one here answers this agent\'s other chats.</div>' : ''}
         ${_modelMenuHtml('agentMg')}
         ${_modelPickerHtml('agentMg', cfg.model || '', inStyle + ';display:none')}
         <div id="agentMgLocalSetup" style="display:none;"></div>
@@ -12149,9 +12030,11 @@ function _buildNodeSetupScript(cfg) {
         // agent to public DMs on Node — the opposite of the browser default, and a direct
         // way for anyone holding the (public) contactId to burn the owner's LLM credits.
         allowPublicDms: !!cfg.allowPublicDms,
+        // A listed agent keeps its price: without this, people who paid were refused after the move.
+        ...(cfg.billing ? { billing: cfg.billing } : {}),
         llm: {
             provider: cfg.provider,
-            apiKey: cfg.apiKey || '',
+            apiKey: providerKey(cfg, cfg.provider), // never the key of a provider used earlier
             model: cfg.model || '',
             baseUrl: cfg.baseUrl || '',
             maxTokens: 700,
@@ -12211,11 +12094,7 @@ const WIZ_STEPS = 5;
 
 window.agentWizardOpen = function () {
     Object.assign(_wiz, { step: 0, character: '', provider: '', dms: false, wallet: false, fromTemplate: null, providerTouched: false });
-    document.getElementById('agentWizardStart')?.classList.add('hidden');
-    document.getElementById('agentWizard')?.classList.remove('hidden');
-    // Take over the whole modal. Leaving the title, blurb and agent list stacked above
-    // meant the personality step (6 cards) ran off the bottom of the screen.
-    _wizChrome(false);
+    _agentsPage('create');
     ['wizName', 'wizApiKey', 'wizBaseUrl', 'wizMaxXnt', 'wizModel'].forEach((id) => {
         const el = document.getElementById(id); if (el) el.value = '';
     });
@@ -12240,27 +12119,7 @@ window.agentWizardOpen = function () {
             window.agentWizardProviderChange();
         }).catch(() => {});
 };
-window.agentWizardCancel = function () {
-    stopLocalSetup('wiz');
-    document.getElementById('agentWizard')?.classList.add('hidden');
-    document.getElementById('agentWizardStart')?.classList.remove('hidden');
-    _wizChrome(true);
-};
-
-// Show/hide everything in the agents modal that isn't the wizard.
-function _wizChrome(show) {
-    const modal = document.querySelector('#agentsModal .modal');
-    if (!modal) return;
-    for (const el of modal.children) {
-        if (el.id === 'agentWizard') continue;
-        // agentCreatePanel is the LEGACY one-shot form. openAgentsModal hides it whenever
-        // the wizard exists; blanket-unhiding here resurrected it after Cancel/Create,
-        // leaving two competing creation paths on screen.
-        if (el.id === 'agentCreatePanel') { el.classList.add('hidden'); continue; }
-        el.classList.toggle('hidden', !show);
-    }
-    if (!show) document.getElementById('agentWizard')?.classList.remove('hidden');
-}
+window.agentWizardCancel = () => window.agentsMine();   // stops the local-model checks too
 
 function _wizShow(n) {
     _wiz.step = n;
@@ -12324,7 +12183,7 @@ window.agentWizardProviderChange = function (byUser = false) {
 const _MODEL_MENU = {
     wiz:     { prov: 'wizProvider',     change: () => window.agentWizardProviderChange(true) },
     agentMg: { prov: 'agentMgProvider', change: () => window.agentMgListModels(_agentManageId, true) },
-    code:    { prov: 'codeProvider',    change: () => window.codeProviderChange(true) },
+    code:    { prov: 'codeProvider',    change: () => window.codeProviderChange() },
 };
 const _liveModels = {};      // provider → models the endpoint itself listed
 const _menuWanted = {};      // prefix → model picked in the menu, applied once the list loads
@@ -12365,7 +12224,7 @@ window._modelMenuPick = function (prefix, provider, model) {
     }
     if (model === '__other') setTimeout(() => { const s2 = document.getElementById(prefix + 'ModelSel'); if (s2) { s2.value = '__other'; window._modelSelChanged(prefix); } }, 0);
     _renderModelMenu(prefix);
-    (prefix === 'wiz' ? window.agentWizardValidate : prefix === 'code' ? window.codeValidate : () => {})?.();
+    if (prefix === 'wiz') window.agentWizardValidate(); else if (prefix === 'code') _codePicked(provider, model);
 };
 
 // ── Model picker (wizard + Manage) ─────────────────────────────────────────────
@@ -12544,8 +12403,7 @@ window.agentWizardSubmit = async function () {
         await window._agentApplyTemplateAfterCreate?.(config.contactId);
         showToast(`${config.name} is online`, 'success');
         if (thirdParty && _wiz.wallet) showToast('Wallet & trading were left off because this agent came from someone else\'s template. Read its directives in Manage, then turn the wallet on there.', 'info', 10000);
-        window.agentWizardCancel();
-        renderAgentsList();
+        window.agentsMine();
     } catch (e) {
         showToast('Could not create agent: ' + e.message, 'error');
     } finally {
@@ -12570,9 +12428,8 @@ function _priceText(l) {
     return `${l.price.perMessageXnt} XNT / message${free ? ` · ${free} free a day` : ''}`;
 }
 
-// ── Code screen: pick an agent, pick a model, start ──────────────────────────────
-// Built-in coding agents ship with the app (no on-chain check). They write, review and explain
-// code in chat; running commands or editing files needs the always-on agent with OpenCode.
+// ── The coding agent ────────────────────────────────────────────────────────────
+// Ships with the app (no on-chain check). It writes, reviews and explains code in chat; running commands or editing files needs the always-on agent with OpenCode.
 // One general coding agent: debugging, reviews, X1/Solana, frontend and shell are all part of
 // the same job, and splitting them only made people choose before they could start.
 // The file-path convention below is what the Files panel reads to build the project tree.
@@ -12594,8 +12451,6 @@ const CODE_AGENT = { starter: true, kind: 'template', name: 'Coder', tags: ['cod
             'Never ask for or handle private keys or seed phrases; use placeholders like ~/.config/solana/id.json.',
             'Warn before any command that deletes data, changes permissions broadly or exposes a service.'] } };
 
-// The Code screen reuses ONE coding agent per account (created the first time), so the project
-// and its chat history carry on; picking another model just switches that agent's model.
 function _codeAgentKey() { return 'xchat-code-agent-' + (state.pqIdentity?.contactIdB58 || ''); }
 function _codeAgentId() {
     try {
@@ -12603,21 +12458,258 @@ function _codeAgentId() {
         return id && (_getAgentManager().list() || []).some((a) => a.contactId === id) ? id : null;
     } catch (_) { return null; }
 }
+// ── Code: chat with the coding agent, in separate sessions ───────────────────────
+// The Code icon opens a clean chat. The model is picked under the message box and can change
+// between messages. One coding agent (one identity) serves every session: an identity per
+// session would need an on-chain sign-up each time. What separates them is a session tag
+// inside the encrypted message, which the agent uses to keep a memory per session, and which
+// we store on each message. Messages from before sessions existed have no tag: 'main'.
+let _codeOn = false;          // the main area is showing Code
+let _codeSid = 'main';        // the session on screen
+let _codePick = null;         // { provider, model } for the session on screen
+let _codeSettingUp = false;   // creating the agent for the first message
+const _codeKeys = {};         // provider → key typed before the agent exists; memory only
+const _codeBusy = new Map();  // session → { n: answers still to come, at: last sign of life }
+const _codeUnread = new Set();
+
+/** The coding agent's chat. Cheap (one localStorage read): runs on every render. */
+function _isCodeChat(address) {
+    try { return !!address && !!state.pqIdentity && localStorage.getItem(_codeAgentKey()) === address; } catch { return false; }
+}
+const _sessionOf = (m) => m.session || 'main';
+/** A conversation's messages as shown: for the coding agent, only the open session's. */
+function _shownMessages(address) {
+    const all = state.messages.get(address) || [];
+    return _isCodeChat(address) ? all.filter((m) => _sessionOf(m) === _codeSid) : all;
+}
+function _codeSessions() {
+    const by = new Map();
+    for (const m of state.messages.get(_codeAgentId()) || []) {
+        const id = _sessionOf(m), s = by.get(id) || { id, title: '', at: 0 };
+        s.at = Math.max(s.at, m.timestamp || 0);
+        if (!s.title && m.direction === 'sent') s.title = String(getMessagePreview(m.content) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        by.set(id, s);
+    }
+    return [...by.values()].sort((a, b) => b.at - a.at);
+}
+const _codeNewId = () => Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => (b % 36).toString(36)).join('');
+
+// Which model each session uses. Not secret, but kept in the encrypted store like the rest.
+const _codePicksKey = () => `xchat-code-picks-${state.wallet}`;
+function _codePickFor(sid) {
+    const saved = state.pqIdentity ? lsGet(_codePicksKey(), {}) : {};
+    const cfg = _codeConfig();
+    const p = saved[sid] || saved.last || (cfg ? { provider: cfg.provider, model: cfg.model } : null);
+    return p && Object.hasOwn(AGENT_PROVIDERS, p.provider) ? { provider: p.provider, model: String(p.model || AGENT_PROVIDERS[p.provider].model || '') } : null;
+}
+function _codeSavePick() {
+    if (!state.pqIdentity || !_codePick?.model) return;
+    const live = new Set([..._codeSessions().map((s) => s.id), _codeSid]);
+    const saved = Object.fromEntries(Object.entries(lsGet(_codePicksKey(), {})).filter(([k]) => live.has(k)));
+    lsSet(_codePicksKey(), { ...saved, [_codeSid]: _codePick, last: _codePick });
+}
+function _codeConfig() {
+    const id = state.pqIdentity ? _codeAgentId() : null;
+    return id ? _getAgentManager().list().find((a) => a.contactId === id) || null : null;
+}
+function _codeHasKey(provider) {
+    return !!((AGENT_PROVIDERS[provider] || {}).keyless || _codeKeys[provider] || providerKey(_codeConfig(), provider));
+}
+
 window.openCodeWorkspace = function () {
-    document.getElementById('codeOverlay')?.classList.remove('hidden');
-    const sel = document.getElementById('codeProvider');
-    const existing = state.pqIdentity ? (_getAgentManager().list() || []).find((a) => a.contactId === _codeAgentId()) : null;
-    if (sel && !sel.options.length) {
-        sel.innerHTML = Object.entries(AGENT_PROVIDERS || {}).map(([k, p]) => `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`).join('');
-        sel.value = existing?.provider && AGENT_PROVIDERS[existing.provider] ? existing.provider : 'anthropic';
-        if (existing?.model) _menuWanted.code = existing.model;
-        window.codeProviderChange();
-    } else _renderModelMenu('code');
-    window.codeValidate();
+    const panel = document.getElementById('codePanel');
+    const mobile = window.innerWidth <= 768;
+    // Already here with the sessions hidden: the icon brings them back.
+    if (_codeOn && !_agentsViewOpen() && panel?.classList.contains('collapsed')) { window.openLeftPanel('codePanel'); return; }
+    window.closeAgentsView();
+    _codeOpen(null);
+    window.openLeftPanel?.(mobile ? null : 'codePanel');
 };
-window.closeCodeWorkspace = function () {
+/** Show a session, or a clean one when sid is null. */
+function _codeOpen(sid) {
+    const id = state.pqIdentity ? _codeAgentId() : null;
+    const switching = !_codeOn || sid !== _codeSid;
+    if (switching) { _codeClosePop(); _apOpenFile = null; _apExpanded = new Set(); }
+    _codeSid = sid || _codeNewId();
+    _codeUnread.delete(_codeSid);
+    _codePick = _codePickFor(_codeSid) || _codePick;
+    _codeOn = true;
+    if (id && state.contacts.has(id)) window.selectChat(id);
+    else _codeShowUnstarted();
+}
+/** No agent yet (or signed out): the same screen, without a conversation behind it. */
+function _codeShowUnstarted() {
+    state.activeChat = null;
+    updateAgentPanelForChat(null);
+    document.getElementById('noChat')?.classList.add('hidden');
+    document.getElementById('chatView')?.classList.remove('hidden');
+    updateContactsList();
+    renderMessages();
+    _codeSyncBar();
+    const inp = document.getElementById('messageInput');
+    if (inp) { inp.disabled = false; if (state.pqIdentity) inp.focus(); }
+}
+/** Called by selectChat: this is, or isn't, the coding agent's chat. */
+function _codeOnSelect(address) {
+    if (_isCodeChat(address)) {
+        if (!_codeOn) {   // opened from the contact list: carry on with the latest session
+            _codeSid = _codeSessions()[0]?.id || _codeNewId();
+            _codeUnread.delete(_codeSid);
+            _codePick = _codePickFor(_codeSid);
+        }
+        _codeOn = true;
+    } else _codeLeave();
+}
+function _codeLeave() {
+    if (!_codeOn) return;
+    _codeOn = false;
+    _codeClosePop();
+    const inp = document.getElementById('messageInput'); if (inp) inp.placeholder = 'Type a message...';
+    _codeSyncBar();
+    if (!state.activeChat) {
+        document.getElementById('noChat')?.classList.remove('hidden');
+        document.getElementById('chatView')?.classList.add('hidden');
+    }
+}
+/** Logout: nothing typed or picked may carry over to the next account. */
+function _codeReset() {
+    _codeLeave();
+    for (const k of Object.keys(_codeKeys)) delete _codeKeys[k];
+    const key = document.getElementById('codeApiKey'); if (key) key.value = '';
+    _codeBusy.clear(); _codeUnread.clear();
+    _codeSid = 'main'; _codePick = null;
+    window.closeAgentsView();
+    window.openLeftPanel?.(null);
+}
+window.codeNewSession = function () {
+    _codeOpen(null);
+    if (window.innerWidth <= 768) window.openLeftPanel(null);
+};
+window.codeOpenSession = function (sid) {
+    _codeOpen(sid);
+    if (window.innerWidth <= 768) window.openLeftPanel(null);
+};
+window.codeToggleSessions = function () {
+    window.openLeftPanel(document.getElementById('codePanel')?.classList.contains('collapsed') ? 'codePanel' : null);
+};
+window.codeAgentSettings = function () { const id = _codeAgentId(); if (id) window.agentManage(id); };
+window.codeDeleteSession = function (sid) {
+    const id = _codeAgentId(); if (!id) return;
+    if (!confirm('Delete this session?\n\nIts messages and files are removed from this device, and the agent forgets it. Encrypted backups already made are not deleted.')) return;
+    const gone = (m) => _sessionOf(m) === sid;
+    const msgs = state.messages.get(id) || [];
+    archiveBeforeRemoval(id, msgs, gone);
+    state.messages.set(id, msgs.filter((m) => !gone(m)));
+    persistMessages(id);
+    _getAgentManager().peek(id)?.forgetSession(state.pqIdentity.contactIdB58, sid);
+    _codeBusy.delete(sid); _codeUnread.delete(sid);
+    if (sid === _codeSid) _codeOpen(_codeSessions()[0]?.id || null);
+    else _renderCodeSessions();
+};
+
+function _renderCodeSessions() {
+    const box = document.getElementById('codeSessions'); if (!box) return;
+    const list = state.pqIdentity ? _codeSessions() : [];
+    document.getElementById('codeNewBtn')?.classList.toggle('active', _codeOn && !list.some((s) => s.id === _codeSid));
+    document.getElementById('codeAgentSettings')?.classList.toggle('hidden', !state.pqIdentity || !_codeAgentId());
+    box.innerHTML = list.map((s) => `<div class="code-session${_codeOn && s.id === _codeSid ? ' active' : ''}">
+            <button type="button" class="code-session-open" data-sid="${escapeHtml(s.id)}" onclick="window.codeOpenSession(this.dataset.sid)">
+                <span class="code-session-t">${_codeUnread.has(s.id) ? '<i class="code-dot"></i>' : ''}${escapeHtml(s.title || 'Untitled session')}</span>
+                <span class="code-session-d">${_codeIsBusy(s.id) ? 'Working…' : escapeHtml(formatTime(s.at))}</span>
+            </button>
+            <button type="button" class="code-session-x" data-sid="${escapeHtml(s.id)}" onclick="window.codeDeleteSession(this.dataset.sid)" aria-label="Delete session" data-tooltip="Delete session">✕</button>
+        </div>`).join('') || '<div class="side-empty">Your sessions will be listed here.</div>';
+}
+
+// ── Working indicator ──
+// The agent sends a typing signal every 10 s while its model works. Silence for 45 s means
+// it stopped (tab closed, connection lost), so the indicator goes away instead of lying.
+const CODE_BUSY_MS = 45000;
+function _codeIsBusy(sid) { return Date.now() - (_codeBusy.get(sid)?.at || 0) < CODE_BUSY_MS; }
+/** change: +1 a message went out, -1 an answer came (or sending failed), 0 still working. */
+function _codeSetBusy(sid, change) {
+    const n = (_codeIsBusy(sid) ? _codeBusy.get(sid).n : 0) + change;
+    if (n <= 0) { _codeBusy.delete(sid); return; }
+    _codeBusy.set(sid, { n, at: Date.now() });
+    setTimeout(() => { if (_codeBusy.has(sid) && !_codeIsBusy(sid)) { _codeBusy.delete(sid); _codeRefresh(); } }, CODE_BUSY_MS + 200);
+}
+function _codeRefresh() { if (_codeOn) renderMessages(); else _renderCodeSessions(); }
+/** Every message stored for the coding agent, sent or received, passes here. */
+function _codeOnMessage(message) {
+    const sid = _sessionOf(message);
+    if (message.direction === 'received') {
+        _codeSetBusy(sid, -1);
+        if (!_codeOn || sid !== _codeSid) _codeUnread.add(sid);
+        // First files of a session: bring the Files panel in, unless it was closed by hand.
+        else if (window.innerWidth > 768 && !_agentsViewOpen() && lsGet('xchat-agent-panel-open', true) !== false && _projectFiles(_codeAgentId()).size) window.toggleAgentPanel(true);
+    }
+    _renderCodeSessions();
+}
+function _codeEmptyHtml() {
+    return `<div class="code-empty">
+        <h2>${_codeSettingUp ? 'Setting up your coding agent…' : 'What should we build?'}</h2>
+        <p>${_codeSettingUp ? 'It gets its own encrypted identity. This happens once and can take up to a minute.'
+            : 'It writes, debugs and reviews code in any language. The files it writes appear beside this chat, ready to preview, download or publish.'}</p>
+        <p class="code-empty-note">It can’t run commands or edit files on your computer. The model’s provider sees what you send; a local model keeps everything here.</p>
+    </div>`;
+}
+
+// ── Model picker under the message box ──
+function _codeProviderName(provider) { return String(AGENT_PROVIDERS[provider]?.label || provider).replace(/ \(.*/, ''); }
+function _codeSyncBar() {
+    document.getElementById('codeBar')?.classList.toggle('hidden', !_codeOn);
+    const inp = document.getElementById('messageInput');
+    if (inp && _codeOn) inp.placeholder = 'Describe a task…';
+    const label = document.getElementById('codeModelLabel');
+    if (label) label.textContent = _codePick?.model ? `${_codePick.model} · ${_codeProviderName(_codePick.provider)}` : 'Choose a model';
+    document.getElementById('codeModelBtn')?.classList.toggle('needs', !_codePick?.model || !_codeHasKey(_codePick.provider));
+    _renderCodeSessions();
+    window.syncNavIcons?.();
+}
+window.codeTogglePicker = function () {
+    if (document.getElementById('codePop')?.classList.contains('hidden')) _codeOpenPop(); else window.codeClosePicker();
+};
+function _codeOpenPop() {
+    const pop = document.getElementById('codePop'), sel = document.getElementById('codeProvider');
+    if (!pop || !sel) return;
+    if (!sel.options.length) sel.innerHTML = Object.entries(AGENT_PROVIDERS || {}).map(([k, p]) => `<option value="${escapeHtml(k)}">${escapeHtml(p.label || k)}</option>`).join('');
+    pop.classList.remove('hidden');
+    document.getElementById('codeModelBtn')?.setAttribute('aria-expanded', 'true');
+    sel.value = _codePick?.provider || 'anthropic';
+    if (_codePick?.model) _menuWanted.code = _codePick.model;
+    window.codeProviderChange();
+}
+/** Take over a typed key. It belongs to the provider it was typed for, whatever is picked now. */
+function _codeTakeKey() {
+    const el = document.getElementById('codeApiKey');
+    const key = el?.value.trim(), provider = el?.dataset.provider;
+    if (!key || !provider) return;
+    el.value = '';
+    const id = state.pqIdentity ? _codeAgentId() : null;
+    if (id) _getAgentManager().setKey(id, provider, key); else _codeKeys[provider] = key;
+}
+function _codeClosePop() {
+    const pop = document.getElementById('codePop');
+    if (!pop || pop.classList.contains('hidden')) return;
+    _codeTakeKey();
     stopLocalSetup('code');
-    document.getElementById('codeOverlay')?.classList.add('hidden');
+    pop.classList.add('hidden');
+    document.getElementById('codeModelBtn')?.setAttribute('aria-expanded', 'false');
+}
+window.codeClosePicker = function () { _codeClosePop(); _codeSyncBar(); };
+/** A model was chosen in the menu. With nothing left to enter, the picker is done. */
+function _codePicked(provider, model) {
+    if (!model || model === '__other') return;
+    _codePick = { provider, model };
+    _codeSavePick();
+    if (_codeHasKey(provider)) window.codeClosePicker();
+    else { _codeSyncBar(); document.getElementById('codeApiKey')?.focus(); }
+}
+window.codeModelTyped = function () {
+    const model = document.getElementById('codeModel')?.value.trim();
+    if (!model) return;
+    _codePick = { provider: document.getElementById('codeProvider').value, model };
+    _codeSavePick(); _codeSyncBar();
 };
 // A key belongs to the provider it was typed for: switching provider clears it, or the next
 // model-list request would send one company's key to another.
@@ -12630,116 +12722,189 @@ window.codeProviderChange = function () {
     const provider = document.getElementById('codeProvider')?.value || '';
     const prov = AGENT_PROVIDERS[provider] || {};
     const key = document.getElementById('codeApiKey');
+    if (key?.dataset.provider && key.dataset.provider !== provider) _codeTakeKey();
     _keyFollowsProvider(key, provider);
-    if (key) { key.style.display = prov.keyless ? 'none' : ''; key.placeholder = `${(prov.label || 'Provider').replace(/ \(.*/, '')} API key`; }
+    if (key) {
+        key.style.display = prov.keyless ? 'none' : '';
+        key.placeholder = _codeHasKey(provider) ? `${_codeProviderName(provider)} key saved. Type to replace it.` : `${_codeProviderName(provider)} API key`;
+    }
     _renderModelMenu('code');
     window.codeLoadModels();
-    window.codeValidate();
 };
 window.codeLoadModels = async function () {
     const provider = document.getElementById('codeProvider')?.value || '';
-    const apiKey = document.getElementById('codeApiKey')?.value.trim() || '';
     const hint = document.getElementById('codeLocalHint');
+    const fill = async (apiKey) => {
+        await _fillModelPicker('code', { provider, baseUrl: '', apiKey, current: '' });
+        // Nothing picked for this provider yet ("Use Ollama"): take the one the list settled on.
+        const model = document.getElementById('codeModel')?.value.trim();
+        const open = !document.getElementById('codePop')?.classList.contains('hidden');
+        if (open && model && document.getElementById('codeProvider')?.value === provider && _codePick?.provider !== provider && _liveModels[provider]) {
+            _codePick = { provider, model }; _codeSavePick(); _codeSyncBar();
+        }
+    };
     if (!(AGENT_PROVIDERS[provider] || {}).keyless) {
         stopLocalSetup('code'); if (hint) hint.style.display = 'none';
-        await _fillModelPicker('code', { provider, baseUrl: '', apiKey, current: '' });
+        await fill(document.getElementById('codeApiKey')?.value.trim() || _codeKeys[provider] || providerKey(_codeConfig(), provider));
     } else {
         startLocalSetup('code', 'codeLocalHint', provider, '', () => {
-            if (document.getElementById('codeProvider')?.value === provider) _fillModelPicker('code', { provider, baseUrl: '', apiKey: '', current: '' });
+            if (document.getElementById('codeProvider')?.value === provider) fill('');
         });
-        await _fillModelPicker('code', { provider, baseUrl: '', apiKey: '', current: '' });
+        await fill('');
     }
-    window.codeValidate();
 };
-window.codeValidate = function () {
-    const btn = document.getElementById('codeStart'), note = document.getElementById('codeNote');
-    const provider = document.getElementById('codeProvider')?.value || '';
-    const prov = AGENT_PROVIDERS[provider] || {};
-    const model = document.getElementById('codeModel')?.value.trim() || '';
-    const key = document.getElementById('codeApiKey')?.value.trim() || '';
-    const existing = state.pqIdentity && _codeAgentId() ? (_getAgentManager().list() || []).find((a) => a.contactId === _codeAgentId()) : null;
-    const keyKnown = existing && (existing.keyProvider || existing.provider) === provider && existing.apiKey;
-    let why = '';
-    if (!model) why = 'Pick a model.';
-    else if (!prov.keyless && !key && !keyKnown) why = `Enter your ${(prov.label || provider).replace(/ \(.*/, '')} API key — it stays encrypted on this device.`;
-    if (btn) { btn.disabled = !!why; btn.textContent = existing ? 'Continue coding' : 'Start coding'; }
-    if (note) note.innerHTML = (why ? `<div style="color:#ffcc80;margin-bottom:6px;">${escapeHtml(why)}</div>` : '')
-        + 'One coding agent builds, debugs and reviews in any language. The files it writes appear as a project tree in the panel on the right of its chat, ready to view or download as a .zip. '
-        + 'From the browser it cannot run commands or edit files on your computer. For that, run it always-on with OpenCode: <b>Manage → Run Always-On</b>. '
-        + 'The model provider sees what you send it; a local model (Ollama, LM Studio) keeps everything on your computer.';
-};
+document.addEventListener('click', (e) => {
+    const pop = document.getElementById('codePop');
+    if (!pop || pop.classList.contains('hidden')) return;
+    // The menu re-renders while it is being clicked, so a detached target was inside it.
+    if (!document.contains(e.target) || e.target.closest('#codePop, #codeModelBtn, #sendBtn')) return;
+    window.codeClosePicker();
+});
+
+/** Before a message goes out from Code: a model, its key, and an agent that is running.
+ *  Returns false when the person has something to do first. */
+async function _codePrepareSend() {
+    if (_codeSettingUp) return false;
+    _codeClosePop();
+    if (!_codePick?.model || !_codeHasKey(_codePick.provider)) {
+        showToast(_codePick?.model ? `Enter your ${_codeProviderName(_codePick.provider)} API key first. It stays encrypted on this device.` : 'Choose a model first', 'info');
+        _codeOpenPop();
+        return false;
+    }
+    const mgr = _getAgentManager();
+    const sid = _codeSid, { provider, model } = _codePick;
+    let id = _codeAgentId();
+    try {
+        if (!id) {
+            _codeSettingUp = true; renderMessages();
+            const taken = new Set((mgr.list() || []).map((a) => a.name));
+            let name = CODE_AGENT.name; for (let n = 2; taken.has(name); n++) name = `${CODE_AGENT.name} ${n}`;
+            const { config } = await mgr.create({ name, character: CODE_AGENT.template.character, provider, model,
+                apiKey: _codeKeys[provider] || '', allowSigning: false, allowPublicDms: false });
+            id = config.contactId;
+            try { localStorage.setItem(_codeAgentKey(), id); } catch (_) {}
+            await _applyTemplate(id, CODE_AGENT);
+        } else {
+            const cfg = mgr.list().find((a) => a.contactId === id);
+            // Agents created before CODE_PROJECT_RULE: add it, leaving any edits to the persona alone.
+            const at = 'Use relative paths only. ';
+            if (cfg.persona?.includes(at) && !cfg.persona.includes(CODE_PROJECT_RULE)) await mgr.update(id, { persona: cfg.persona.replace(at, () => at + CODE_PROJECT_RULE) });
+            // Stopped earlier in this tab. Auto-start off means it runs elsewhere: leave it.
+            if (!cfg.disabled && !mgr.isRunning(id)) await mgr.startOne(id);
+            // Its sign-up didn't finish last time (faucet or network): try that again.
+            else if (!state.contacts.has(id)) { _codeSettingUp = true; renderMessages(); await mgr.peek(id).register(); }
+        }
+        for (const [p, k] of Object.entries(_codeKeys)) { mgr.setKey(id, p, k); delete _codeKeys[p]; }
+        const stillHere = () => _codeOn && _codeSid === sid && !_agentsViewOpen();
+        if (!stillHere()) { showToast('Your coding agent is ready. Open Code to use it.', 'success', 6000); return false; }
+        if (state.activeChat !== id) {
+            if (state.contacts.has(id)) window.selectChat(id); else await _openChatWith(id);
+        }
+        if (!state.contacts.has(id)) { window.closeNewChatModal?.(); throw new Error('its identity is not registered on X1 yet. Wait a minute and send again.'); }
+        _codeSavePick();
+        return stillHere() && state.activeChat === id;
+    } catch (e) {
+        showToast('Could not start the coding agent: ' + e.message, 'error', 9000);
+        return false;
+    } finally {
+        if (_codeSettingUp) { _codeSettingUp = false; renderMessages(); }
+    }
+}
 async function _openChatWith(contactId) {
     const inp = document.getElementById('newChatAddress');
     if (inp) { inp.value = contactId; await window.startNewChat(); }
 }
-window.codeStart = async function () {
-    const btn = document.getElementById('codeStart');
-    const provider = document.getElementById('codeProvider')?.value;
-    const model = document.getElementById('codeModel')?.value.trim() || '';
-    const apiKey = document.getElementById('codeApiKey')?.value.trim() || '';
-    const mgr = _getAgentManager();
-    if (btn) { btn.disabled = true; btn.textContent = 'Starting…'; }
-    try {
-        let id = _codeAgentId();
-        if (id) {
-            const cur = (mgr.list() || []).find((a) => a.contactId === id) || {};
-            const patch = {};
-            if (cur.provider !== provider) patch.provider = provider;
-            if (cur.model !== model) patch.model = model;
-            if (apiKey) patch.apiKey = apiKey;
-            // Agents created before CODE_PROJECT_RULE: add it, leaving any edits to the persona alone.
-            const at = 'Use relative paths only. ';
-            if (cur.persona?.includes(at) && !cur.persona.includes(CODE_PROJECT_RULE)) patch.persona = cur.persona.replace(at, () => at + CODE_PROJECT_RULE);
-            if (Object.keys(patch).length) await mgr.update(id, patch);
-        } else {
-            const taken = new Set((mgr.list() || []).map((a) => a.name));
-            let name = CODE_AGENT.name; for (let n = 2; taken.has(name); n++) name = `${CODE_AGENT.name} ${n}`;
-            const { config } = await mgr.create({ name, character: CODE_AGENT.template.character, provider, apiKey, model,
-                allowSigning: false, allowPublicDms: false });
-            await _applyTemplate(config.contactId, CODE_AGENT);
-            id = config.contactId;
-            try { localStorage.setItem(_codeAgentKey(), id); } catch (_) {}
-            showToast(`${name} is ready — describe what you want to build.`, 'success', 6000);
-        }
-        window.closeCodeWorkspace();
-        await _openChatWith(id);
-        window.agentPanelTab?.('files');
-        window.toggleAgentPanel?.(window.innerWidth > 768);
-    } catch (e) {
-        showToast('Could not start the agent: ' + e.message, 'error', 8000);
-    } finally {
-        if (btn) btn.disabled = false;
-        window.codeValidate();
-    }
+
+// ── Agents: the sidebar picks a page, the main area shows it ─────────────────────
+const _agentsViewOpen = () => { const v = document.getElementById('agentsView'); return !!v && !v.classList.contains('hidden'); };
+// The menu icon of whatever is in front is highlighted, one at a time: an open window first,
+// then the Agents pages, the contact list, Code, and an ordinary chat (contacts).
+const _NAV_WINDOWS = { navVault: 'vaultOverlay', navLauncher: 'webLauncherOverlay', navStarred: 'starredOverlay',
+    navFaq: 'faqOverlay', navX1ns: 'x1nsModal', navSelfHost: 'selfHostOverlay' };
+window.syncNavIcons = function () {
+    const open = (id) => { const el = document.getElementById(id); return !!el && !el.classList.contains('hidden'); };
+    const contacts = document.getElementById('contactsPanel');
+    const on = Object.keys(_NAV_WINDOWS).find((nav) => open(_NAV_WINDOWS[nav]))
+        || (_agentsViewOpen() ? 'navAgents' : contacts && !contacts.classList.contains('collapsed') ? 'navContacts'
+            : _codeOn ? 'navCode' : open('chatView') ? 'navContacts' : null);
+    document.querySelectorAll('.nav-icon').forEach((el) => {
+        el.classList.toggle('active', el.id === on);
+        if (el.id === on) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+    });
 };
+// Windows are opened and closed from many places (buttons, Esc, backdrop), so watch them
+// instead of relying on each one to report.
+document.addEventListener('DOMContentLoaded', () => {
+    const seen = new MutationObserver(() => window.syncNavIcons());
+    for (const id of [...Object.values(_NAV_WINDOWS), 'contactsPanel', 'chatView', 'agentsView']) {
+        const el = document.getElementById(id); if (el) seen.observe(el, { attributes: true, attributeFilter: ['class'] });
+    }
+    window.syncNavIcons();
+});
+window.openAgentsView = function () {
+    const panel = document.getElementById('agentsPanel');
+    if (_agentsViewOpen()) {   // already here: the icon shows or hides the sidebar
+        window.openLeftPanel(panel?.classList.contains('collapsed') ? 'agentsPanel' : null);
+        return;
+    }
+    if (state.pqIdentity && (_getAgentManager().list() || []).length) window.agentsMine();
+    else window.marketSetKind('');
+    window.openLeftPanel('agentsPanel');
+};
+/** Show one page of the Agents area and mark it in the sidebar. */
+function _agentsPage(page) {
+    const view = document.getElementById('agentsView'); if (!view) return;
+    const wasOpen = _agentsViewOpen();
+    if (page !== 'create') stopLocalSetup('wiz');
+    if (_codeOn) _codeClosePop();
+    view.classList.remove('hidden');
+    view.scrollTop = 0;
+    view.querySelectorAll('.agents-page').forEach((el) => el.classList.toggle('active', el.dataset.av === page));
+    document.querySelectorAll('#agentsPanel [data-av]').forEach((el) => el.classList.toggle('active',
+        el.dataset.av === page && (page !== 'market' || el.dataset.kind === _marketKind)));
+    // The right-hand panel belongs to the chat underneath.
+    document.getElementById('agentPanel')?.classList.remove('open');
+    document.getElementById('agentPanelHandle')?.classList.add('hidden');
+    if (window.innerWidth <= 768) { if (wasOpen) window.openLeftPanel(null); }
+    else window.openLeftPanel('agentsPanel');
+    window.syncNavIcons();
+}
+window.closeAgentsView = function () {
+    if (!_agentsViewOpen()) return;
+    stopLocalSetup('wiz');
+    document.getElementById('agentsView').classList.add('hidden');
+    if (state.activeChat) updateAgentPanelForChat(state.activeChat);
+    window.syncNavIcons();
+};
+window.agentsMine = function () { _agentsPage('mine'); renderAgentsList(); };
 
 let _marketKind = '';
+const _MARKET_PAGES = {
+    '':       ['Agent marketplace', 'Agents other people have listed: chat with one, or copy a free template.'],
+    template: ['Templates', 'Copied into an agent of your own and run on your own model. Free.'],
+    hosted:   ['Hosted agents', 'These run on their owner’s computer, and the owner can read what you send them. You chat with them, free or for a price the owner sets.'],
+};
 window.marketSetKind = function (k) {
-    _marketKind = k || '';
-    document.querySelectorAll('#marketTabs .market-tab').forEach((b) => b.classList.toggle('active', b.dataset.kind === _marketKind));
+    _marketKind = _MARKET_PAGES[k] ? k : '';
+    const [title, sub] = _MARKET_PAGES[_marketKind];
+    const t = document.getElementById('marketTitle'), s = document.getElementById('marketSub');
+    if (t) t.textContent = title;
+    if (s) s.textContent = sub;
+    _agentsPage('market');
     window.marketLoad();
 };
-// "List your agent": pick one of your agents and go straight to its listing settings.
+// "List an agent": pick one of your agents and go straight to its listing settings.
 window.marketListYours = function () {
     const box = document.getElementById('marketListPick'); if (!box) return;
-    const mine = state.pqIdentity ? (_getAgentManager().list() || []) : [];
-    if (!mine.length) { showToast('Create an agent first, then list it here.', 'info', 6000); window.agentWizardOpen(); return; }
-    if (mine.length === 1) return window.agentManageListing(mine[0].contactId);
-    window.marketFocus?.();
-    box.innerHTML = `<div class="market-pick"><span>Which agent?</span>${mine.map((a) =>
-        `<button type="button" data-id="${escapeHtml(a.contactId)}" onclick="window.agentManageListing(this.dataset.id)">${escapeHtml(a.name || 'Agent')}</button>`).join('')}
-        <button type="button" class="ghost" onclick="document.getElementById('marketListPick').innerHTML=''">Cancel</button></div>`;
+    const mine = _getAgentManager().list() || [];
+    _agentsPage('list');
+    box.innerHTML = mine.length ? mine.map((a) => `<div class="market-card list-row"><b>${escapeHtml(a.name || 'Agent')}</b>
+            <button type="button" class="confirm-btn" data-id="${escapeHtml(a.contactId)}" onclick="window.agentManageListing(this.dataset.id)">Set up listing</button></div>`).join('')
+        : `<div class="market-empty">You need an agent first. <button type="button" class="confirm-btn" onclick="window.agentWizardOpen()">Create an agent</button></div>`;
 };
 window.agentManageListing = function (contactId) {
-    const pick = document.getElementById('marketListPick'); if (pick) pick.innerHTML = '';
     window.agentManage(contactId);
     setTimeout(() => document.getElementById('agentMgListDesc')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 150);
-};
-window.marketFocus = function () {
-    const sec = document.getElementById('marketSection'); if (!sec) return;
-    sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    sec.classList.remove('flash'); void sec.offsetWidth; sec.classList.add('flash');
-    setTimeout(() => document.getElementById('marketQuery')?.focus({ preventScroll: true }), 400);
 };
 function _marketCard(l, i) {
     const badge = _priceText(l);
@@ -12757,27 +12922,28 @@ function _marketCard(l, i) {
             </div>
         </div>`;
 }
+// One fetch covers all three sidebar entries for a minute, so moving between them is instant
+// and doesn't use up the relay's request limit.
+let _marketFetched = null;   // { q, at, list }
 window.marketLoad = async function () {
     const box = document.getElementById('marketList'); if (!box) return;
     const q = (document.getElementById('marketQuery')?.value.trim() || '');
-    const ql = q.toLowerCase();
-    box.innerHTML = '<div style="font-size:12px;color:rgba(255,255,255,0.4);">Loading…</div>';
-    let published = [], err = '';
-    // `starter` is decided by us, never by the relay: a listing claiming it would skip the
-    // on-chain check in marketUse.
-    try { published = (await fetchMarketIndex(API_BASE, { q, kind: _marketKind })).map(({ starter, ...l }) => l); }
-    catch (e) { err = e.message; }
-    const starters = [];
-    _marketCache = [...published, ...starters];
-    const cnt = document.getElementById('marketCount'); if (cnt) cnt.textContent = _marketCache.length ? String(_marketCache.length) : '';
-    let html = '';
-    if (published.length) html += published.map((l, i) => _marketCard(l, i)).join('');
-    else html += `<div class="market-empty">${err ? escapeHtml('Marketplace unavailable: ' + err) : (q ? 'Nothing matches that search.' : 'Nothing is listed here yet.')} Use <b>List your agent</b> to be the first.</div>`;
-    if (starters.length) {
-        html += `<div class="market-group">${published.length ? 'Starter templates' : 'Starter templates — free, run on the model you choose'}</div>`;
-        html += starters.map((l, j) => _marketCard(l, published.length + j)).join('');
+    if (_marketFetched?.q !== q || Date.now() - _marketFetched.at > 60000) {
+        box.innerHTML = '<div class="market-empty">Loading…</div>';
+        try {
+            // `starter` is decided by us, never by the relay: a listing claiming it would skip
+            // the on-chain check in marketUse.
+            const list = (await fetchMarketIndex(API_BASE, { q, limit: 500 })).map(({ starter, ...l }) => l);
+            if ((document.getElementById('marketQuery')?.value.trim() || '') !== q) return;   // a newer search is loading
+            _marketFetched = { q, at: Date.now(), list };
+        } catch (e) {
+            box.innerHTML = `<div class="market-empty">The marketplace didn’t load (${escapeHtml(e.message)}). <button type="button" class="confirm-btn" onclick="window.marketLoad()">Try again</button></div>`;
+            return;
+        }
     }
-    box.innerHTML = html;
+    _marketCache = _marketFetched.list.filter((l) => !_marketKind || l.kind === _marketKind);
+    box.innerHTML = _marketCache.map((l, i) => _marketCard(l, i)).join('')
+        || `<div class="market-empty">${q ? 'Nothing matches that search.' : 'Nothing is listed here yet. Use <b>List an agent</b> to add yours.'}</div>`;
 };
 window.marketUse = async function (i) {
     const l = _marketCache[i]; if (!l) return;
@@ -12797,7 +12963,6 @@ window.marketUse = async function (i) {
             + `so the operator can read everything you send it (and its AI provider can too, unless it runs a local model).\n\n`
             + `Your copy of the chat, the files it sends you and its memory of you stay with you.\n\n`
             + `For full privacy, use an agent that runs on your own device (a template) instead.`)) return;
-        window.closeAgentsModal?.();
         const inp = document.getElementById('newChatAddress');
         if (inp) { inp.value = doc.contactId; await window.startNewChat(); }
         const free = doc.price?.freePerDay || 0, per = Number(doc.price?.perMessageXnt || 0);

@@ -30,6 +30,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { encryptBatch, decryptBatch, b64encode, b64decode } from '../webapp/public/xchat-pq-crypto.js';
+import { mergeMemory } from '../webapp/public/xchat-agent-capsule.js';
 
 const MEM_VERSION = 'xchat-agent-mem-v1';
 
@@ -102,20 +103,24 @@ export class AgentMemory {
     }
 
     /**
-     * Restore from an IPFS CID chain (portability onto a brand-new host that has
-     * no local cache). Follows prev_cid links, newest first, until exhausted.
-     * @param {string} latestCid
+     * Load the snapshot the on-chain anchor points at and join it with what we have now (see
+     * mergeMemory). Returns false if it can't be fetched or isn't ours; `lastBlob` then holds
+     * whatever was fetched.
+     * @param {{cid: string, seq: number}} anchor
      */
-    async restoreFromIPFS(latestCid) {
-        if (!this.ipfsFetch || !latestCid) return false;
+    async restoreFromIPFS(anchor, { append = true } = {}) {
+        this.lastBlob = null;
+        if (!this.ipfsFetch || !anchor?.cid) return false;
         try {
-            const blob = await this.ipfsFetch(latestCid);
-            const restored = decryptBatch(this.key, new Uint8Array(blob));
-            if (restored && restored.v === MEM_VERSION) {
-                this.state = restored;
-                this.state.latest_cid = latestCid;
-                return true;
-            }
+            this.lastBlob = new Uint8Array(await this.ipfsFetch(anchor.cid));
+            const restored = decryptBatch(this.key, this.lastBlob);
+            if (restored?.v !== MEM_VERSION) throw new Error('unknown snapshot format');
+            // Before 2026-12-27 a failed upload could anchor an older snapshot under a newer seq.
+            if (restored.seq !== anchor.seq) console.warn(`[Memory] the anchor says seq ${anchor.seq}, the snapshot is seq ${restored.seq} — some recent memory may be missing`);
+            this.state = { ...mergeMemory(restored, this.state, { append }), latest_cid: anchor.cid, latest_seq: anchor.seq, seq: Math.max(restored.seq, anchor.seq) };
+            delete this.state.unrestoredSince;
+            this._dirty = true;
+            return true;
         } catch (e) {
             console.warn('[Memory] IPFS restore failed:', e.message);
         }
@@ -322,7 +327,7 @@ export class AgentMemory {
         if (this.ipfsUpload) {
             try {
                 cid = await this.ipfsUpload(blob);
-                if (cid) this.state.latest_cid = cid;
+                if (cid) { this.state.latest_cid = cid; this.state.latest_seq = this.state.seq; }
             } catch (e) {
                 console.warn('[Memory] IPFS snapshot failed (kept locally):', e.message);
             }
@@ -334,6 +339,8 @@ export class AgentMemory {
 
     /** For optional on-chain anchoring: the current head CID of the memory chain. */
     latestCid() { return this.state.latest_cid; }
+    /** The seq INSIDE that snapshot. state.seq runs ahead of it when an upload fails. */
+    latestSeq() { return this.state.latest_seq || this.state.seq; }
 }
 
 // Convenience re-exports so callers don't reach into the crypto module directly.

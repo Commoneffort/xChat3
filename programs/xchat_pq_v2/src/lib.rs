@@ -14,8 +14,8 @@
  *   cid       = raw CIDv0 bytes [u8; 34] — IPFS content address of encrypted batch
  *   seq       = strictly-increasing counter — replay protection
  *
- *   The IPFS batch is AES-256-GCM encrypted with a conversation key derived
- *   independently by both parties: HKDF(X25519-ECDH(mySignKey, theirSignKey), 'xchat-conv-v1')
+ *   The IPFS batch is AES-256-GCM encrypted under a key only its owner can derive:
+ *   HKDF(mySignPrivKey, salt=theirSignPubKey, 'xchat-archive-v2')
  *   Neither key nor plaintext ever touches the chain or the relay.
  *
  * PDAs:

@@ -377,22 +377,18 @@ fan-out reuses `POST /api/relay` verbatim; the relay cannot distinguish it from 
 - `fetchFromIPFS` enforces 10 MB response cap
 - **IPFS uploads still primarily go to `vault.x1.xyz`** — reads fall back across a gateway list (client `IPFS_GATEWAYS`, including the connected relay's own pinned copy) and uploaded CIDs are re-pinned to the relay's local IPFS node via `POST /api/pin`. Replacing the upload target itself is still deferred — see PLAN.md.
 
-#### Message recovery — when it works and when it doesn't
-| Scenario | Recovery | Why |
-|---|---|---|
-| Clean logout → any device | ✅ Full | On-chain anchor written at logout; new device reads PDA |
-| Cookie clear after clean logout | ✅ Full | On-chain anchor already written |
-| Force-quit → same device | ✅ Full | localStorage intact; `anchorPendingCids` catches up at next login |
-| Force-quit → new device | ✅ Full | `anchorPendingCids` falls back to the relay-backed archive hint (`GET /api/archive-hint/:contactId`) when localStorage is empty |
-| Cookie clear without logout | ✅ Full | Same relay-hint fallback |
-
-**Implemented:** relay-backed CID hint — client POSTs `{contactId, cid, seq, sig}` to `POST /api/archive-hint` (Ed25519-signed) after every periodic IPFS upload (`postArchiveHint` in xchat-archive.js); `anchorPendingCids` queries `GET /api/archive-hint/:contactId` per known contact as a fallback source when localStorage is empty, before the on-chain anchor step. Trust model: relay sees only contactId + CID (a hash) + seq — never message content or who you're talking to.
-
-#### Fee model for archive anchoring
-- **Login:** `anchorPendingCids` fires `storeMessageCid` on-chain **only if** there are unanchored CIDs in localStorage. Returning user with nothing pending = **no fee**.
-- **Logout:** one `storeMessageCid` tx per conversation with new messages since last archive. No new messages = **no fee**. Fees are fractions of a cent each.
-- **Periodic archive (every 10 min):** IPFS upload only, no chain tx, **no fee, no wallet popup**.
-- **The relay pays nothing** — CID hint store is just a string in RAM/disk.
+#### Message recovery (rewritten 2026-12-27 — see "Audit" at that date)
+- The newest batch's CID is filed with the relay (`/api/archive-hint`) after every upload and, only if
+  the user turns on on-chain backup (off by default), in the chain's v2 archive record. Both use
+  the opaque `getArchiveConvId()`, never the partner's contactId.
+- A new device finds it when the chat is opened (`needsRestore` → `tryRestoreFromIPFS`). Existing
+  devices keep their own state. Without the old relay AND without on-chain backup, a new device
+  can't find the history.
+- Not recoverable: messages from the last ≤10 min before a crash, Arks, the contact list.
+- Two devices used in parallel fork the chain: only the batches of the one that is ahead are
+  found later. A single deleted message can come back from a batch made before the deletion.
+- Fees: only with on-chain backup on; one transaction per conversation with a new batch, at
+  sign-out or the next sign-in.
 
 ### File Transfer (E2E, IPFS)
 - **v3 (current) — PQ-safe:** ML-KEM-768 key exchange; `xchatEncapsulate(recipientMlKemPubKey)` → `{ kemCt, sharedSecret }`; `kemCt` (1088 B) embedded in message payload; recipient calls `xchatDecapsulate(kemCt, myMlKemSecretKey)`
@@ -752,24 +748,24 @@ Same applies to any other versioned script tag when its file changes — e.g. `x
 sat at a stale `?v=20260402c` for months (untouched since April) until it was finally edited
 2026-07-06; don't assume a file's query param is already current just because other files'
 are — bump whichever specific file you actually changed.
-Current versions (verified against the files, 2026-12-23, audit pass):
+Current versions (verified against the files, 2026-12-26):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261226c` | `index.html`, `xchat.html` |
-| `styles-additions.css` | `?v=20261225a` | `index.html` |
+| `xchat.js` | `?v=20261227b` | `index.html`, `xchat.html` |
+| `styles-additions.css` | `?v=20261227a` | `index.html` |
 | `xchat-calls.js` | `?v=20261223a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
 | `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
-| `xchat-pq-chain.js` | `?v=20261222b` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
-| `xchat-archive.js` | `?v=20261222b` | import inside `xchat.js` |
+| `xchat-pq-chain.js` | `?v=20261227a` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
+| `xchat-archive.js` | `?v=20261227b` | import inside `xchat.js` |
 | `ipfs-upload.js` | `?v=20261223a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261225c` | import inside `xchat.js` |
-| `xchat-agent-capsule.js` | `?v=20261225a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
+| `xchat-browser-agent.js` | `?v=20261227b` | import inside `xchat.js` |
+| `xchat-agent-capsule.js` | `?v=20261227a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
 | `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
 | `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
-| `xchat-faq.js` | `?v=20261226c` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261226d` | service worker precache |
+| `xchat-faq.js` | `?v=20261227b` | import inside `xchat.js` |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261227b` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -872,6 +868,7 @@ Threat model: assume the scalar of ANY X25519/Ed25519/P-256 public key can be re
 |---|---|---|
 | Message key exchange / encryption | ML-KEM-768 + AES-256-GCM | ✅ |
 | Message archive key | HKDF-SHA256 (v2) | ✅ |
+| Archive + agent-memory CID pointers on chain | Ed25519 (transaction and possession proof) | ❌ chain limit — but a pointer is only believed if its batch decrypts and states the same seq, so forging one can hide a backup, not read, alter or roll one back |
 | File transfer — send | ML-KEM-768 (v3) only | ✅ X25519 send path REMOVED; v1/v2 receive kept for old files |
 | Stealth payments | ML-KEM-768 (v2, `deriveStealthAddressV2`) | ✅ v1 X25519 sender removed; v1 claim kept for already-sent payments |
 | Message signatures | Ed25519 + ML-DSA-65 | ✅ + Ed25519-only refused when the sender has an on-chain PQ commitment |
@@ -1049,7 +1046,7 @@ maintained by hand in FAQ_SECTIONS — update it when shipping user-visible feat
   that runs in the user's own tab (own PQ identity, own WS + auth, decrypts in-tab, calls the
   LLM from the browser, memory in localStorage AES-GCM-encrypted). Conversation + memory +
   character; not always-on. UI: wallet dropdown → **🤖 AI Agents** modal (create/list/start/
-  stop/delete), `#agentsModal` in index.html; glue at the end of xchat.js (`BrowserAgentManager`,
+  stop/delete), `#agentsView` in index.html; glue at the end of xchat.js (`BrowserAgentManager`,
   `window.openAgentsModal`/`submitCreateAgent`/`agentToggle`/`agentDelete`/`initBrowserAgents`).
   Configs incl. API key stored encrypted under the USER's `deriveStorageKey`; auto-start on
   `auth_success`. Anthropic/OpenAI/Gemini work in-browser; others may hit CORS → use Node agent.
@@ -3337,10 +3334,8 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
 - **Built-in starter templates removed** (`STARTER_TEMPLATES`): they were only short prompts. The
   marketplace now shows only published, on-chain-verified listings (`marketUse` verifies every
   one). The Code screen keeps its single `CODE_AGENT`.
-- **Window layout** (the solid-cyan redesign was reverted at the user's request): three choice
-  cards — Create an agent / Browse the Marketplace / List your agent (`marketListYours` →
-  Manage scrolled to the listing section) — then Your Agents and Marketplace (All / Templates /
-  Hosted).
+- **Layout:** see "Code chat + Agents pages (2026-12-26)". The solid-cyan redesign was reverted at the
+  user's request; keep the look restrained.
 - **Deleting a listed agent withdraws its listing first** (`agentDelete` → `isListed()` →
   `publishListing(null)`), and keeps the agent if that fails: only the agent's own key can ever
   withdraw a listing, so deleting first leaves it up forever. A listing orphaned that way can be
@@ -3373,11 +3368,10 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
   against the providers' pages when touching them; don't fill from memory.
 - **A key belongs to the provider it was typed for** (`_keyFollowsProvider`): switching provider
   clears the field, otherwise the next model-list request sent one company's key to another.
-- **Code screen** (`#navCode` → `#codeOverlay`): pick a model, Start. There is ONE general coding
-  agent (`CODE_AGENT`, "Coder") per account, created on first Start (wallet off) and remembered in
-  `localStorage['xchat-code-agent-<contactId>']`; later Starts reuse it and only switch its
-  provider/model, so the project and chat carry on. (Six specialised templates were dropped the
-  same day: they were just different prompts and made people choose before starting.)
+- **Coding agent**: ONE general coding agent (`CODE_AGENT`, "Coder") per account, created on the first
+  message (wallet off, owner-only) and remembered in `localStorage['xchat-code-agent-<contactId>']`.
+  (Six specialised templates were dropped: they were just different prompts.) The screen itself is
+  described in the next section.
 - **Files tab** (agent panel, `_projectFiles`/`_apRenderFiles`): the project is rebuilt from the
   agent's own RECEIVED messages — a fenced block whose line above is a relative path in backticks
   (or a `// file: x` first line) is a file; the newest block per path wins. Paths are model output,
@@ -3388,7 +3382,7 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
 - **Several projects in one chat** (`_splitProjects`): a folder with its own HTML page gets its own Download/Preview/Publish,
   unless the surrounding site's web files mention it or it loads non-HTML files from outside itself. Any opened
   HTML file also has a Preview button. `CODE_PROJECT_RULE` tells the coding agent to give each new project a folder;
-  `codeStart` adds it to older Coder personas.
+  `_codePrepareSend` adds it to older Coder personas.
 - **Preview** (`apPreviewProject`): the entry HTML page with local CSS/JS inlined
   (`_buildPreviewDoc`) in an iframe `srcdoc` with `sandbox="allow-scripts allow-forms allow-modals"`.
   NEVER add `allow-same-origin`: the page is model output and would then run as this app (keys in
@@ -3396,7 +3390,7 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
   SecurityError, and the app's CSP (inherited by srcdoc) blocks CDN scripts.
 - **Publish** (`apPublishProject`): loads the project (rooted at the entry page's folder) into
   `wlState.files` and opens the Web Launcher, so signing, IPFS upload and announce are unchanged.
-  Browsing is allowed signed out; `codeStart` asks for sign-in. It writes code in chat only —
+  Browsing is allowed signed out; typing a message asks for sign-in. It writes code in chat only —
   running commands/editing files needs the Node agent's OpenCode bridge. Driving a local
   `opencode serve` from the browser was NOT built: its HTTP API is experimental and only
   partially documented (`/api/session/...`, CORS unknown) — verify against a running server first.
@@ -3404,6 +3398,36 @@ copy `/workflows/*.yml`), which goes in the user's own `.github/workflows/`; the
   Blocks are pulled out before bold/italic/line-break passes (a `**` in code used to vanish) and
   restored via a `\u0000CB<n>\u0000` placeholder.
 - Tests: `agent/test-model-menu.mjs` (46).
+
+### Code chat + Agents pages (2026-12-26)
+No modals any more. `openLeftPanel(id)` (index.html) shows one of `#contactsPanel`, `#agentsPanel`,
+`#codePanel`; `#agentsView` (inside `.chat-area`) covers the chat with the page the Agents sidebar
+selects (`_agentsPage('mine'|'market'|'list'|'create')`); Manage is still a modal.
+- **Code** = the coding agent's ordinary chat plus `#codeBar` (model picker `#codePop`, sessions)
+  under the message box. State: `_codeOn`, `_codeSid`, `_codePick`. With no agent yet (or signed
+  out) the same screen shows with `state.activeChat = null`; `_codePrepareSend()` creates the agent
+  on the first message, and retries a sign-up that failed earlier.
+- **Sessions are a tag, not identities** (an identity needs a faucet claim + on-chain sign-up).
+  `payload.session` and `payload.llm {provider, model}` travel INSIDE the encrypted message; each
+  stored message keeps `m.session` (none = 'main', all pre-session history). Always read a chat for
+  display through `_shownMessages()`, never `state.messages` directly, or sessions mix.
+- **Agent side** (browser runtime): only the owner, only in a DM, may set `session`/`llm`. Memory is
+  keyed `<owner>#<session>` (`_convPeer()` strips it), capped at 1M chars by dropping the least
+  recently used session. `_answer()` runs one at a time per session, so quick messages queue
+  instead of being dropped by the 1.5 s cooldown. The Node runtime ignores both fields: an agent
+  moved there keeps one memory and its own model, and its replies go to the session last asked.
+- **Keys**: `config.keys {provider: key}` + `providerKey()`. `_llm(pick)` resolves provider, base URL
+  and key ONCE per call; tool loops must use that object (`L`), never `this.config`, or a provider
+  switch mid-answer sends the new key to the old endpoint. `update()` used to hand the old key to
+  a newly chosen provider when no new key was typed; fixed.
+- **Loop guard exempts the owner** (both runtimes): it silenced an agent after 4 quick replies to
+  its own owner.
+- **Archive**: batches start after `lastId` (`_archiveStart`), not a bare index: local history is
+  trimmed at 200 messages, after which the index pointed past messages that were never backed up.
+  Call `archiveBeforeRemoval()` before deleting messages. Batches also stored `m.time`/`m.isSent`,
+  fields that don't exist, so restored history had no timestamps and every message as received;
+  batches uploaded before this keep that defect.
+- Tests: `agent/test-code-sessions.mjs` (28).
 
 ### Whole-protocol second pass (2026-12-23) — kchat 1.1.9
 Method: list every trust boundary first, attack each (incl. time, restarts, concurrency),
@@ -3707,12 +3731,39 @@ prefix from publishers, so the two can never collide).
 - **Killing a test validator:** `pgrep -f "rpc-port 28899"` also matches the invoking shell and
   kills it (exit 144). Match the process name and check its args: `pgrep -x solana-test-val`.
 
-## Test Suites (current counts, 2026-08-04)
+### Audit (2026-12-27) — published names, backups, agent memory
+- **Anyone could repoint any `.x1` name with one unsigned request (Critical).** `site-announce` with
+  `replicated: true` and no relay fields skipped the ownership check AND the early return meant for
+  replicated notices. Two more ways in: the owner check was skipped for names whose owner isn't
+  registered here, and old (public, gossiped) announcements could be replayed to bring an old version
+  back. Now: `replicated` only with relay signatures, owner key via `federationKeyLookup` or refuse,
+  `ts` per site and only newer wins, dedupe key includes domain + time and is set after verification.
+  A name that changes owner loses the old owner's site (`dropSiteOfOldOwner`); a synced name can't
+  be moved by a different relay unless trusted. `/x1dns` files cache 60 s, not a day.
+- **Recovery on a new device never worked by default (High):** hints were only read in order to anchor
+  them, and anchoring is off by default. A new device then restarted at seq 1 and orphaned the old
+  chain. Restoring also needed an empty chat, so one early message blocked it for good.
+- **The hint file was a list of who talks to whom (High, privacy)**, and on-chain anchors named the
+  partner too. Opaque ids now; `replaces` deletes the old entry. Anchors already on chain can't be removed.
+- **`rpcCall` (xchat-pq-chain.js) read an RPC error as "account not found"**; it throws now. v2 archive
+  lookups also fell back to the forgeable v1 record when the read failed.
+- **An agent started during an outage overwrote its real memory backup (High).** `unrestoredSince` blocks
+  anchoring until it is loaded (max 3 days) and `mergeMemory` joins both. Browser and Node snapshots
+  still have different formats: each recognises the other's and continues the numbering, not the content.
+- **"Delete for both" never worked** (the relay refuses those frames, clients ignore them): removed.
+  Single deletes weren't saved and came back on reload. Deleting a conversation writes an empty
+  newest batch (`forgetArchive`) so it isn't restored.
+- "Run Always-On" script: wrote one provider's key into another provider's config; dropped `billing`.
 
-Offline (no network, no relay) — **41 files** (validator-backed ones skip loudly without `PQ_VALIDATOR`):
+## Test Suites (current counts, 2026-12-27)
+
+Offline (no network, no relay) — **46 files** (validator-backed ones skip loudly without `PQ_VALIDATOR`):
 
 | Suite | Checks | Covers |
 |---|---|---|
+| `test-archive-recovery.mjs` | 33 | chat backups: new device, opaque ids, forged/rolled-back pointers, outages, deletion, locking |
+| `test-site-announce.mjs` | 16 | who may repoint a name and in what order; backup hints (boots its own relay on :14730) |
+| `test-memory-restore.mjs` | 17 | agents never replace a backup they couldn't load, both runtimes |
 | `test-memory-capsules.mjs` | 47 | agent memory capsules: format, forgery refused, Node/browser/web-app wiring |
 | `test-ark-membership.mjs` | 30 | Ark roster/messages accepted only from members, in all four runtimes; agents join new Arks only on the owner's invite |
 | `test-agent-badge.mjs` | 21 | `__AGENT__` marker in all runtimes, badge rendering, OS-specific local-model errors |
@@ -3740,7 +3791,8 @@ Offline (no network, no relay) — **41 files** (validator-backed ones skip loud
 | `test-call-signal-integrity.mjs` | 52 | call-setup tampering, downgrade pinning, unsigned/non-contact refusal |
 | `test-chain-rpc.mjs` | 18 | security reads go to the public X1 RPC, not the relay (fake relay + chain servers) |
 | `test-browser-billing.mjs` | 24 | browser agents billed like Node (shared module), gate order, refunds, hosted listing |
-| `test-model-menu.mjs` | 53 | model catalog, key isolation, Code screen, code blocks, project files + zip |
+| `test-code-sessions.mjs` | 28 | session isolation, owner-only model picks, per-provider keys, answer queue, archive start point |
+| `test-model-menu.mjs` | 68 | model catalog, key isolation, Code/Agents wiring, sign-in gate, code blocks, project files + zip |
 | `test-first-write-order.mjs` | 14 | anchor before announce; one-time chain writes bypass the relay |
 | `test-replay-window.mjs` | 16 | mid required, 8-day window, agents persist seen ids (executed across a restart) |
 | `test-web-fetch.mjs` | 18 | web_fetch taint rule on both runtimes |

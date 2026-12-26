@@ -153,12 +153,12 @@ export async function lookupMemoryAnchor({ apiBase, insecure = false, anchorSeed
     // writable by anyone who has read a single past anchor transaction (anchorSeed travels
     // as plain instruction data), so it is a legacy fallback only.
     if (archiveAuthSeed) {
-        try {
-            const pdaV2 = deriveMemoryAnchorPDAV2(ed25519.getPublicKey(archiveAuthSeed), contactId);
-            const v2 = await rpc('getAccountInfo', [pdaV2.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
-            const got = decode(v2?.value);
-            if (got) return { ...got, version: 2 };
-        } catch (_) { /* fall through to legacy */ }
+        // A failed read must throw, not fall through: anyone can rewrite v1, so answering with it
+        // because v2 was unreachable could roll the agent back to an old policy and old grants.
+        const pdaV2 = deriveMemoryAnchorPDAV2(ed25519.getPublicKey(archiveAuthSeed), contactId);
+        const v2 = await rpc('getAccountInfo', [pdaV2.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
+        const got = decode(v2?.value);
+        if (got) return { ...got, version: 2 };
     }
     const pda = deriveMemoryAnchorPDA(anchorSeed, contactId);
     const info = await rpc('getAccountInfo', [pda.toBase58(), { encoding: 'base64', commitment: 'confirmed' }]);
