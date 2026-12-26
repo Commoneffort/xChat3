@@ -41,6 +41,7 @@
             "@noble/hashes/utils.js": "/vendor/@noble/hashes/utils.js",
             "@noble/hashes/blake2s": "/vendor/@noble/hashes/blake2s.js",
             "@noble/hashes/blake2s.js": "/vendor/@noble/hashes/blake2s.js",
+            "@noble/hashes/blake3": "/vendor/@noble/hashes/blake3.js",
             "@noble/hashes/crypto": "/vendor/@noble/hashes/crypto.js",
             "@noble/hashes/crypto.js": "/vendor/@noble/hashes/crypto.js",
             "@noble/ciphers/aes": "/vendor/@noble/ciphers/aes.js",
@@ -2403,6 +2404,7 @@
                     <div class="drop-item" onclick="toggleQrPanel(); closeWalletDropdown()">QR Code</div>
                     <div class="drop-item" onclick="copyXchatId(); closeWalletDropdown()">Kryptark ID</div>
                     <div class="drop-item hidden" id="installAppItem" onclick="window.installApp(); closeWalletDropdown()">Install App</div>
+                    <div class="drop-item" id="notifyItem" onclick="window.toggleNotifications()">Notifications: OFF</div>
                     <div class="drop-item" id="linkPreviewItem" onclick="window.setLinkPreviews(!window.linkPreviewsEnabled())">Link Previews: OFF</div>
                     <div class="drop-item hidden" id="enablePasskeyItem" onclick="window.enablePasskeyForCurrentAccount()">Enable Face ID / Fingerprint</div>
                     <div class="drop-item" id="onchainArchiveItem" onclick="window.setOnChainArchiveAnchor(!window.isOnChainArchiveEnabled()); closeWalletDropdown()">On-Chain Archive Backup: OFF</div>
@@ -2692,7 +2694,7 @@
                         <div class="chat-header-name" id="chatName">Contact</div>
                         <div class="chat-header-status" id="chatStatus">
                             <span class="pq-badge pq-badge-desktop" data-tooltip="ML-KEM-768">🔐 ML-KEM-768</span>
-                            <span class="pq-badge pq-badge-desktop" data-tooltip="Ed25519">✍ Ed25519</span>
+                            <span class="pq-badge pq-badge-desktop" data-tooltip="Ed25519 + ML-DSA-65">✍ Ed25519 + ML-DSA-65</span>
                             <span class="pq-badge pq-badge-desktop" data-tooltip="AES-256-GCM">🛡 AES-256-GCM</span>
                             <span class="pq-badge pq-badge-desktop" data-tooltip="HKDF-SHA256">⛓ HKDF-SHA256</span>
                             <span class="pq-badge pq-badge-desktop" data-tooltip="Stealth Payments">👻 Stealth Payments</span>
@@ -3397,10 +3399,13 @@
 
                 <!-- Result -->
                 <div id="wlResult"></div>
+
+                <!-- Keep forever on X1: price, warning, progress -->
+                <div id="wlForever"></div>
             </div>
             <div class="vault-footer" style="display:flex;justify-content:space-between;align-items:center;">
                 <button class="wl-clear-btn" onclick="wlClearFiles()">Clear</button>
-                <span class="vault-footer-note">Signed with your Kryptark Ed25519 key · publicly accessible by CID</span>
+                <span class="vault-footer-note">Signed with Ed25519 + ML-DSA-65 (post-quantum) · publicly accessible by CID</span>
                 <button class="vault-upload-btn" id="wlPublishBtn" onclick="wlPublish()" disabled style="background:rgba(0,255,255,0.12);border-color:rgba(0,255,255,0.4);">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
                     Publish to IPFS
@@ -3522,7 +3527,7 @@
         </div>
     </div>
 
-    <script src="xchat-calls.js?v=20261223a"></script>
+    <script src="xchat-calls.js?v=20261227a"></script>
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
@@ -3577,6 +3582,7 @@
         if (!dd) return;
         window.updateEnablePasskeyMenuItem?.();
         window.updateInstallMenuItem?.();
+        window.updateNotifyMenuItem?.();
         window.updateLinkPreviewMenuItem?.();
         window.updateOnChainArchiveMenuItem?.();
         window.updateRetryArchiveBackupMenuItem?.();
@@ -3611,7 +3617,7 @@
         }
     });
     </script>
-    <script type="module" src="xchat.js?v=20261227b"></script>
+    <script type="module" src="xchat.js?v=20261227f"></script>
     <script src="xchat-qr.js"></script>
     <!-- Message scroll-reveal animation -->
     <script src="msg-animation.js"></script>

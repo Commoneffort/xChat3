@@ -2,6 +2,7 @@
   "name": "x1-encrypted-memo",
   "version": "0.1.0",
   "description": "X1 E2E Encrypted Messaging Protocol - Wallet-to-wallet encrypted messaging",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "webapp": "node webapp/server.js",

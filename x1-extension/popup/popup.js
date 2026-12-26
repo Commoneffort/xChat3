@@ -2,6 +2,8 @@
  * popup.js — Extension popup logic
  */
 
+import { checkPage, rpcOver } from '../release-check.js';
+
 const domainInput = document.getElementById('domain-input');
 const goBtn       = document.getElementById('go-btn');
 const optionsLink = document.getElementById('options-link');
@@ -109,3 +111,20 @@ function getSettings() {
 }
 
 checkStatus();
+
+// ── Is this Kryptark genuine? ─────────────────────────────────────────────────
+// The release record is always read from X1's public RPC, never through the site being checked.
+
+const checkBtn = document.getElementById('check-btn'), checkOut = document.getElementById('check-out');
+checkBtn.addEventListener('click', async () => {
+    const say = (state, text) => { checkOut.style.color = { ok: '#00ff64', bad: '#ff6666', warn: '#ffaa00' }[state] || '#ccc'; checkOut.textContent = text; };
+    checkBtn.disabled = true; say('', 'Checking…');
+    try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const run = async (func, args) => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, func, args }))[0].result;
+        const sha256 = async (t) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', typeof t === 'string' ? new TextEncoder().encode(t) : t))].map((b) => b.toString(16).padStart(2, '0')).join('');
+        const r = await checkPage({ run, rpc: rpcOver('https://rpc.mainnet.x1.xyz'), sha256 });
+        say(r.state, r.text + (r.files ? ' ' + r.files.slice(0, 5).join(', ') + (r.files.length > 5 ? '…' : '') : '') + (r.state === 'ok' ? ' This covers what the server sent for this check, just now.' : ''));
+    } catch (e) { say('warn', 'Could not check: ' + e.message); }
+    checkBtn.disabled = false;
+});

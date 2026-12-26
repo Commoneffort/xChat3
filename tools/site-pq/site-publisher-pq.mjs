@@ -173,6 +173,16 @@ export function fetchRpc(url, { timeoutMs = 15000 } = {}) {
     };
 }
 
+/** ML-DSA-65 over SHA-256(domain ‖ bytes), all as bytes / base64. False on anything malformed. */
+export function verifyDetachedPq(domain, bytes, pubB64, sigB64) {
+    try {
+        const pub = b64decode(pubB64), sig = b64decode(sigB64), d = TE.encode(domain);
+        if (pub.length !== MLDSA_PUBKEY_LEN || sig.length !== MLDSA_SIG_LEN) return false;
+        const m = new Uint8Array(d.length + bytes.length); m.set(d, 0); m.set(bytes, d.length);
+        return ml_dsa65.verify(sig, sha256(m), pub);
+    } catch { return false; }
+}
+
 /** Bytes ML-DSA signs: manifest minus `sig` and `ml_dsa_sig`, top-level keys sorted. */
 export function manifestPqCanonical(manifest) {
     const { sig: _a, ml_dsa_sig: _b, ...rest } = manifest;

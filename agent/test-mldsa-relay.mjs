@@ -41,8 +41,8 @@ const A = mk(41);
 ok('hybrid registration accepted (client/server digests agree)', (await post(body(A.id, A.dsa))).status === 200);
 
 const B = mk(42);
-ok('registration WITHOUT a PQ key still accepted (legacy client)',
-   (await post(body(B.id, B.dsa, { omitPq: true }))).status === 200);
+ok('registration WITHOUT a PQ key refused',
+   (await post(body(B.id, B.dsa, { omitPq: true }))).status === 403);
 
 const C = mk(43);
 ok('registration with a FORGED ML-DSA sig rejected (proof-of-possession enforced)',
@@ -64,8 +64,8 @@ ok('cannot swap an identity to a different ML-DSA key', swapped.status === 401 |
 const E = mk(47);
 const legacyOnly = { ...body(E.id, E.dsa) };
 delete legacyOnly.mlDsaPubKey; delete legacyOnly.mlDsaBindSig; delete legacyOnly.mlDsaSig;
-ok('an upgraded client\'s `sig` still verifies under the OLD 3-field rule (old relays OK)',
-   (await post(legacyOnly)).status === 200);
+ok('…also when only the PQ fields were stripped on the way',
+   (await post(legacyOnly)).status === 403);
 
 const F = mk(48);
 ok('MITM swapping in a foreign PQ key is rejected (binding signature)',
@@ -98,8 +98,7 @@ ok('hybrid WS auth succeeds (ML-DSA challenge digest matches server)', await aut
 ok('WS auth REJECTED when sig2 omitted by a PQ-registered identity (anti-downgrade)',
    await auth(A, { omitSig2: true }) === 'closed');
 ok('WS auth REJECTED with a forged sig2', await auth(A, { badSig2: true }) === 'closed');
-ok('legacy identity (no PQ key on file) still authenticates Ed25519-only',
-   await auth(B, { omitSig2: true }) === 'success');
+ok('an identity the relay refused cannot sign in', await auth(B, { omitSig2: true }) !== 'success');
 
 console.log(`\n${fail === 0 ? '\x1b[32m' : '\x1b[31m'}${pass} passed, ${fail} failed\x1b[0m\n`);
 process.exit(fail ? 1 : 0);

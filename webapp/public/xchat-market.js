@@ -162,5 +162,5 @@ export function verifyListing({ docBytes, account, contactIdB58, pqCommitment, s
         if (!verifyRequestPQ(pk, LISTING_PQ_PURPOSE, listingSigningBytes(doc), doc.sig2)) return { ok: false, reason: 'post-quantum signature invalid' };
         return { ok: true, doc, pq: true, hashHex: hex(account.hash) };
     }
-    return { ok: true, doc, pq: false, hashHex: hex(account.hash) };
+    return { ok: false, reason: 'author has no post-quantum key on X1' };
 }

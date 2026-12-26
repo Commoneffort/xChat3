@@ -51,7 +51,7 @@ import { dispatchWorkflow } from './tools-dev.js';
 import { Keypair, PublicKey, Transaction, SystemProgram, ComputeBudgetProgram } from '@solana/web3.js';
 import { httpRequest } from './agent-http.js';
 
-const VERSION = '1.1.12';
+const VERSION = '1.1.13';
 const DEFAULT_RELAY = 'kryptark.com';
 const MAX_TEXT = 16000;
 const RUN_MAX_AGE_MS = 60 * 60 * 1000;
@@ -212,7 +212,7 @@ async function getContactKeys(contactId) {
         throw new Error(`the relay ${mlDsaPubKey ? 'served a post-quantum key that does not match' : 'withheld the post-quantum key committed'} on chain — refusing`);
     }
     const rec = { mlKemPubKey, signPubKey, mlDsaPubKey, pqVerified: !!pq.found, relayDomain: data.relayDomain || null, x1nsName: data.x1nsName || null };
-    keyCache.set(contactId, rec);
+    if (mlDsaPubKey) keyCache.set(contactId, rec);   // without one their messages are refused: look again next time
     return rec;
 }
 

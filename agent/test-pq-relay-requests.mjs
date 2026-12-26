@@ -48,11 +48,13 @@ function makeIdentity(fill, withPq) {
 console.log(`\n[setup] registering synthetic identities on ${BASE}`);
 const A = makeIdentity(11, true);
 const L = makeIdentity(77, false);
-const peer = makeIdentity(99, false);
-for (const [n, x] of [['PQ', A], ['legacy', L], ['peer', peer]]) {
+const peer = makeIdentity(99, true);
+for (const [n, x] of [['PQ', A], ['peer', peer]]) {
     const r = await post('/api/identity', x.body);
     ok(`${n} identity registered`, r.status === 200, JSON.stringify(r.body));
 }
+
+ok('registration without a PQ key refused', (await post('/api/identity', L.body)).status === 403);
 
 console.log('\n[0] agent registry (first: it shares a 5/min per-IP budget with every earlier request)');
 {
@@ -79,7 +81,7 @@ console.log('\n[1] archive-hint POST');
     const r = await post('/api/archive-hint', { ...t.body, sig2: signRequestPQ(A.sk, 'archive-hint', t.msg) });
     ok('PQ identity, valid sig2 → accepted', r.status === 200, JSON.stringify(r.body));
     t = mk(L, 1);
-    ok('legacy identity (no PQ key), Ed25519 only → still accepted', (await post('/api/archive-hint', t.body)).status === 200);
+    ok('identity without a PQ key → refused', (await post('/api/archive-hint', t.body)).status !== 200);
 }
 
 console.log('\n[2] archive-hint read (sig2 in a header)');

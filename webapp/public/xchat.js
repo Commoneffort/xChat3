@@ -12,14 +12,14 @@ import {
     deriveMlDsaKeypair, clearMlDsaCache, signContentPQ, verifyContentHybrid, mlDsaKeyHash,
     signAuthChallengePQ, signRegistrationPQ,
     MLDSA_PUBKEY_LEN,
-    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw, signRawPQ, verifyRawPQ, signRequestPQ, signManifestHybrid,
+    derivePaymentKey, encryptReceipt, decryptReceipt, signReceipt, signReceiptPQ, signRaw, verifyRaw, signRawPQ, verifyRawPQ, signRequestPQ, signManifestHybrid, manifestCanonical, verifyRequestPQ,
     deriveStealthAddressV2, claimStealthAddress, claimStealthAddressV2,
     deriveConvKeyV2, deriveArchiveFeePayerSeed, deriveArchiveAuthSeed, deriveCoreIdentityFeePayerSeed,
     buildAuthChallengeDigest,
     b64encode, b64decode, b58encode, b58decode,
     IDENTITY_MSG, KEM_VARIANT,
     callKemKeygen, deriveCallMediaKeys, CALL_KEX_PUB_LEN, CALL_KEX_CT_LEN,
-} from './xchat-pq-crypto.js?v=20261203b';
+} from './xchat-pq-crypto.js?v=20261227a';
 import { hkdf }   from '@noble/hashes/hkdf';
 import { sha256 as sha256Hash } from '@noble/hashes/sha256';
 import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
@@ -29,10 +29,12 @@ import { anchorIdentity, lookupIdentityAnchor, deriveIdentityPDA,
          storeMessageCidV2, ensureFeePayerFunded,
          anchorSignKey, anchorPqSigningKeyV2,
          lookupPqSigningAnchor } from './xchat-pq-chain.js?v=20261227a';
-import { initArchive, stopArchive, archiveAllPending, archiveConversation, archiveBeforeRemoval, forgetArchive, needsRestore, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261227b';
-import { BrowserAgentManager, providerKey, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261227b';
-import { xntToLamportsExact } from './xchat-market.js?v=20261222b';   // same URL as the agent module imports, so one instance
-import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261227b';
+import { initArchive, stopArchive, archiveAllPending, archiveConversation, archiveBeforeRemoval, forgetArchive, needsRestore, tryRestoreFromIPFS, anchorPendingCids, feePayerNeedsFunding } from './xchat-archive.js?v=20261227c';
+import { BrowserAgentManager, providerKey, AGENT_CHARACTERS, AGENT_PROVIDERS, canonicalPolicyJson, listProviderModels, fetchMarketIndex, verifyMarketListing } from './xchat-browser-agent.js?v=20261227d';
+import { xntToLamportsExact } from './xchat-market.js?v=20261227a';   // same URL as the agent module imports, so one instance
+import { initPush, notifyEnabled, notifySupported, enableNotify, disableNotify, syncPush, notifyIfHidden } from './xchat-push.js?v=20261226a';
+import * as X1Vault from './x1-vault.js?v=20261227a';
+import { openFaqPanel, closeFaqPanel, renderFaq } from './xchat-faq.js?v=20261227f';
 import { CAPSULE_PREFIX, CAPSULE_REQUEST, CAPSULE_NONE, parseCapsule } from './xchat-agent-capsule.js?v=20261227a';
 import {
     fetchAndDecrypt,
@@ -40,7 +42,7 @@ import {
     encryptAndUploadGroupFile, fetchAndDecryptGroupFile,
     encryptAndUploadBookmark, fetchAndDecryptBookmark,
     downloadFile as ipfsDownloadFile,
-} from './ipfs-upload.js?v=20261223a';
+} from './ipfs-upload.js?v=20261227a';
 import { ed25519, edwardsToMontgomeryPriv, edwardsToMontgomeryPub } from '@noble/curves/ed25519';
 
 // ============================================================================
@@ -402,6 +404,28 @@ function updateLinkPreviewMenuItem() {
     if (el) el.textContent = linkPreviewsEnabled() ? 'Link Previews: ON' : 'Link Previews: OFF';
 }
 window.updateLinkPreviewMenuItem = updateLinkPreviewMenuItem;
+
+// ── Notifications (xchat-push.js) ────────────────────────────────────────────
+initPush({
+    contactId: () => state.pqIdentity?.contactIdB58 || null,
+    api: () => API_BASE || location.origin,
+    sign: (purpose, bytes) => ({ sig: b64encode(signRaw(state.pqIdentity.signPrivKey, bytes)),
+                                 sig2: signRequestPQ(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaSecretKey, purpose, bytes) }),
+});
+window.updateNotifyMenuItem = function () {
+    const el = document.getElementById('notifyItem');
+    if (el) el.textContent = notifyEnabled() ? 'Notifications: ON' : 'Notifications: OFF';
+};
+window.toggleNotifications = async function () {
+    if (notifyEnabled()) { await disableNotify(); showToast('Notifications off on this device', 'info'); }
+    else {
+        const r = await enableNotify();
+        if (!r.ok) showToast(r.why, 'error', 9000);
+        else if (r.closed) showToast('Notifications on. They only say "New message", never who or what. The browser\'s push service (Google, Apple, Mozilla or Microsoft) can see when this device is woken, not why.', 'success', 9000);
+        else showToast('Notifications on while Kryptark is open. This browser or relay cannot wake it when it is closed.', 'info', 9000);
+    }
+    window.updateNotifyMenuItem();
+};
 
 async function fetchAndShowPreview(url) {
     if (!linkPreviewsEnabled()) return;   // never disclose the URL to the relay unless asked
@@ -1012,6 +1036,10 @@ async function catchUpPqAnchor() {
         try { await relayAnnounceIdentity(state.pqIdentity.contactIdB58, state.pqIdentity); } catch (_) {}
 
         const web3 = await getWeb3();
+        // Already done → stop here. Asking for funds first would claim from the shared faucet on
+        // every login of an account whose fee payer has been used up.
+        const have = await lookupPqSigningAnchor(state.pqIdentity.contactId, { rpcUrl: verifyRpcUrl(), web3 });
+        if (have.found && have.version === 2) return;
         const feePayer = web3.Keypair.fromSeed(deriveCoreIdentityFeePayerSeed(state.pqIdentity.signPrivKey));
         // MUST fund first — the PDA needs ~0.00146 XNT rent and this disposable payer
         // starts empty. The fresh-login path funds it before anchoring; this catch-up
@@ -1271,36 +1299,25 @@ async function vetPeerPqKey(contactId, keyB64) {
 }
 
 /**
- * Close the "no known PQ key" downgrade. A contact can end up with no ML-DSA key because the
- * relay withheld it, served one that failed vetPeerPqKey, or the contact predates the PQ
- * upgrade. If we then verify their messages on Ed25519 alone, an adversary who has broken
- * Ed25519 (and runs or sits on the relay) is indistinguishable from them. So before accepting
- * an Ed25519-only message, ask the chain: if this identity HAS an ML-DSA commitment, a valid
- * sig2 is required, and we fetch + vet the key now; if the key cannot be obtained the message
- * is refused. Only a definitive "no commitment" answer keeps the Ed25519-only (TOFU) path,
- * cached for 10 minutes so it does not cost an RPC per message.
- * @returns {Promise<{status:'ok', key:string}|{status:'none'}|{status:'refuse', why:string}>}
+ * The sender's ML-DSA key when the contact has none stored: ask the relay, vet the answer against
+ * the chain (vetPeerPqKey), store it. No key, a key that doesn't match the commitment, or an
+ * unreadable chain → refuse: a message is never accepted on Ed25519 alone.
+ * @returns {Promise<{status:'ok', key:string}|{status:'refuse', why:string}>}
  */
-const _pqNoCommitmentAt = new Map();
-async function requirePqKeyIfCommitted(contactId) {
-    const seen = _pqNoCommitmentAt.get(contactId);
-    if (seen && Date.now() - seen < 10 * 60 * 1000) return { status: 'none' };
-    let chain;
-    try {
-        chain = await lookupPqSigningAnchor(b58decode(contactId), { rpcUrl: verifyRpcUrl(), web3: await getWeb3() });
-    } catch (e) {
-        return { status: 'refuse', why: 'could not reach the chain to check for a PQ commitment: ' + e.message };
-    }
-    if (!chain.found) { _pqNoCommitmentAt.set(contactId, Date.now()); return { status: 'none' }; }
+const _pqKeyMissingAt = new Map();   // contactId -> ms, so a flood costs no lookups. Shorter than the
+                                    // sender's 6 s retry, which must get a fresh try after an RPC hiccup
+async function requirePeerPqKey(contactId) {
+    const why = 'no post-quantum key is available for this sender (they may need to update and sign in again)';
+    if (Date.now() - (_pqKeyMissingAt.get(contactId) || 0) < 5000) return { status: 'refuse', why };
     const keys = await lookupContactKey(contactId).catch(() => null);
     const keyB64 = await vetPeerPqKey(contactId, keys?.mlDsaPubKey);
-    if (!keyB64) return { status: 'refuse', why: 'identity has an on-chain ML-DSA commitment but no matching key is available' };
-    const c = state.contacts.get(contactId);
-    if (c && !c.mlDsaPubKey) {
-        c.mlDsaPubKey = keyB64;
-        persistContact(contactId, c);
-        console.log('[PQ] Adopted on-chain-verified ML-DSA key for', contactId.slice(0, 8));
+    if (!keyB64) {
+        if (_pqKeyMissingAt.size > 2000) _pqKeyMissingAt.clear();
+        _pqKeyMissingAt.set(contactId, Date.now());
+        return { status: 'refuse', why };
     }
+    const c = state.contacts.get(contactId);
+    if (c && !c.mlDsaPubKey) { c.mlDsaPubKey = keyB64; persistContact(contactId, c); }
     return { status: 'ok', key: keyB64 };
 }
 
@@ -1446,6 +1463,8 @@ async function xchatSendMessage(from, to, content, opts = {}) {
         blob: b64encode(blob),
         matchTag: b64encode(matchTag),
         timestamp: payload.timestamp,
+        // Profile/key housekeeping: delivered as usual, but doesn't wake the recipient's phone.
+        ...(/^__(NAME|AGENT|AVATAR|PQKEY|AGENT_MEMORY|AGENT_MEMORY_REQUEST)__:/.test(content) ? { quiet: true } : {}),
         // Hint to relay: forward to this domain if recipient not local.
         // Needed when the client fetched keys directly (e.g. bob@relayB address format)
         // and the relay's remoteKeyCache was never populated.
@@ -2314,19 +2333,16 @@ async function processIncomingMessage(msg) {
         const bindId = isGroupMsg ? b58decode(payload.groupId) : state.pqIdentity.contactId;
 
         // ── Hybrid Ed25519 + ML-DSA-65 verification ────────────────────────────
-        // Ed25519 remains fatal exactly as before. On top of that, if we know this
-        // sender's ML-DSA public key, a valid `sig2` becomes MANDATORY — otherwise an
-        // attacker who broke Ed25519 could simply strip sig2 and be indistinguishable
-        // from a legacy client. Senders whose PQ key we don't know yet still verify
-        // Ed25519-only, which is what keeps a partially-upgraded network working.
+        // Both signatures are mandatory. A sender whose ML-DSA key we don't have is looked up
+        // now, and refused if no valid key can be obtained.
         let senderMlDsaPub = safeMlDsaPub(senderContact?.mlDsaPubKey);
         if (!senderMlDsaPub) {
-            const pq = await requirePqKeyIfCommitted(contactAddress);
+            const pq = await requirePeerPqKey(contactAddress);
             if (pq.status === 'refuse') {
                 console.error('[Process] SECURITY: refusing Ed25519-only message from', contactAddress.slice(0, 8), '—', pq.why);
                 return null;
             }
-            if (pq.status === 'ok') senderMlDsaPub = safeMlDsaPub(pq.key);
+            senderMlDsaPub = safeMlDsaPub(pq.key);
         }
         const verdict = verifyContentHybrid(
             { signPubKey: senderPubKey, mlDsaPubKey: senderMlDsaPub },
@@ -3374,11 +3390,14 @@ function connectRelay() {
                 // Both login paths converge here, so this guarantees the on-chain PQ
                 // commitment exists regardless of how the user got connected.
                 setTimeout(() => { catchUpPqAnchor().catch(() => {}); }, 3000);
+                // Push subscriptions belong to one relay and can be dropped by the browser.
+                setTimeout(() => { syncPush().catch((e) => console.warn('[Push]', e.message)); }, 5000);
                 return;
 
             } else if (data.type === 'pq_message') {
                 const decrypted = await processIncomingMessage(data);
                 if (decrypted) {
+                    notifyIfHidden();
                     hideTypingIndicator(decrypted.contactAddress);
                     addMessageToChat(decrypted.contactAddress, decrypted);
                     if (decrypted.timestamp > state.lastSyncTimestamp) state.lastSyncTimestamp = decrypted.timestamp;
@@ -7280,9 +7299,172 @@ function wlRenderPublishedSites() {
             const date = new Date(s.publishedAt).toLocaleDateString();
             return `<div class="wl-site-row">
                 <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="wl-site-link">${escapeHtml(label)}</a>
-                <span class="wl-site-date">${escapeHtml(date)}</span>
+                <span class="wl-site-date">${escapeHtml(date)}${s.forever
+                    ? ` · <a href="${escapeHtml(_foreverUrl(s.forever))}" target="_blank" rel="noopener noreferrer" class="wl-site-link">on X1</a>`
+                    : ` · <button style="${_fvBtn}padding:2px 8px;font-size:10px;" data-cid="${escapeHtml(s.cid)}" data-domain="${escapeHtml(s.domain || '')}" onclick="wlForever(this.dataset.cid, this.dataset.domain)">Keep on X1</button>`}</span>
             </div>`;
         }).join('');
+}
+
+// ── Keep forever on X1 (x1-vault.js) ─────────────────────────────────────────
+// Optional copy of a published site on the X1 chain, through X1 Vault. IPFS stays the default.
+const _foreverUrl = (addr) => `${API_BASE || location.origin}/forever/${addr}/`;
+const _fvBtn = 'padding:7px 14px;cursor:pointer;font-family:inherit;font-size:12px;background:rgba(0,255,255,0.12);border:1px solid rgba(0,255,255,0.4);';
+const _xnt = (lamports) => (Math.ceil(lamports / 1e6) / 1000).toFixed(3);
+let _fv = null;          // { cid, domain, zip, writer, quote, web3 }
+let _fvBusy = false;
+window.addEventListener('beforeunload', (e) => { if (_fvBusy) e.preventDefault(); });
+
+// The exact archive of a started upload is kept on this device: another browser version could
+// compress the same files differently, and the upload could then not be continued.
+function _fvDb(mode, fn) {
+    return new Promise((yes, no) => {
+        const o = indexedDB.open('kryptark-x1-vault', 1);
+        o.onupgradeneeded = () => o.result.createObjectStore('pending');
+        o.onerror = () => no(o.error);
+        o.onsuccess = () => { const t = o.result.transaction('pending', mode), q = fn(t.objectStore('pending')); t.oncomplete = () => { o.result.close(); yes(q.result); }; t.onerror = () => no(t.error); };
+    });
+}
+const _fvKey = (cid) => `${state.pqIdentity.contactIdB58}:${cid}`;
+
+function _fvShow(html) { const el = document.getElementById('wlForever'); if (el) { el.innerHTML = html ? `<div class="wl-result-box">${html}</div>` : ''; el.scrollIntoView?.({ block: 'nearest' }); } }
+const _fvText = (t, color = '#cdd1dc') => `<div style="font-size:12px;line-height:1.6;color:${color} !important;margin-top:8px;">${t}</div>`;
+
+/** The site exactly as published: every file checked against OUR signed manifest, whoever served it. */
+async function _fvLoadSite(cid) {
+    const get = async (p) => {
+        const r = await fetch(`${API_BASE}/api/content/${cid}/${p.split('/').map(encodeURIComponent).join('/')}`, { signal: AbortSignal.timeout(60000) });
+        if (!r.ok) throw new Error(`could not load ${p} (${r.status})`);
+        return new Uint8Array(await r.arrayBuffer());
+    };
+    const raw = await get('manifest.json'), manifest = JSON.parse(new TextDecoder().decode(raw));
+    if (manifest.sig_pubkey !== b64encode(state.pqIdentity.signPubKey)) throw new Error('this site was not published by this account');
+    const dsa = deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaPubKey;
+    if (!verifyRaw(state.pqIdentity.signPubKey, manifestCanonical(manifest), b64decode(manifest.sig || ''))
+        || !verifyRequestPQ(dsa, 'site-manifest', manifestCanonical(manifest, { omitPq: true }), manifest.ml_dsa_sig)) throw new Error('the site\'s signature does not check out');
+    const names = Object.keys(manifest.files || {});
+    if (names.length > X1Vault.MAX_SITE_FILES) throw new Error(`more than ${X1Vault.MAX_SITE_FILES} files`);
+    const files = new Map([['manifest.json', raw]]); let total = 0;
+    for (const p of names) {
+        if (!X1Vault.safeSitePath(p)) throw new Error(`unusable file name: ${p}`);
+        const d = await get(p), h = [...sha256Hash(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+        if (h !== manifest.files[p]) throw new Error(`${p} is not the file you published`);
+        if ((total += d.length) > X1Vault.MAX_UNZIPPED_BYTES) throw new Error('the site is too large');
+        files.set(p, d);
+    }
+    return files;
+}
+async function _fvOpen(cid, domain) {
+    const saved = await _fvDb('readonly', (s) => s.get(_fvKey(cid))).catch(() => null);
+    const zip = saved?.zip || await X1Vault.zipSite(await _fvLoadSite(cid)), web3 = await getWeb3();
+    const writer = web3.Keypair.fromSeed(X1Vault.deriveWriterSeed(state.pqIdentity.signPrivKey, X1Vault.contentHash(zip)));
+    return { cid, domain: domain || null, zip, web3, writer, started: !!saved, extraJson: JSON.stringify({ filename: `${(domain || 'site').replace(/[^\w.-]+/g, '-')}.zip` }) };
+}
+const _fvRead = () => X1Vault.makeRpc(verifyRpcUrl());                       // decisions: not through the relay
+const _fvSend = () => X1Vault.makeRpc(X1_MAINNET_RPC, { minGapMs: 110 });   // hundreds of small writes: through it
+
+window.wlForever = async function (cid, domain) {
+    if (_fvBusy) { showToast('An upload to X1 is running', 'info'); return; }
+    if (!state.pqIdentity || !state.wallet) { showToast('Connect wallet first', 'error'); return; }
+    _fvBusy = true; _fvShow(_fvText('Preparing…'));
+    try {
+        const f = _fv = await _fvOpen(cid, domain);
+        if (f.zip.length > X1Vault.MAX_SITE_BYTES) { _fvShow(_fvText(`This site is ${formatFileSize(f.zip.length)} compressed. The limit for keeping a site on X1 is 1 MB (images are usually what makes it large).`, '#ffaa44')); return; }
+        const rpc = _fvRead();
+        const st = await X1Vault.vaultUploadState({ bytes: f.zip, writer: f.writer, rpc, web3: f.web3 });
+        if (st.sealed && !st.mine) {   // stored already; also returns anything left on the upload key
+            const refunded = st.funds > 50_000 ? (await X1Vault.writeVaultFile({ bytes: f.zip, writer: f.writer, finalOwner: state.wallet, rpc: _fvSend(), readRpc: rpc, web3: f.web3 })).refunded : 0;
+            await _fvDone(st.address, refunded); return;
+        }
+        f.quote = await X1Vault.quoteVaultFile({ size: f.zip.length, rpc, web3: f.web3 });
+        f.funds = st.funds;
+        if (st.file || st.funds > 0) { _fvPendingCard(); return; }
+        const have = (await rpc('getBalance', [state.wallet, { commitment: 'confirmed' }])).value;
+        const q = f.quote, enough = have >= q.total + 10_000, minutes = Math.max(1, Math.ceil(q.transactions / 400));
+        _fvShow(`<div class="wl-result-title">Keep ${escapeHtml(domain || 'this site')} forever on X1</div>
+            ${_fvText(`Stores this exact version (${formatFileSize(f.zip.length)}) on the X1 blockchain through X1 Vault. It then no longer depends on IPFS, on Kryptark, or on anyone keeping a server running.`)}
+            ${_fvText(`<b>Price: ${_xnt(q.total)} XNT</b>, paid once (${_xnt(q.deposit)} storage deposit, ${_xnt(q.platform)} X1 Vault fee, the rest network fees). What isn't used comes back to your wallet. About ${minutes} minute${minutes > 1 ? 's' : ''}; keep this page open.`)}
+            ${_fvText(`Before you pay:<br>• It is public and can never be deleted or changed, by you or anyone. A new version of the site needs a new payment.<br>• It publicly ties your wallet ${escapeHtml(shortenAddress(state.wallet))} to this site, and the site is signed by your Kryptark account. Anyone can then link the two.<br>• X1 Vault is another team's program, and that team can still change it.`, '#ffaa44')}
+            ${enough ? '' : _fvText(`Your wallet has ${_xnt(have)} XNT. Add XNT to <span style="word-break:break-all;">${escapeHtml(state.wallet)}</span> first.`, '#ff6666')}
+            <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">${enough ? `<button style="${_fvBtn}" onclick="wlForeverPay()">Pay ${_xnt(q.total)} XNT and keep it forever</button>` : ''}
+            <button style="${_fvBtn}" onclick="wlForeverClose()">Not now</button></div>`);
+    } catch (e) { console.warn('[X1 Vault]', e); _fvShow(_fvText(`Could not prepare it: ${escapeHtml(e.message)}`, '#ff6666')); }
+    finally { _fvBusy = false; }
+};
+window.wlForeverClose = () => { if (!_fvBusy) { _fv = null; _fvShow(''); } };
+
+function _fvPendingCard(error) {
+    _fvShow(`<div class="wl-result-title">The upload to X1 is not finished</div>
+        ${error ? _fvText(escapeHtml(error), '#ff6666') : ''}
+        ${_fvText('Nothing is lost: your payment is held by a key only this account can recreate. Finish the upload, or cancel it and get the money back (minus the network fees already used).')}
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;"><button style="${_fvBtn}" onclick="wlForeverPay()">Finish</button><button style="${_fvBtn}" onclick="wlForeverRefund()">Cancel and refund</button></div>`);
+}
+const _fvBar = (label, p) => _fvShow(`<div class="wl-result-title">${escapeHtml(label)}</div>
+    <div style="height:6px;background:rgba(255,255,255,0.1);margin-top:12px;"><div id="fvBar" style="height:6px;width:${(p * 100).toFixed(0)}%;background:#00ffff;"></div></div>${_fvText('Keep this page open. If it closes, you can finish later from this list.')}`);
+
+window.wlForeverPay = async function () {
+    if (_fvBusy || !_fv?.quote) return;
+    const f = _fv, web3 = f.web3; _fvBusy = true;
+    let paid = f.started;
+    try {
+        const st = await X1Vault.vaultUploadState({ bytes: f.zip, writer: f.writer, rpc: _fvRead(), web3 });
+        const need = st.file ? 0 : f.quote.total - st.funds;
+        if (need > 0) {
+            // Kept BEFORE paying: from here on the upload can always be finished or refunded.
+            await _fvDb('readwrite', (s) => s.put({ cid: f.cid, domain: f.domain, zip: f.zip, at: Date.now() }, _fvKey(f.cid)));
+            f.started = true;
+            _fvShow(_fvText(state.walletProvider ? 'Approve the payment in your wallet…' : 'Paying…'));
+            const { Connection, PublicKey, SystemProgram, Transaction, ComputeBudgetProgram } = web3, conn = new Connection(X1_MAINNET_RPC, 'confirmed'), from = new PublicKey(state.wallet);
+            const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: 3000 }), SystemProgram.transfer({ fromPubkey: from, toPubkey: f.writer.publicKey, lamports: need }));
+            tx.recentBlockhash = (await conn.getLatestBlockhash('confirmed')).blockhash; tx.feePayer = from;
+            let sig;
+            if (state.walletProvider) ({ signature: sig } = await state.walletProvider.signAndSendTransaction(tx, { preflightCommitment: 'confirmed' }));
+            else { tx.sign(state.walletKeypair); sig = await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: 'confirmed' }); }
+            paid = true;
+            await confirmWithPolling(conn, sig);
+        } else paid = true;
+        _fvBar('Writing to X1…', 0);
+        const r = await X1Vault.writeVaultFile({ bytes: f.zip, extraJson: f.extraJson, writer: f.writer, finalOwner: state.wallet, rpc: _fvSend(), readRpc: _fvRead(), web3,
+            onProgress: (p) => { const b = document.getElementById('fvBar'); if (b) b.style.width = `${(p * 100).toFixed(0)}%`; } });
+        _fvBar('Checking what was stored…', 1);
+        await _fvDone(r.address, r.refunded);
+    } catch (e) {
+        console.warn('[X1 Vault]', e);
+        const refused = /reject|cancel/i.test(e.message) || e.code === 4001;
+        // Only the user's own refusal proves nothing was sent. After any other error the payment may
+        // still arrive, so the archive stays here and the next visit reads the balance from X1.
+        if (!paid && refused) { _fvDb('readwrite', (s) => s.delete(_fvKey(f.cid))).catch(() => {}); f.started = false; _fvShow(_fvText('Payment cancelled. Nothing was sent.', '#ffaa44')); }
+        else if (!paid) _fvShow(_fvText(`The payment did not go through: ${escapeHtml(e.message)}. Before trying again, press "Keep on X1" once more: it checks whether anything arrived.`, '#ffaa44'));
+        else _fvPendingCard(e.message);
+    } finally { _fvBusy = false; }
+};
+
+window.wlForeverRefund = async function () {
+    if (_fvBusy || !_fv) return;
+    const f = _fv; _fvBusy = true; _fvBar('Cancelling and refunding…', 0.5);
+    try {
+        const { refunded } = await X1Vault.refundVaultFile({ bytes: f.zip, writer: f.writer, to: state.wallet, rpc: _fvSend(), readRpc: _fvRead(), web3: f.web3 });
+        await _fvDb('readwrite', (s) => s.delete(_fvKey(f.cid)));
+        _fv = null; _fvShow(_fvText(`Cancelled. ${_xnt(refunded)} XNT went back to your wallet.`)); wlRenderPublishedSites();
+    } catch (e) { console.warn('[X1 Vault]', e); _fvPendingCard(e.message); }
+    finally { _fvBusy = false; }
+};
+
+/** Read the stored copy back from a node that isn't our relay, compare, then record it. */
+async function _fvDone(address, refunded = 0) {
+    const f = _fv, back = await X1Vault.readVaultFile(address, { rpc: _fvRead(), web3: f.web3 });
+    if (b64encode(X1Vault.contentHash(back.bytes)) !== b64encode(X1Vault.contentHash(f.zip))) throw new Error('the stored copy differs');
+    lsSet(publishedSitesKey(), loadPublishedSites().map((s) => (s.cid === f.cid ? { ...s, forever: address } : s)));
+    // Best effort: lets this relay use the copy when IPFS can't supply the site under its name.
+    if (f.domain) fetch(`${API_BASE}/api/site-forever`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domain: f.domain, address }) }).catch(() => {});
+    await _fvDb('readwrite', (s) => s.delete(_fvKey(f.cid))).catch(() => {});
+    const url = _foreverUrl(address), raw = `https://x1vault.com/raw/${address}`;
+    const link = (u) => `<div style="font-size:12px;word-break:break-all;"><a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(u)}</a></div>`;
+    _fvShow(`<div class="wl-result-title">✓ Stored on X1, read back and checked</div>
+        <div class="wl-result-label" style="margin-top:10px;">Open it</div>${link(url)}
+        <div class="wl-result-label" style="margin-top:10px;">Without Kryptark (the whole site as a .zip)</div>${link(raw)}
+        ${refunded ? _fvText(`${_xnt(refunded)} XNT unused, returned to your wallet.`) : ''}`);
+    _fv = null; wlRenderPublishedSites();
 }
 
 window.wlPublish = async function() {
@@ -7342,6 +7524,9 @@ window.wlPublish = async function() {
             sig:        null,
         };
         _wlLog('Signing manifest (Ed25519 + ML-DSA-65)…');
+        // A named site is public under this account anyway. Naming the account and its ML-DSA key
+        // lets anyone check both signatures against X1, without asking a relay.
+        if (domain) { manifest.contact_id = state.pqIdentity.contactIdB58; manifest.ml_dsa_pubkey = b64encode(deriveMlDsaKeypair(state.pqIdentity.signPrivKey).mlDsaPubKey); }
         signManifestHybrid(manifest, state.pqIdentity.signPrivKey);
         _wlLog(`  Ed25519 sig: ${manifest.sig.slice(0,20)}…`, '#00ffcc');
         _wlLog(`  ML-DSA-65 sig (post-quantum): ${String(manifest.ml_dsa_sig || '').slice(0,20)}…`, '#00ffcc');
@@ -7484,6 +7669,7 @@ function _wlRenderResult(cid, domain, sigPubkeyB64, nameFailed = null) {
             <div style="font-size:11px;word-break:break-all;">
                 <a href="${escapeHtml(previewUrl)}" target="_blank" rel="noopener noreferrer" class="msg-link">${escapeHtml(previewUrl)}</a>
             </div>
+            <div style="margin-top:12px;"><button style="${_fvBtn}" data-cid="${safeCid}" data-domain="${nameFailed ? '' : escapeHtml(domain || '')}" onclick="wlForever(this.dataset.cid, this.dataset.domain)">Keep forever on X1 (optional, paid)</button></div>
         </div>`;
 }
 
@@ -9503,6 +9689,7 @@ function attachWalletListeners(provider) {
 
 window.disconnectWallet = async function() {
     clearInterval(_walletPollTimer);
+    await disableNotify();   // needs the identity key, so before it is cleared
     // Final archive before disconnect (best-effort)
     try { await archiveAllPending(true); } catch (_) {}
     stopArchive();
@@ -9973,8 +10160,13 @@ window.xchat = Object.freeze({
      *  PQ key yet, which keeps a partially-upgraded network working. */
     /** True when we hold a (vetted) ML-DSA public key for this peer. Call-signal and other
      *  signature checks REQUIRE a valid ML-DSA signature from such a peer. */
-    peerHasPqKey(contactId) {
-        try { return !!safeMlDsaPub(state.contacts.get(contactId)?.mlDsaPubKey); } catch { return false; }
+    /** Make sure this contact's vetted ML-DSA key is stored; false if there is none. */
+    async ensurePeerPqKey(contactId) {
+        try {
+            const c = state.contacts.get(contactId);
+            if (!c) return false;
+            return !!safeMlDsaPub(c.mlDsaPubKey) || (await requirePeerPqKey(contactId)).status === 'ok';
+        } catch { return false; }
     },
     verifyPeerSignalPQ(fromContactId, messageBytes, sigB64) {
         try {
@@ -10603,6 +10795,7 @@ window.installApp = async function () {
 // exactly how the service worker ended up never registering.
 (function bootDeferred() {
     const run = () => {
+        try { renderFaq(''); } catch (_) {}   // in the page from the start, so its links are visible to search engines
         try { initPwa(); } catch (e) { console.warn('[PWA] init failed:', e); }
         try { handleArkInviteLinkFromUrl(); } catch (e) { console.warn('[Ark] invite link', e); }
         try { updateLinkPreviewMenuItem(); } catch (_) {}

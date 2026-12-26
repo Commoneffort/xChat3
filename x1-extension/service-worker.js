@@ -165,7 +165,7 @@ async function handleXchatLink(href, sourceTabId) {
     // Open the X1 / xChat app in a new tab or focus existing
     // For now: open the relay's index.html with the contactId pre-filled
     // Phase 2: use registered relay domain from X1NS to find the right app URL
-    const xchatUrl = `https://x1.chat/#start:${encodeURIComponent(stripped)}`;
+    const xchatUrl = `https://kryptark.com/index.html`;
 
     // Prefer opening in the current tab's window
     const createProps = { url: xchatUrl };

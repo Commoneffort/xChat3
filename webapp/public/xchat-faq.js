@@ -133,8 +133,8 @@ export const FAQ_SECTIONS = [
             {
                 q: 'How are messages encrypted?',
                 a: `Per message: the sender KEM-encapsulates against your ML-KEM-768 public key → a fresh shared
-                    secret → AES-256-GCM encrypts the payload, which is also Ed25519-signed. Unsigned or badly-signed
-                    messages are dropped. Every message has a fresh KEM ciphertext, so ciphertexts are unlinkable to
+                    secret → AES-256-GCM encrypts the payload, signed with both Ed25519 and ML-DSA-65. A message
+                    missing either valid signature is dropped. Every message has a fresh KEM ciphertext, so ciphertexts are unlinkable to
                     each other.`,
             },
             {
@@ -256,8 +256,8 @@ export const FAQ_SECTIONS = [
                 a: `"Harvest now, decrypt later": adversaries can record encrypted traffic today and decrypt it years
                     from now once quantum computers break classical key exchange (X25519/ECDH). Kryptark's message
                     layer uses ML-KEM-768 — the NIST-standardized post-quantum KEM — so recorded ciphertext stays
-                    unreadable even against a future quantum attacker. Most messengers (including Signal's classical
-                    layer and virtually all wallets) are not there yet.`,
+                    unreadable even against a future quantum attacker. Most messengers and virtually all
+                    wallets are not there yet. Signal's encryption is; its identity signatures are still classical.`,
             },
             {
                 q: 'What exactly is PQ-safe, honestly?',
@@ -265,11 +265,19 @@ export const FAQ_SECTIONS = [
                     archives (HKDF-SHA256), new file transfers (v3, ML-KEM-768), call audio/video/screen share (per-frame,
                     ephemeral ML-KEM-768), stealth payments (ML-KEM-768), and —
                     the signing layer: message signatures, WebSocket auth and relay registration all carry an
-                    ML-DSA-65 signature alongside Ed25519, and both must verify. <b>Not yet PQ:</b> X1
+                    ML-DSA-65 signature alongside Ed25519, and both must verify, for everyone, without exceptions. <b>Not yet PQ:</b> X1
                     transactions and everything they prove (which no app can change unilaterally), including the optional
                     on-chain pointer to your backup: breaking it could hide a backup, not read or forge one. Also not PQ: legacy v1/v2 file transfers
                     kept only for backward compatibility. Confidentiality and authentication are both post-quantum
                     at the application layer; the chain-level signature is the remaining gap.`,
+            },
+            {
+                q: 'If someone steals my seed, can they read my old messages?',
+                a: `Yes, the ones they also have a copy of, such as your encrypted backups. That is the price of "one seed
+                    brings everything back on any device": whatever your seed can restore, a stolen seed can read. The
+                    property that prevents this is called forward secrecy (Signal does it with a "double ratchet") and
+                    Kryptark does <b>not</b> have it for messages. Calls do: their keys exist only during the call.
+                    This is separate from quantum safety. Without your seed, nobody can read them, quantum computer or not.`,
             },
         ],
     },
@@ -291,6 +299,13 @@ export const FAQ_SECTIONS = [
                     with Ed25519 + ML-DSA-65, its post-quantum key recorded on chain), and optionally runs its own
                     IPFS node and TURN server. Give it a domain so people's browsers can connect; the installer
                     gets the certificate. Users on different relays message each other transparently.`,
+            },
+            {
+                q: 'Can I build Kryptark messages into my own app?',
+                a: `Yes, with the <a href="https://github.com/Commoneffort/xChat3/tree/master/sdk" target="_blank" rel="noopener noreferrer">developer
+                    SDK</a>: one file, for Node and browsers, MIT license. Your app gets its own Kryptark ID and can send and
+                    receive the same encrypted messages. A real app never needs your recovery key, and never asks you to sign
+                    <code>Kryptark Post-Quantum Identity</code>. Refuse both anywhere outside Kryptark: they give away your account.`,
             },
             {
                 q: 'How does federation route my message to someone on another relay?',
@@ -338,6 +353,17 @@ export const FAQ_SECTIONS = [
                     tamper with your site. There's also a Chrome extension that resolves <code>.x1</code> domains
                     directly.`,
             },
+            {
+                q: 'Can I keep my website online forever?',
+                a: `Yes. In the Web Launcher, choose <b>Keep on X1</b> next to a published site. It stores that exact version
+                    on the X1 blockchain through <a href="https://x1vault.com" target="_blank" rel="noopener noreferrer">X1 Vault</a>,
+                    so it no longer depends on IPFS or on any server. You see the exact price first (roughly 6 XNT per MB
+                    after compression, paid once), and Kryptark reads everything back from the chain before saying it worked.
+                    If the upload is interrupted you can finish it later, or cancel and get the money back.<br><br>
+                    <b>Know this first:</b> nobody can delete or change it afterwards, including you. A new version needs a
+                    new payment. It publicly links the paying wallet to the site, and the site is signed by your Kryptark
+                    account. X1 Vault is another team's program, which that team can still change. IPFS stays the free default.`,
+            },
         ],
     },
     {
@@ -357,6 +383,12 @@ export const FAQ_SECTIONS = [
                     link the name, publish through the Web Launcher and your site resolves at <code>/&lt;name&gt;.x1</code> on any
                     relay — a human-readable, on-chain-owned, verifiable link where both the name and the content are
                     yours cryptographically, not rented.`,
+            },
+            {
+                q: 'Where can I read more about names and identity on Kryptark?',
+                // No nofollow/noreferrer here on purpose: this is a link search engines should follow.
+                a: `X1 Report has an article on it:
+                    <a href="https://x1report.com/article/kryptark-decentralized-identity-linked-messaging-via-x1ns" target="_blank" rel="noopener">Kryptark: decentralized, identity-linked messaging via X1NS</a>.`,
             },
         ],
     },
@@ -461,6 +493,24 @@ export const FAQ_SECTIONS = [
                     <b>The honest limit:</b> an installed app is tied to the site you installed it from, so this
                     turns "trust every relay you open the app from" into "trust one site, once". Install from a
                     site you actually trust — kryptark.com, or your own relay if you run one.`,
+            },
+            {
+                q: 'How do I get notifications on my phone or computer?',
+                a: `Turn on <b>Notifications</b> in the wallet menu. You then get a notice when a message arrives, even with
+                    the app closed. On iPhone and iPad, first add Kryptark to the Home Screen; Apple only allows it there.<br><br>
+                    The notice only ever says "New message". No text and no sender: the relay doesn't have the text, and the
+                    company that delivers the notice (Google, Apple, Mozilla or Microsoft, depending on your browser) gets an
+                    empty signal. That company can see that this browser gets notices from this relay, and when, and
+                    the relay keeps the browser's delivery address next to your Kryptark ID while it's on. It is off by default, and
+                    signing out turns it off.`,
+            },
+            {
+                q: 'How can I check that the app I got is the real one?',
+                a: `Our Chrome extension has a <b>Check this tab</b> button. It compares every file this site gives you with the
+                    list of fingerprints recorded on X1 for the published version, and says so if one differs. If no release
+                    is recorded yet, it tells you that instead.<br><br><b>The limit:</b> it covers what your browser received at
+                    that moment. A dishonest site could still behave differently at another time, so installing the app
+                    remains the stronger protection.`,
             },
             {
                 q: 'How do I update after installing?',

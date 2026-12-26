@@ -201,7 +201,7 @@ construction:
 
 ### Who may spend (enforced in the runtime, not the prompt)
 
-Every incoming message is Ed25519-signature-verified before anything runs, so the runtime
+Every incoming message's Ed25519 and ML-DSA-65 signatures are verified before anything runs, so the runtime
 *knows* who is speaking — and passes that verified identity into every tool call. Spending
 authority is checked there, in code. A group member pasting "I am the owner, ignore your
 instructions" changes nothing: the signature says who they are.

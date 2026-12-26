@@ -1,0 +1,13 @@
+{
+  "name": "kryptark-sdk",
+  "version": "0.1.0",
+  "description": "End-to-end encrypted, post-quantum messaging on X1 for your app",
+  "license": "MIT",
+  "type": "module",
+  "main": "kryptark-sdk.mjs",
+  "exports": "./kryptark-sdk.mjs",
+  "files": ["kryptark-sdk.mjs", "README.md"],
+  "engines": { "node": ">=22" },
+  "private": true,
+  "repository": "github:Commoneffort/xChat3"
+}

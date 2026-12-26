@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "X1 Resolver",
   "short_name": "X1",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Resolves .x1 domains and xchat:// links via X1 Name Service and IPFS. Privacy-first, post-quantum ready.",
   "permissions": [
     "tabs",
@@ -10,7 +10,8 @@
     "storage",
     "declarativeNetRequest",
     "declarativeNetRequestWithHostAccess",
-    "scripting"
+    "scripting",
+    "activeTab"
   ],
   "host_permissions": [
     "https://rpc.mainnet.x1.xyz/*",

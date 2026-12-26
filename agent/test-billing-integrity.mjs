@@ -80,6 +80,8 @@ console.log('\n[4] no state-mutating endpoint is left unauthenticated');
     routes.forEach((m, i) => {
         const body = src.slice(bounds[i], bounds[i + 1]);
         if (!/\bsave(Identities|Names|Sites|Queues|Agents|Billing|ArchiveHints|RelayPeers)\(/.test(body)) return;
+        // No signature, by design: only accepts a copy identical to the version the name already shows.
+        if (m[2] === '/api/site-forever' && /if \(kept !== \(await fetchManifestForCid\(site\.cid\)\)\.hash\) return/.test(body)) return;
         if (!/verifyEd25519|verifyMlDsa|fetchRelayPubkey|fetchX1nsOwner/.test(body)) {
             unauth.push(`${m[1].toUpperCase()} ${m[2]}`);
         }

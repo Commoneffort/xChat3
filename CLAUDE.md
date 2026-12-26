@@ -752,20 +752,21 @@ Current versions (verified against the files, 2026-12-26):
 
 | File | Version | Referenced from |
 |---|---|---|
-| `xchat.js` | `?v=20261227b` | `index.html`, `xchat.html` |
+| `xchat.js` | `?v=20261227f` | `index.html`, `xchat.html` |
 | `styles-additions.css` | `?v=20261227a` | `index.html` |
-| `xchat-calls.js` | `?v=20261223a` | `index.html` |
+| `xchat-calls.js` | `?v=20261227a` | `index.html` |
 | `xchat-call-e2ee-worker.js` | `?v=20261203c` | `new Worker(...)` inside `xchat-calls.js` |
-| `xchat-pq-crypto.js` | `?v=20261203b` | **four** importers, must match |
+| `xchat-pq-crypto.js` | `?v=20261227a` | **four** importers, must match |
 | `xchat-pq-chain.js` | `?v=20261227a` | **three** importers (`xchat.js`, `xchat-archive.js`, `xchat-browser-agent.js`), must match |
-| `xchat-archive.js` | `?v=20261227b` | import inside `xchat.js` |
-| `ipfs-upload.js` | `?v=20261223a` | import inside `xchat.js` |
-| `xchat-browser-agent.js` | `?v=20261227b` | import inside `xchat.js` |
+| `xchat-archive.js` | `?v=20261227c` | import inside `xchat.js` |
+| `ipfs-upload.js` | `?v=20261227a` | import inside `xchat.js` |
+| `xchat-browser-agent.js` | `?v=20261227d` | import inside `xchat.js` |
 | `xchat-agent-capsule.js` | `?v=20261227a` | imports inside `xchat.js` and `xchat-browser-agent.js` (Node agent imports it unversioned), must match |
-| `xchat-billing.js` | `?v=20261223a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
-| `xchat-market.js` | `?v=20261222b` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
-| `xchat-faq.js` | `?v=20261227b` | import inside `xchat.js` |
-| `sw.js` `CACHE_VERSION` | `kryptark-v20261227b` | service worker precache |
+| `xchat-billing.js` | `?v=20261227a` | import inside `xchat-browser-agent.js` (agent-billing.js re-exports it) |
+| `xchat-market.js` | `?v=20261227a` | import inside `xchat-browser-agent.js` (server.js imports it unversioned) |
+| `xchat-faq.js` | `?v=20261227f` | import inside `xchat.js` |
+| `x1-vault.js` / `xchat-push.js` | `?v=20261227a` / `?v=20261226a` | imports inside `xchat.js` (server.js imports x1-vault unversioned) |
+| `sw.js` `CACHE_VERSION` | `kryptark-v20261227f` | service worker precache |
 
 **Bumping one file often means bumping four.** Changing `xchat-pq-crypto.js` changes the
 import line in each of its four importers, so those files' OWN versions must be bumped too —
@@ -871,10 +872,10 @@ Threat model: assume the scalar of ANY X25519/Ed25519/P-256 public key can be re
 | Archive + agent-memory CID pointers on chain | Ed25519 (transaction and possession proof) | ❌ chain limit — but a pointer is only believed if its batch decrypts and states the same seq, so forging one can hide a backup, not read, alter or roll one back |
 | File transfer — send | ML-KEM-768 (v3) only | ✅ X25519 send path REMOVED; v1/v2 receive kept for old files |
 | Stealth payments | ML-KEM-768 (v2, `deriveStealthAddressV2`) | ✅ v1 X25519 sender removed; v1 claim kept for already-sent payments |
-| Message signatures | Ed25519 + ML-DSA-65 | ✅ + Ed25519-only refused when the sender has an on-chain PQ commitment |
+| Message signatures | Ed25519 + ML-DSA-65 | ✅ both always required |
 | WS auth / registration | Ed25519 + ML-DSA-65 | ✅ |
-| Identity-authenticated relay requests | Ed25519 + ML-DSA `sig2` | ✅ required once the identity has a PQ key (`requirePqSig`) |
-| Call signalling | Ed25519 + ML-DSA (`sigV3`) | ✅ required when the peer's PQ key is known; relay also refuses unsigned |
+| Identity-authenticated relay requests | Ed25519 + ML-DSA `sig2` | ✅ always required (`requirePqSig`) |
+| Call signalling | Ed25519 + ML-DSA (`sigV3`) | ✅ always required, by the recipient and the relay |
 | Website manifests + site announces | Ed25519 + ML-DSA (`signManifestHybrid`) | ✅ identity publishers AND `tools/xchat-publish.js` keypairs (publisher commitment on chain); enforced by relay gateway, X1 extension, x1-bootstrap |
 | Relay ↔ relay (forward, name-sync, gossip, lookups) | Ed25519 + relay ML-DSA, key committed on chain | ✅ first contact checks the chain commitment (TOFU only for relays with none); pins write-once, re-checked hourly |
 | Relay TLS (Node: federation, RPC, :12443) | X25519MLKEM768 | ✅ needs Node ≥ 22.20 — relay is pinned to Node 22 in the (gitignored) pm2 config |
@@ -2402,7 +2403,7 @@ so assert `<=1px` and wait past 180ms before measuring the open width.
 
 ### White paper — `generate_xchat_pdf.py` (v6.0, 2026-08-04)
 
-`python3 generate_xchat_pdf.py` → `whitepaper.pdf` (ReportLab, v7.1 2026-12-23, 51 pages, 26
+`python3 generate_xchat_pdf.py` → `whitepaper.pdf` (ReportLab, v7.2 2026-12-26, 51 pages, 26
 sections). Needs `reportlab`; verify output with `pdftotext whitepaper.pdf -` rather than
 by reading the generator.
 
@@ -3626,9 +3627,7 @@ sends, archive backups, publishing and agent memory snapshots all hung or failed
 - The relay's internal CDN/site fetches (`fetchContentFromPeers`, manifest, `/x1dns` files)
   try the local node before vault for the same reason.
 - Storage: Kubo `Datastore.StorageMax` and `IPFS_REPO_MAX_BYTES` both 20 GB on this relay.
-- **Not adopted: x1vault.com.** Despite the name it is not IPFS: it stores files on chain via
-  its own programs with its own relay, and publishes no API. Same rule as the bridge and
-  router — no integration without a verified interface.
+- x1vault.com is not IPFS (it stores files on chain); used since 2026-12-26 only for "Keep on X1", see below.
 
 ### Subpoena minimisation: no identifying logs, relay is a cache (2026-12-04)
 A subpoena or disk seizure needs no decryption to use logs — they were the largest exposure:
@@ -3755,12 +3754,62 @@ prefix from publishers, so the two can never collide).
   newest batch (`forgetArchive`) so it isn't restored.
 - "Run Always-On" script: wrote one provider's key into another provider's config; dropped `billing`.
 
-## Test Suites (current counts, 2026-12-27)
+### Post-quantum signatures are mandatory everywhere (2026-12-27) — kchat 1.1.13
+Replaces every "accept Ed25519 alone while clients upgrade" rule described in older sections. Don't
+reintroduce one: `verifyContentHybrid` returns `no-pq-key`, `requirePeerPqKey` fetches + vets the
+key first, `verifyIncomingSignal` needs `sigV3`, the relay's `requirePqSig` is false with no key on
+file, `/api/identity` refuses a registration without an ML-DSA key, WS auth needs key + `sig2`,
+listings need a v2 commitment, relay-to-relay needs the relay's ML-DSA key.
+- **Still accepted, on purpose:** a relay-served ML-DSA key for an ID with NO commitment on chain
+  (trust on first use; both apps nag until it is committed); a site published by a bare keypair
+  without a commitment, shown amber as "classical signature only"; calls to browsers without frame
+  encryption (warning). On-chain transactions are Ed25519 (X1).
+- Key records without an ML-DSA key are never cached (a peer who adds one would stay refused).
+- **Keep-on-X1 archives** need ML-DSA too: named manifests carry `contact_id` + `ml_dsa_pubkey`,
+  checked against X1 by `requireManifestPq`. The manifest's own key alone proves nothing.
+- `x1-vault.js` decides (above all the compare before sealing) from `readRpc`, never the relay's RPC.
+- Push: growing gaps per person (0 s … 1 h) until they reconnect, since anyone can message anyone.
+- Release list: also needs `/release.sig.json`, ML-DSA by the key pinned as `RELEASE_PQ_KEY`.
+- `lookupPqSigningAnchor` returns `version: 2` with `found: false` for "bound, not committed":
+  check both. `catchUpPqAnchor` looks before asking the faucet.
 
-Offline (no network, no relay) — **46 files** (validator-backed ones skip loudly without `PQ_VALIDATOR`):
+### Keep on X1, notifications, SDK, release fingerprints (2026-12-26)
+- **Keep on X1** (`x1-vault.js`, launcher UI `wlForever*`): one published version zipped and stored through X1 Vault's
+  program `34JxpA5L…`. Interface taken from its published on-chain IDL and checked by free mainnet simulation. Price =
+  10% fee (7% + 3%, read from the chain) on rent(2540) + pieces × rent(9308), ≈6.2 XNT/MB. The money goes to a writer key
+  derived from the account, so an interrupted upload can be finished or refunded (pending zip in IndexedDB). Success is
+  shown only after reading every byte back over the public RPC; sealing is irreversible, so it is compared BEFORE sealing.
+  Payment uses the wallet, which publicly ties it to the site: the UI says so. IPFS stays the default.
+- Relay: `/forever/<address>/` serves only signed Kryptark sites, sandboxed without same-origin; `POST /api/site-forever`
+  links a copy to a name only if its manifest equals the live one, and the name then survives IPFS loss. `FOREVER_HIDDEN`.
+- **Notifications** (`xchat-push.js`, `sw.js` push handler): a push has NO payload. Only `pq_message` for someone offline
+  triggers one, never envelopes with outer `quiet: true` (name/avatar/key messages). Endpoint hosts are allow-listed
+  (otherwise the relay would POST to any URL a user names). Subscribe/unsubscribe signed Ed25519 + ML-DSA. Push routes must
+  come after `express.json()`. Existing installs of kchat don't send `quiet`; harmless.
+- **SDK** (`sdk/src.js` → `sdk/kryptark-sdk.mjs`, copy served at `/kryptark-sdk.mjs`): shares agent-identity/agent-anchor
+  through shims in `tools/sdk/`. **Re-run `tools/sdk/build.sh` after touching either or xchat-pq-crypto.js.** npm `buffer` 5
+  has no BigInt accessors; `globals.js` adds them. Never offer "sign the identity message" to third-party apps: that
+  signature is the whole account.
+- **Release fingerprints** (`tools/release/release.mjs`, `x1-extension/release-check.js`): `/release.json` hashes every file
+  the installed app consists of; its hash goes into a `publish_listing` record (label `release:…`) under an ID derived from
+  the release key. **Any change to an app file: `release.mjs make`, then `publish`**, or the check reports a difference.
+  `RELEASE_ACCOUNT`/`RELEASE_PQ_KEY` name the release key's record; until the first release is on X1 the check says so.
+  Content-script fetches bypass the page's service worker, so "served" and "stored copy" are reported separately.
+- The extension popup's own meta CSP blocked every request (its status lights never worked); removed, the manifest CSP applies.
+- License: MIT.
+
+## Test Suites (current counts, 2026-12-26)
+
+Offline (no network, no relay) — **52 files** (validator-backed ones skip loudly without `PQ_VALIDATOR`):
 
 | Suite | Checks | Covers |
 |---|---|---|
+| `test-x1-vault.mjs` | 32 | X1 Vault: price, interrupt/resume, refund, hostile node (needs `VAULT_VALIDATOR`: local validator cloning that program and its accounts) |
+| `test-forever-site.mjs` | 21 | relay side of Keep on X1 (needs `VAULT_VALIDATOR`) |
+| `test-pq-mandatory.mjs` | 9 | accounts stored without an ML-DSA key: classical-only sign-in and requests refused, the owner's current app gets in |
+| `test-push.mjs` | 32 | notifications: signed subscribe, endpoint allow-list, quiet messages, empty payload |
+| `test-sdk.mjs` | 22 | SDK: bundle current, real relay + program, replay, hostile relay (live part needs `PQ_VALIDATOR`) |
+| `test-release.mjs` | 25 | release list current, verdicts, on-chain record (live part needs `PQ_VALIDATOR`) |
 | `test-archive-recovery.mjs` | 33 | chat backups: new device, opaque ids, forged/rolled-back pointers, outages, deletion, locking |
 | `test-site-announce.mjs` | 16 | who may repoint a name and in what order; backup hints (boots its own relay on :14730) |
 | `test-memory-restore.mjs` | 17 | agents never replace a backup they couldn't load, both runtimes |
@@ -3770,9 +3819,9 @@ Offline (no network, no relay) — **46 files** (validator-backed ones skip loud
 | `test-kchat.mjs` | 71 | agent CLI: bundle current, CU limits on anchors, funding check, offline refusals, encrypted state, discovery pages |
 | `test-marketplace.mjs` | 118 | billing/invoices, refunds when the model fails, late claims after an agent was offline, model switching + key isolation, OpenCode bridge, workflow dispatch, Actions templates, browser owner commands |
 | `test-market-listing.mjs` | 36 | `publish_listing` on a validator: squat, forged sig, seq replay, withdraw, verifier |
-| `test-pq-upgrade.mjs` | 86 | full PQ upgrade: stealth v2, files, calls, committed-key check, relay sig2, site manifests, relay PQ key |
+| `test-pq-upgrade.mjs` | 87 | full PQ upgrade: stealth v2, files, calls, committed-key check, relay sig2, site manifests, relay PQ key |
 | `test-call-media-e2ee.mjs` | 30 | PQ frame encryption: real worker, tamper/wrong-key/pending/clear, arm-before-negotiation |
-| `test-site-publisher-pq.mjs` | 50 | CLI hybrid signing, publisher commitment, squat handling, bundles current, bootstrap/extension/relay enforcement (+3 live with `PQ_RPC`) |
+| `test-site-publisher-pq.mjs` | 51 | CLI hybrid signing, publisher commitment, squat handling, bundles current, bootstrap/extension/relay enforcement (+3 live with `PQ_RPC`) |
 | `test-agent-pq-anchor-v2.mjs` | 8 | agent v2 PQ anchor: fresh, v1→v2 upgrade, v1 squat ignored, bound squat refused (needs `PQ_VALIDATOR`, else skips) |
 | `test-x1id-names.mjs` | 18 | id.x1.xyz resolution: NFT holder is owner, forged accounts, fail-closed, no X1NS fallback |
 | `test-knowledge.mjs` | 67 | agent knowledge + directives, owner-only, budget, cross-runtime parity |
@@ -3788,7 +3837,7 @@ Offline (no network, no relay) — **46 files** (validator-backed ones skip loud
 | `test-html-extract.mjs` | 27 | HTML→text extractor: ReDoS budget + correctness |
 | `test-browser-trading.mjs` | 26 | browser-agent permission port, signing gating |
 | `test-schedule.mjs` | 21 | scheduled actions, owner-only, caps |
-| `test-call-signal-integrity.mjs` | 52 | call-setup tampering, downgrade pinning, unsigned/non-contact refusal |
+| `test-call-signal-integrity.mjs` | 40 | call-setup tampering, downgrade pinning, unsigned/non-contact refusal |
 | `test-chain-rpc.mjs` | 18 | security reads go to the public X1 RPC, not the relay (fake relay + chain servers) |
 | `test-browser-billing.mjs` | 24 | browser agents billed like Node (shared module), gate order, refunds, hosted listing |
 | `test-code-sessions.mjs` | 28 | session isolation, owner-only model picks, per-provider keys, answer queue, archive start point |

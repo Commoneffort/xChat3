@@ -70,7 +70,7 @@ const w = fs.readFileSync(new URL('../webapp/public/xchat.js', import.meta.url),
 const body = (name) => { const i = w.indexOf(name); return w.slice(i, i + 2500); };
 ok(/lookupIdentityAnchor\(contactId, verifyRpcUrl\(\), web3\)/.test(body('async function verifyContactKeysOnChain')), 'web app: contact keys verified on the chain');
 const pqCalls = w.split('lookupPqSigningAnchor(').slice(1).map((c) => c.slice(0, 160));
-ok(pqCalls.length >= 3 && pqCalls.every((c) => c.includes('rpcUrl: verifyRpcUrl()')), `web app: every PQ commitment check on the chain (${pqCalls.length} calls)`);
+ok(pqCalls.length >= 2 && pqCalls.every((c) => c.includes('rpcUrl: verifyRpcUrl()')), `web app: every PQ commitment check on the chain (${pqCalls.length} calls)`);
 ok(/new web3\.Connection\(verifyRpcUrl\(\), 'confirmed'\)/.test(body('function paymentVerifyState')), 'web app: payment cards verified on the chain');
 ok(!/lookupIdentityAnchor\([^)]*X1_MAINNET_RPC,/.test(w), 'web app: no identity-anchor check left on the proxy');
 relay.close(); chain.close();

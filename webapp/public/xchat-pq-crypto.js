@@ -825,7 +825,9 @@ export function verifyContentHybrid(keys, payload, content, timestamp, bindId) {
     }
 
     const known = keys.mlDsaPubKey && keys.mlDsaPubKey.length === MLDSA_PUBKEY_LEN;
-    if (!known) return { ok: true, pq: false, reason: 'ed25519-only-peer-has-no-pq-key' };
+    // No exceptions for "old clients": every client has signed with ML-DSA since 2026-08. Callers
+    // must obtain the key first (relay answer, vetted against the chain); without one, refuse.
+    if (!known) return { ok: false, pq: false, reason: 'no-pq-key' };
 
     if (!payload.sig2) return { ok: false, pq: false, reason: 'pq-sig-stripped' };
     if (!verifyContentPQ(keys.mlDsaPubKey, payload.sig2, content, timestamp, bindId)) {

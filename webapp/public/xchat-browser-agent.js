@@ -33,7 +33,7 @@ import {
     buildAuthChallengeDigest,
     encryptForStorage, decryptFromStorage, decryptBatch,
     b58decode, b64encode, b64decode,
-} from './xchat-pq-crypto.js?v=20261203b';
+} from './xchat-pq-crypto.js?v=20261227a';
 import {
     storeMessageCidV2, lookupMessageArchive, ensureFeePayerFunded,
     anchorIdentityWithKeypair, lookupIdentityAnchor, lookupPqSigningAnchor,
@@ -43,8 +43,8 @@ import {
 } from './xchat-pq-chain.js?v=20261227a';
 import { sha256 as _sha256 } from '@noble/hashes/sha256';
 import { hkdf as _hkdf } from '@noble/hashes/hkdf';
-import * as market from './xchat-market.js?v=20261222b';
-import { AgentBilling } from './xchat-billing.js?v=20261223a';
+import * as market from './xchat-market.js?v=20261227a';
+import { AgentBilling } from './xchat-billing.js?v=20261227a';
 import { CAPSULE_PREFIX, CAPSULE_REQUEST, deriveCapsuleKey, makeCapsule, openCapsule, mergeMemory, RESTORE_GIVE_UP_MS } from './xchat-agent-capsule.js?v=20261227a';
 
 // SECURITY (round-3 audit): the agent's memory maps (conversations, groups) are plain
@@ -1633,7 +1633,7 @@ export class BrowserAgent {
                 }
 
                 const rec = { mlKemPubKey, signPubKey, mlDsaPubKey, pqVerified: !!pq.found, relayDomain: d.relayDomain || null };
-                this._contactKeys.set(contactId, rec);
+                if (mlDsaPubKey) this._contactKeys.set(contactId, rec);   // without one their messages are refused: look again next time
                 return rec;
             }
         } catch {}
@@ -2052,6 +2052,7 @@ export class BrowserAgent {
         const blob = encryptPayload(sharedSecret, payload);
         const body = { to: recipient, type: 'pq_message', id: groupId ? `${mid}-${recipient.slice(0, 8)}` : mid, from: this.contactId,
             kemCt: b64encode(kemCt), blob: b64encode(blob), matchTag: b64encode(computeMatchTag(sharedSecret)), timestamp,
+            ...(/^__(NAME|AGENT|AVATAR|PQKEY|AGENT_MEMORY|AGENT_MEMORY_REQUEST)__:/.test(content) ? { quiet: true } : {}),   // no phone notification
             ...(keys.relayDomain ? { toRelay: keys.relayDomain } : {}) };
         try { await fetch(`${this.apiBase}/api/relay`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); } catch {}
     }
@@ -2901,6 +2902,7 @@ export class BrowserAgent {
             created_at: Math.floor(Date.now() / 1000),
             sig_pubkey: b64encode(this.identity.signPubKey), sig: null,
         };
+        if (domain) { manifest.contact_id = this.contactId; manifest.ml_dsa_pubkey = b64encode(deriveMlDsaKeypair(this.identity.signPrivKey).mlDsaPubKey); }   // checkable against X1
         signManifestHybrid(manifest, this.identity.signPrivKey);   // Ed25519 + ML-DSA-65
         const manifestJson = JSON.stringify(manifest, null, 2);
 

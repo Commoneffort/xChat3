@@ -87,18 +87,15 @@ ok('uploadFile refuses a contact without an ML-KEM key', /if \(!contact\.mlKemPu
 ok('crypto module no longer exports deriveConvKey (static X25519)', !/export function deriveConvKey\(/.test(cryptoSrc));
 
 // ─────────────────────────────────────────────────────────────────────────────
-section('[3] Call signals — ML-DSA required whenever the peer key is known');
+section('[3] Call signals — ML-DSA always required');
 
 const calls = src('webapp/public/xchat-calls.js');
 const verify = code(fnBody(calls, 'async function verifyIncomingSignal('));
 ok('verifyIncomingSignal found', verify.length > 200);
-ok('gate consults the peer\'s known ML-DSA key, not only a per-device pin',
-   /peerHasPqKey(\?\.)?\(fromAddress\)/.test(verify) && /if \(knowsPqKey \|\|/.test(verify));
-ok('known key + missing/invalid PQ signature returns false',
-   /if \(knowsPqKey[^{]*\{[\s\S]*?return false;/.test(verify));
+ok('the peer\'s key is fetched first when it is not stored', /await window\.xchat\?\.ensurePeerPqKey\?\.\(fromAddress\)/.test(verify));
+ok('xchat.js exposes ensurePeerPqKey', /async ensurePeerPqKey\(contactId\)/.test(xchat));
 ok('no remaining "treating as an un-upgraded client" acceptance of a bad PQ sig',
    !/un-upgraded client/.test(verify));
-ok('xchat.js exposes peerHasPqKey', /peerHasPqKey\(contactId\)/.test(xchat));
 
 // Behavioural check: lift the real function and run it against stubs.
 {
@@ -110,11 +107,9 @@ ok('xchat.js exposes peerHasPqKey', /peerHasPqKey\(contactId\)/.test(xchat));
                 getMyContactId: () => 'ME',
                 verifyPeerSignal: () => 'ok',
                 verifyPeerSignalPQ: () => pqResult,
-                peerHasPqKey: () => knows,
+                ensurePeerPqKey: async () => knows,
             } },
             sha256Hex: async () => 'h',
-            rememberPeerSigned: () => {}, rememberPeerSignedPQ: () => {},
-            peerHasSignedBefore: () => true, peerHasSignedPQBefore: () => false,
             showCallToast: (m) => toasts.push(m), TextEncoder, console: { warn() {}, error() {}, log() {} },
             Date, Math,
         };
@@ -127,22 +122,26 @@ ok('xchat.js exposes peerHasPqKey', /peerHasPqKey\(contactId\)/.test(xchat));
     ok('known PQ key + INVALID ML-DSA → refused', await make(true, 'bad')('P', sdp, 's', now, 'q') === false);
     ok('known PQ key + MISSING ML-DSA → refused (strip attack)', await make(true, 'ok')('P', sdp, 's', now, null) === false);
     ok('known PQ key + missing ML-DSA on a non-SDP signal → refused too', await make(true, 'ok')('P', '{"candidate":1}', 's', now, null) === false);
-    ok('unknown PQ key + no ML-DSA → accepted (partially upgraded network stays callable)',
-       await make(false, 'no-key')('P', sdp, 's', now, null) === true);
+    ok('no PQ key obtainable → refused', await make(false, 'no-key')('P', sdp, 's', now, 'q') === false);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-section('[4] Messages — Ed25519-only refused when the chain holds a PQ commitment');
+section('[4] Messages — never accepted on Ed25519 alone');
 
 const pi = code(fnBody(xchat, 'async function processIncomingMessage('));
-ok('processIncomingMessage consults the chain when no PQ key is pinned',
-   /if \(!senderMlDsaPub\)\s*\{\s*const pq = await requirePqKeyIfCommitted\(/.test(pi));
+ok('processIncomingMessage fetches the key when none is stored',
+   /if \(!senderMlDsaPub\)\s*\{\s*const pq = await requirePeerPqKey\(/.test(pi));
 ok('a refusal drops the message', /pq\.status === 'refuse'[\s\S]{0,200}return null;/.test(pi));
-const rq = code(fnBody(xchat, 'async function requirePqKeyIfCommitted('));
-ok('RPC failure refuses (a relay proxying /api/rpc cannot fake "no commitment")',
-   /catch \(e\)\s*\{\s*return \{ status: 'refuse'/.test(rq));
-ok('only a definitive not-found keeps the Ed25519-only path', /if \(!chain\.found\)/.test(rq));
-ok('a committed key is fetched and vetted against the chain', /vetPeerPqKey\(contactId, keys\?\.mlDsaPubKey\)/.test(rq));
+{   // the real function: only a vetted key gets through
+    const run = async (relayKey, vet) => { const contacts = new Map([['P', {}]]); let lookups = 0;
+        const f = new Function('state', 'lookupContactKey', 'vetPeerPqKey', 'persistContact', '_pqKeyMissingAt', `return async function requirePeerPqKey(contactId) ${fnBody(xchat, 'async function requirePeerPqKey(')}`)(
+            { contacts }, async () => { lookups++; return { mlDsaPubKey: relayKey }; }, vet, () => {}, new Map());
+        const r = [await f('P'), await f('P')]; return { s: r[0].status, stored: contacts.get('P').mlDsaPubKey, lookups }; };
+    let r = await run('K', async (_, k) => k); ok('vetted key → stored and used', r.s === 'ok' && r.stored === 'K');
+    r = await run('K', async () => null); ok('key that fails the chain check (or unreadable chain) → refused, not stored', r.s === 'refuse' && !r.stored);
+    r = await run(undefined, async (_, k) => k || null); ok('relay has no key → refused; a flood costs one lookup', r.s === 'refuse' && r.lookups === 1);
+    ok('vetPeerPqKey refuses when the chain cannot be read', /catch[\s\S]{0,900}return null/.test(code(fnBody(xchat, 'async function vetPeerPqKey('))));
+}
 
 const nodeAgent = src('agent/xchat-agent.js');
 const gck = code(fnBody(nodeAgent, 'async function getContactKeys('));
@@ -177,7 +176,7 @@ ok('signature for another purpose refused (no cross-endpoint replay)',
 ok('call-signal ML-DSA signature cannot stand in for a request signature',
    requirePqSig(withPq, 'archive-hint', msg, signRawPQ(ak.mlDsaSecretKey, msg)) === false);
 ok('tampered body refused', requirePqSig(withPq, 'archive-hint', new TextEncoder().encode('archive-hint:A:B:cid:2'), good) === false);
-ok('identity without a PQ key keeps the Ed25519-only path (rollout)', requirePqSig({}, 'archive-hint', msg, undefined) === true);
+ok('identity without a PQ key on file → refused', requirePqSig({}, 'archive-hint', msg, good) === false && requirePqSig(undefined, 'archive-hint', msg, good) === false);
 ok('verifyRequestPQ agrees with the relay', verifyRequestPQ(ak.mlDsaPubKey, 'archive-hint', msg, good)
    && !verifyRequestPQ(ak.mlDsaPubKey, 'claim-name', msg, good));
 
@@ -186,8 +185,8 @@ const purposes = ['identity-update', 'archive-hint', 'archive-hint-read', 'claim
 // requirePqSigChain also refuses Ed25519-only when the stored entry lacks the key but the chain holds one.
 for (const p of purposes) ok(`relay requires sig2 for "${p}"`, new RegExp(`await requirePqSigChain\\([^)]*'${p}'`).test(server));
 ok('no endpoint still uses the stored-entry-only check', !/[^.\w]requirePqSig\((?!identity, purpose)/.test(server.replace(/function requirePqSig\(/, '')));
-ok('relay refuses an unsigned call signal from an identity with a PQ key',
-   /else if \(fromIdentity\.mlDsaPubKey\)\s*\{\s*return res\.status\(401\)/.test(server));
+ok('relay refuses call signals without sigV2, and any without a valid ML-DSA sigV3',
+   /\} else \{\s*return res\.status\(401\)\.json\(\{ error: '[^']*sigV2/.test(server) && /!fromIdentity\.mlDsaPubKey \|\| !verifyMlDsa\(fromIdentity\.mlDsaPubKey, 'xchat-mldsa-signal-v1'/.test(server));
 ok('CORS allows the X-Xchat-Sig2 header', /Access-Control-Allow-Headers'[^)]*X-Xchat-Sig2/.test(server));
 
 const archive = src('webapp/public/xchat-archive.js');
@@ -229,7 +228,7 @@ ok('tampered file hash → refused', refused);
 ok('owner with no PQ key: Ed25519-only verification unchanged', serverFns.verifyManifestSig(m, edB64, null).verified === true);
 
 ok('site-announce requires announceSig2 from a PQ owner',
-   /siteOwnerPqKey && !verifyMlDsa\(siteOwnerPqKey, `\$\{MLDSA_REQ_DOMAIN_PREFIX\}site-announce/.test(server));
+   /!siteOwnerPqKey \|\| !verifyMlDsa\(siteOwnerPqKey, `\$\{MLDSA_REQ_DOMAIN_PREFIX\}site-announce/.test(server));
 ok('the owner\'s PQ key is stored with the site and survives a restart',
    /siteMap\.set\(normKey, \{[^}]*mlDsaPubKey: siteOwnerPqKey/.test(server)
    && /mlDsaPubKey: entry\.mlDsaPubKey \|\| null,/.test(server));

@@ -130,9 +130,9 @@ ok('sig2 STRIPPED from a known-PQ peer → REJECTED (anti-downgrade)', !r.ok && 
 r = verifyContentHybrid(upgradedKeys, { sig: edSig, sig2: b64encode(new Uint8Array(MLDSA_SIG_LEN)) }, content, ts, bind);
 ok('sig2 present but forged → rejected', !r.ok && r.reason === 'mldsa-failed');
 
-// Backward compatibility: an un-upgraded peer must still work.
+// No post-quantum key known: refused, never "accepted as an old client".
 r = verifyContentHybrid(legacyKeys, { sig: edSig }, content, ts, bind);
-ok('legacy peer (no PQ key known), Ed25519 only → accepted, flagged non-pq', r.ok && !r.pq);
+ok('no ML-DSA key known, Ed25519 only → REFUSED', !r.ok && !r.pq && r.reason === 'no-pq-key');
 
 // Ed25519 stays fatal regardless of the PQ leg.
 r = verifyContentHybrid(upgradedKeys, { sig: signContent(bob.signPrivKey, content, ts, bind), sig2 }, content, ts, bind);
@@ -143,7 +143,7 @@ ok('no signature at all → rejected', !r.ok && r.reason === 'missing-sig');
 
 // A stray sig2 from a peer we have no PQ key for must not upgrade our trust.
 r = verifyContentHybrid(legacyKeys, { sig: edSig, sig2 }, content, ts, bind);
-ok('sig2 from an unknown-PQ-key peer is not treated as verified', r.ok && !r.pq);
+ok('sig2 that cannot be checked → refused', !r.ok && !r.pq);
 
 // ─────────────────────────────────────────────────────────────────────────────
 section('[4b] Groups — signature binds to groupId, verified identically by every member');
@@ -165,9 +165,9 @@ r = verifyContentHybrid({ signPubKey: alice.signPubKey, mlDsaPubKey: aDsa.mlDsaP
                         { sig: gEd, sig2: gPq }, gContent, ts, groupId);
 ok('the SAME signature pair verifies for every member (O(1) group signing)', r.ok && r.pq);
 
-// A member who hasn't learned Alice's PQ key yet still accepts (mixed-upgrade group).
+// A member who hasn't learned Alice's PQ key yet must fetch it first.
 r = verifyContentHybrid({ signPubKey: alice.signPubKey }, { sig: gEd, sig2: gPq }, gContent, ts, groupId);
-ok('member without Alice\'s PQ key still accepts (mixed-upgrade Ark works)', r.ok && !r.pq);
+ok('member without Alice\'s PQ key refuses until they have it', !r.ok && r.reason === 'no-pq-key');
 
 // Anti-downgrade holds inside groups too.
 r = verifyContentHybrid(upgradedKeys, { sig: gEd }, gContent, ts, groupId);

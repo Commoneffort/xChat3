@@ -29,7 +29,7 @@ console.log('[1] bundle is current');
     const out = join(tmp, 'kchat.mjs');
     const build = read('tools/kchat/build.sh');
     const banner = build.match(/--banner:js="([\s\S]*?)"\s*\\/)[1];
-    execFileSync('npx', ['--no-install', 'esbuild', 'agent/kchat.mjs', '--bundle', '--format=esm', '--platform=node',
+    execFileSync('npx', ['--no-install', 'esbuild', 'agent/kchat.mjs', '--bundle', '--preserve-symlinks', '--format=esm', '--platform=node',
         '--target=node20', '--external:bufferutil', '--external:utf-8-validate', '--legal-comments=inline',
         `--banner:js=${banner}`, `--outfile=${out}`, '--log-level=warning'], { cwd: ROOT });
     const fresh = readFileSync(out);

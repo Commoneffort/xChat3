@@ -81,47 +81,10 @@ console.log('\n[3] Binding covers sender, recipient and time — not just the bo
             alice.signPubKey));
 }
 
-console.log('\n[3b] Anti-downgrade by pinning (relay strips sigV2)');
-{
-    // Lift the real pinning helpers out of xchat-calls.js rather than re-implementing them.
-    const { readFileSync } = await import('fs');
-    const src = readFileSync(new URL('../webapp/public/xchat-calls.js', import.meta.url), 'utf8');
-    const store = new Map();
-    globalThis.localStorage = {
-        getItem: (k) => (store.has(k) ? store.get(k) : null),
-        setItem: (k, v) => store.set(k, String(v)),
-    };
-    const cut = (name) => {
-        const i = src.indexOf(`function ${name}`);
-        let d = 0; const j = src.indexOf('{', i);
-        for (let k = j; k < src.length; k++) {
-            if (src[k] === '{') d++;
-            else if (src[k] === '}' && --d === 0) return src.slice(i, k + 1);
-        }
-    };
-    const key = src.match(/const SIGNED_CALLERS_KEY = '[^']+';/)[0];
-    const api = new Function('localStorage', `${key}\nlet _signedCallers=null;\n`
-        + `${cut('_loadSignedCallers')}\n${cut('peerHasSignedBefore')}\n${cut('rememberPeerSigned')}\n`
-        + 'return {peerHasSignedBefore, rememberPeerSigned};')(globalThis.localStorage);
-
-    t('an unknown peer is not yet pinned', api.peerHasSignedBefore('PeerA') === false);
-    api.rememberPeerSigned('PeerA');
-    t('pinned after one verified signed signal', api.peerHasSignedBefore('PeerA') === true);
-    t('pin persists across a reload', (() => {
-        const again = new Function('localStorage', `${key}\nlet _signedCallers=null;\n`
-            + `${cut('_loadSignedCallers')}\n${cut('peerHasSignedBefore')}\n`
-            + 'return {peerHasSignedBefore};')(globalThis.localStorage);
-        return again.peerHasSignedBefore('PeerA') === true;
-    })());
-    t('other peers are unaffected', api.peerHasSignedBefore('PeerB') === false);
-    t('pinning is idempotent', (() => { api.rememberPeerSigned('PeerA'); 
-        return JSON.parse(store.get('xchat-signed-callers')).filter((x) => x === 'PeerA').length === 1; })());
-}
-
 if (process.env.BASE) {
     console.log('\n[4] Live relay: rejects a v2 that does not match the payload');
     const BASE = process.env.BASE;
-    const { deriveMlDsaKeypair, signRegistrationPQ } = await import('../webapp/public/xchat-pq-crypto.js');
+    const { deriveMlDsaKeypair, signRegistrationPQ, signRawPQ } = await import('../webapp/public/xchat-pq-crypto.js');
     const id = { ...alice, mlKemPubKeyB64: b64encode(alice.mlKemPubKey), signPubKeyB64: b64encode(alice.signPubKey) };
     const { mlDsaPubKey, mlDsaSecretKey } = deriveMlDsaKeypair(id.signPrivKey);
     const pq = b64encode(mlDsaPubKey);
@@ -148,6 +111,7 @@ if (process.env.BASE) {
         signal: { type: 'call-offer', callId: 'c1', text },
         sig: b64encode(signRaw(id.signPrivKey, enc(`call-signal:${id.contactIdB58}:${BOB}:${ts}`))),
         sigV2: buildV2(id.contactIdB58, BOB, ts, v2text ?? text, id.signPrivKey),
+        sigV3: signRawPQ(mlDsaSecretKey, enc(`call-signal-v2:${id.contactIdB58}:${BOB}:${ts}:${createHash('sha256').update(v2text ?? text).digest('hex')}`)),
     });
     const good = await post(mk(HONEST_SDP));
     t('honest signal accepted', good.status === 200, `(${good.status})`);
@@ -155,7 +119,9 @@ if (process.env.BASE) {
     t('relay REJECTS a payload/signature mismatch', tampered.status === 401,
         `(${tampered.status} ${tampered.body?.error || ''})`);
     const noV2 = await post({ ...mk(HONEST_SDP), sigV2: undefined });
-    t('signal without v2 still accepted (rollout compatibility)', noV2.status === 200, `(${noV2.status})`);
+    t('signal without v2 refused', noV2.status === 401, `(${noV2.status})`);
+    const noV3 = await post({ ...mk(HONEST_SDP), sigV3: undefined });
+    t('signal without the ML-DSA signature refused', noV3.status === 401, `(${noV3.status})`);
 } else {
     console.log('\n[4] Live relay section skipped (set BASE=<url> to run it)');
 }
@@ -193,21 +159,7 @@ if (process.env.BASE) {
     t('the sender attaches sigV3', /sigV3 = await window\.xchat\?\.signNoncePQ/.test(calls));
     t('  ...over the SAME payload-bound message as sigV2', /const v2Msg = enc\.encode\(/.test(calls));
     t('the recipient verifies it', /verifyPeerSignalPQ/.test(calls));
-    // Section [6] proves the BEHAVIOUR by execution. Source checks for the December 2026
-    // post-quantum rule: once the peer's ML-DSA key is KNOWN (vetted against the on-chain
-    // v2 commitment), a missing or invalid ML-DSA signature is refused on every signal.
-    // The older rule tolerated a bad PQ signature from any peer this device had not yet seen
-    // sign, which on a fresh device meant every peer -- that leniency is gone by design.
-    const pqGate = calls.slice(calls.indexOf("const knowsPqKey"), calls.indexOf("if (res === 'no-key')"));
-    t('the PQ gate exists', pqGate.length > 0);
-    t('  ...keys on the KNOWN ML-DSA key, with the device pin as an extra signal',
-      /if \(knowsPqKey \|\| peerHasSignedPQBefore\(fromAddress\)\)/.test(pqGate));
-    t('  ...and refuses inside that branch',
-      /if \(knowsPqKey[^{]*\{[\s\S]*?return false;/.test(pqGate));
-    t('anti-downgrade: a peer that signed PQ before cannot revert to unsigned',
-      /peerHasSignedPQBefore\(fromAddress\)\)\s*\{[\s\S]{0,600}return false/.test(pqGate));
-    t('the PQ pin is stored separately from the Ed25519 pin', /xchat-signed-callers-pq/.test(calls));
-
+    // Section [6] proves the behaviour by execution.
     const server = rf(new URL('../webapp/server.js', import.meta.url), 'utf8');
     t('the relay forwards sigV3 (the end-to-end check is the one that matters)',
       /call_signal', from, signal, sigV2, sigV3, timestamp/.test(server));
@@ -243,22 +195,13 @@ if (process.env.BASE) {
         throw new Error('unbalanced');
     };
 
-    const store = new Map();
-    const fakeLocalStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
     let toasts = [];
     const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
     const build = (edRes, pqRes) => new AsyncFn(
-        'window', 'localStorage', 'console', 'showCallToast', 'sha256Hex',
-        `${lift('peerHasSignedPQBefore')}\n${lift('rememberPeerSignedPQ')}
-         ${lift('_loadSignedCallers')}\nlet _signedCallers = null;
-         ${lift('peerHasSignedBefore')}\n${lift('rememberPeerSigned')}
-         const SIGNED_CALLERS_KEY='xchat-signed-callers';
-         const SIGNED_CALLERS_PQ_KEY='xchat-signed-callers-pq';
-         let _signedCallersPQ = null;
-         ${lift('verifyIncomingSignal')}
-         return verifyIncomingSignal;`)(
-        { xchat: { getMyContactId: () => 'me', verifyPeerSignal: () => edRes, verifyPeerSignalPQ: () => pqRes } },
-        fakeLocalStorage, { warn() {}, error() {}, log() {} }, (m) => toasts.push(m),
+        'window', 'console', 'showCallToast', 'sha256Hex',
+        `${lift('verifyIncomingSignal')}\nreturn verifyIncomingSignal;`)(
+        { xchat: { getMyContactId: () => 'me', verifyPeerSignal: () => edRes, verifyPeerSignalPQ: () => pqRes, ensurePeerPqKey: async () => pqRes !== 'no-key' } },
+        { warn() {}, error() {}, log() {} }, (m) => toasts.push(m),
         async (x) => nodeCrypto.createHash('sha256').update(x).digest('hex'));
 
     const now = () => Math.floor(Date.now() / 1000);
@@ -270,27 +213,13 @@ if (process.env.BASE) {
     t('a fully signed signal does not throw', !threw, threw ? String(threw.message) : '');
     t('  ...and is accepted', accepted === true);
 
-    t('a valid Ed25519 signal with no sigV3 still works (partial upgrade)',
-      await (await build('ok', 'no-key'))('peerB', SDP, 'sigv2', now(), undefined) === true);
-
-    // A PQ signature that does not verify is only evidence of tampering AFTER the peer has
-    // produced a valid one. Before that it is version skew, and refusing makes every call
-    // to an un-upgraded contact fail with a security error they cannot act on.
-    t('an unverifiable PQ signature from a never-PQ-signed peer is TOLERATED',
-      await (await build('ok', 'bad'))('peerC', SDP, 'sigv2', now(), 'sigv3') === true);
-
-    toasts = [];
-    const pinned = await build('ok', 'ok');
-    t('a peer that signs PQ correctly is pinned',
-      await pinned('peerC2', SDP, 'sigv2', now(), 'sigv3') === true);
-    t('  ...and a LATER bad PQ signature from them is refused as tampering',
-      await (await build('ok', 'bad'))('peerC2', SDP, 'sigv2', now(), 'sigv3') === false);
-    t('  ...with a reason the user sees', toasts.some((m) => /post-quantum/i.test(m)));
-
-    t('a PQ-signed peer is pinned',
-      await (await build('ok', 'ok'))('peerD', SDP, 'sigv2', now(), 'sigv3') === true);
-    t('  ...and a later UNSIGNED SDP from them is refused (anti-downgrade)',
-      await (await build('ok', 'no-key'))('peerD', SDP, 'sigv2', now(), undefined) === false);
+    t('Ed25519 only, no ML-DSA key obtainable → refused',
+      await (await build('ok', 'no-key'))('peerB', SDP, 'sigv2', now(), undefined) === false);
+    t('ML-DSA signature that does not verify → refused, also on the first call ever',
+      await (await build('ok', 'bad'))('peerC', SDP, 'sigv2', now(), 'sigv3') === false);
+    t('ML-DSA signature missing → refused', await (await build('ok', 'ok'))('peerD', SDP, 'sigv2', now(), undefined) === false);
+    t('  ...on signals without SDP too', await (await build('ok', 'ok'))('peerD', 'XCHAT_CALL:{"type":"call-end"}', 'sigv2', now(), null) === false);
+    t('  ...with a reason the user sees', toasts.length === 4 && toasts.every((m) => /post-quantum/i.test(m)), JSON.stringify(toasts));
 
     t('a tampered payload is still refused by the Ed25519 layer',
       await (await build('bad', 'ok'))('peerE', SDP, 'sigv2', now(), 'sigv3') === false);

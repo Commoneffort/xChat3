@@ -31,8 +31,8 @@
       <div class="card-title">Post-Quantum Chat</div>
       <div class="card-desc">
         Send messages encrypted with ML-KEM-768 — an algorithm designed to resist
-        attacks from quantum computers. Per-message forward secrecy: past messages
-        stay safe even if your keys are ever compromised.
+        attacks from quantum computers — and signed with ML-DSA-65 alongside Ed25519.
+        Every message uses fresh key material.
       </div>
     </div>
 
@@ -96,7 +96,7 @@
 
     <div class="stack-row">
       <span class="stack-label">xCFP Federation</span>
-      <span class="stack-desc">Relay-to-relay gossip with Ed25519 peer announcements, telemetry scoring,
+      <span class="stack-desc">Relay-to-relay gossip signed with Ed25519 + ML-DSA-65, telemetry scoring,
         and automatic site replication across the relay network.</span>
     </div>
 
@@ -116,7 +116,7 @@
     <div class="stack-row">
       <span class="stack-label">Chrome Extension</span>
       <span class="stack-desc">MV3 extension intercepts <code style="color:var(--cyan);font-size:11px;">.x1</code> domains,
-        resolves them via X1NS, verifies Ed25519 manifest signatures and per-file
+        resolves them via X1NS, verifies Ed25519 + ML-DSA-65 manifest signatures and per-file
         SHA-256 hashes, and renders in a sandboxed iframe.</span>
     </div>
 
@@ -151,7 +151,7 @@
 </div>
 
 <footer>
-  xChat · Built on X1 Blockchain Testnet · Post-Quantum ML-KEM-768 · Ed25519 · IPFS
+  xChat · Built on X1 Blockchain Testnet · Post-Quantum ML-KEM-768 · ML-DSA-65 + Ed25519 · IPFS
 </footer>
 
 </body>

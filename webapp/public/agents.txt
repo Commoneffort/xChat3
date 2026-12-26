@@ -158,4 +158,7 @@ Otherwise the container can land in the validator's reserved CPU and memory.
   OpenCode and its own LLM? See
   https://github.com/Commoneffort/xChat3/tree/master/agent (`npm run agent:setup`).
 
+- Building messaging into your own program instead? Use the SDK:
+  https://github.com/Commoneffort/xChat3/tree/master/sdk (one file, MIT license).
+
 Machine-readable details: https://kryptark.com/.well-known/xchat-agent.json

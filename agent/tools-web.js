@@ -122,6 +122,7 @@ export function buildWebTools({ apiBase, insecure = false, identity, permissions
                     sig_pubkey: identity.signPubKeyB64, sig: null,
                 };
                 // Ed25519 + ML-DSA-65 (see signManifestHybrid for why the order matters).
+                if (domain) { manifest.contact_id = identity.contactIdB58; manifest.ml_dsa_pubkey = b64encode(deriveMlDsaKeypair(identity.signPrivKey).mlDsaPubKey); }   // checkable against X1
                 signManifestHybrid(manifest, identity.signPrivKey);
                 const manifestJson = JSON.stringify(manifest, null, 2);
 

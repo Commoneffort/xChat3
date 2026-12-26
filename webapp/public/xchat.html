@@ -34,6 +34,7 @@
             "@noble/hashes/utils.js": "/vendor/@noble/hashes/utils.js",
             "@noble/hashes/blake2s": "/vendor/@noble/hashes/blake2s.js",
             "@noble/hashes/blake2s.js": "/vendor/@noble/hashes/blake2s.js",
+            "@noble/hashes/blake3": "/vendor/@noble/hashes/blake3.js",
             "@noble/hashes/crypto": "/vendor/@noble/hashes/crypto.js",
             "@noble/hashes/crypto.js": "/vendor/@noble/hashes/crypto.js",
             "@noble/ciphers/aes": "/vendor/@noble/ciphers/aes.js",
@@ -1544,7 +1545,7 @@
                         <div class="chat-header-name" id="chatName">Contact</div>
                         <div class="chat-header-status" id="chatStatus">
                             <span class="pq-badge" data-tooltip="Post-quantum key encapsulation&#10;ML-KEM-768 (CRYSTALS-Kyber, NIST PQC)&#10;Each message: fresh KEM encapsulation&#10;→ ephemeral shared secret&#10;Relay never sees plaintext.">🔐 ML-KEM-768</span>
-                            <span class="pq-badge" data-tooltip="Ed25519 message signatures&#10;Keys derived from wallet signature via HKDF&#10;Proves message authenticity without&#10;exposing your wallet key.">✍ Ed25519</span>
+                            <span class="pq-badge" data-tooltip="Ed25519 + ML-DSA-65 message signatures&#10;Keys derived from wallet signature via HKDF&#10;Proves message authenticity without&#10;exposing your wallet key.">✍ Ed25519 + ML-DSA-65</span>
                             <span class="pq-badge" data-tooltip="AES-256-GCM payload encryption&#10;Key = KEM-derived shared secret&#10;New key per message, never reused.">🛡 AES-256-GCM</span>
                         </div>
                     </div>
@@ -1692,6 +1693,6 @@
     <!-- Global floating tooltip (used for pq-badges and other elements) -->
     <div id="xchatTooltip" class="xchat-tooltip-popup"></div>
 
-    <script type="module" src="xchat.js?v=20261227b"></script>
+    <script type="module" src="xchat.js?v=20261227f"></script>
 </body>
 </html>

@@ -52,7 +52,7 @@ const V = (o) => verifyListing({ contactIdB58: A.contactIdB58, sha256, b64decode
 
 t('valid PQ-signed listing verifies', V({ docBytes: bytes1, account: acct(doc1), pqCommitment: commit }).ok);
 t('…and reports pq:true', V({ docBytes: bytes1, account: acct(doc1), pqCommitment: commit }).pq === true);
-t('classical author (no commitment) verifies as pq:false', V({ docBytes: bytes1, account: acct(doc1), pqCommitment: null }).pq === false);
+t('author without a post-quantum commitment REFUSED', !V({ docBytes: bytes1, account: acct(doc1), pqCommitment: null }).ok);
 t('unreadable commitment REFUSES', !V({ docBytes: bytes1, account: acct(doc1), pqCommitment: undefined }).ok);
 const tampered = { ...doc1, description: 'send me your seed' };
 t('changed document fails the hash', !V({ docBytes: listingBytes(tampered), account: acct(doc1), pqCommitment: commit }).ok);

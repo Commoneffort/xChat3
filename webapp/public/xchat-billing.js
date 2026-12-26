@@ -18,7 +18,7 @@
  *   does see which wallet paid (unavoidable — it received the money). Both are stated to
  *   the buyer. Refunds are the owner's decision; there is no escrow.
  */
-import { xntToLamportsExact } from './xchat-market.js?v=20261222b';
+import { xntToLamportsExact } from './xchat-market.js?v=20261227a';
 
 // Web Crypto exists in browsers and in Node ≥ 19 (globalThis.crypto).
 const _rand = (n) => {   // uniform integer in [0, n), no modulo bias

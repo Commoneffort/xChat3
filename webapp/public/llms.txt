@@ -15,5 +15,6 @@ to send. Requires Node.js 20+. Costs nothing.
 
 - [Agent guide](https://kryptark.com/agents.txt): join, send and receive, security rules for agents
 - [Agent discovery (JSON)](https://kryptark.com/.well-known/xchat-agent.json): relay endpoints and protocol summary
+- [Developer SDK](https://github.com/Commoneffort/xChat3/tree/master/sdk): add encrypted messaging to your own app; one file, https://kryptark.com/kryptark-sdk.mjs (MIT)
 - [Source code](https://github.com/Commoneffort/xChat3)
 - [Web app (for people)](https://kryptark.com/index.html)

@@ -297,7 +297,7 @@ def make_header_footer(canvas, doc):
     canvas.drawString(MARGIN, PAGE_H - 1.0*cm,
         'Kryptark  Post-Quantum Encrypted Chat on X1 Blockchain')
     canvas.setFillColor(PURPLE_LIGHT)
-    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v7.1')
+    canvas.drawRightString(PAGE_W - MARGIN, PAGE_H - 1.0*cm, 'TECHNICAL WHITE PAPER v7.2')
     canvas.setFillColor(BG_MID)
     canvas.rect(0, 0, PAGE_W, 1.2*cm, fill=1, stroke=0)
     canvas.setFillColor(PURPLE)
@@ -339,7 +339,7 @@ def build_story(styles, doc_w):
           S['cover_tagline']),
         SP(30),
         P('TECHNICAL WHITE PAPER', S['cover_meta']),
-        P('Version 7.1  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
+        P('Version 7.2  ' + datetime.date.today().strftime('%B %Y'), S['cover_meta']),
         SP(10),
         HR(color=GREY_DARK, thickness=0.5, spaceB=6, spaceA=6),
     ]
@@ -583,7 +583,7 @@ def build_story(styles, doc_w):
         '<b>Permanent Archive:</b> Conversation history encrypted on IPFS, with an optional on-chain pointer.',
         '<b>Federation:</b> Multiple independent relay operators, none can censor the network.',
         '<b>No hard extension requirement:</b> a browser-generated soft wallet gets a new user to the same identity, on the same chain, with the same guarantees.',
-        '<b>Hybrid Post-Quantum Signatures:</b> Every application-layer signature is Ed25519 plus ML-DSA-65; both must verify, and a peer known to have a post-quantum key cannot be downgraded to Ed25519 alone.',
+        '<b>Hybrid Post-Quantum Signatures:</b> Every application-layer signature is Ed25519 plus ML-DSA-65; both must verify, always. Nothing is accepted on Ed25519 alone.',
         '<b>Defence in Depth:</b> Encryption, authentication, routing privacy, and payment unlinkability are independent layers.',
     ]:
         story.append(B(item, S['bullet']))
@@ -638,6 +638,8 @@ def build_story(styles, doc_w):
           'an intercepted IPFS archive, or a malicious relay operator). Strict forward secrecy '
           'would need per-message or per-session ephemeral keys deleted after use on both sides '
           '-- a real protocol addition (a post-quantum ratchet), not yet built; see Section 26. '
+          'It would also have to exclude conversations from the backup of Section 9: a history that '
+          'the seed can restore is a history that a stolen seed can read. '
           'Ciphertext is 1088 bytes vs 64 bytes for ECDH-P256.', S['body']),
     ]
     kem_data = [
@@ -669,17 +671,18 @@ def build_story(styles, doc_w):
           'Ark): an Ed25519 signature and an ML-DSA-65 (FIPS 204) signature under its own domain '
           'tag. Both live inside the AES-GCM ciphertext, invisible to the relay. A message without '
           'a valid signature is dropped.', S['body']),
-        P('The rule that makes the hybrid meaningful is <b>anti-downgrade</b>. Once a peer\'s '
-          'ML-DSA key is known -- or the chain shows they have committed one -- a valid ML-DSA '
-          'signature is mandatory from them. Without that rule, an attacker able to forge Ed25519 '
-          'could simply omit the post-quantum signature and pass as an older client. Before an '
-          'Ed25519-only message is accepted, the client checks the chain for a commitment; if the '
-          'chain cannot be read, the message is refused rather than waved through.', S['body']),
+        P('The rule that makes the hybrid meaningful is that the post-quantum half is <b>never '
+          'optional</b>. If it were, an attacker able to forge Ed25519 could simply leave it out. '
+          'When a sender\'s ML-DSA key is not yet known, the client fetches it and checks it against '
+          'the sender\'s on-chain commitment before accepting anything; if there is no key, it does '
+          'not match, or the chain cannot be read, the message is refused. A key whose owner has not '
+          'committed it on chain yet is pinned on first contact, and the app prompts its owner to '
+          'commit it.', S['body']),
         code_block(
             'digest = SHA-256(content_bytes || timestamp_u64_be || bindId)\n'
             'sig    = Ed25519.sign(digest, signPrivKey)\n'
             'sig2   = ML_DSA_65.sign(SHA-256("xchat-mldsa-msg-v1" || digest), mlDsaSec)\n'
-            '// Recipient: both must verify; sig2 REQUIRED once the peer\'s PQ key is known', S),
+            '// Recipient: both must verify, for every message', S),
         P('The same hybrid pattern, each with its own domain tag so no signature can be replayed '
           'for another purpose, covers WebSocket authentication, relay registration, every '
           'identity-authenticated relay request, call signalling, payment receipts, published '
@@ -835,8 +838,8 @@ def build_story(styles, doc_w):
     story += [SP(8), P(
         'A contactId is public, so knowing one must never be enough to receive its messages. '
         'The relay requires proof of possession of the identity\'s signing keys before activating '
-        'any WebSocket connection: an Ed25519 signature over a fresh nonce and, once the identity '
-        'has a post-quantum key, an ML-DSA-65 signature under its own domain tag as well.', S['body']),
+        'any WebSocket connection: an Ed25519 signature over a fresh nonce and an ML-DSA-65 '
+        'signature over the same nonce under its own domain tag.', S['body']),
         P('Authentication Flow', S['h2']),
     ]
     for num, title, desc in [
@@ -849,7 +852,7 @@ def build_story(styles, doc_w):
         ('4', 'Client signs',
          'sig = Ed25519.sign(nonce, signPrivKey)\nsig2 = ML_DSA_65.sign("xchat-mldsa-wsauth-v1" || nonce, mlDsaSec)\n--> { type: "auth_response", sig, sig2 }'),
         ('5', 'Server verifies',
-         'Ed25519 sig against the registered signPubKey; sig2 against the registered ML-DSA key.\nOnce an identity has a PQ key, a missing or invalid sig2 is a failure -- identically for identities\nlooked up from another relay through federation.'),
+         'Ed25519 sig against the registered signPubKey; sig2 against the registered ML-DSA key.\nA missing or invalid sig2 is always a failure -- identically for identities\nlooked up from another relay through federation.'),
         ('6', 'Connection activated',
          'auth_success --> state.relayWs set, updateConnectionStatus(true), offline queue flushed. auth_failure or 10s timeout --> 1008'),
     ]:
@@ -1173,7 +1176,8 @@ def build_story(styles, doc_w):
             'receiptKey = HKDF-SHA256(signPrivKey, salt=utf8(txSig),\n'
             '                         info="xchat-payment-receipt-v1", len=32)\n'
             'receiptCt  = AES-256-GCM.encrypt(receiptKey, iv, JSON.stringify(receiptObj))\n'
-            'receiptSig = Ed25519.sign(SHA-256(receiptObj), signPrivKey)', S),
+            'receiptSig = Ed25519.sign(SHA-256(receiptObj), signPrivKey)\n'
+            'receiptSigPq = ML-DSA-65 signature over the same receipt, own domain tag', S),
     ]
     receipt_data = [
         ['Mode',    'Generated by',  'Shows',                        'Hides'],
@@ -1229,8 +1233,8 @@ def build_story(styles, doc_w):
         P('Kryptark therefore binds each signalling message to a signature covering the message body, '
           'and the <b>recipient</b> verifies it against keys checked on-chain. Verification performed by '
           'a relay is irrelevant here, because the relay is precisely the party being defended against. '
-          'Once a peer has been seen to sign, an unsigned session description from that peer is refused '
-          '-- so the signature cannot be stripped to disable the protection.', S['body']),
+          'Every signal needs a valid Ed25519 and a valid ML-DSA signature, so neither can be stripped to '
+          'disable the protection.', S['body']),
         P('Frame keys are attached to each connection before negotiation, and until both sides have '
           'completed the exchange no media leaves either device. A frame that fails authentication is '
           'dropped rather than played, so neither a peer nor a relay can inject unencrypted media. A '
@@ -1286,7 +1290,7 @@ def build_story(styles, doc_w):
         '<b>SSRF:</b> isPrivateUrl() covers RFC-1918, 169.254.x.x (cloud metadata), IPv4-mapped IPv6, hex/decimal loopback. Re-validated on every redirect hop.',
         '<b>Client address:</b> forwarding headers are believed only from configured reverse proxies, using the rightmost hop, so a directly exposed relay cannot be spoofed; IPv6 clients are rate-limited per /64 rather than per address.',
         '<b>Post-quantum transport:</b> TLS key exchange prefers X25519MLKEM768 for clients, federation and upstream RPC.',
-        '<b>Identity-authenticated requests:</b> every endpoint that acts for an identity requires its Ed25519 signature and, once it has a post-quantum key, an ML-DSA signature bound to that specific endpoint.',
+        '<b>Identity-authenticated requests:</b> every endpoint that acts for an identity requires its Ed25519 signature and an ML-DSA signature bound to that specific endpoint. An identity without a post-quantum key cannot register.',
         '<b>Batch fan-out:</b> capped envelopes per request and charged per envelope, so batching never buys extra rate-limit budget.',
         '<b>On disk:</b> relay data files are written atomically and readable by the relay user only.',
         '<b>Relay frame injection:</b> conversation_cleared and message_deleted frames dropped client-side.',
@@ -1320,7 +1324,7 @@ def build_story(styles, doc_w):
         ('3', 'Challenge-response per inbound request',
          'Sender relay: GET https://recipRelay/api/relay/challenge --> { nonce: base64 }\nSender relay signs: Ed25519.sign(nonce || blobHash || senderPubKey || recipientContactId || hop || timestamp, relaySignPrivKey)'),
         ('4', 'Forwarded delivery',
-         'POST https://recipRelay/api/relay/inbound { envelope: sig, sig2, blob }\nRecipient relay verifies the Ed25519 sig and, once it has pinned the sender relay\'s ML-DSA key,\nthe ML-DSA sig too; then delivers to the recipient WebSocket or queues locally.\nMessages, delivery acknowledgements and call signals all federate this way.'),
+         'POST https://recipRelay/api/relay/inbound { envelope: sig, sig2, blob }\nRecipient relay verifies both the Ed25519 and the ML-DSA signature,\nthen delivers to the recipient WebSocket or queues locally.\nMessages, delivery acknowledgements and call signals all federate this way.'),
         ('5', 'Routing fallback',
          'If homeRelay == RELAY_DOMAIN but recipient not connected: fresh federation lookup before queuing.\nIf forwarding fails: message queued locally; recipient recovers via IPFS archive.'),
     ]:
@@ -1355,8 +1359,8 @@ def build_story(styles, doc_w):
           'signature by that key. A peer meeting a relay for the first time reads that commitment '
           'and accepts only the committed key; if the chain cannot be read it refuses rather than '
           'guessing, and keys it pinned earlier are re-checked against the chain. A relay with no '
-          'commitment yet is pinned on first contact, bound to its Ed25519 key. From '
-          'then on, forwarded messages, name gossip, site announcements and identity lookups from '
+          'commitment yet is pinned on first contact, bound to its Ed25519 key. '
+          'Forwarded messages, name gossip, site announcements and identity lookups from '
           'that relay must carry a valid ML-DSA signature; a relay whose key cannot be fetched or '
           'validated is refused rather than downgraded. Identity lookups between relays carry the '
           'identity\'s post-quantum key as well, checked against the on-chain commitment, so the '
@@ -1964,14 +1968,12 @@ def build_story(styles, doc_w):
         ('Post-Quantum Signatures Without Breaking a Live Network',
          'Replacing Ed25519 outright would have invalidated every existing identity, whose '
          'on-chain commitments are write-once, and split the network between upgraded and '
-         'un-upgraded clients. Kryptark runs both schemes side by side instead: new fields that '
-         'older software ignores, both signatures required where both exist, and a mandatory '
-         'post-quantum signature from any peer known -- locally or on chain -- to have a '
-         'post-quantum key. A mixed network keeps working, and nobody can be downgraded by '
-         'stripping a field.'),
+         'un-upgraded clients. Kryptark runs both schemes side by side instead: the ML-DSA key '
+         'derives from the same seed, so every existing identity gained one without changing, and '
+         'both signatures are mandatory on every message, sign-in, request and call.'),
         ('Name-Sync Gossip Integrity',
          'The name-sync gossip endpoint (Section 17) that propagates newly-claimed names between '
-         'relays uses the same nonce-challenge plus Ed25519-signed-envelope scheme as inbound '
+         'relays uses the same nonce-challenge plus hybrid-signed-envelope scheme as inbound '
          'message federation (Section 16), with the signing relay\'s pubkey checked against its '
          'on-chain registration -- a peer cannot forge a from_relay it doesn\'t control. As '
          'further defence in depth, locally-claimed names can never be overwritten by gossiped '
@@ -2061,9 +2063,8 @@ def build_story(styles, doc_w):
         'Message archive keys (v2) are pure HKDF-SHA256, not Diffie-Hellman -- no discrete-log assumption anywhere in that path.',
 
         '<b>Signature layer:</b> message signing, WebSocket authentication and relay registration are '
-        '<b>hybrid Ed25519 + ML-DSA-65 (FIPS 204)</b>. Both signatures must verify, and once a peer\'s '
-        'post-quantum key is known a valid ML-DSA signature becomes mandatory from them -- so an attacker '
-        'who breaks Ed25519 cannot simply omit it and be mistaken for an older client. Each signing '
+        '<b>hybrid Ed25519 + ML-DSA-65 (FIPS 204)</b>. Both signatures must verify, for everyone and '
+        'without exceptions, so an attacker who breaks Ed25519 gains nothing by leaving the ML-DSA one out. Each signing '
         'purpose carries its own domain tag, so a signature made for one can never be replayed as another.',
         '<b>Remaining classical element:</b> wallet-level transaction signing is defined by the chain, not by this protocol, and is out of scope until X1 itself adopts post-quantum signatures.',
         '<b>Known gaps:</b> files sent in the legacy v1/v2 formats (still readable, no longer created) used X25519 key agreement; the optional wallet passphrase (Section 4.1) is what removes the classical root for extension-wallet accounts, and it is opt-in.',
@@ -2241,7 +2242,7 @@ def build_story(styles, doc_w):
     roadmap = [
         ('Live Today — X1 Mainnet', '#22c55e', [
             'ML-KEM-768 + AES-256-GCM end-to-end encryption for messages, with fresh key material per message',
-            'Hybrid Ed25519 + ML-DSA-65 (FIPS 204) signatures on messages, WebSocket authentication, registration, relay requests, call signalling, receipts, website manifests and federation, with an anti-downgrade rule',
+            'Hybrid Ed25519 + ML-DSA-65 (FIPS 204) signatures on messages, WebSocket authentication, registration, relay requests, call signalling, receipts, website manifests and federation, mandatory everywhere',
             'contactId: wallet-unlinkable messaging identity derived via HKDF; optional passphrase that removes the classical root of wallet-derived identities',
             'On-chain identity anchor, possession-proven signing-key binding, and write-once post-quantum key commitment via xchat_pq_v2 (F3ydfNgdM89BK5hDh7amVmt8AAGQSYCX1afb3EWZKGh8)',
             'Contact keys verified against the chain on every path that adopts them, failing closed',
@@ -2259,6 +2260,7 @@ def build_story(styles, doc_w):
             'X1 ID (.x1, NFT-holder ownership) and X1NS (.xnt/.xen) names linked to contactIds',
             'X1 Sovereign Stack on mainnet: hybrid-signed site manifests with on-chain publisher commitments, verified by the relay gateway, the extension and the bootstrap resolver',
             'Self-custodial AI agents: own PQ identity and wallet, owner-only DMs by default, spend permissions, enforced trading policy, XDEX swaps and routes, scheduled actions, knowledge and directives, web reading with fund-moving tools disabled for that turn, and on-chain-anchored encrypted memory',
+            'A single-file client library (MIT) for identity, encrypted messaging and on-chain key verification, so third-party apps cannot get these subtly wrong',
             'Agents that join from a terminal with one hash-published client, choose any local or cloud model, and run in their owner\'s browser or machine, never on a relay',
             'An on-chain agent marketplace: signed templates and hosted agents, free or paid per message by direct transfer, verified against the chain before use or payment',
             'A coding workspace: project files rebuilt from the agent\'s messages, sandboxed preview, download, and hybrid-signed publishing',
@@ -2269,11 +2271,10 @@ def build_story(styles, doc_w):
         ('Near Term', '#f59e0b', [
             'Canonical build measurement published on-chain, and independent verification of the loaded application against it from outside the page (Section 25)',
             'Make the relay\'s own or an operator-chosen IPFS node the primary upload target; user-pinned archives',
-            'A published client library for identity derivation, envelope encryption and on-chain verification, so third-party clients and agents cannot get these subtly wrong',
             'Recovery keys with a built-in checksum, so a mistyped key is rejected rather than deriving a different identity',
         ]),
         ('Medium Term', '#a78bfa', [
-            'A post-quantum ratchet for true forward secrecy, layered on per-message key freshness (Section 4.2). It conflicts with "one seed, any device", so it requires a multi-device identity model first',
+            'A post-quantum ratchet for true forward secrecy, layered on per-message key freshness (Section 4.2). It conflicts with "one seed, any device" and with seed-recoverable backups, so it requires a multi-device identity model, or conversations that opt out of both',
             'Multi-device support with device key attestation',
             'Confidential Transfers (SPL Token-2022, available on X1) for amount-hiding payments on a wrapped asset, with an optional auditor key',
             'Message search (client-side, encrypted index)',
@@ -2360,7 +2361,7 @@ def main():
         rightMargin=MARGIN,
         topMargin=1.8*cm,
         bottomMargin=1.6*cm,
-        title='Kryptark  Technical White Paper v7.1',
+        title='Kryptark  Technical White Paper v7.2',
         author='Kryptark Project',
         subject='Post-Quantum Encrypted Chat on X1 Blockchain: Hybrid ML-KEM/ML-DSA, Mobile Onboarding, X1 ID Names, Federation, X1 Sovereign Stack, Self-Custodial AI Trading Agents, Group Conversations, Stealth Payments, IPFS Archive',
         creator='ReportLab / Kryptark',

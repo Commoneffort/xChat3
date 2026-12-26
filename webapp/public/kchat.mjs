@@ -35937,7 +35937,7 @@ function verifyContentHybrid(keys, payload, content, timestamp, bindId) {
     return { ok: false, pq: false, reason: "ed25519-failed" };
   }
   const known = keys.mlDsaPubKey && keys.mlDsaPubKey.length === MLDSA_PUBKEY_LEN;
-  if (!known) return { ok: true, pq: false, reason: "ed25519-only-peer-has-no-pq-key" };
+  if (!known) return { ok: false, pq: false, reason: "no-pq-key" };
   if (!payload.sig2) return { ok: false, pq: false, reason: "pq-sig-stripped" };
   if (!verifyContentPQ(keys.mlDsaPubKey, payload.sig2, content, timestamp, bindId)) {
     return { ok: false, pq: false, reason: "mldsa-failed" };
@@ -36630,7 +36630,7 @@ function verifyListing({ docBytes, account, contactIdB58, pqCommitment, sha256: 
     if (!verifyRequestPQ2(pk, LISTING_PQ_PURPOSE, listingSigningBytes(doc), doc.sig2)) return { ok: false, reason: "post-quantum signature invalid" };
     return { ok: true, doc, pq: true, hashHex: hex(account.hash) };
   }
-  return { ok: true, doc, pq: false, hashHex: hex(account.hash) };
+  return { ok: false, reason: "author has no post-quantum key on X1" };
 }
 
 // agent/agent-market.js
@@ -36811,7 +36811,7 @@ async function listMarket({ apiBase, insecure = false, q = "", kind = "" }) {
   return res.json().listings || [];
 }
 
-// webapp/public/xchat-market.js?v=20261222b
+// webapp/public/xchat-market.js?v=20261227a
 var LISTING_MAX_BYTES2 = 64 * 1024;
 var DECIMAL2 = /^(0|[1-9]\d{0,8})(\.\d{1,9})?$/;
 function xntToLamportsExact2(dec2) {
@@ -37233,7 +37233,7 @@ async function dispatchWorkflow(gh, workflow, ref, { token = process.env.GITHUB_
 
 // agent/kchat.mjs
 var import_web33 = __toESM(require_index_cjs(), 1);
-var VERSION = "1.1.12";
+var VERSION = "1.1.13";
 var DEFAULT_RELAY = "kryptark.com";
 var MAX_TEXT = 16e3;
 var RUN_MAX_AGE_MS = 60 * 60 * 1e3;
@@ -37415,7 +37415,7 @@ async function getContactKeys(contactId) {
     throw new Error(`the relay ${mlDsaPubKey ? "served a post-quantum key that does not match" : "withheld the post-quantum key committed"} on chain \u2014 refusing`);
   }
   const rec = { mlKemPubKey, signPubKey, mlDsaPubKey, pqVerified: !!pq.found, relayDomain: data.relayDomain || null, x1nsName: data.x1nsName || null };
-  keyCache.set(contactId, rec);
+  if (mlDsaPubKey) keyCache.set(contactId, rec);
   return rec;
 }
 var pendingAcks = /* @__PURE__ */ new Map();

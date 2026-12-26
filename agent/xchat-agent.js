@@ -473,7 +473,7 @@ async function getContactKeys(contactId) {
                 relayDomain: data.relayDomain || null,
                 x1nsName:    data.x1nsName || null,
             };
-            contactKeys.set(contactId, rec);
+            if (mlDsaPubKey) contactKeys.set(contactId, rec);   // without one their messages are refused: look again next time
             return rec;
         }
     } catch (e) {
@@ -681,6 +681,7 @@ async function sendTo(recipientContactId, content, { groupId } = {}) {
         from: id.contactIdB58,
         kemCt: b64encode(kemCt), blob: b64encode(blob), matchTag: b64encode(matchTag),
         timestamp,
+        ...(/^__(NAME|AGENT|AVATAR|PQKEY|AGENT_MEMORY|AGENT_MEMORY_REQUEST)__:/.test(content) ? { quiet: true } : {}),   // no phone notification
         ...(keys.relayDomain ? { toRelay: keys.relayDomain } : {}),
     });
     return result.delivered || result.queued;

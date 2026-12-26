@@ -44,7 +44,8 @@ const request = (X, { ts = Math.floor(Date.now() / 1000), pq = true, signer = X,
 };
 
 const A = makeIdentity(true), L = makeIdentity(false), M = makeIdentity(true);
-for (const X of [A, L, M]) ok('identity registered', (await post('/api/identity', X.body)).status === 200);
+for (const X of [A, M]) ok('identity registered', (await post('/api/identity', X.body)).status === 200);
+ok('identity without a PQ key refused', (await post('/api/identity', L.body)).status === 403);
 
 console.log('\n[1] anonymous callers get nothing');
 {
@@ -62,7 +63,7 @@ console.log('\n[2] a registered identity gets working credentials');
     ok('returns TURN urls', Array.isArray(urls) && urls.length > 0);
     const expect = crypto.createHmac('sha1', process.env.TURN_SECRET || 't').update(username || '').digest('base64');
     ok('credential is the coturn REST HMAC of the username', credential === expect);
-    ok('legacy identity (no PQ key) with Ed25519 only → 200', (await post('/api/turn-credentials', request(L, { pq: false }))).status === 200);
+    ok('…and gets no TURN credentials', (await post('/api/turn-credentials', request(L, { pq: false }))).status === 403);
 }
 
 console.log('\n[3] forgeries and replays are refused');

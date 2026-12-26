@@ -31,7 +31,7 @@
  * one. Users get updates without the relay being able to push code at will.
  */
 
-const CACHE_VERSION = 'kryptark-v20261227b';
+const CACHE_VERSION = 'kryptark-v20261227f';
 
 // Everything needed to run. Vendored crypto is included deliberately: pinning
 // @noble/* means a relay cannot swap the library that does the encryption.
@@ -58,6 +58,11 @@ const PRECACHE = [
     '/xchat-pq-crypto.js',
     '/xchat-pq-chain.js',
     '/xchat-archive.js',
+    '/xchat-push.js',
+    '/x1-vault.js',
+    '/vendor/@noble/hashes/blake3.js',
+    '/vendor/@noble/hashes/_blake.js',
+    '/vendor/@noble/hashes/blake2s.js',
     '/xchat-browser-agent.js',
     '/xchat-market.js',
     '/xchat-billing.js',
@@ -128,6 +133,8 @@ function isNeverCached(url) {
         || url.pathname.startsWith('/ws')
         || url.pathname.startsWith('/x1dns/')
         || url.pathname.startsWith('/x1/')
+        || url.pathname === '/release.json' || url.pathname === '/release.sig.json'         // must be the server's current list
+        || url.pathname.startsWith('/forever/')      // published sites read from the chain
         // The /x1/ resolver's own scripts. The page that loads them is never cached, so
         // caching these pins nothing — it only freezes whatever verifier was served first
         // (which is how a fixed verifier would fail to reach installed clients).
@@ -216,6 +223,24 @@ self.addEventListener('fetch', (event) => {
 });
 
 // Lets the page ask which build is pinned, for the version indicator.
+// A push carries no content (see xchat-push.js): it only means "a message is waiting".
+self.addEventListener('push', (event) => {
+    event.waitUntil((async () => {
+        const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        if (open.some((c) => c.visibilityState === 'visible' && c.focused)) return;   // already looking at the app
+        await self.registration.showNotification('Kryptark', { body: 'New message', tag: 'kryptark-message', renotify: true, icon: '/icon-192.png', badge: '/icon-192.png' });
+    })());
+});
+self.addEventListener('notificationclick', (event) => {
+    event.notification.close();
+    event.waitUntil((async () => {
+        const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        const app = open.find((c) => /^\/(index|xchat)\.html$/.test(new URL(c.url).pathname));
+        if (app) return app.focus();
+        return self.clients.openWindow('/index.html');
+    })());
+});
+
 self.addEventListener('message', (event) => {
     if (event.data === 'get-version') {
         event.source?.postMessage({ type: 'sw-version', version: CACHE_VERSION });

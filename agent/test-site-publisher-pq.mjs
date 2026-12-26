@@ -208,7 +208,8 @@ console.log('\n[7] extension: real record layout, record key authoritative, PQ w
 console.log('\n[8] relay gateway enforces the same rule');
 {
     const src = readFileSync(join(ROOT, 'webapp/server.js'), 'utf8');
-    const calls = src.match(/verifyManifestSig\(manifest, pubkey, siteMlDsaPubKey \|\| null\);\s*\n\s*(sigStatus[^\n]*\n\s*)?if \([a-z.]+verified && !siteMlDsaPubKey\) await enforcePublisherPq/g) || [];
+    const calls = src.match(/verifyManifestSig\(manifest, pubkey, siteMlDsaPubKey \|\| null\);\s*\n\s*(sigStatus[^\n]*\n\s*)?(if \([a-z.]+verified && !siteMlDsaPubKey\) await|sitePq = result\.verified && \(!!siteMlDsaPubKey \|\| \(await) enforcePublisherPq/g) || [];
+    ok('a site without a post-quantum signature is never shown as fully verified', /const badgeColor  = sitePq \?/.test(src) && /classical signature only/.test(src));
     ok('both gateway routes check the publisher commitment after Ed25519', calls.length === 2, `found ${calls.length}`);
     ok('chain unreadable → 503, never served as verified', (src.match(/e\.code === 'rpc' \? 503 : 403/g) || []).length === 2);
     ok('uses the shared verifier, not a copy', /from '\.\.\/tools\/site-pq\/site-publisher-pq\.mjs'/.test(src));

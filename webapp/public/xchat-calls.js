@@ -275,62 +275,8 @@ async function sha256Hex(text) {
     return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/**
- * Recipient-side integrity check for an incoming call signal.
- *
- * Returns true if the signal may be acted on. Refuses SDP-bearing signals (offer/answer/
- * renegotiate) that fail verification, because those are the ones carrying the DTLS
- * fingerprint — a forged one is a media MITM. ICE candidates alone cannot redirect media
- * to an eavesdropper who does not also control the DTLS handshake, so a missing signature
- * there is logged rather than fatal.
- *
- * A peer we have no pinned key for (or an older client that sends no sigV2) is currently
- * allowed through with a loud warning, matching how the ML-DSA rollout handled unknown
- * peers. Flip `REQUIRE_SIGNED_CALL_SIGNALS` to true once clients have updated.
- */
-// Anti-downgrade by PINNING, not by a global switch.
-//
-// A single REQUIRE flag forces a bad choice: leave it off and a relay can strip sigV2 to
-// disable the protection at will; turn it on and every un-upgraded peer becomes uncallable.
-// Pinning avoids both. The FIRST time a peer sends a payload-bound signature we remember
-// it (per contactId, persisted), and from then on an unsigned SDP signal from them is
-// REFUSED. A relay cannot walk a peer back to unsigned once we have seen them signed,
-// which is the actual downgrade attack — and peers who genuinely have not upgraded keep
-// working until they do, at which point they are protected automatically and permanently.
-//
-// Same shape as the ML-DSA anti-downgrade rule in the message path.
-const SIGNED_CALLERS_KEY = 'xchat-signed-callers';
-function _loadSignedCallers() {
-    try { return new Set(JSON.parse(localStorage.getItem(SIGNED_CALLERS_KEY) || '[]')); }
-    catch { return new Set(); }
-}
-let _signedCallers = null;
-function peerHasSignedBefore(id) {
-    if (!_signedCallers) _signedCallers = _loadSignedCallers();
-    return _signedCallers.has(id);
-}
-function rememberPeerSigned(id) {
-    if (!_signedCallers) _signedCallers = _loadSignedCallers();
-    if (_signedCallers.has(id)) return;
-    _signedCallers.add(id);
-    try { localStorage.setItem(SIGNED_CALLERS_KEY, JSON.stringify([..._signedCallers].slice(-500))); } catch (_) {}
-}
-const SIGNED_CALLERS_PQ_KEY = 'xchat-signed-callers-pq';
-let _signedCallersPQ = null;
-function peerHasSignedPQBefore(id) {
-    if (!_signedCallersPQ) {
-        try { _signedCallersPQ = new Set(JSON.parse(localStorage.getItem(SIGNED_CALLERS_PQ_KEY) || '[]')); }
-        catch { _signedCallersPQ = new Set(); }
-    }
-    return _signedCallersPQ.has(id);
-}
-function rememberPeerSignedPQ(id) {
-    if (!peerHasSignedPQBefore(id)) {
-        _signedCallersPQ.add(id);
-        try { localStorage.setItem(SIGNED_CALLERS_PQ_KEY, JSON.stringify([..._signedCallersPQ].slice(-500))); } catch (_) {}
-    }
-}
-
+/** Check an incoming call signal end to end: Ed25519 AND ML-DSA-65 over the exact payload, from a
+ *  contact, recent. The relay's own checks don't count: it is what this defends against. */
 async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sigV3) {
     // Every client has signed every call signal since 2026-08-04, so an unsigned one is a
     // forgery or a stripped signature, never an old client. The `from` field is NOT
@@ -362,34 +308,20 @@ async function verifyIncomingSignal(fromAddress, wireText, sigV2, timestamp, sig
         res = 'bad';
     }
     if (res === 'ok') {
-        rememberPeerSigned(fromAddress);   // from now on, unsigned SDP from them is refused
-        // POST-QUANTUM RULE (same as the message path): once we know this peer's ML-DSA key
-        // -- pinned on their contact, itself verified against the on-chain v2 commitment by
-        // vetPeerPqKey() -- a valid ML-DSA signature is REQUIRED on every signal. Ed25519
-        // alone proves nothing against an adversary who has broken Ed25519, and the SDP
-        // carries the DTLS fingerprint, so accepting it would hand that adversary a MITM
-        // on the call. Peers whose PQ key we do not know yet are accepted on Ed25519 (the
-        // only way a partially-upgraded network stays callable) and flagged as such.
-        //
-        // This replaces a per-device "has signed PQ before" pin, which accepted a missing
-        // or failing ML-DSA signature from any peer this particular device had not yet
-        // seen sign -- i.e. on every new device, for every peer, forever until first call.
-        const knowsPqKey = !!window.xchat?.peerHasPqKey?.(fromAddress);
-        const pqRes = (sigV3 && signedBytes)
+        // The same rule as for messages: a valid ML-DSA signature on every signal, always. The SDP
+        // carries the DTLS fingerprint, so Ed25519 alone would hand whoever breaks it a MITM on
+        // the call. A contact without a stored key is looked up and vetted first.
+        const hasKey = await window.xchat?.ensurePeerPqKey?.(fromAddress);
+        const pqRes = !hasKey ? 'no-key' : (sigV3 && signedBytes)
             ? (window.xchat?.verifyPeerSignalPQ?.(fromAddress, signedBytes, sigV3) || 'bad')
             : 'absent';
-        if (pqRes === 'ok') { rememberPeerSignedPQ(fromAddress); return true; }
-        if (knowsPqKey || peerHasSignedPQBefore(fromAddress)) {
-            console.error(`[Call] SECURITY: ${String(fromAddress).slice(0, 8)} has a known ML-DSA key, `
-                + `but this signal's post-quantum signature is ${pqRes === 'absent' ? 'MISSING' : 'INVALID'} — REFUSED.`);
-            showCallToast(pqRes === 'absent'
-                ? 'Call refused — post-quantum signature missing (stripped in transit, or the caller must update the app)'
-                : 'Call refused — post-quantum signature failed (tampering, or the caller must update the app)');
-            return false;
-        }
-        console.warn(`[Call] ${String(fromAddress).slice(0, 8)} has no known ML-DSA key — accepted on Ed25519 `
-            + `only. This call setup is NOT post-quantum authenticated.`);
-        return true;
+        if (pqRes === 'ok') return true;
+        console.error(`[Call] SECURITY: signal from ${String(fromAddress).slice(0, 8)} refused — post-quantum `
+            + ({ 'no-key': 'key not available', absent: 'signature MISSING' }[pqRes] || 'signature INVALID'));
+        showCallToast(pqRes === 'bad'
+            ? 'Call refused — post-quantum signature failed (tampering, or the caller must update the app)'
+            : 'Call refused — no post-quantum signature (stripped in transit, or the caller must update the app)');
+        return false;
     }
     if (res === 'no-key') {
         // Not a contact (Ark members are contacts too), so nothing to verify the sender

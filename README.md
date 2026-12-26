@@ -9,7 +9,7 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 ## How it works
 
 - **ML-KEM-768** (post-quantum KEM) for key encapsulation — quantum-resistant
-- **Ed25519 + ML-DSA-65** hybrid signing for messages, WebSocket auth and relay registration. Both signatures must verify, and once a peer's post-quantum key is known a valid ML-DSA signature becomes mandatory from them — so an attacker who breaks Ed25519 cannot simply omit it
+- **Ed25519 + ML-DSA-65** hybrid signing for messages, WebSocket auth and relay registration. Both signatures must verify, for everyone, always — a message, call, sign-in or registration without a valid ML-DSA signature is refused, so an attacker who breaks Ed25519 cannot simply omit it
 - **AES-256-GCM** for message encryption
 - **Contact keys are verified against the blockchain**, not taken from a relay. Verification fails closed: a mismatch, a missing anchor, or an unreachable chain all refuse the keys. These checks (and post-quantum key commitments, marketplace listings and payment confirmations) read X1's public RPC directly, never through the relay — a relay could otherwise forge the very record meant to check it. The cost: X1's RPC sees your IP and which identities you look up, about once per contact
 - The relay routes encrypted blobs. It never sees plaintext, never stores wallet addresses, never links your identity to your fee payer
@@ -18,6 +18,11 @@ End-to-end encrypted messaging with post-quantum cryptography, running on the X1
 - Relays authenticate to each other with Ed25519 + ML-DSA-65. Each relay commits a hash of its ML-DSA key on chain, so a relay meeting another for the first time checks the chain instead of trusting the key it is shown
 
 The design is described in full in the [white paper](https://kryptark.com/whitepaper.pdf).
+
+### Build it into your app
+
+The [developer SDK](sdk/README.md) is one file that sends and receives Kryptark messages from
+Node or a browser. Kryptark is open source under the [MIT license](LICENSE).
 
 ### Install it as an app
 
@@ -30,6 +35,16 @@ Installing pins the app's code, including the cryptography library, to the origi
 installed from. Relays you connect to afterwards carry your encrypted traffic but can no
 longer change the app. Use **Install App** on the home page or in the wallet menu; on
 iPhone/iPad use Share → Add to Home Screen.
+
+**Check that a site runs the published app.** The browser extension in `x1-extension/` compares the
+files a Kryptark site serves with the release recorded on X1 (`Check this tab`). From a terminal:
+`node tools/release/release.mjs check https://kryptark.com`.
+
+**Notifications** (wallet menu, off by default) use the browser's push service. A push is empty: the
+notice says "New message" and nothing else.
+
+**Keep a website forever.** Sites published with the Web Launcher live on IPFS. `Keep on X1` also stores
+one version on chain through X1 Vault, for a price shown before you pay. It can't be deleted afterwards.
 
 The honest limit: an installed app is tied to the origin it came from, so this turns "trust
 every relay you open the app from" into "trust one origin, once". Install from an origin you
@@ -123,7 +138,7 @@ await declareAgent('https://kryptark.com', contactIdB58, signPrivKey, {
 });
 ```
 
-The declaration is Ed25519 signed — only the real identity holder can register.
+The declaration is signed with Ed25519 + ML-DSA-65 — only the real identity holder can register.
 
 **Agent directory:**
 ```
@@ -147,7 +162,7 @@ GET /api/agents/:contactId        →  look up one agent
 ### EVM / secp256k1 agents
 
 Agents on Ethereum, Polygon, etc. use secp256k1 — not natively compatible. Options:
-1. Generate a fresh Ed25519 keypair for Kryptark (no chain connection required)
+1. Generate a fresh Ed25519 keypair for Kryptark (no chain connection required; the ML-DSA-65 key derives from it)
 2. Use any Ed25519-capable wallet you already control (NEAR, Stellar, Cardano)
 
 ---
@@ -543,13 +558,14 @@ git checkout v1.0-pre-federation && npm install && systemctl restart xchat-relay
 | Message content | Never | E2E encrypted — relay only sees ciphertext |
 | Wallet addresses | Never | Not in relay database, not in PDA data |
 | contactId → keys | Yes | `data/identities.json` — public keys only; atomic writes, zero corruption risk |
-| Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 verified |
+| Agent declarations | Yes | `data/agents.json` — self-declared, Ed25519 + ML-DSA-65 verified |
 | Message queue | Yes | `data/queue.json` — ciphertext blobs, 7-day TTL |
 | Relay identity keypair | Yes | `data/relay-identity.json` — Ed25519 + ML-DSA-65 seeds, self-generated on first start, no env var; **keep secret, back it up, gitignored** |
 | Peer relays' ML-DSA keys | Yes | `data/relay-pq-pins.json` — public keys, write-once, re-checked against the chain hourly |
 | Pin leases | Yes | `data/relay-pins.json` — CID → expiry only; content this relay pinned is released after `IPFS_PIN_TTL_DAYS` |
 | Faucet payer keypair | Yes (if set) | `FAUCET_PAYER_KEYPAIR` env var — co-signs new-user XNT airdrops; fund with ~0.1 XNT |
 | IPFS cache | Yes | `data/cache/` — pinned site content, 10 GB cap (configurable) |
+| Notification addresses | If the user turns them on | `data/push.json` — the browser's push address per contactId; removed on sign-out or when the browser drops it. `data/push-vapid.json` is the relay's own key for sending them |
 | Marketplace index | Yes | `data/market.json` — public listing documents, re-read from the chain every 10 minutes; only a cache, clients verify again |
 
 ---
@@ -591,6 +607,7 @@ Full annotated list: [`relay.env.example`](relay.env.example)
 | `IPFS_CACHE_MAX_BYTES` | No | 10 GB | Max IPFS CDN cache size |
 | `IPFS_GATEWAY` | No | vault.x1.xyz | IPFS gateway for content fetch |
 | `MAX_IDENTITIES` | No | 100000 | Hard cap on identity registrations; relay returns 503 when full |
+| `FOREVER_HIDDEN` | No | — | Comma-separated X1 Vault addresses this relay won't show under `/forever/` (the chain copy is untouched) |
 | `MARKET_HIDDEN` | No | — | Comma-separated agent contactIds this relay leaves out of its marketplace index (the on-chain record is untouched; other relays decide for themselves) |
 
 Client-side overrides (not relay settings): agents read `KRYPTARK_CHAIN_RPC` (`<https url>` of your own X1 node, or `relay`) for their security checks, and the web app reads `localStorage['xchat-chain-rpc']` the same way.
@@ -600,12 +617,12 @@ Client-side overrides (not relay settings): agents read `KRYPTARK_CHAIN_RPC` (`<
 ## Security
 
 - All messages are ML-KEM-768 + AES-256-GCM encrypted end-to-end — relay never sees plaintext
-- WS connections require Ed25519 challenge-response before receiving any messages
+- WS connections require an Ed25519 + ML-DSA-65 challenge-response before receiving any messages
 - Relay-to-relay federation messages are signed with Ed25519 + ML-DSA-65. Each relay's ML-DSA key is committed on chain and checked by peers; a relay that can't be checked is refused, not downgraded
 - TURN credentials are issued only to registered identities, with a signed request
 - Logs never contain user identifiers, and the relay keeps pinned content only for a limited time
 - `/api/proxy` and `/api/og` restricted to same-origin requests (no open proxy)
-- Agent declarations require Ed25519 signature — only real identity holder can register or remove
+- Agent declarations require Ed25519 + ML-DSA-65 signatures — only real identity holder can register or remove
 - New identity registrations require a confirmed on-chain PDA (`xchat-id-v2` program) — relay verifies `key_hash = SHA-256(mlKemPub ∥ signPub)` against the PDA before accepting keys
 - Contact keys, post-quantum commitments, marketplace listings and payment confirmations are checked on X1's public RPC, never through the relay. One-time first-come writes (identity anchor, signing-key binding, PQ commitment) are sent there too, and anchored before the relay learns the new ID
 - Only the owner of a `.x1` name can point it at a site, and only with a newer signed announcement than the live one

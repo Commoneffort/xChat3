@@ -4,8 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>X1 Resolver</title>
-    <meta http-equiv="Content-Security-Policy"
-          content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'">
     <style>
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -134,6 +132,12 @@
         <input type="text" id="domain-input" placeholder="vero.x1" autocomplete="off" spellcheck="false">
         <button id="go-btn">Go</button>
     </div>
+</section>
+
+<section>
+    <div class="section-title">Is this Kryptark genuine?</div>
+    <button id="check-btn">Check this tab</button>
+    <p id="check-out" style="margin-top:8px;font-size:12px;line-height:1.5;overflow-wrap:anywhere;"></p>
 </section>
 
 <section>
